@@ -173,8 +173,8 @@ describe('plain consumer', () => {
     const sessionB = session(2n);
     const db = fakeReader([
       [
-        messageIn(sessionA, 1n),
         messageIn(sessionA, 2n),
+        messageIn(sessionA, 1n),
         messageIn(sessionB, 3n),
       ],
     ]);
@@ -194,6 +194,145 @@ describe('plain consumer', () => {
       [1n, 2n],
       [3n],
     ]);
+  });
+
+  it.each([false, true])(
+    'skips invalid messages and commits the SDK batch (all invalid: %s)',
+    async (allInvalid) => {
+      const partitionSession = session();
+      const malformed = messageIn(partitionSession, 1n);
+      malformed.payload = new Uint8Array([0xff]);
+      const rejected = messageIn(partitionSession, 2n);
+      rejected.payload = new TextEncoder().encode('{"id":0}');
+      const original = [malformed, rejected];
+      if (!allInvalid) original.push(messageIn(partitionSession, 3n));
+      const validatedTopic = defineTopic<{ id: string }>({
+        path: topic.path,
+        schema: {
+          '~standard': {
+            version: 1,
+            vendor: 'test',
+            validate: (value) =>
+              typeof value === 'object' &&
+              value !== null &&
+              'id' in value &&
+              typeof value.id === 'string'
+                ? { value: { id: value.id } }
+                : { issues: [{ message: 'Expected a string id' }] },
+          },
+        },
+      });
+      const db = fakeReader([original]);
+      const handler = jest.fn<Handler>(() => Promise.resolve());
+      const handle = startPlainConsumer(
+        { reader: db.reader, connectionName: 'default' },
+        validatedTopic,
+        { consumer: 'c', onInvalidMessage: 'skip' },
+        handler,
+      );
+      await nextTick();
+      await handle.stop();
+      await handle.done;
+      expect(
+        handler.mock.calls.map(([batch]) => batch.map((m) => m.offset)),
+      ).toEqual(allInvalid ? [] : [[3n]]);
+      expect(db.commits).toEqual([original]);
+      expect(handle.stats.skipped).toBe(2);
+    },
+  );
+
+  it('rejects invalid messages by default without committing', async () => {
+    const bad = message(1n);
+    bad.payload = new Uint8Array([0xff]);
+    const db = fakeReader([[bad]]);
+    const handler = jest.fn<Handler>(() => Promise.resolve());
+    const handle = startPlainConsumer(
+      { reader: db.reader, connectionName: 'default' },
+      topic,
+      { consumer: 'c' },
+      handler,
+    );
+    await expect(handle.done).rejects.toMatchObject({ phase: 'decode' });
+    expect(handler).not.toHaveBeenCalled();
+    expect(db.commits).toHaveLength(0);
+  });
+
+  it('deduplicates within a batch, not across batches or partitions', async () => {
+    const partitionA = session(1n);
+    const partitionB = session(2n);
+    const first = messageIn(partitionA, 1n);
+    const duplicate = messageIn(partitionA, 1n);
+    const other = messageIn(partitionB, 1n);
+    const db = fakeReader([[first, duplicate, other], [first]]);
+    const handler = jest.fn<Handler>(() => Promise.resolve());
+    const handle = startPlainConsumer(
+      { reader: db.reader, connectionName: 'default' },
+      topic,
+      { consumer: 'c' },
+      handler,
+    );
+    await nextTick();
+    await handle.stop();
+    await handle.done;
+    expect(
+      handler.mock.calls.map(([batch]) => batch.map((m) => m.partitionId)),
+    ).toEqual([[1n, 2n], [1n]]);
+    expect(db.commits).toEqual([[first, duplicate], [other], [first]]);
+    expect(handle.stats.deduplicated).toBe(1);
+  });
+
+  it('reports only the attempted but unconfirmed commit group', async () => {
+    const uncertain = session(2n);
+    const db = fakeReader([
+      [
+        message(1n, 1n),
+        messageIn(uncertain, 4n),
+        messageIn(uncertain, 2n),
+        message(3n, 3n),
+      ],
+    ]);
+    const commitError = new Error('commit failed');
+    const commit = jest
+      .fn<SdkReaderLike['commit']>()
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(commitError);
+    db.reader.commit = commit;
+    const handle = startPlainConsumer(
+      { reader: db.reader, connectionName: 'default' },
+      topic,
+      { consumer: 'c' },
+      () => Promise.resolve(),
+    );
+    await expect(handle.done).rejects.toMatchObject({ phase: 'commit' });
+    expect(
+      commit.mock.calls.map(([group]) => group.map((m) => m.offset)),
+    ).toEqual([[1n], [2n, 4n]]);
+    expect(handle.stats.failures).toBe(1);
+    expect(handle.stats.lastFailure).toMatchObject({
+      phase: 'commit',
+      commitCertainty: 'unknown',
+      offsets: [
+        { topicPath: '/local/news', partitionId: 2n, first: 2n, last: 4n },
+      ],
+    });
+  });
+
+  it('does not replay a confirmed batch when reader cleanup fails', async () => {
+    const db = fakeReader([[message(1n)]]);
+    db.reader.close = () => Promise.reject(new Error('close failed'));
+    const handler = jest.fn<Handler>(() => Promise.resolve());
+    const handle = startPlainConsumer(
+      { reader: db.reader, connectionName: 'default' },
+      topic,
+      { consumer: 'c' },
+      handler,
+    );
+    await nextTick();
+    await handle.stop();
+    await handle.done;
+    expect(handler).toHaveBeenCalledTimes(1);
+    expect(db.commits).toHaveLength(1);
+    expect(handle.stats.state).toBe('stopped');
   });
 
   it('aborts a pending read and settles the handle', async () => {
@@ -354,6 +493,9 @@ describe('plain consumer', () => {
     expect(failure).toBeInstanceOf(TopicConsumerError);
     expect(failure).toMatchObject({ phase: 'handler' });
     expect(failures.map((entry) => entry.phase)).toEqual(['handler']);
+    expect(handle.stats.lastFailure).toMatchObject({
+      commitCertainty: 'not-applied',
+    });
   });
 
   it('honours the stop timeout when cleanup started before stop is called', async () => {

@@ -21,6 +21,7 @@ export interface YdbConsumeContext {
   signal: AbortSignal;
 }
 
+/** Handler delivery is deduplicated within a batch only, not across batches. */
 export interface YdbConsumeOptions {
   consumer: string;
   batchSize?: number;
@@ -49,6 +50,13 @@ export interface YdbConsumerFailure {
   topicPath: string;
   consumer: string;
   attempt: number;
+  offsets?: ReadonlyArray<{
+    topicPath: string;
+    partitionId: bigint;
+    first: bigint;
+    last: bigint;
+  }>;
+  commitCertainty?: 'not-applied' | 'applied' | 'unknown';
 }
 
 export interface YdbConsumerStats {
@@ -102,6 +110,121 @@ export interface SdkReaderLike {
   }): AsyncIterable<SdkMessageLike[]>;
   commit(messages: readonly SdkMessageLike[]): Promise<void>;
   close(): Promise<void>;
+}
+
+type PartitionSession = NonNullable<
+  ReturnType<SdkMessageLike['partitionSession']['deref']>
+>;
+
+interface CommitOutcome {
+  partitionId: bigint;
+  first: bigint;
+  last: bigint;
+  outcome: 'confirmed' | 'unknown';
+}
+
+class SessionCommitError extends TopicConsumerError {
+  declare readonly cause: {
+    cause: unknown;
+    outcomes: readonly CommitOutcome[];
+  };
+
+  constructor(cause: unknown, outcomes: readonly CommitOutcome[]) {
+    super('commit', 'Failed to commit topic offsets.', { cause, outcomes });
+  }
+}
+
+async function commitBySession(
+  reader: SdkReaderLike,
+  batch: readonly SdkMessageLike[],
+): Promise<CommitOutcome[]> {
+  const groups = new Map<PartitionSession, SdkMessageLike[]>();
+  for (const message of batch) {
+    const session = message.partitionSession.deref();
+    if (!session || message.offset === undefined) {
+      throw new TopicConsumerError(
+        'read',
+        'Message has no offset or partition session at commit.',
+      );
+    }
+    const group = groups.get(session);
+    if (group) group.push(message);
+    else groups.set(session, [message]);
+  }
+
+  const outcomes: CommitOutcome[] = [];
+  for (const [session, group] of groups) {
+    group.sort((a, b) => Number(a.offset! - b.offset!));
+    const coordinates = {
+      partitionId: session.partitionId,
+      first: group[0].offset!,
+      last: group[group.length - 1].offset!,
+    };
+    try {
+      await reader.commit(group);
+      outcomes.push({ ...coordinates, outcome: 'confirmed' });
+    } catch (error) {
+      outcomes.push({ ...coordinates, outcome: 'unknown' });
+      throw new SessionCommitError(error, outcomes);
+    }
+  }
+  return outcomes;
+}
+
+function decodeBatch<T>(
+  batch: readonly SdkMessageLike[],
+  topic: YdbTopicDefinition<T>,
+  policy: YdbConsumeOptions['onInvalidMessage'],
+  stats: YdbConsumerStats,
+): YdbConsumedMessage<T>[] {
+  const decoded: YdbConsumedMessage<T>[] = [];
+  const seen = new Set<string>();
+  for (const raw of batch) {
+    const session = raw.partitionSession.deref();
+    if (!session || raw.offset === undefined) {
+      throw new TopicConsumerError(
+        'read',
+        'Message has no offset or partition session.',
+      );
+    }
+    let value: T;
+    let phase: 'decode' | 'validate' = 'decode';
+    try {
+      value = topic.codec.decode(raw.payload);
+      if (topic.schema) {
+        phase = 'validate';
+        value = validateTopicValue(topic.schema, value);
+      }
+    } catch (error) {
+      if (policy === 'skip') {
+        stats.skipped++;
+        continue;
+      }
+      throw new TopicConsumerError(
+        phase,
+        'Failed to decode or validate a topic message.',
+        error,
+      );
+    }
+    const key = `${session.partitionId}:${raw.offset}`;
+    if (seen.has(key)) {
+      stats.deduplicated++;
+      continue;
+    }
+    seen.add(key);
+    decoded.push({
+      value,
+      topicPath: session.topicPath,
+      partitionId: session.partitionId,
+      offset: raw.offset,
+      producer: raw.producer,
+      seqNo: raw.seqNo,
+      ...(raw.createdAt ? { createdAt: raw.createdAt } : {}),
+      metadata: raw.metadataItems ?? {},
+      messageId: `${session.topicPath}:${key}`,
+    });
+  }
+  return decoded;
 }
 
 function abortReason(signal: AbortSignal): Error {
@@ -191,31 +314,6 @@ export function startPlainConsumer<T>(
     }
   };
 
-  const commitBySession = async (batch: SdkMessageLike[]): Promise<void> => {
-    const groups = new Map<object, SdkMessageLike[]>();
-    for (const message of batch) {
-      const session = message.partitionSession.deref();
-      if (!session)
-        throw new TopicConsumerError(
-          'read',
-          'Dead partition session at commit.',
-        );
-      const group = groups.get(session);
-      if (group) group.push(message);
-      else groups.set(session, [message]);
-    }
-    for (const group of groups.values()) await deps.reader.commit(group);
-  };
-
-  const withPhase = (
-    phase: YdbConsumerFailure['phase'],
-    message: string,
-    error: unknown,
-  ): TopicConsumerError =>
-    error instanceof TopicConsumerError
-      ? error
-      : new TopicConsumerError(phase, message, error);
-
   const main = async (): Promise<void> => {
     let iterator: AsyncIterator<SdkMessageLike[]> | undefined;
     let failed = false;
@@ -245,56 +343,28 @@ export function startPlainConsumer<T>(
         const sdkBatch = step.value;
         if (sdkBatch.length === 0) continue;
         stats.batches++;
-        const batch: YdbConsumedMessage<T>[] = [];
-        for (const raw of sdkBatch) {
-          const session = raw.partitionSession.deref();
-          if (!session || raw.offset === undefined) {
-            throw new TopicConsumerError(
-              'read',
-              'Message has no offset or partition session.',
-            );
-          }
-          let value: T;
-          try {
-            const decoded = topic.codec.decode(raw.payload);
-            value = topic.schema
-              ? validateTopicValue(topic.schema, decoded)
-              : decoded;
-          } catch (error) {
-            throw new TopicConsumerError(
-              error instanceof Error && error.name === 'SchemaValidationError'
-                ? 'validate'
-                : 'decode',
-              'Failed to decode or validate a topic message.',
-              error,
-            );
-          }
-          batch.push({
-            value,
-            topicPath: session.topicPath,
-            partitionId: session.partitionId,
-            offset: raw.offset,
-            producer: raw.producer,
-            seqNo: raw.seqNo,
-            ...(raw.createdAt ? { createdAt: raw.createdAt } : {}),
-            metadata: raw.metadataItems ?? {},
-            messageId: `${session.topicPath}:${session.partitionId}:${raw.offset}`,
-          });
-        }
+        const batch = decodeBatch(
+          sdkBatch,
+          topic,
+          options.onInvalidMessage,
+          stats,
+        );
         busy = true;
         try {
-          try {
-            await handler(batch, ctx);
-          } catch (error) {
-            throw withPhase('handler', 'Topic handler failed.', error);
+          if (batch.length > 0) {
+            try {
+              await handler(batch, ctx);
+            } catch (error) {
+              throw new TopicConsumerError(
+                'handler',
+                'Topic handler failed.',
+                error,
+              );
+            }
           }
           stats.messages += batch.length;
           stats.lastSuccessAt = new Date();
-          try {
-            await commitBySession(sdkBatch);
-          } catch (error) {
-            throw withPhase('commit', 'Failed to commit topic offsets.', error);
-          }
+          await commitBySession(deps.reader, sdkBatch);
         } finally {
           busy = false;
           if (stopRequested) controller.abort();
@@ -307,13 +377,28 @@ export function startPlainConsumer<T>(
         );
     } catch (error) {
       failed = true;
+      const phase = error instanceof TopicConsumerError ? error.phase : 'read';
       notify({
-        phase: error instanceof TopicConsumerError ? error.phase : 'read',
+        phase,
         error,
         connectionName: ctx.connectionName,
         topicPath: ctx.topicPath,
         consumer: ctx.consumer,
         attempt: ctx.attempt,
+        ...(phase === 'handler' ? { commitCertainty: 'not-applied' } : {}),
+        ...(error instanceof SessionCommitError
+          ? {
+              commitCertainty: 'unknown',
+              offsets: error.cause.outcomes
+                .filter((entry) => entry.outcome === 'unknown')
+                .map(({ partitionId, first, last }) => ({
+                  topicPath: ctx.topicPath,
+                  partitionId,
+                  first,
+                  last,
+                })),
+            }
+          : {}),
       });
       throw error;
     } finally {
