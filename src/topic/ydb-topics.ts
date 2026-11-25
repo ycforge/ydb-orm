@@ -1,180 +1,190 @@
 import type { Driver } from '@ydbjs/core';
-import { topic, type TopicClient } from '@ydbjs/topic';
+import type { YdbTransactionManager } from '../transaction/transaction.manager.js';
+import { startPlainConsumer } from './consumer.js';
 import type {
-  TopicReader,
-  TopicReaderOptions,
-  TopicTxReader,
-} from '@ydbjs/topic/reader';
-import type {
-  TopicWriter,
-  TopicWriterOptions,
-  TopicTxWriter,
-} from '@ydbjs/topic/writer';
-import type { YdbExecutor } from '../core/interfaces.js';
-import { getActiveTransaction } from '../transaction/transaction-context.js';
+  YdbConsumeContext,
+  YdbConsumeOptions,
+  YdbConsumedMessage,
+  YdbConsumerHandle,
+  SdkReaderLike,
+} from './consumer.js';
 import {
-  getTopicTransactionBinding,
-  resolveTopicTransaction,
-} from './transaction-binding.js';
+  createPlainWriter,
+  publishManyTopic,
+  publishTopic,
+} from './publisher.js';
+import type {
+  PlainTopicWriter,
+  SdkWriterFactory,
+  SdkWriterLike,
+  YdbAutoEntry,
+  YdbManualEntry,
+  YdbPublishAggregate,
+  YdbPublishOptionsBase,
+  YdbPublishResult,
+  YdbSequencing,
+  YdbWriterOptionsPlain,
+} from './publisher.js';
+import { adaptPlainReader } from './reader-adapter.js';
+import { YdbTopicSdkFacade } from './sdk-facade.js';
+import type { YdbTopicDefinition } from './topic-definition.js';
 
-export interface YdbTopicOperationOptions {
-  trx?: YdbExecutor;
-}
-export type YdbTopicWriterOptions = Omit<TopicWriterOptions, 'tx'>;
-export type YdbTopicTxReader = Pick<TopicTxReader, 'read'>;
-export type YdbTopicTxWriter = Pick<TopicTxWriter, 'write' | 'flush'>;
-export type YdbTopicReader = TopicReader | YdbTopicTxReader;
-export type YdbTopicWriter = TopicWriter | YdbTopicTxWriter;
-
-/** Works with existing topics. Transactional resources are owned by the SDK. */
+/**
+ * High-level topic facade. Publishing is typed and validated, plain consumption
+ * owns the reader; `raw` keeps the SDK-level reader/writer surface.
+ */
 export class YdbTopics implements AsyncDisposable {
-  private readonly client: TopicClient;
-  private readonly resources = new Set<TopicReader | TopicWriter>();
-  private closed = false;
-  private closing?: Promise<void>;
+  readonly raw: YdbTopicSdkFacade;
+  readonly connectionName: string;
+  private readonly producer?: string;
 
-  constructor(private readonly driver: Driver) {
-    this.client = topic(driver);
+  constructor(
+    driver: Driver,
+    options: {
+      producer?: string;
+      transactions?: YdbTransactionManager;
+      connectionName?: string;
+    } = {},
+  ) {
+    this.connectionName = options.connectionName ?? 'default';
+    this.producer = options.producer;
+    this.raw = new YdbTopicSdkFacade(driver, options.transactions);
   }
 
-  createReader(
-    options: TopicReaderOptions,
-    operation?: YdbTopicOperationOptions,
-  ): YdbTopicReader {
-    this.assertOpen();
-    const tx = this.resolveTransaction(operation);
-    if (tx) {
-      const reader = this.client.createTxReader(tx, { ...options });
-      return {
-        read: (options) =>
-          reader.read({
-            ...options,
-            signal:
-              tx.signal && options?.signal
-                ? AbortSignal.any([tx.signal, options.signal])
-                : (tx.signal ?? options?.signal),
-          }),
-      };
-    }
-    const reader = this.client.createReader({ ...options });
-    return this.track(reader);
-  }
-
-  createWriter(
-    options: YdbTopicWriterOptions,
-    operation?: YdbTopicOperationOptions,
-  ): YdbTopicWriter {
-    this.assertOpen();
-    // Even a JS caller cannot bypass the transaction check via SDK options.tx.
-    const sdkOptions = options as TopicWriterOptions;
-    if (sdkOptions.tx !== undefined)
+  /**
+   * Plain publishing owns and closes its writer. A transactional writer means
+   * the call runs inside an ambient transaction: it has no close() and its
+   * messages would be committed with that transaction, so fail closed instead
+   * of escaping it.
+   */
+  private readonly createPublishWriter: SdkWriterFactory = (
+    options,
+  ): SdkWriterLike => {
+    const writer = this.raw.createWriter(options);
+    if (!('close' in writer))
       throw new Error(
-        'Pass the ORM transaction via { trx }, not writer options.tx.',
+        'Plain topic publishing cannot run inside a transaction: ' +
+          'publish outside the transaction or use topics.raw.',
       );
-    const tx = this.resolveTransaction(operation);
-    if (tx) {
-      const writer = this.client.createTxWriter(tx, { ...options });
-      return {
-        write: (payload, extra) => writer.write(payload, extra),
-        flush: () => writer.flush(),
-      };
-    }
-    const writer = this.client.createWriter({ ...options });
-    return this.track(writer);
+    return writer;
+  };
+
+  publish<T>(
+    topic: YdbTopicDefinition<T>,
+    value: T,
+    options: YdbPublishOptionsBase & { seqNo: bigint },
+  ): Promise<YdbPublishResult>;
+  publish<T>(
+    topic: YdbTopicDefinition<T>,
+    value: T,
+    options?: YdbPublishOptionsBase & { seqNo?: never },
+  ): Promise<YdbPublishAggregate>;
+  publish<T>(
+    topic: YdbTopicDefinition<T>,
+    value: T,
+    options: YdbPublishOptionsBase & { seqNo?: bigint } = {},
+  ): Promise<YdbPublishResult | YdbPublishAggregate> {
+    return publishTopic(
+      topic,
+      this.connectionName,
+      this.createPublishWriter,
+      value,
+      {
+        ...options,
+        producer: options.producer ?? this.producer,
+      },
+    );
   }
 
-  private track<T extends TopicReader | TopicWriter>(resource: T): T {
-    const close = resource.close.bind(resource);
-    const destroy = resource.destroy.bind(resource);
-    resource.close = async () => {
-      try {
-        await close();
-      } finally {
-        destroy();
-        this.resources.delete(resource);
-      }
-    };
-    resource.destroy = (reason?: Error) => {
-      destroy(reason);
-      this.resources.delete(resource);
-    };
-    resource[Symbol.asyncDispose] = () => resource.close();
-    if (Symbol.dispose in resource)
-      resource[Symbol.dispose] = () => resource.destroy();
-    this.resources.add(resource);
-    return resource;
+  publishMany<T>(
+    topic: YdbTopicDefinition<T>,
+    entries: readonly YdbManualEntry<T>[],
+    options: YdbPublishOptionsBase & { sequencing: 'manual' },
+  ): Promise<readonly YdbPublishResult[]>;
+  publishMany<T>(
+    topic: YdbTopicDefinition<T>,
+    entries: readonly YdbAutoEntry<T>[],
+    options?: YdbPublishOptionsBase & { sequencing?: 'auto' },
+  ): Promise<YdbPublishAggregate>;
+  publishMany<T>(
+    topic: YdbTopicDefinition<T>,
+    entries: readonly (YdbAutoEntry<T> | YdbManualEntry<T>)[],
+    options: YdbPublishOptionsBase & { sequencing?: YdbSequencing } = {},
+  ): Promise<readonly YdbPublishResult[] | YdbPublishAggregate> {
+    return publishManyTopic(
+      topic,
+      this.connectionName,
+      this.createPublishWriter,
+      entries,
+      {
+        ...options,
+        producer: options.producer ?? this.producer,
+      },
+    );
+  }
+
+  writer<T>(
+    topic: YdbTopicDefinition<T>,
+    options?: YdbWriterOptionsPlain & { sequencing?: 'auto' },
+  ): PlainTopicWriter<T>;
+  writer<T>(
+    topic: YdbTopicDefinition<T>,
+    options: YdbWriterOptionsPlain & { sequencing: 'manual' },
+  ): PlainTopicWriter<T>;
+  writer<T>(
+    topic: YdbTopicDefinition<T>,
+    options: YdbWriterOptionsPlain & { sequencing?: YdbSequencing } = {},
+  ): PlainTopicWriter<T> {
+    return createPlainWriter(
+      topic,
+      this.connectionName,
+      this.createPublishWriter,
+      {
+        ...options,
+        producer: options.producer ?? this.producer,
+      },
+    );
+  }
+
+  consume<T>(
+    topic: YdbTopicDefinition<T>,
+    options: YdbConsumeOptions,
+    handler: (
+      batch: readonly YdbConsumedMessage<T>[],
+      ctx: YdbConsumeContext,
+    ) => void | Promise<void>,
+  ): YdbConsumerHandle {
+    const { from, ...readerOptions } = options.readerOptions ?? {};
+    const reader = this.raw.createReader({
+      topic: {
+        path: topic.path,
+        ...(from !== undefined ? { readFrom: from } : {}),
+        ...readerOptions,
+      },
+      consumer: options.consumer,
+    });
+    let adapted: SdkReaderLike;
+    try {
+      adapted = adaptPlainReader(reader);
+    } catch (error) {
+      // The plain reader is owned by the facade; release it right away instead
+      // of keeping it open until the facade is closed.
+      if ('close' in reader) void reader.close().catch(() => undefined);
+      throw error;
+    }
+    return startPlainConsumer(
+      { reader: adapted, connectionName: this.connectionName },
+      topic,
+      options,
+      handler,
+    );
   }
 
   close(): Promise<void> {
-    if (this.closing) return this.closing;
-    this.closed = true;
-    this.closing = (async () => {
-      const results = await Promise.allSettled(
-        [...this.resources].map((resource) => resource.close()),
-      );
-      // Release every resource even if a graceful close of one of them failed.
-      for (const resource of this.resources) resource.destroy();
-      this.resources.clear();
-      const errors = results
-        .filter((result) => result.status === 'rejected')
-        .map((result) => result.reason as unknown);
-      if (errors.length)
-        throw new AggregateError(errors, 'Failed to close topic resources.');
-    })();
-    return this.closing;
+    return this.raw.close();
   }
 
   async [Symbol.asyncDispose](): Promise<void> {
     await this.close();
-  }
-
-  private assertOpen(): void {
-    if (this.closed) throw new Error('YdbTopics is closed.');
-  }
-
-  private resolveTransaction(operation?: YdbTopicOperationOptions) {
-    const active = getActiveTransaction();
-    const explicit = operation?.trx;
-    // Resolve the explicit executor first: it may be a wrapper that inherited
-    // the SDK transaction binding.
-    const explicitTx = explicit
-      ? resolveTopicTransaction(explicit, this.driver)
-      : undefined;
-
-    if (!active) return explicitTx;
-
-    const activeBinding = getTopicTransactionBinding(active.trx);
-    const belongsToAnotherDriver =
-      activeBinding !== undefined && activeBinding.driver !== this.driver;
-
-    if (belongsToAnotherDriver && !active.ambient) {
-      // A non-ambient ALS context of another configuration does not constrain
-      // resources of this YdbTopics instance.
-      return explicitTx;
-    }
-
-    if (active.ambient) {
-      const ambient = resolveTopicTransaction(active.trx, this.driver);
-      if (explicitTx && explicitTx !== ambient)
-        throw new Error('Topic transaction mixing detected.');
-      return ambient;
-    }
-
-    // Non-ambient transaction: a resource without an explicit { trx } would
-    // escape it (a writer would publish even on rollback). An explicit
-    // transaction is allowed, but it must be the active one to prevent mixing
-    // two transactions in the same async context.
-    if (!explicitTx) {
-      throw new Error(
-        'Topic resource would escape the active transaction: ' +
-          'pass { trx } or enable ambient transactions.',
-      );
-    }
-    if (!belongsToAnotherDriver && activeBinding !== undefined) {
-      const activeTx = resolveTopicTransaction(active.trx, this.driver);
-      if (explicitTx !== activeTx)
-        throw new Error('Topic transaction mixing detected.');
-    }
-    return explicitTx;
   }
 }

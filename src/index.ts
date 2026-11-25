@@ -348,7 +348,9 @@ export { buildEntityDiagram, writeDiagramFile } from './cli/entity-diagram.js';
 // dependency on @ydbjs/auth.
 export type { CredentialsProvider } from '@ydbjs/auth';
 
+// Topics: high-level facade and the raw SDK surface behind `topics.raw`.
 export { YdbTopics } from './topic/ydb-topics.js';
+export { YdbTopicSdkFacade } from './topic/sdk-facade.js';
 export type {
   YdbTopicTxReader,
   YdbTopicTxWriter,
@@ -356,7 +358,7 @@ export type {
   YdbTopicWriterOptions,
   YdbTopicReader,
   YdbTopicWriter,
-} from './topic/ydb-topics.js';
+} from './topic/sdk-facade.js';
 export type {
   TopicReaderOptions,
   TopicReader,
@@ -364,6 +366,51 @@ export type {
 } from '@ydbjs/topic/reader';
 export type { TopicWriter, TopicTxWriter } from '@ydbjs/topic/writer';
 export type { TopicMessage } from '@ydbjs/topic/message';
+
+// Topic definition and codecs.
+export { defineTopic, validateTopicValue } from './topic/topic-definition.js';
+export type { YdbTopicDefinition } from './topic/topic-definition.js';
+export { bytesCodec, jsonCodec, textCodec } from './topic/codec.js';
+export type { YdbTopicCodec } from './topic/codec.js';
+
+// Typed publishing (plain mode).
+export type {
+  PlainTopicWriter,
+  YdbAutoEntry,
+  YdbManualEntry,
+  YdbPublishAggregate,
+  YdbPublishOptionsBase,
+  YdbPublishResult,
+  YdbPublishStatus,
+  YdbSequencing,
+  YdbWriteExtra,
+  YdbWriteTicket,
+  YdbWriterOptionsBase,
+  YdbWriterOptionsPlain,
+} from './topic/publisher.js';
+
+// Topic errors.
+export {
+  AsynchronousSchemaError,
+  DuplicateSequenceNumberError,
+  MissingSequenceNumberError,
+  MixedSequencingError,
+  ProducerOwnershipError,
+  PublishAcknowledgementError,
+  SchemaValidationError,
+  TransactionNotSupportedError,
+} from './topic/errors.js';
+
+// Plain consumer.
+export { TopicConsumerError } from './topic/consumer.js';
+export type {
+  YdbConsumeContext,
+  YdbConsumeOptions,
+  YdbConsumedMessage,
+  YdbConsumerFailure,
+  YdbConsumerHandle,
+  YdbConsumerStats,
+} from './topic/consumer.js';
 
 export { rawJson, RawJson } from './core/json-value.js';
 
