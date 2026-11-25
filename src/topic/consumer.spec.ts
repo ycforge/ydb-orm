@@ -417,6 +417,37 @@ describe('plain consumer', () => {
     expect(closed).toBe(true);
   });
 
+  it('keeps stats terminal when close throws synchronously', async () => {
+    const failures: YdbConsumerFailure[] = [];
+    const reader: SdkReaderLike = {
+      read: () => ({
+        [Symbol.asyncIterator]: () => ({
+          next: () =>
+            Promise.resolve<IteratorResult<SdkMessageLike[]>>({
+              done: true,
+              value: undefined,
+            }),
+        }),
+      }),
+      commit: () => Promise.resolve(),
+      close: () => {
+        throw new Error('close boom');
+      },
+    };
+    const handle = startPlainConsumer(
+      { reader, connectionName: 'default' },
+      topic,
+      { consumer: 'c', onError: (failure) => failures.push(failure) },
+      () => Promise.resolve(),
+    );
+    await expect(handle.done).rejects.toThrow(
+      'Topic read stream ended unexpectedly.',
+    );
+    expect(handle.stats.state).toBe('failed');
+    expect(failures.map((failure) => failure.phase)).toEqual(['read']);
+    await expect(handle.stop()).resolves.toBeUndefined();
+  });
+
   it('keeps terminal state when stop is called after completion', async () => {
     const controller = new AbortController();
     const { reader, readStarted } = stallingReader();

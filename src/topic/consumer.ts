@@ -323,10 +323,15 @@ export function startPlainConsumer<T>(
       } catch {
         // A broken iterator must not prevent closing the reader.
       }
-      await deps.reader.close().catch(() => undefined);
-      // The terminal state is published only once cleanup has finished, so a
-      // stop() arriving during a stalled close still races its own timeout.
-      stats.state = failed ? 'failed' : 'stopped';
+      try {
+        await deps.reader.close();
+      } catch {
+        // Cleanup failures are swallowed; the loop outcome stays authoritative.
+      } finally {
+        // The terminal state is published only once cleanup has finished, so a
+        // stop() arriving during a stalled close still races its own timeout.
+        stats.state = failed ? 'failed' : 'stopped';
+      }
     }
   };
 
