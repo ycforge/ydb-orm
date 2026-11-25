@@ -328,7 +328,11 @@ describe('plain typed writer', () => {
     expect(() => writer.write({ id: '2' }, { seqNo: 5n })).toThrow(
       DuplicateSequenceNumberError,
     );
-    await writer.close().catch(() => undefined);
+    db.ack(5n);
+    writer.write({ id: '3' }, { seqNo: 5n });
+    db.ack(5n, 'skipped');
+    expect(await writer.flush()).toEqual([{ seqNo: 5n, status: 'skipped' }]);
+    await writer.close();
   });
 
   it('keeps the closing state when SDK flush reenters close() and write()', async () => {
@@ -424,4 +428,49 @@ describe('plain typed writer', () => {
     });
     await writer.close();
   });
+
+  it.each([false, true])(
+    'routes an outer ACK delivered during a nested SDK write (nested write throws: %s)',
+    async (nestedThrows) => {
+      const factory: SdkWriterFactory = (options) => ({
+        write(_payload, extra) {
+          if (extra?.seqNo === 1n) {
+            const writeNested = () =>
+              writer.write({ id: 'nested' }, { seqNo: 2n });
+            if (nestedThrows) {
+              expect(writeNested).toThrow('nested write failed');
+            } else {
+              expect(writeNested()).toEqual({ seqNo: 2n });
+            }
+            return 1n;
+          }
+          options.onAck?.(1n, 'written');
+          options.onAck?.(2n, 'skipped');
+          if (nestedThrows) throw new Error('nested write failed');
+          return 2n;
+        },
+        flush() {
+          return Promise.resolve(undefined);
+        },
+        close() {
+          return Promise.resolve();
+        },
+      });
+      const writer = createPlainWriter(topic, 'default', factory, {
+        sequencing: 'manual',
+      });
+      expect(writer.write({ id: 'outer' }, { seqNo: 1n })).toEqual({
+        seqNo: 1n,
+      });
+      await expect(writer.flush()).resolves.toEqual(
+        nestedThrows
+          ? [{ seqNo: 1n, status: 'written' }]
+          : [
+              { seqNo: 2n, status: 'skipped' },
+              { seqNo: 1n, status: 'written' },
+            ],
+      );
+      await writer.close();
+    },
+  );
 });

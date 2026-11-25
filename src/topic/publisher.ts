@@ -97,10 +97,10 @@ export class PlainTopicWriter<T> implements AsyncDisposable {
   private readonly sharedKey?: string;
   private readonly token = Symbol('topic-writer');
   private readonly claims = new Set<bigint>();
-  private readonly inFlight = new Map<bigint, number>();
+  private readonly inFlight = new Map<bigint, PublishEntry>();
+  private readonly earlyAcks = new Map<bigint, AckStatus | undefined>();
   private entries: PublishEntry[] = [];
   private closing?: Promise<void>;
-  private ackSink?: Map<bigint, AckStatus | undefined>;
 
   constructor(
     private readonly topic: YdbTopicDefinition<T>,
@@ -135,25 +135,26 @@ export class PlainTopicWriter<T> implements AsyncDisposable {
 
   write(value: T, extra?: YdbWriteExtra): YdbWriteTicket {
     if (this.closing) throw new Error('Writer is closing');
-    if (this.mode === 'manual' && extra?.seqNo === undefined)
+    const attemptedSeqNo = extra?.seqNo;
+    if (this.mode === 'manual' && attemptedSeqNo === undefined)
       throw new MissingSequenceNumberError();
-    if (this.mode === 'auto' && extra?.seqNo !== undefined) {
+    if (this.mode === 'auto' && attemptedSeqNo !== undefined) {
       throw new MixedSequencingError(
         'seqNo is not allowed in auto sequencing mode.',
       );
     }
-    if (extra?.seqNo !== undefined) {
-      if (this.inFlight.has(extra.seqNo) || this.claims.has(extra.seqNo))
-        throw new DuplicateSequenceNumberError(extra.seqNo);
+    if (attemptedSeqNo !== undefined) {
+      if (this.inFlight.has(attemptedSeqNo) || this.claims.has(attemptedSeqNo))
+        throw new DuplicateSequenceNumberError(attemptedSeqNo);
       if (this.sharedKey) {
         const claimed =
           sharedClaims.get(this.sharedKey) ?? new Map<bigint, symbol>();
-        if (claimed.has(extra.seqNo))
-          throw new DuplicateSequenceNumberError(extra.seqNo);
-        claimed.set(extra.seqNo, this.token);
+        if (claimed.has(attemptedSeqNo))
+          throw new DuplicateSequenceNumberError(attemptedSeqNo);
+        claimed.set(attemptedSeqNo, this.token);
         sharedClaims.set(this.sharedKey, claimed);
       }
-      this.claims.add(extra.seqNo);
+      this.claims.add(attemptedSeqNo);
     }
     try {
       const validated = this.topic.schema
@@ -167,25 +168,20 @@ export class PlainTopicWriter<T> implements AsyncDisposable {
           this.topic.codec.contentType,
         );
       }
-      let seqNo: bigint;
-      // Each SDK write attempt owns a private sink: a reentrant write() must not
-      // be able to discard an outer attempt's buffered ACK.
-      const previousSink = this.ackSink;
-      const sink = new Map<bigint, AckStatus | undefined>();
-      this.ackSink = sink;
-      try {
-        seqNo = this.sdk.write(this.topic.codec.encode(validated), {
-          ...(extra?.seqNo !== undefined ? { seqNo: extra.seqNo } : {}),
-          ...(extra?.createdAt ? { createdAt: extra.createdAt } : {}),
-          ...(Object.keys(metadata).length ? { metadataItems: metadata } : {}),
-        });
-      } finally {
-        this.ackSink = previousSink;
-      }
-      this.register(seqNo, sink);
+      const seqNo = this.sdk.write(this.topic.codec.encode(validated), {
+        ...(attemptedSeqNo !== undefined ? { seqNo: attemptedSeqNo } : {}),
+        ...(extra?.createdAt ? { createdAt: extra.createdAt } : {}),
+        ...(Object.keys(metadata).length ? { metadataItems: metadata } : {}),
+      });
+      this.register(seqNo);
       return { seqNo };
     } catch (error) {
-      if (extra?.seqNo !== undefined) this.releaseClaim(extra.seqNo);
+      // Auto sequence numbers are monotonic; a failed auto write cannot leave
+      // an ACK that matches a later write.
+      if (attemptedSeqNo !== undefined) {
+        this.releaseClaim(attemptedSeqNo);
+        this.earlyAcks.delete(attemptedSeqNo);
+      }
       throw error;
     }
   }
@@ -223,40 +219,33 @@ export class PlainTopicWriter<T> implements AsyncDisposable {
         this.releaseRemainingClaims();
         this.entries = [];
         this.inFlight.clear();
+        this.earlyAcks.clear();
         this.releaseOwnership?.();
       }
     }
   }
 
-  private register(
-    seqNo: bigint,
-    acks: Map<bigint, AckStatus | undefined>,
-  ): void {
-    const index = this.entries.length;
-    this.entries.push({ seqNo });
-    if (!acks.has(seqNo)) {
-      this.inFlight.set(seqNo, index);
+  private register(seqNo: bigint): void {
+    const entry: PublishEntry = { seqNo };
+    this.entries.push(entry);
+    if (!this.earlyAcks.has(seqNo)) {
+      this.inFlight.set(seqNo, entry);
       return;
     }
-    const status = acks.get(seqNo);
-    acks.delete(seqNo);
-    this.entries[index].status = toStatus(status);
+    entry.status = toStatus(this.earlyAcks.get(seqNo));
+    this.earlyAcks.delete(seqNo);
     this.releaseClaim(seqNo);
   }
 
   private onAck(seqNo: bigint, status?: AckStatus): void {
-    const index = this.inFlight.get(seqNo);
-    if (index !== undefined) {
+    const entry = this.inFlight.get(seqNo);
+    if (entry) {
       this.inFlight.delete(seqNo);
-      this.entries[index].status = toStatus(status);
+      entry.status = toStatus(status);
       this.releaseClaim(seqNo);
       return;
     }
-    // An adapter may acknowledge synchronously from inside write(); keep the
-    // status in the current attempt's sink until write() registers the entry.
-    this.ackSink?.set(seqNo, status);
-    // A late ACK still releases the claim it owns.
-    this.releaseClaim(seqNo);
+    this.earlyAcks.set(seqNo, status);
   }
 
   private releaseClaim(seqNo: bigint): void {
@@ -287,7 +276,6 @@ export class PlainTopicWriter<T> implements AsyncDisposable {
       indeterminate: results.filter((r) => r.status === 'indeterminate').length,
     };
     this.entries = [];
-    this.inFlight.clear();
     if (aggregate.indeterminate > 0) {
       throw new PublishAcknowledgementError(
         `Publish was not acknowledged: ${aggregate.indeterminate} indeterminate.`,
