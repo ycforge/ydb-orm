@@ -365,36 +365,41 @@ describe('plain typed writer', () => {
     expect((writeError as Error).message).toMatch(/closing/);
   });
 
-  it('does not reuse a synchronous ACK buffered by a failed sdk.write()', async () => {
-    let failNext = true;
-    const factory: SdkWriterFactory = (options) => ({
-      write(_payload, extra) {
-        const seqNo = extra?.seqNo ?? 1n;
-        if (!failNext) return seqNo;
-        failNext = false;
-        options.onAck?.(seqNo, 'written');
-        throw new Error('write failed');
-      },
-      flush() {
-        return Promise.resolve(undefined);
-      },
-      close() {
-        return Promise.resolve();
-      },
-    });
-    const writer = createPlainWriter(topic, 'default', factory, {
-      sequencing: 'manual',
-    });
-    expect(() => writer.write({ id: '1' }, { seqNo: 5n })).toThrow(
-      'write failed',
-    );
-    // The failed write's ACK must not mark the retried write as written.
-    writer.write({ id: '2' }, { seqNo: 5n });
-    await expect(writer.flush()).rejects.toBeInstanceOf(
-      PublishAcknowledgementError,
-    );
-    await writer.close().catch(() => undefined);
-  });
+  it.each(['before', 'after'])(
+    'does not reuse an ACK delivered %s sdk.write() throws',
+    async (ackTiming) => {
+      let failNext = true;
+      const factory: SdkWriterFactory = (options) => ({
+        write(_payload, extra) {
+          const seqNo = extra?.seqNo ?? 1n;
+          if (!failNext) return seqNo;
+          failNext = false;
+          const ack = () => options.onAck?.(seqNo, 'written');
+          if (ackTiming === 'before') ack();
+          else queueMicrotask(ack);
+          throw new Error('write failed');
+        },
+        flush() {
+          return Promise.resolve(undefined);
+        },
+        close() {
+          return Promise.resolve();
+        },
+      });
+      const writer = createPlainWriter(topic, 'default', factory, {
+        sequencing: 'manual',
+      });
+      expect(() => writer.write({ id: '1' }, { seqNo: 5n })).toThrow(
+        'write failed',
+      );
+      await Promise.resolve();
+      writer.write({ id: '2' }, { seqNo: 5n });
+      await expect(writer.flush()).rejects.toBeInstanceOf(
+        PublishAcknowledgementError,
+      );
+      await writer.close().catch(() => undefined);
+    },
+  );
 
   it('keeps the outer ACK when a nested write fails validation', async () => {
     const holder: { writer?: PlainTopicWriter<{ id: string }> } = {};

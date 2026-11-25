@@ -99,6 +99,7 @@ export class PlainTopicWriter<T> implements AsyncDisposable {
   private readonly claims = new Set<bigint>();
   private readonly inFlight = new Map<bigint, PublishEntry>();
   private readonly earlyAcks = new Map<bigint, AckStatus | undefined>();
+  private activeWrites = 0;
   private entries: PublishEntry[] = [];
   private closing?: Promise<void>;
 
@@ -168,13 +169,21 @@ export class PlainTopicWriter<T> implements AsyncDisposable {
           this.topic.codec.contentType,
         );
       }
-      const seqNo = this.sdk.write(this.topic.codec.encode(validated), {
+      const payload = this.topic.codec.encode(validated);
+      const sdkExtra = {
         ...(attemptedSeqNo !== undefined ? { seqNo: attemptedSeqNo } : {}),
         ...(extra?.createdAt ? { createdAt: extra.createdAt } : {}),
         ...(Object.keys(metadata).length ? { metadataItems: metadata } : {}),
-      });
-      this.register(seqNo);
-      return { seqNo };
+      };
+      this.activeWrites++;
+      try {
+        const seqNo = this.sdk.write(payload, sdkExtra);
+        this.register(seqNo);
+        return { seqNo };
+      } finally {
+        this.activeWrites--;
+        if (this.activeWrites === 0) this.earlyAcks.clear();
+      }
     } catch (error) {
       // Auto sequence numbers are monotonic; a failed auto write cannot leave
       // an ACK that matches a later write.
@@ -245,7 +254,7 @@ export class PlainTopicWriter<T> implements AsyncDisposable {
       this.releaseClaim(seqNo);
       return;
     }
-    this.earlyAcks.set(seqNo, status);
+    if (this.activeWrites > 0) this.earlyAcks.set(seqNo, status);
   }
 
   private releaseClaim(seqNo: bigint): void {
