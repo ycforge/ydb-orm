@@ -47,8 +47,8 @@ export interface SdkWriterLike {
       metadataItems?: Record<string, Uint8Array>;
     },
   ): bigint;
-  flush(): Promise<bigint | undefined>;
-  close(): Promise<void>;
+  flush(signal?: AbortSignal): Promise<bigint | undefined>;
+  close(signal?: AbortSignal): Promise<void>;
 }
 export type SdkWriterFactory = (options: {
   topic: string;
@@ -58,9 +58,15 @@ export type SdkWriterFactory = (options: {
   onAck?: (seqNo: bigint, status?: AckStatus) => void;
 }) => SdkWriterLike;
 
-const outstandingSeqNos = new Map<string, Set<bigint>>();
+interface PublishEntry {
+  seqNo: bigint;
+  status?: YdbPublishStatus;
+}
 
-function seqKey(
+// Process-wide claims: connection+producer -> seqNo -> owning writer token.
+const sharedClaims = new Map<string, Map<bigint, symbol>>();
+
+function sharedClaimKey(
   connectionName: string,
   producer: string | undefined,
 ): string | undefined {
@@ -71,15 +77,31 @@ function toBytes(value: Uint8Array | string): Uint8Array {
   return typeof value === 'string' ? new TextEncoder().encode(value) : value;
 }
 
+function toStatus(status: AckStatus | undefined): YdbPublishStatus {
+  switch (status) {
+    case 'written':
+      return 'written';
+    case 'writtenInTx':
+      return 'staged';
+    case 'skipped':
+      return 'skipped';
+    default:
+      return 'indeterminate';
+  }
+}
+
 export class PlainTopicWriter<T> implements AsyncDisposable {
   private readonly sdk: SdkWriterLike;
   private readonly mode: YdbSequencing;
   private readonly releaseOwnership?: () => void;
-  private readonly seqKey?: string;
-  private readonly pending = new Map<bigint, YdbPublishStatus | undefined>();
+  private readonly sharedKey?: string;
+  private readonly token = Symbol('topic-writer');
   private readonly claims = new Set<bigint>();
-  private order: bigint[] = [];
-  private closed = false;
+  private readonly inFlight = new Map<bigint, number>();
+  private readonly earlyAcks = new Map<bigint, AckStatus | undefined>();
+  private entries: PublishEntry[] = [];
+  private closing?: Promise<void>;
+  private inSdkWrite = false;
 
   constructor(
     private readonly topic: YdbTopicDefinition<T>,
@@ -88,24 +110,32 @@ export class PlainTopicWriter<T> implements AsyncDisposable {
     options: YdbWriterOptionsPlain & { sequencing?: YdbSequencing },
   ) {
     this.mode = options.sequencing ?? 'auto';
-    if (options.producer)
-      this.releaseOwnership = acquireProducer(connectionName, options.producer);
-    this.seqKey = seqKey(connectionName, options.producer);
-    this.sdk = factory({
-      topic: topic.path,
-      ...(options.producer ? { producer: options.producer } : {}),
-      ...(options.maxBufferBytes
-        ? { maxBufferBytes: options.maxBufferBytes }
-        : {}),
-      ...(options.flushIntervalMs
-        ? { flushIntervalMs: options.flushIntervalMs }
-        : {}),
-      onAck: (seqNo, status) => this.onAck(seqNo, status),
-    });
+    this.sharedKey = sharedClaimKey(connectionName, options.producer);
+    const releaseOwnership = options.producer
+      ? acquireProducer(connectionName, options.producer)
+      : undefined;
+    try {
+      this.sdk = factory({
+        topic: topic.path,
+        ...(options.producer ? { producer: options.producer } : {}),
+        ...(options.maxBufferBytes
+          ? { maxBufferBytes: options.maxBufferBytes }
+          : {}),
+        ...(options.flushIntervalMs
+          ? { flushIntervalMs: options.flushIntervalMs }
+          : {}),
+        onAck: (seqNo, status) => this.onAck(seqNo, status),
+      });
+    } catch (error) {
+      // No writer exists to release the producer, so release it here.
+      releaseOwnership?.();
+      throw error;
+    }
+    this.releaseOwnership = releaseOwnership;
   }
 
   write(value: T, extra?: YdbWriteExtra): YdbWriteTicket {
-    if (this.closed) throw new Error('Writer is closed');
+    if (this.closing) throw new Error('Writer is closing');
     if (this.mode === 'manual' && extra?.seqNo === undefined)
       throw new MissingSequenceNumberError();
     if (this.mode === 'auto' && extra?.seqNo !== undefined) {
@@ -114,12 +144,15 @@ export class PlainTopicWriter<T> implements AsyncDisposable {
       );
     }
     if (extra?.seqNo !== undefined) {
-      if (this.seqKey) {
-        const claimed = outstandingSeqNos.get(this.seqKey) ?? new Set<bigint>();
+      if (this.inFlight.has(extra.seqNo))
+        throw new DuplicateSequenceNumberError(extra.seqNo);
+      if (this.sharedKey) {
+        const claimed =
+          sharedClaims.get(this.sharedKey) ?? new Map<bigint, symbol>();
         if (claimed.has(extra.seqNo))
           throw new DuplicateSequenceNumberError(extra.seqNo);
-        claimed.add(extra.seqNo);
-        outstandingSeqNos.set(this.seqKey, claimed);
+        claimed.set(extra.seqNo, this.token);
+        sharedClaims.set(this.sharedKey, claimed);
       }
       this.claims.add(extra.seqNo);
     }
@@ -135,16 +168,21 @@ export class PlainTopicWriter<T> implements AsyncDisposable {
           this.topic.codec.contentType,
         );
       }
-      const seqNo = this.sdk.write(this.topic.codec.encode(validated), {
-        ...(extra?.seqNo !== undefined ? { seqNo: extra.seqNo } : {}),
-        ...(extra?.createdAt ? { createdAt: extra.createdAt } : {}),
-        ...(Object.keys(metadata).length ? { metadataItems: metadata } : {}),
-      });
-      this.pending.set(seqNo, undefined);
-      this.order.push(seqNo);
+      let seqNo: bigint;
+      this.inSdkWrite = true;
+      try {
+        seqNo = this.sdk.write(this.topic.codec.encode(validated), {
+          ...(extra?.seqNo !== undefined ? { seqNo: extra.seqNo } : {}),
+          ...(extra?.createdAt ? { createdAt: extra.createdAt } : {}),
+          ...(Object.keys(metadata).length ? { metadataItems: metadata } : {}),
+        });
+      } finally {
+        this.inSdkWrite = false;
+      }
+      this.register(seqNo);
       return { seqNo };
     } catch (error) {
-      if (extra?.seqNo !== undefined) this.releaseSeqNo(extra.seqNo);
+      if (extra?.seqNo !== undefined) this.releaseClaim(extra.seqNo);
       throw error;
     }
   }
@@ -153,58 +191,90 @@ export class PlainTopicWriter<T> implements AsyncDisposable {
     signal?: AbortSignal,
   ): Promise<readonly YdbPublishResult[] | YdbPublishAggregate> {
     signal?.throwIfAborted();
-    await this.sdk.flush();
+    await this.sdk.flush(signal);
     signal?.throwIfAborted();
     return this.collect();
   }
 
-  async close(signal?: AbortSignal): Promise<void> {
-    if (this.closed) return;
-    try {
-      await this.flush(signal);
-    } finally {
-      this.closed = true;
-      try {
-        await this.sdk.close();
-      } finally {
-        for (const seqNo of this.claims) this.releaseSeqNo(seqNo);
-        this.claims.clear();
-        this.order = [];
-        this.pending.clear();
-        this.releaseOwnership?.();
-      }
-    }
+  close(signal?: AbortSignal): Promise<void> {
+    const existing = this.closing;
+    if (existing) return existing;
+    // The closing state is published before the first await so concurrent
+    // callers share one teardown and new writes are rejected immediately.
+    const closing = this.teardown(signal);
+    this.closing = closing;
+    return closing;
   }
 
   async [Symbol.asyncDispose](): Promise<void> {
     await this.close();
   }
 
-  private onAck(seqNo: bigint, status?: AckStatus): void {
-    this.releaseSeqNo(seqNo);
-    if (!this.pending.has(seqNo)) return;
-    this.pending.set(
-      seqNo,
-      status === 'written'
-        ? 'written'
-        : status === 'writtenInTx'
-          ? 'staged'
-          : status === 'skipped'
-            ? 'skipped'
-            : 'indeterminate',
-    );
+  private async teardown(signal?: AbortSignal): Promise<void> {
+    try {
+      await this.flush(signal);
+    } finally {
+      try {
+        await this.sdk.close(signal);
+      } finally {
+        this.releaseRemainingClaims();
+        this.entries = [];
+        this.inFlight.clear();
+        this.earlyAcks.clear();
+        this.releaseOwnership?.();
+      }
+    }
   }
 
-  private releaseSeqNo(seqNo: bigint): void {
+  private register(seqNo: bigint): void {
+    const index = this.entries.length;
+    this.entries.push({ seqNo });
+    if (!this.earlyAcks.has(seqNo)) {
+      this.inFlight.set(seqNo, index);
+      return;
+    }
+    const status = this.earlyAcks.get(seqNo);
+    this.earlyAcks.delete(seqNo);
+    this.entries[index].status = toStatus(status);
+    this.releaseClaim(seqNo);
+  }
+
+  private onAck(seqNo: bigint, status?: AckStatus): void {
+    const index = this.inFlight.get(seqNo);
+    if (index !== undefined) {
+      this.inFlight.delete(seqNo);
+      this.entries[index].status = toStatus(status);
+      this.releaseClaim(seqNo);
+      return;
+    }
+    if (this.inSdkWrite) {
+      // An adapter may acknowledge synchronously from inside write(); keep the
+      // status until write() can register the entry.
+      this.earlyAcks.set(seqNo, status);
+    }
+    // A late ACK still releases the claim it owns.
+    this.releaseClaim(seqNo);
+  }
+
+  private releaseClaim(seqNo: bigint): void {
     this.claims.delete(seqNo);
-    if (!this.seqKey) return;
-    outstandingSeqNos.get(this.seqKey)?.delete(seqNo);
+    if (!this.sharedKey) return;
+    const claimed = sharedClaims.get(this.sharedKey);
+    if (!claimed || claimed.get(seqNo) !== this.token) return;
+    claimed.delete(seqNo);
+    if (claimed.size === 0 && sharedClaims.get(this.sharedKey) === claimed)
+      sharedClaims.delete(this.sharedKey);
+  }
+
+  private releaseRemainingClaims(): void {
+    for (const seqNo of [...this.claims]) this.releaseClaim(seqNo);
+    this.claims.clear();
   }
 
   private collect(): readonly YdbPublishResult[] | YdbPublishAggregate {
-    const results: YdbPublishResult[] = this.order.map((seqNo) => ({
-      seqNo,
-      status: this.pending.get(seqNo) ?? 'indeterminate',
+    const results: YdbPublishResult[] = this.entries.map((entry) => ({
+      seqNo: entry.seqNo,
+      status: entry.status ?? 'indeterminate',
     }));
     const aggregate: YdbPublishAggregate = {
       acknowledged: results.filter(
@@ -213,8 +283,8 @@ export class PlainTopicWriter<T> implements AsyncDisposable {
       skipped: results.filter((r) => r.status === 'skipped').length,
       indeterminate: results.filter((r) => r.status === 'indeterminate').length,
     };
-    this.order = [];
-    this.pending.clear();
+    this.entries = [];
+    this.inFlight.clear();
     if (aggregate.indeterminate > 0) {
       throw new PublishAcknowledgementError(
         `Publish was not acknowledged: ${aggregate.indeterminate} indeterminate.`,

@@ -12,6 +12,8 @@ type AckStatus = 'skipped' | 'written' | 'writtenInTx';
 
 function fakeFactory(status: AckStatus = 'written', autoAck = true) {
   const writes: Array<{ seqNo: bigint; payload: Uint8Array }> = [];
+  const flushSignals: Array<AbortSignal | undefined> = [];
+  const closeSignals: Array<AbortSignal | undefined> = [];
   let ack: (seqNo: bigint, status?: AckStatus) => void = () => undefined;
   let next = 0n;
   let closed = false;
@@ -24,16 +26,25 @@ function fakeFactory(status: AckStatus = 'written', autoAck = true) {
         if (autoAck) queueMicrotask(() => ack(seqNo, status));
         return seqNo;
       },
-      flush() {
+      flush(signal?: AbortSignal) {
+        flushSignals.push(signal);
         return Promise.resolve(writes.at(-1)?.seqNo);
       },
-      close() {
+      close(signal?: AbortSignal) {
+        closeSignals.push(signal);
         closed = true;
         return Promise.resolve();
       },
     };
   };
-  return { factory, writes, isClosed: () => closed };
+  return {
+    factory,
+    writes,
+    flushSignals,
+    closeSignals,
+    ack: (seqNo: bigint, status: AckStatus = 'written') => ack(seqNo, status),
+    isClosed: () => closed,
+  };
 }
 
 const topic = defineTopic<{ id: string }>({ path: '/local/news' });
@@ -122,5 +133,164 @@ describe('plain typed writer', () => {
       producer: 'p1',
     });
     await second.close();
+  });
+
+  it('releases producer ownership when the SDK factory throws', async () => {
+    const failing: SdkWriterFactory = () => {
+      throw new Error('factory failed');
+    };
+    expect(() =>
+      createPlainWriter(topic, 'default', failing, { producer: 'p1' }),
+    ).toThrow('factory failed');
+    const db = fakeFactory();
+    const writer = createPlainWriter(topic, 'default', db.factory, {
+      producer: 'p1',
+    });
+    await writer.close();
+  });
+
+  it('does not let a late ACK from a closed writer release the successor claim', async () => {
+    const acks: Array<(seqNo: bigint, status?: AckStatus) => void> = [];
+    const factory: SdkWriterFactory = (options) => {
+      acks.push((seqNo, status) => options.onAck?.(seqNo, status));
+      return {
+        write(_payload, extra) {
+          return extra?.seqNo ?? 1n;
+        },
+        flush() {
+          return Promise.resolve(undefined);
+        },
+        close() {
+          return Promise.resolve();
+        },
+      };
+    };
+    const first = createPlainWriter(topic, 'default', factory, {
+      sequencing: 'manual',
+      producer: 'p1',
+    });
+    first.write({ id: '1' }, { seqNo: 5n });
+    await first.close().catch(() => undefined);
+    const second = createPlainWriter(topic, 'default', factory, {
+      sequencing: 'manual',
+      producer: 'p1',
+    });
+    second.write({ id: '2' }, { seqNo: 5n });
+    acks[0](5n, 'written'); // late ACK from the closed writer
+    expect(() => second.write({ id: '3' }, { seqNo: 5n })).toThrow(
+      DuplicateSequenceNumberError,
+    );
+    await second.close().catch(() => undefined);
+  });
+
+  it('keeps distinct results when a seqNo is reused after its ACK', async () => {
+    const db = fakeFactory('written', false);
+    const writer = createPlainWriter(topic, 'default', db.factory, {
+      sequencing: 'manual',
+      producer: 'p1',
+    });
+    writer.write({ id: '1' }, { seqNo: 5n });
+    db.ack(5n, 'written');
+    writer.write({ id: '2' }, { seqNo: 5n });
+    db.ack(5n, 'skipped');
+    expect(await writer.flush()).toEqual([
+      { seqNo: 5n, status: 'written' },
+      { seqNo: 5n, status: 'skipped' },
+    ]);
+    await writer.close();
+  });
+
+  it('rejects a duplicate in-flight seqNo without a producer', async () => {
+    const db = fakeFactory('written', false);
+    const writer = createPlainWriter(topic, 'default', db.factory, {
+      sequencing: 'manual',
+    });
+    writer.write({ id: '1' }, { seqNo: 5n });
+    expect(() => writer.write({ id: '2' }, { seqNo: 5n })).toThrow(
+      DuplicateSequenceNumberError,
+    );
+    await writer.close().catch(() => undefined);
+  });
+
+  it('records an ACK delivered synchronously by sdk.write()', async () => {
+    const factory: SdkWriterFactory = (options) => ({
+      write(_payload, extra) {
+        const seqNo = extra?.seqNo ?? 1n;
+        options.onAck?.(seqNo, 'written');
+        return seqNo;
+      },
+      flush() {
+        return Promise.resolve(undefined);
+      },
+      close() {
+        return Promise.resolve();
+      },
+    });
+    const writer = createPlainWriter(topic, 'default', factory, {
+      sequencing: 'manual',
+    });
+    writer.write({ id: '1' }, { seqNo: 3n });
+    expect(await writer.flush()).toEqual([{ seqNo: 3n, status: 'written' }]);
+    await writer.close();
+  });
+
+  it('tears down once and returns the same close promise', async () => {
+    const db = fakeFactory();
+    const writer = createPlainWriter(topic, 'default', db.factory, {});
+    const first = writer.close();
+    expect(() => writer.write({ id: '1' })).toThrow(/closing/);
+    const second = writer.close();
+    expect(second).toBe(first);
+    await Promise.all([first, second]);
+    expect(db.closeSignals).toHaveLength(1);
+  });
+
+  it('forwards the exact signal to SDK flush and close', async () => {
+    const db = fakeFactory();
+    const writer = createPlainWriter(topic, 'default', db.factory, {});
+    const controller = new AbortController();
+    writer.write({ id: '1' });
+    await writer.flush(controller.signal);
+    expect(db.flushSignals.at(-1)).toBe(controller.signal);
+    await writer.close(controller.signal);
+    expect(db.closeSignals.at(-1)).toBe(controller.signal);
+  });
+
+  it('releases ownership when close is aborted', async () => {
+    const db = fakeFactory();
+    const writer = createPlainWriter(topic, 'default', db.factory, {
+      producer: 'p1',
+    });
+    const controller = new AbortController();
+    controller.abort();
+    await expect(writer.close(controller.signal)).rejects.toThrow();
+    expect(db.closeSignals).toHaveLength(1); // SDK close still ran
+    const retry = createPlainWriter(topic, 'default', db.factory, {
+      producer: 'p1',
+    });
+    await retry.close();
+  });
+
+  it('releases producer ownership even when sdk.close() throws', async () => {
+    const factory: SdkWriterFactory = () => ({
+      write(_payload, extra) {
+        return extra?.seqNo ?? 1n;
+      },
+      flush() {
+        return Promise.resolve(undefined);
+      },
+      close() {
+        return Promise.reject(new Error('close failed'));
+      },
+    });
+    const writer = createPlainWriter(topic, 'default', factory, {
+      producer: 'p1',
+    });
+    await expect(writer.close()).rejects.toThrow('close failed');
+    const db = fakeFactory();
+    const retry = createPlainWriter(topic, 'default', db.factory, {
+      producer: 'p1',
+    });
+    await retry.close();
   });
 });
