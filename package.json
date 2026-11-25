@@ -88,6 +88,7 @@
   },
   "dependencies": {
     "@bufbuild/protobuf": "2.12.0",
+    "@standard-schema/spec": "1.1.0",
     "@ycforge/auth": "0.3.0",
     "@ydbjs/api": "6.0.7",
     "@ydbjs/auth": "6.3.1",
