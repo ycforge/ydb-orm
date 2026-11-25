@@ -20,4 +20,10 @@ describe('topic codecs', () => {
     const raw = new Uint8Array([1, 2, 3]);
     expect(bytesCodec().decode(bytesCodec().encode(raw))).toEqual(raw);
   });
+
+  it('rejects values that JSON.stringify renders undefined', () => {
+    const codec = jsonCodec<unknown>();
+    expect(() => codec.encode(undefined)).toThrow(TypeError);
+    expect(() => codec.encode(() => undefined)).toThrow(TypeError);
+  });
 });

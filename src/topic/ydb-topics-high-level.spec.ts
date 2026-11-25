@@ -343,6 +343,62 @@ describe('YdbTopics: высокоуровневый фасад', () => {
     release();
   });
 
+  it('сливает буфер user-held writer при shutdown', async () => {
+    const topics = new YdbTopics({} as Driver);
+    const writer = topics.writer(topic);
+    writer.write({ id: 'buffered' });
+
+    await topics.close();
+
+    const sdk = writers[0];
+    expect(sdk.flush).toHaveBeenCalled();
+    // The graceful path closes the SDK writer; the abort path would only
+    // destroy it.
+    expect(sdk.closeMock).toHaveBeenCalled();
+  });
+
+  it('прерывает writer и логирует остаток, если drain не уложился в таймаут', async () => {
+    const warn = jest
+      .spyOn(console, 'warn')
+      .mockImplementation(() => undefined);
+    const topics = new YdbTopics({} as Driver, { shutdownTimeoutMs: 10 });
+    const writer = topics.writer(topic);
+    writer.write({ id: 'stuck' });
+    const sdk = writers[0];
+    sdk.flush = jest.fn(
+      (_signal?: AbortSignal): Promise<undefined> =>
+        new Promise<undefined>(() => undefined),
+    );
+
+    await topics.close();
+
+    expect(sdk.destroyMock).toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining('1 outstanding result(s)'),
+    );
+    warn.mockRestore();
+  });
+
+  it('отклоняет невалидные параметры consume до создания reader', () => {
+    const topics = new YdbTopics({} as Driver);
+
+    expect(() =>
+      topics.consume(
+        topic,
+        { consumer: 'processor', batchSize: 0 },
+        () => undefined,
+      ),
+    ).toThrow(RangeError);
+    expect(() =>
+      topics.consume(
+        topic,
+        { consumer: 'processor', waitMs: 300_001 },
+        () => undefined,
+      ),
+    ).toThrow(RangeError);
+    expect(client.createReader).not.toHaveBeenCalled();
+  });
+
   it('передаёт signal закрытия writer в SDK', async () => {
     const topics = new YdbTopics({} as Driver);
     const writer = topics.writer(topic);
@@ -508,15 +564,15 @@ describe('YdbTopics: высокоуровневый фасад', () => {
     expect(
       () => new YdbTopics({} as Driver, { shutdownTimeoutMs: Number.NaN }),
     ).toThrow(RangeError);
-    // AbortSignal.timeout() accepts [0, 2^32 - 1].
+    // Node clamps timer delays above 2^31 - 1.
     expect(
-      () => new YdbTopics({} as Driver, { shutdownTimeoutMs: 2 ** 32 }),
+      () => new YdbTopics({} as Driver, { shutdownTimeoutMs: 2 ** 31 }),
     ).toThrow(RangeError);
     expect(
       () => new YdbTopics({} as Driver, { shutdownTimeoutMs: 0 }),
     ).not.toThrow();
     expect(
-      () => new YdbTopics({} as Driver, { shutdownTimeoutMs: 2 ** 32 - 1 }),
+      () => new YdbTopics({} as Driver, { shutdownTimeoutMs: 2 ** 31 - 1 }),
     ).not.toThrow();
   });
 

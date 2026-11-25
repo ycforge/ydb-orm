@@ -3,6 +3,7 @@ import { defineTopic } from './topic-definition.js';
 import {
   TopicConsumerError,
   startPlainConsumer,
+  validateConsumeOptions,
   type SdkReaderLike,
   type SdkMessageLike,
   type YdbConsumedMessage,
@@ -124,8 +125,7 @@ function oneBatchThenStall(
  * Bounded reader: every read() yields one batch and then completes, like the
  * SDK returning after `limit` messages or one `waitMs` window. Once the
  * configured batches are consumed, reads wait for abort.
- */
-function boundedReader(batches: SdkMessageLike[][]) {
+ */ function boundedReader(batches: SdkMessageLike[][]) {
   const commits: SdkMessageLike[][] = [];
   let reads = 0;
   let closed = false;
@@ -181,6 +181,39 @@ function boundedReader(batches: SdkMessageLike[][]) {
 
 async function nextTick(): Promise<void> {
   await new Promise<void>((resolve) => setImmediate(resolve));
+}
+
+/**
+ * Completes `fruitless` reads immediately without yielding data, then stalls
+ * until the consumer aborts. Models an SDK read that returns done at once.
+ */
+function fruitlessReader(fruitless: number) {
+  let reads = 0;
+  const stalled = deferred();
+  const reader: SdkReaderLike = {
+    read: () => {
+      const immediate = reads < fruitless;
+      reads++;
+      return {
+        [Symbol.asyncIterator]: () => ({
+          next: () => {
+            if (immediate)
+              return Promise.resolve<IteratorResult<SdkMessageLike[]>>({
+                done: true,
+                value: undefined,
+              });
+            stalled.resolve();
+            return new Promise<IteratorResult<SdkMessageLike[]>>(
+              () => undefined,
+            );
+          },
+        }),
+      };
+    },
+    commit: () => Promise.resolve(),
+    close: () => Promise.resolve(),
+  };
+  return { reader, reads: () => reads, stalled: stalled.promise };
 }
 
 const topic = defineTopic<{ id: string }>({ path: '/local/news' });
@@ -336,7 +369,7 @@ describe('plain consumer', () => {
     expect(
       handler.mock.calls.map(([batch]) => batch.map((m) => m.partitionId)),
     ).toEqual([[1n, 2n], [1n]]);
-    expect(db.commits).toEqual([[first, duplicate], [other], [first]]);
+    expect(db.commits).toEqual([[first], [other], [first]]);
     expect(handle.stats.deduplicated).toBe(1);
   });
 
@@ -773,5 +806,86 @@ describe('plain consumer', () => {
     expect(handle.stats.state).toBe('stopped');
     await handle.stop();
     expect(handle.stats.state).toBe('stopped');
+  });
+
+  it.each([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY])(
+    'rejects batchSize %s before starting',
+    (batchSize) => {
+      const { reader } = stallingReader();
+      expect(() =>
+        startPlainConsumer(
+          { reader, connectionName: 'default' },
+          topic,
+          { consumer: 'c', batchSize },
+          () => Promise.resolve(),
+        ),
+      ).toThrow(RangeError);
+    },
+  );
+
+  it.each([-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 300_001])(
+    'rejects waitMs %s before starting',
+    (waitMs) => {
+      const { reader } = stallingReader();
+      expect(() =>
+        startPlainConsumer(
+          { reader, connectionName: 'default' },
+          topic,
+          { consumer: 'c', waitMs },
+          () => Promise.resolve(),
+        ),
+      ).toThrow(RangeError);
+    },
+  );
+
+  it('accepts the boundary waitMs values', () => {
+    expect(() =>
+      validateConsumeOptions({ consumer: 'c', waitMs: 0 }),
+    ).not.toThrow();
+    expect(() =>
+      validateConsumeOptions({ consumer: 'c', waitMs: 300_000 }),
+    ).not.toThrow();
+    expect(() =>
+      validateConsumeOptions({ consumer: 'c', batchSize: 1 }),
+    ).not.toThrow();
+  });
+
+  it('yields to the macrotask queue before restarting a fruitless read', async () => {
+    const db = fruitlessReader(3);
+    const setImmediateSpy = jest.spyOn(globalThis, 'setImmediate');
+    const handle = startPlainConsumer(
+      { reader: db.reader, connectionName: 'default' },
+      topic,
+      { consumer: 'c' },
+      () => Promise.resolve(),
+    );
+    try {
+      await db.stalled;
+      expect(db.reads()).toBe(4);
+      // Without the yield, eager completions would spin through microtasks and
+      // starve the timers behind stop() and its deadline.
+      expect(setImmediateSpy.mock.calls.length).toBeGreaterThanOrEqual(3);
+    } finally {
+      setImmediateSpy.mockRestore();
+    }
+    await handle.stop({ mode: 'abort' });
+    await handle.done;
+    expect(handle.stats.state).toBe('stopped');
+  });
+
+  it('counts messages and deduplicated only after a confirmed commit', async () => {
+    const db = fakeReader([[message(1n), message(1n)]]);
+    db.reader.commit = () => Promise.reject(new Error('commit boom'));
+    const handle = startPlainConsumer(
+      { reader: db.reader, connectionName: 'default' },
+      topic,
+      { consumer: 'c' },
+      () => Promise.resolve(),
+    );
+    await expect(handle.done).rejects.toThrow(
+      'Failed to commit topic offsets.',
+    );
+    expect(handle.stats.messages).toBe(0);
+    expect(handle.stats.deduplicated).toBe(0);
   });
 });

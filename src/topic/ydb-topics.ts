@@ -1,6 +1,6 @@
 import type { Driver } from '@ydbjs/core';
 import type { YdbTransactionManager } from '../transaction/transaction.manager.js';
-import { startPlainConsumer } from './consumer.js';
+import { startPlainConsumer, validateConsumeOptions } from './consumer.js';
 import type {
   YdbConsumeContext,
   YdbConsumeOptions,
@@ -33,14 +33,16 @@ import type { YdbTopicDefinition } from './topic-definition.js';
 type ClosableTopicWriter = {
   close(signal?: AbortSignal): Promise<void>;
   abort(reason?: Error): Promise<void>;
+  drain(signal?: AbortSignal): Promise<void>;
+  readonly outstanding: number;
 };
 
 const DEFAULT_SHUTDOWN_TIMEOUT_MS = 30_000;
 // A slow handler must not hold shutdown for the whole drain budget: the
 // consumer stop is bounded separately, so a handler awaiting close() resumes.
 const CONSUMER_STOP_TIMEOUT_MS = 5_000;
-// AbortSignal.timeout() rejects delays above 2^32 - 1.
-const MAX_SHUTDOWN_TIMEOUT_MS = 2 ** 32 - 1;
+// Node clamps timer delays above 2^31 - 1 (setTimeout and AbortSignal.timeout).
+const MAX_SHUTDOWN_TIMEOUT_MS = 2 ** 31 - 1;
 
 function resolveShutdownTimeout(value: number | undefined): number {
   if (value === undefined) return DEFAULT_SHUTDOWN_TIMEOUT_MS;
@@ -80,6 +82,7 @@ export class YdbTopics implements AsyncDisposable {
   private readonly producer?: string;
   private readonly shutdownTimeoutMs: number;
   private readonly writers = new Set<ClosableTopicWriter>();
+  private readonly transientWriters = new Set<ClosableTopicWriter>();
   private readonly consumers = new Set<YdbConsumerHandle>();
   private closed = false;
   private closing?: Promise<void>;
@@ -148,7 +151,7 @@ export class YdbTopics implements AsyncDisposable {
         ...options,
         producer: options.producer ?? this.producer,
       },
-      (writer) => this.registerWriter(writer),
+      (writer) => this.registerWriter(writer, true),
     );
   }
 
@@ -176,7 +179,7 @@ export class YdbTopics implements AsyncDisposable {
         ...options,
         producer: options.producer ?? this.producer,
       },
-      (writer) => this.registerWriter(writer),
+      (writer) => this.registerWriter(writer, true),
     );
   }
 
@@ -214,6 +217,9 @@ export class YdbTopics implements AsyncDisposable {
     ) => void | Promise<void>,
   ): YdbConsumerHandle {
     this.assertOpen();
+    // Fail before the SDK reader exists: an invalid bounded-read option would
+    // otherwise turn the restart loop into a busy loop.
+    validateConsumeOptions(options);
     if (this.raw.usesTransaction())
       throw new Error(
         'Transactional topic readers are not part of the plain consumer.',
@@ -263,10 +269,21 @@ export class YdbTopics implements AsyncDisposable {
     await this.close();
   }
 
-  private registerWriter<T>(writer: PlainTopicWriter<T>): void {
+  /**
+   * User-held writers keep the default policy: they are drained and closed on
+   * shutdown so buffered records are not lost. Writers created by one-shot
+   * publish calls are transient: shutdown aborts them so that an in-flight
+   * publish keeps ownership of its own flush result.
+   */
+  private registerWriter<T>(
+    writer: PlainTopicWriter<T>,
+    transient = false,
+  ): void {
     this.writers.add(writer);
+    if (transient) this.transientWriters.add(writer);
     const forget = (): void => {
       this.writers.delete(writer);
+      this.transientWriters.delete(writer);
     };
     const close = writer.close.bind(writer);
     writer.close = (signal?: AbortSignal) => {
@@ -328,12 +345,56 @@ export class YdbTopics implements AsyncDisposable {
         );
     }
     const writers = [...this.writers];
-    if (writers.length > 0) {
-      const aborting = Promise.all(
-        writers.map(async (writer) => {
+    const held = writers.filter((writer) => !this.transientWriters.has(writer));
+    const transient = writers.filter((writer) =>
+      this.transientWriters.has(writer),
+    );
+    if (held.length > 0) {
+      // Drain, do not abort: a user-held writer may still own buffered records
+      // that were never flushed. A drain that misses the deadline is escalated
+      // to abort so shutdown stays bounded instead of dropping work silently.
+      const deadline = AbortSignal.timeout(this.shutdownTimeoutMs);
+      const draining = Promise.all(
+        held.map(async (writer) => {
+          let drained = false;
           try {
-            // Abort, do not close: a shutdown flush would drain the results of
-            // an in-flight publish. abort() only destroys and releases claims.
+            drained = await settleWithin(
+              writer.drain(deadline),
+              this.shutdownTimeoutMs,
+            );
+          } catch (error) {
+            errors.push(error);
+          }
+          if (!drained) {
+            this.warnShutdown(
+              'a writer was aborted after the drain deadline ' +
+                `(${writer.outstanding} outstanding result(s))`,
+            );
+            try {
+              await writer.abort();
+            } catch (error) {
+              errors.push(error);
+            }
+            return;
+          }
+          try {
+            await writer.close();
+          } catch (error) {
+            errors.push(error);
+          }
+        }),
+      );
+      if (!(await settleWithin(draining, this.shutdownTimeoutMs)))
+        this.warnShutdown(
+          'writers are still draining after the shutdown timeout',
+        );
+    }
+    if (transient.length > 0) {
+      const aborting = Promise.all(
+        transient.map(async (writer) => {
+          try {
+            // Transient publish writers may still abort: an in-flight publish
+            // owns its own flush result and must not have it drained here.
             await writer.abort();
           } catch (error) {
             errors.push(error);

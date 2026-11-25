@@ -1438,12 +1438,12 @@ const transactions = new YdbTransactionManager(executor);
 
 try {
   // Вне транзакции: явная отправка и фиксация прочитанного offset.
-  const writer = topics.createWriter({ topic: '/local/news', producer: 'publisher-1' });
+  const writer = topics.raw.createWriter({ topic: '/local/news', producer: 'publisher-1' });
   writer.write(new TextEncoder().encode('NewsPublished'));
   await writer.flush();
   if ('close' in writer) await writer.close();
 
-  const reader = topics.createReader({ topic: '/local/news', consumer: 'search-indexer' });
+  const reader = topics.raw.createReader({ topic: '/local/news', consumer: 'search-indexer' });
   for await (const batch of reader.read({ limit: 10, waitMs: 1000 })) {
     for (const message of batch) await processMessage(message.payload);
     if ('commit' in reader) await reader.commit(batch);
@@ -1453,15 +1453,15 @@ try {
   // Таблица + событие: единый commit или rollback.
   await transactions.runInTransaction(async (trx) => {
     await NewsEntity.save(news, { trx });
-    const writer = topics.createWriter({ topic: '/local/news', producer: 'publisher-1' }, { trx });
+    const writer = topics.raw.createWriter({ topic: '/local/news', producer: 'publisher-1' }, { trx });
     writer.write(new TextEncoder().encode(JSON.stringify({ type: 'NewsPublished', id: news.uuid })));
     // Перед commit SDK дождётся flush; вручную закрывать этот writer нельзя.
   }, { idempotent: false });
 
   // Входной offset + таблица + выходной топик: единая транзакция.
   await transactions.runInTransaction(async (trx, signal) => {
-    const reader = topics.createReader({ topic: '/local/news', consumer: 'processor' }, { trx });
-    const writer = topics.createWriter({ topic: '/local/processed', producer: 'processor-1' });
+    const reader = topics.raw.createReader({ topic: '/local/news', consumer: 'processor' }, { trx });
+    const writer = topics.raw.createWriter({ topic: '/local/processed', producer: 'processor-1' });
     for await (const batch of reader.read({ limit: 10, waitMs: 1000, signal })) {
       for (const message of batch) {
         await processInDatabase(message, trx);
@@ -1475,7 +1475,7 @@ try {
 }
 ```
 
-`createReader`/`createWriter` принимают вторым аргументом `{ trx }`. Без него
+`topics.raw.createReader`/`topics.raw.createWriter` принимают вторым аргументом `{ trx }`. Без него
 они присоединяются к активной ambient-транзакции, если она включена. Внутри
 активной транзакции без ambient создание ресурса без `{ trx }` — ошибка:
 ресурс не может тихо выйти из транзакции (writer опубликовал бы сообщение
@@ -1497,6 +1497,23 @@ try {
 в каждой попытке callback; их закрытием управляют хуки SDK. Методы ручного
 закрытия у транзакционных фасадов намеренно отсутствуют: раннее закрытие reader
 удалило бы накопленные offset до commit.
+
+### Высокоуровневый API
+
+Поверх `topics.raw.*` доступен типизированный слой: `defineTopic` (кодек и
+schema), `publish`/`publishMany`, `writer` (собственный буфер, `flush`,
+`abort`) и `consume` (plain consumer: дедупликация в пределах батча, commit,
+`stop`). Он работает вне транзакций; `topics.raw.*` остаётся SDK escape hatch
+для транзакционных сценариев, а `getNativeTransaction(trx)` — доступ к нативной
+транзакции SDK, например для совместной записи в таблицу и топик.
+
+При `topics.close()` потребители останавливаются отдельным ограничением (не
+более 5 с), user-held writer'ы сначала сливаются (`drain`), а при истечении
+`shutdownTimeoutMs` (по умолчанию 30 000, максимум `2^31 - 1`) прерываются
+через `abort()` с предупреждением и числом невыданных результатов. Writer'ы
+одноразовых `publish`/`publishMany` при shutdown прерываются, чтобы не
+отнимать результат у незавершённой публикации. `writer.abort()` освобождает
+producer сразу, не дожидаясь flush.
 
 При rollback изменения таблиц, выходные сообщения и продвижение входного offset
 не сохраняются. После ошибки commit результат может быть неизвестен вызывающему

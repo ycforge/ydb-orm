@@ -1379,68 +1379,81 @@ export function startPlainConsumer<T>(
     for (const group of groups.values()) await deps.reader.commit(group);
   };
 
+  // Errata (post-Task 9): `@ydbjs/topic` read() is bounded by `limit` or one
+  // `waitMs` window, so a normal completion means "no more data right now",
+  // not stream EOF. Restart the read; on a fruitless immediate completion
+  // yield a macrotask first so stop()/timeout timers are not starved.
   void (async () => {
     try {
-      for await (const sdkBatch of deps.reader.read({
-        limit: options.batchSize ?? 1,
-        waitMs: options.waitMs ?? 1000,
-        signal: mergedSignal,
-      })) {
-        if (stopRequested || mergedSignal.aborted) break;
-        if (sdkBatch.length === 0) continue;
-        stats.batches++;
-        const batch: YdbConsumedMessage<T>[] = [];
-        for (const raw of sdkBatch) {
-          const session = raw.partitionSession.deref();
-          if (!session || raw.offset === undefined) {
-            throw new TopicConsumerError(
-              'read',
-              'Message has no offset or partition session.',
-            );
+      outer: while (!stopRequested && !mergedSignal.aborted) {
+        const iterator = deps.reader
+          .read({
+            limit: options.batchSize ?? 1,
+            waitMs: options.waitMs ?? 1000,
+            signal: mergedSignal,
+          })
+          [Symbol.asyncIterator]();
+        let yieldedData = false;
+        for (;;) {
+          const step = await iterator.next();
+          if (step.done) {
+            if (!yieldedData)
+              await new Promise<void>((resolve) => setImmediate(resolve));
+            continue outer;
           }
-          let value: T;
+          if (stopRequested || mergedSignal.aborted) break outer;
+          const sdkBatch = step.value;
+          if (sdkBatch.length === 0) continue;
+          yieldedData = true;
+          stats.batches++;
+          const batch: YdbConsumedMessage<T>[] = [];
+          for (const raw of sdkBatch) {
+            const session = raw.partitionSession.deref();
+            if (!session || raw.offset === undefined) {
+              throw new TopicConsumerError(
+                'read',
+                'Message has no offset or partition session.',
+              );
+            }
+            let value: T;
+            try {
+              const decoded = topic.codec.decode(raw.payload);
+              value = topic.schema
+                ? validateTopicValue(topic.schema, decoded)
+                : decoded;
+            } catch (error) {
+              throw new TopicConsumerError(
+                error instanceof Error && error.name === 'SchemaValidationError'
+                  ? 'validate'
+                  : 'decode',
+                'Failed to decode or validate a topic message.',
+                error,
+              );
+            }
+            batch.push({
+              value,
+              topicPath: session.topicPath,
+              partitionId: session.partitionId,
+              offset: raw.offset,
+              producer: raw.producer,
+              seqNo: raw.seqNo,
+              ...(raw.createdAt ? { createdAt: raw.createdAt } : {}),
+              metadata: raw.metadataItems ?? {},
+              messageId: `${session.topicPath}:${session.partitionId}:${raw.offset}`,
+            });
+          }
+          busy = true;
           try {
-            const decoded = topic.codec.decode(raw.payload);
-            value = topic.schema
-              ? validateTopicValue(topic.schema, decoded)
-              : decoded;
-          } catch (error) {
-            throw new TopicConsumerError(
-              error instanceof Error && error.name === 'SchemaValidationError'
-                ? 'validate'
-                : 'decode',
-              'Failed to decode or validate a topic message.',
-              error,
-            );
+            await handler(batch, ctx);
+            stats.messages += batch.length;
+            stats.lastSuccessAt = new Date();
+            await commitBySession(sdkBatch);
+          } finally {
+            busy = false;
+            if (stopRequested) controller.abort();
           }
-          batch.push({
-            value,
-            topicPath: session.topicPath,
-            partitionId: session.partitionId,
-            offset: raw.offset,
-            producer: raw.producer,
-            seqNo: raw.seqNo,
-            ...(raw.createdAt ? { createdAt: raw.createdAt } : {}),
-            metadata: raw.metadataItems ?? {},
-            messageId: `${session.topicPath}:${session.partitionId}:${raw.offset}`,
-          });
-        }
-        busy = true;
-        try {
-          await handler(batch, ctx);
-          stats.messages += batch.length;
-          stats.lastSuccessAt = new Date();
-          await commitBySession(sdkBatch);
-        } finally {
-          busy = false;
-          if (stopRequested) controller.abort();
         }
       }
-      if (!stopRequested)
-        throw new TopicConsumerError(
-          'read',
-          'Topic read stream ended unexpectedly.',
-        );
       stats.state = 'stopped';
       resolveDone();
     } catch (error) {
@@ -1607,49 +1620,50 @@ Expected: FAIL на новых кейсах.
 - [ ] **Step 3: Реализация**
 
 - Вынести `decodeBatch` с политикой `skip` (bad → `stats.skipped++`, валидные — в batch).
-- Контракт `commitBySession` (реализовать в этом виде):
+- Контракт `commitBySession` (errata: commit groups are deduplicated by offset
+  and the catch binds `error`; the implementation also wraps failures into
+  `SessionCommitError`, a `TopicConsumerError` carrying confirmed outcomes):
   ```ts
   type CommitOutcome =
     | { partitionId: bigint; first: bigint; last: bigint; outcome: 'confirmed' }
     | { partitionId: bigint; first: bigint; last: bigint; outcome: 'unknown' };
 
   async function commitBySession(
-    batch: SdkMessageLike[],
+    batch: readonly SdkMessageLike[],
   ): Promise<CommitOutcome[]> {
-    const groups = new Map<object, SdkMessageLike[]>();
+    // The real SDK rejects duplicate offsets, so the committed group is the
+    // same deduped set the handler saw, keeping the original SDK objects.
+    const groups = new Map<object, Map<bigint, SdkMessageLike>>();
     for (const message of batch) {
       const session = message.partitionSession.deref();
-      if (!session)
+      if (!session || message.offset === undefined)
         throw new TopicConsumerError(
           'read',
-          'Dead partition session at commit.',
+          'Message has no offset or partition session at commit.',
         );
-      const group = groups.get(session);
-      if (group) group.push(message);
-      else groups.set(session, [message]);
+      let group = groups.get(session);
+      if (!group) {
+        group = new Map<bigint, SdkMessageLike>();
+        groups.set(session, group);
+      }
+      if (!group.has(message.offset)) group.set(message.offset, message);
     }
     const outcomes: CommitOutcome[] = [];
-    for (const group of groups.values()) {
-      group.sort((a, b) => Number((a.offset ?? 0n) - (b.offset ?? 0n)));
+    for (const [session, byOffset] of groups) {
+      const group = [...byOffset.values()].sort((a, b) =>
+        Number(a.offset! - b.offset!),
+      );
+      const coordinates = {
+        partitionId: session.partitionId,
+        first: group[0].offset!,
+        last: group[group.length - 1].offset!,
+      };
       try {
         await deps.reader.commit(group);
-        outcomes.push({
-          partitionId: group[0]!.partitionSession.deref()!.partitionId,
-          first: group[0]!.offset!,
-          last: group[group.length - 1]!.offset!,
-          outcome: 'confirmed',
-        });
-      } catch {
-        outcomes.push({
-          partitionId: group[0]!.partitionSession.deref()!.partitionId,
-          first: group[0]!.offset!,
-          last: group[group.length - 1]!.offset!,
-          outcome: 'unknown',
-        });
-        throw new TopicConsumerError('commit', 'Topic commit failed.', {
-          cause: error,
-          outcomes,
-        });
+        outcomes.push({ ...coordinates, outcome: 'confirmed' });
+      } catch (error) {
+        outcomes.push({ ...coordinates, outcome: 'unknown' });
+        throw new SessionCommitError(error, outcomes);
       }
     }
     return outcomes;
@@ -1658,7 +1672,7 @@ Expected: FAIL на новых кейсах.
   При ошибке handler'а — `TopicConsumerError('handler', ...)`, `commitCertainty: 'not-applied'`. При ошибке commit — фаза `'commit'`, `'unknown'`, в `failure.offsets` только группы из `cause.outcomes` с `outcome: 'unknown'` (подтверждённые не включаются).
 - Дедупликация: `Set<string>` по `${partitionId}:${offset}`, `stats.deduplicated++`. Только в пределах одного батча; повторная доставка между батчами/reconnect не дедуплицируется — это осознанная семантика at-least-once.
 - `commitBySession` возвращает `Array<{ partitionId; first; last; outcome: 'confirmed' | 'unknown' }>`; при ошибке сессии — исход `unknown`, прерывает цикл; несостоявшиеся группы — `not-applied` (в failure offsets не включать).
-- Отсортировать сообщения каждой группы по offset перед `reader.commit`.
+- Дедуплицировать сообщения каждой группы по offset и отсортировать по offset перед `reader.commit`: SDK отвергает повторный offset в одном commit.
 - `YdbConsumerFailure` расширяется:
   ```ts
   offsets?: ReadonlyArray<{ topicPath: string; partitionId: bigint; first: bigint; last: bigint }>;

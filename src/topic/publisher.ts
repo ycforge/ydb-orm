@@ -65,18 +65,40 @@ interface PublishEntry {
   status?: YdbPublishStatus;
 }
 
-// Process-wide claims: connection+producer -> seqNo -> owning writer token.
-const sharedClaims = new Map<string, Map<bigint, symbol>>();
-
-function sharedClaimKey(
-  connectionName: string,
-  producer: string | undefined,
-): string | undefined {
-  return producer ? `${connectionName}\u0000${producer}` : undefined;
-}
+// Process-wide claims: connection -> producer -> seqNo -> owning writer token.
+// Nested maps keep arbitrary names unambiguous: no delimiter encoding can
+// collide for connection/producer pairs.
+const sharedClaims = new Map<string, Map<string, Map<bigint, symbol>>>();
 
 function toBytes(value: Uint8Array | string): Uint8Array {
   return typeof value === 'string' ? new TextEncoder().encode(value) : value;
+}
+
+/** A topic value already validated and encoded for the SDK writer. */
+export interface PreparedTopicWrite {
+  readonly payload: Uint8Array;
+  readonly metadata: Record<string, Uint8Array>;
+}
+
+/**
+ * Validates and encodes without touching the SDK writer, so publication can
+ * fail on an invalid value before an SDK resource is created.
+ */
+function prepareTopicWrite<T>(
+  topic: YdbTopicDefinition<T>,
+  value: T,
+  metadata?: Record<string, Uint8Array | string>,
+): PreparedTopicWrite {
+  const validated = topic.schema
+    ? validateTopicValue(topic.schema, value)
+    : value;
+  const items: Record<string, Uint8Array> = {};
+  for (const [key, raw] of Object.entries(metadata ?? {}))
+    items[key] = toBytes(raw);
+  if (!items['content-type']) {
+    items['content-type'] = new TextEncoder().encode(topic.codec.contentType);
+  }
+  return { payload: topic.codec.encode(validated), metadata: items };
 }
 
 function toStatus(status: AckStatus | undefined): YdbPublishStatus {
@@ -96,7 +118,8 @@ export class PlainTopicWriter<T> implements AsyncDisposable {
   private readonly sdk: SdkWriterLike;
   private readonly mode: YdbSequencing;
   private readonly releaseOwnership?: () => void;
-  private readonly sharedKey?: string;
+  private readonly connectionName: string;
+  private readonly producer?: string;
   private readonly token = Symbol('topic-writer');
   private readonly claims = new Set<bigint>();
   private readonly inFlight = new Map<bigint, PublishEntry>();
@@ -112,7 +135,8 @@ export class PlainTopicWriter<T> implements AsyncDisposable {
     options: YdbWriterOptionsPlain & { sequencing?: YdbSequencing },
   ) {
     this.mode = options.sequencing ?? 'auto';
-    this.sharedKey = sharedClaimKey(connectionName, options.producer);
+    this.connectionName = connectionName;
+    this.producer = options.producer;
     const releaseOwnership = options.producer
       ? acquireProducer(connectionName, options.producer)
       : undefined;
@@ -137,6 +161,22 @@ export class PlainTopicWriter<T> implements AsyncDisposable {
   }
 
   write(value: T, extra?: YdbWriteExtra): YdbWriteTicket {
+    return this.writePrepared(
+      prepareTopicWrite(this.topic, value, extra?.metadata),
+      extra,
+    );
+  }
+
+  /**
+   * Writes an already validated and encoded payload.
+   *
+   * @internal Publisher calls pre-flight this before they create the SDK
+   * writer; the public entry point is {@link write}.
+   */
+  writePrepared(
+    prepared: PreparedTopicWrite,
+    extra?: YdbWriteExtra,
+  ): YdbWriteTicket {
     if (this.closing) throw new Error('Writer is closing');
     const attemptedSeqNo = extra?.seqNo;
     if (this.mode === 'manual' && attemptedSeqNo === undefined)
@@ -149,37 +189,32 @@ export class PlainTopicWriter<T> implements AsyncDisposable {
     if (attemptedSeqNo !== undefined) {
       if (this.inFlight.has(attemptedSeqNo) || this.claims.has(attemptedSeqNo))
         throw new DuplicateSequenceNumberError(attemptedSeqNo);
-      if (this.sharedKey) {
-        const claimed =
-          sharedClaims.get(this.sharedKey) ?? new Map<bigint, symbol>();
+      if (this.producer !== undefined) {
+        let byProducer = sharedClaims.get(this.connectionName);
+        if (byProducer === undefined) {
+          byProducer = new Map();
+          sharedClaims.set(this.connectionName, byProducer);
+        }
+        let claimed = byProducer.get(this.producer);
+        if (claimed === undefined) {
+          claimed = new Map();
+          byProducer.set(this.producer, claimed);
+        }
         if (claimed.has(attemptedSeqNo))
           throw new DuplicateSequenceNumberError(attemptedSeqNo);
         claimed.set(attemptedSeqNo, this.token);
-        sharedClaims.set(this.sharedKey, claimed);
       }
       this.claims.add(attemptedSeqNo);
     }
     try {
-      const validated = this.topic.schema
-        ? validateTopicValue(this.topic.schema, value)
-        : value;
-      const metadata: Record<string, Uint8Array> = {};
-      for (const [key, raw] of Object.entries(extra?.metadata ?? {}))
-        metadata[key] = toBytes(raw);
-      if (!metadata['content-type']) {
-        metadata['content-type'] = new TextEncoder().encode(
-          this.topic.codec.contentType,
-        );
-      }
-      const payload = this.topic.codec.encode(validated);
       const sdkExtra = {
         ...(attemptedSeqNo !== undefined ? { seqNo: attemptedSeqNo } : {}),
         ...(extra?.createdAt ? { createdAt: extra.createdAt } : {}),
-        ...(Object.keys(metadata).length ? { metadataItems: metadata } : {}),
+        metadataItems: prepared.metadata,
       };
       this.activeWrites++;
       try {
-        const seqNo = this.sdk.write(payload, sdkExtra);
+        const seqNo = this.sdk.write(prepared.payload, sdkExtra);
         this.register(seqNo);
         return { seqNo };
       } finally {
@@ -204,6 +239,23 @@ export class PlainTopicWriter<T> implements AsyncDisposable {
     await this.sdk.flush(signal);
     signal?.throwIfAborted();
     return this.collect();
+  }
+
+  /** Results still held by this writer, not yet returned through flush(). */
+  get outstanding(): number {
+    return this.entries.length;
+  }
+
+  /**
+   * Shutdown drain: flushes the SDK buffer without collecting results, so a
+   * later (or already in-flight) flush still observes its own entries.
+   */
+  async drain(signal?: AbortSignal): Promise<void> {
+    // A concurrent close already flushes the buffer.
+    if (this.closing) return this.closing;
+    signal?.throwIfAborted();
+    await this.sdk.flush(signal);
+    signal?.throwIfAborted();
   }
 
   close(signal?: AbortSignal): Promise<void> {
@@ -286,12 +338,20 @@ export class PlainTopicWriter<T> implements AsyncDisposable {
 
   private releaseClaim(seqNo: bigint): void {
     this.claims.delete(seqNo);
-    if (!this.sharedKey) return;
-    const claimed = sharedClaims.get(this.sharedKey);
-    if (!claimed || claimed.get(seqNo) !== this.token) return;
+    if (this.producer === undefined) return;
+    const byProducer = sharedClaims.get(this.connectionName);
+    if (byProducer === undefined) return;
+    const claimed = byProducer.get(this.producer);
+    if (claimed === undefined || claimed.get(seqNo) !== this.token) return;
     claimed.delete(seqNo);
-    if (claimed.size === 0 && sharedClaims.get(this.sharedKey) === claimed)
-      sharedClaims.delete(this.sharedKey);
+    if (claimed.size > 0) return;
+    if (byProducer.get(this.producer) === claimed)
+      byProducer.delete(this.producer);
+    if (
+      byProducer.size === 0 &&
+      sharedClaims.get(this.connectionName) === byProducer
+    )
+      sharedClaims.delete(this.connectionName);
   }
 
   private releaseRemainingClaims(): void {
@@ -422,15 +482,17 @@ export async function publishTopic<T>(
 ): Promise<YdbPublishResult | YdbPublishAggregate> {
   assertNoTrx(options);
   const manual = options.seqNo !== undefined;
+  // Validate and encode before the SDK writer exists: an invalid value must
+  // not allocate (and then have to tear down) a writer.
+  const prepared = prepareTopicWrite(topic, value, options.metadata);
   const writer = createPlainWriter(topic, connectionName, factory, {
     ...(options.producer ? { producer: options.producer } : {}),
     sequencing: manual ? 'manual' : 'auto',
   });
   onWriter?.(writer);
   const outcome = await runPlainPublish(writer, () =>
-    writer.write(value, {
+    writer.writePrepared(prepared, {
       ...(manual ? { seqNo: options.seqNo } : {}),
-      ...(options.metadata ? { metadata: options.metadata } : {}),
       ...(options.createdAt ? { createdAt: options.createdAt } : {}),
     }),
   );
@@ -475,18 +537,28 @@ export async function publishManyTopic<T>(
       `Sequencing mode "${mode}" does not match the entries.`,
     );
   }
+  // Validate and encode every entry before the SDK writer exists.
+  const prepared = entries.map((entry) => ({
+    write: prepareTopicWrite(topic, entry.value, {
+      ...(options.metadata ?? {}),
+      ...(entry.metadata ?? {}),
+    }),
+    ...(entry.seqNo !== undefined ? { seqNo: entry.seqNo } : {}),
+    ...((entry.createdAt ?? options.createdAt)
+      ? { createdAt: entry.createdAt ?? options.createdAt }
+      : {}),
+  }));
   const writer = createPlainWriter(topic, connectionName, factory, {
     ...(options.producer ? { producer: options.producer } : {}),
     sequencing: mode,
   });
   onWriter?.(writer);
   return runPlainPublish(writer, () => {
-    for (const entry of entries) {
-      writer.write(entry.value, {
+    for (const entry of prepared) {
+      writer.writePrepared(entry.write, {
         ...(entry.seqNo !== undefined ? { seqNo: entry.seqNo } : {}),
-        metadata: { ...(options.metadata ?? {}), ...(entry.metadata ?? {}) },
-        ...((entry.createdAt ?? options.createdAt)
-          ? { createdAt: entry.createdAt ?? options.createdAt }
+        ...(entry.createdAt !== undefined
+          ? { createdAt: entry.createdAt }
           : {}),
       });
     }

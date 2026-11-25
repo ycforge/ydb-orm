@@ -51,11 +51,31 @@ suite('YDB Topics: high-level publish and plain consume', () => {
 
   afterAll(async () => {
     if (!ctx) return;
-    await topics?.close();
-    const client = ctx.driver.createClient(TopicServiceDefinition);
-    for (const path of paths)
-      await client.dropTopic(create(DropTopicRequestSchema, { path }));
-    ctx.driver.close();
+    const failures: unknown[] = [];
+    try {
+      try {
+        await topics?.close();
+      } catch (error) {
+        failures.push(error);
+      }
+      const client = ctx.driver.createClient(TopicServiceDefinition);
+      for (const path of paths) {
+        // One failed drop must not skip the remaining topics or the driver
+        // close below.
+        try {
+          const response = await client.dropTopic(
+            create(DropTopicRequestSchema, { path }),
+          );
+          expect(response.operation?.status).toBe(400000);
+        } catch (error) {
+          failures.push(error);
+        }
+      }
+    } finally {
+      ctx.driver.close();
+    }
+    if (failures.length)
+      throw new AggregateError(failures, 'Failed to drop e2e topic resources.');
   }, 60000);
 
   /**
@@ -175,6 +195,9 @@ suite('YDB Topics: high-level publish and plain consume', () => {
       topic,
       {
         consumer: 'processor',
+        // Poison and valid neighbour must arrive in one bounded batch: the
+        // skipped offset is committed together with the valid one.
+        batchSize: 2,
         waitMs: 500,
         onInvalidMessage: 'skip',
         onError: failDelivered(delivered),

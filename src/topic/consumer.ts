@@ -116,6 +116,38 @@ type PartitionSession = NonNullable<
   ReturnType<SdkMessageLike['partitionSession']['deref']>
 >;
 
+export const DEFAULT_CONSUME_BATCH_SIZE = 1;
+export const DEFAULT_CONSUME_WAIT_MS = 1000;
+// A longer waitMs is indistinguishable from a stalled consumer; keep the value
+// inside a range that is safe for Node timers.
+export const MAX_CONSUME_WAIT_MS = 300_000;
+
+/**
+ * Validates the bounded-read options before any SDK resource is created.
+ * `limit: -1` completes immediately and `limit: 0` means unlimited in the SDK,
+ * so a non-positive batch size would turn the restart loop into a busy loop.
+ */
+export function validateConsumeOptions(options: YdbConsumeOptions): void {
+  const { batchSize, waitMs } = options;
+  if (
+    batchSize !== undefined &&
+    (!Number.isInteger(batchSize) || batchSize < 1)
+  ) {
+    throw new RangeError(
+      `batchSize must be a positive integer, got: ${String(batchSize)}`,
+    );
+  }
+  if (
+    waitMs !== undefined &&
+    (!Number.isInteger(waitMs) || waitMs < 0 || waitMs > MAX_CONSUME_WAIT_MS)
+  ) {
+    throw new RangeError(
+      'waitMs must be an integer between 0 and ' +
+        `${MAX_CONSUME_WAIT_MS}, got: ${String(waitMs)}`,
+    );
+  }
+}
+
 interface CommitOutcome {
   partitionId: bigint;
   first: bigint;
@@ -138,7 +170,9 @@ async function commitBySession(
   reader: SdkReaderLike,
   batch: readonly SdkMessageLike[],
 ): Promise<CommitOutcome[]> {
-  const groups = new Map<PartitionSession, SdkMessageLike[]>();
+  // Deduplicate per partition session by offset and keep the original SDK
+  // message objects: the real SDK rejects a duplicate offset in one commit.
+  const groups = new Map<PartitionSession, Map<bigint, SdkMessageLike>>();
   for (const message of batch) {
     const session = message.partitionSession.deref();
     if (!session || message.offset === undefined) {
@@ -147,14 +181,19 @@ async function commitBySession(
         'Message has no offset or partition session at commit.',
       );
     }
-    const group = groups.get(session);
-    if (group) group.push(message);
-    else groups.set(session, [message]);
+    let group = groups.get(session);
+    if (group === undefined) {
+      group = new Map<bigint, SdkMessageLike>();
+      groups.set(session, group);
+    }
+    if (!group.has(message.offset)) group.set(message.offset, message);
   }
 
   const outcomes: CommitOutcome[] = [];
-  for (const [session, group] of groups) {
-    group.sort((a, b) => Number(a.offset! - b.offset!));
+  for (const [session, byOffset] of groups) {
+    const group = [...byOffset.values()].sort((a, b) =>
+      Number(a.offset! - b.offset!),
+    );
     const coordinates = {
       partitionId: session.partitionId,
       first: group[0].offset!,
@@ -175,11 +214,15 @@ function decodeBatch<T>(
   batch: readonly SdkMessageLike[],
   topic: YdbTopicDefinition<T>,
   policy: YdbConsumeOptions['onInvalidMessage'],
-  stats: YdbConsumerStats,
-): { messages: YdbConsumedMessage<T>[]; skipped: number } {
+): {
+  messages: YdbConsumedMessage<T>[];
+  skipped: number;
+  deduplicated: number;
+} {
   const decoded: YdbConsumedMessage<T>[] = [];
   const seen = new Set<string>();
   let skipped = 0;
+  let deduplicated = 0;
   for (const raw of batch) {
     const session = raw.partitionSession.deref();
     if (!session || raw.offset === undefined) {
@@ -209,7 +252,7 @@ function decodeBatch<T>(
     }
     const key = `${session.partitionId}:${raw.offset}`;
     if (seen.has(key)) {
-      stats.deduplicated++;
+      deduplicated++;
       continue;
     }
     seen.add(key);
@@ -226,7 +269,7 @@ function decodeBatch<T>(
       messageId: `${topic.path}:${key}`,
     });
   }
-  return { messages: decoded, skipped };
+  return { messages: decoded, skipped, deduplicated };
 }
 
 function abortReason(signal: AbortSignal): Error {
@@ -279,6 +322,7 @@ export function startPlainConsumer<T>(
     ctx: YdbConsumeContext,
   ) => void | Promise<void>,
 ): YdbConsumerHandle {
+  validateConsumeOptions(options);
   const controller = new AbortController();
   const stats: YdbConsumerStats = {
     state: 'starting',
@@ -292,6 +336,8 @@ export function startPlainConsumer<T>(
   const mergedSignal = options.signal
     ? AbortSignal.any([options.signal, controller.signal])
     : controller.signal;
+  const batchSize = options.batchSize ?? DEFAULT_CONSUME_BATCH_SIZE;
+  const waitMs = options.waitMs ?? DEFAULT_CONSUME_WAIT_MS;
   const ctx: YdbConsumeContext = {
     connectionName: deps.connectionName,
     topicPath: topic.path,
@@ -329,11 +375,12 @@ export function startPlainConsumer<T>(
       outer: while (!stopRequested && !mergedSignal.aborted) {
         iterator = deps.reader
           .read({
-            limit: options.batchSize ?? 1,
-            waitMs: options.waitMs ?? 1000,
+            limit: batchSize,
+            waitMs,
             signal: mergedSignal,
           })
           [Symbol.asyncIterator]();
+        let yieldedData = false;
         for (;;) {
           let step: IteratorResult<SdkMessageLike[]>;
           try {
@@ -344,17 +391,25 @@ export function startPlainConsumer<T>(
             if (stopRequested || mergedSignal.aborted) return;
             throw error;
           }
-          if (step.done) continue outer;
+          if (step.done) {
+            // A bounded read (limit reached or one waitMs window elapsed) ends
+            // normally when it produced nothing; restart it. Yield to the
+            // macrotask queue first so an immediate empty completion cannot
+            // starve the timers that run stop() and its timeout.
+            if (!yieldedData)
+              await new Promise<void>((resolve) => setImmediate(resolve));
+            continue outer;
+          }
           if (stopRequested || mergedSignal.aborted) break outer;
           const sdkBatch = step.value;
           if (sdkBatch.length === 0) continue;
+          yieldedData = true;
           stats.batches++;
-          const { messages: batch, skipped } = decodeBatch(
-            sdkBatch,
-            topic,
-            options.onInvalidMessage,
-            stats,
-          );
+          const {
+            messages: batch,
+            skipped,
+            deduplicated,
+          } = decodeBatch(sdkBatch, topic, options.onInvalidMessage);
           busy = true;
           try {
             if (batch.length > 0) {
@@ -368,11 +423,13 @@ export function startPlainConsumer<T>(
                 );
               }
             }
-            stats.messages += batch.length;
-            stats.lastSuccessAt = new Date();
             await commitBySession(deps.reader, sdkBatch);
-            // Skipped messages exist only once their batch is committed.
+            // Counters describe committed work: a skipped, deduplicated or
+            // handled batch that never commits is not progress.
+            stats.messages += batch.length;
+            stats.deduplicated += deduplicated;
             stats.skipped += skipped;
+            stats.lastSuccessAt = new Date();
           } finally {
             busy = false;
             if (stopRequested) controller.abort();
@@ -448,6 +505,8 @@ export function startPlainConsumer<T>(
             reject(new Error(`Consumer stop timed out after ${timeoutMs}ms`)),
           timeoutMs,
         );
+        // The deadline must not keep an otherwise finished process alive.
+        timer.unref?.();
       });
       const attempt = Promise.race([
         done.catch(() => undefined),

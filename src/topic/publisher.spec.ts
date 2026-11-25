@@ -146,6 +146,45 @@ describe('plain typed writer', () => {
     await writer.close().catch(() => undefined); // missing acks make flush reject; ownership is still released
   });
 
+  it('keeps claim namespaces separate for ambiguous connection/producer pairs', async () => {
+    const db = fakeFactory('written', false);
+    const first = createPlainWriter(topic, 'conn', db.factory, {
+      sequencing: 'manual',
+      producer: 'x\u0000y',
+    });
+    first.write({ id: '1' }, { seqNo: 5n });
+    // Same delimiter-joined key ("conn\0x\0y") but a different nested pair.
+    const second = createPlainWriter(topic, 'conn\u0000x', db.factory, {
+      sequencing: 'manual',
+      producer: 'y',
+    });
+    expect(() => second.write({ id: '2' }, { seqNo: 5n })).not.toThrow();
+    await first.close().catch(() => undefined);
+    await second.close().catch(() => undefined);
+  });
+
+  it('drain flushes without collecting pending results', async () => {
+    const db = fakeFactory('written', false);
+    const writer = createPlainWriter(topic, 'default', db.factory, {
+      sequencing: 'manual',
+      producer: 'p1',
+    });
+    writer.write({ id: '1' }, { seqNo: 5n });
+    db.ack(5n, 'written');
+    expect(writer.outstanding).toBe(1);
+
+    await expect(writer.drain()).resolves.toBeUndefined();
+    expect(db.flushSignals).toHaveLength(1);
+
+    // The owner still observes its own result after the shutdown drain.
+    expect(writer.outstanding).toBe(1);
+    await expect(writer.flush()).resolves.toEqual([
+      { seqNo: 5n, status: 'written' },
+    ]);
+    expect(writer.outstanding).toBe(0);
+    await writer.close();
+  });
+
   it('owns the producer until close', async () => {
     const db = fakeFactory();
     const writer = createPlainWriter(topic, 'default', db.factory, {
@@ -576,6 +615,33 @@ describe('publish and publishMany', () => {
         { trx: {} as never },
       ),
     ).rejects.toBeInstanceOf(TransactionNotSupportedError);
+  });
+
+  it('validates a publish value before creating the SDK writer', async () => {
+    let factoryCalls = 0;
+    const factory: SdkWriterFactory = (options) => {
+      factoryCalls++;
+      return fakeFactory().factory(options);
+    };
+    await expect(
+      publishTopic(validatedTopic, 'default', factory, { id: 'bad' }),
+    ).rejects.toBeInstanceOf(SchemaValidationError);
+    expect(factoryCalls).toBe(0);
+  });
+
+  it('validates every batch entry before creating the SDK writer', async () => {
+    let factoryCalls = 0;
+    const factory: SdkWriterFactory = (options) => {
+      factoryCalls++;
+      return fakeFactory().factory(options);
+    };
+    await expect(
+      publishManyTopic(validatedTopic, 'default', factory, [
+        { value: { id: 'ok' } },
+        { value: { id: 'bad' } },
+      ]),
+    ).rejects.toBeInstanceOf(SchemaValidationError);
+    expect(factoryCalls).toBe(0);
   });
 
   it('releases producer ownership after a successful publish', async () => {

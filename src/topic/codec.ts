@@ -11,7 +11,16 @@ const decoder = new TextDecoder();
 export function jsonCodec<T>(): YdbTopicCodec<T> {
   return {
     contentType: 'application/json',
-    encode: (value) => encoder.encode(JSON.stringify(value)),
+    encode: (value) => {
+      const json = JSON.stringify(value);
+      // `undefined` (and functions/symbols) stringify to undefined; publishing
+      // empty bytes would silently corrupt the payload.
+      if (json === undefined)
+        throw new TypeError(
+          'Cannot encode a value as JSON: result is undefined.',
+        );
+      return encoder.encode(json);
+    },
     decode: (bytes) => JSON.parse(decoder.decode(bytes)) as T,
   };
 }

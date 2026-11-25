@@ -1,3 +1,5 @@
+import type { YdbPublishResult } from './publisher.js';
+
 export class AsynchronousSchemaError extends Error {
   constructor() {
     super(
@@ -48,9 +50,7 @@ export class ProducerOwnershipError extends Error {
 
 export class TransactionNotSupportedError extends Error {
   constructor() {
-    super(
-      'Transactional topic operations are not part of the core/plain plan.',
-    );
+    super('Transactional topic operations are not supported yet.');
     this.name = 'TransactionNotSupportedError';
   }
 }
@@ -63,7 +63,7 @@ export class PublishAcknowledgementError extends Error {
       skipped: number;
       indeterminate: number;
     },
-    readonly results?: readonly { seqNo: bigint; status: string }[],
+    readonly results?: readonly YdbPublishResult[],
   ) {
     super(message);
     this.name = 'PublishAcknowledgementError';
