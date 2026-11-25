@@ -356,6 +356,67 @@ describe('plain consumer', () => {
     expect(failures.map((entry) => entry.phase)).toEqual(['handler']);
   });
 
+  it('honours the stop timeout when cleanup started before stop is called', async () => {
+    const controller = new AbortController();
+    const closeGate = deferred();
+    const closeStarted = deferred();
+    const { reader, readStarted } = stallingReader(() => {
+      closeStarted.resolve();
+      return closeGate.promise;
+    });
+    const handle = startPlainConsumer(
+      { reader, connectionName: 'default' },
+      topic,
+      { consumer: 'c', signal: controller.signal },
+      () => Promise.resolve(),
+    );
+    await readStarted;
+    controller.abort();
+    await closeStarted.promise;
+    expect(handle.stats.state).toBe('running');
+    await expect(handle.stop({ timeoutMs: 10 })).rejects.toThrow(
+      'Consumer stop timed out after 10ms',
+    );
+    expect(handle.stats.state).toBe('stopping');
+    closeGate.resolve();
+    await handle.done;
+    expect(handle.stats.state).toBe('stopped');
+  });
+
+  it('treats a pre-aborted signal as a clean stop even if reader setup throws', async () => {
+    const controller = new AbortController();
+    controller.abort();
+    let closed = false;
+    let readCalls = 0;
+    const failures: YdbConsumerFailure[] = [];
+    const reader: SdkReaderLike = {
+      read() {
+        readCalls++;
+        throw new Error('reader boom');
+      },
+      commit: () => Promise.resolve(),
+      close: () => {
+        closed = true;
+        return Promise.resolve();
+      },
+    };
+    const handle = startPlainConsumer(
+      { reader, connectionName: 'default' },
+      topic,
+      {
+        consumer: 'c',
+        signal: controller.signal,
+        onError: (f) => failures.push(f),
+      },
+      () => Promise.resolve(),
+    );
+    await handle.done;
+    expect(readCalls).toBe(0);
+    expect(failures).toHaveLength(0);
+    expect(handle.stats.state).toBe('stopped');
+    expect(closed).toBe(true);
+  });
+
   it('keeps terminal state when stop is called after completion', async () => {
     const controller = new AbortController();
     const { reader, readStarted } = stallingReader();

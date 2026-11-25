@@ -218,7 +218,11 @@ export function startPlainConsumer<T>(
 
   const main = async (): Promise<void> => {
     let iterator: AsyncIterator<SdkMessageLike[]> | undefined;
+    let failed = false;
     try {
+      // A signal that is already aborted must end the consumer cleanly instead
+      // of surfacing reader setup as a failure.
+      if (mergedSignal.aborted) return;
       iterator = deps.reader
         .read({
           limit: options.batchSize ?? 1,
@@ -233,10 +237,7 @@ export function startPlainConsumer<T>(
         } catch (error) {
           // Cancellation is suppressed only at the read boundary; everything
           // that fails while a batch is in flight stays observable.
-          if (stopRequested || mergedSignal.aborted) {
-            stats.state = 'stopped';
-            return;
-          }
+          if (stopRequested || mergedSignal.aborted) return;
           throw error;
         }
         if (step.done) break;
@@ -304,9 +305,8 @@ export function startPlainConsumer<T>(
           'read',
           'Topic read stream ended unexpectedly.',
         );
-      stats.state = 'stopped';
     } catch (error) {
-      stats.state = 'failed';
+      failed = true;
       notify({
         phase: error instanceof TopicConsumerError ? error.phase : 'read',
         error,
@@ -324,7 +324,9 @@ export function startPlainConsumer<T>(
         // A broken iterator must not prevent closing the reader.
       }
       await deps.reader.close().catch(() => undefined);
-      if (stats.state !== 'failed') stats.state = 'stopped';
+      // The terminal state is published only once cleanup has finished, so a
+      // stop() arriving during a stalled close still races its own timeout.
+      stats.state = failed ? 'failed' : 'stopped';
     }
   };
 
