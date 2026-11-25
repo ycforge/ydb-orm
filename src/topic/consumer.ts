@@ -445,11 +445,18 @@ export function startPlainConsumer<T>(
           timeoutMs,
         );
       });
-      stopping = Promise.race([done.catch(() => undefined), timeout]).finally(
-        () => {
-          if (timer) clearTimeout(timer);
-        },
-      );
+      const attempt = Promise.race([
+        done.catch(() => undefined),
+        timeout,
+      ]).finally(() => {
+        if (timer) clearTimeout(timer);
+      });
+      // A timed-out attempt is not cached: a later stop() must start a fresh
+      // race (with a new deadline) instead of returning the stale rejection.
+      stopping = attempt.catch((error: unknown) => {
+        stopping = undefined;
+        throw error;
+      });
       return stopping;
     },
   };

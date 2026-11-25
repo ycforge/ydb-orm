@@ -26,6 +26,7 @@ type FakeWriterOptions = {
 function makeWriter(options: FakeWriterOptions = {}) {
   let next = 0n;
   const closeMock = jest.fn((_signal?: AbortSignal) => Promise.resolve());
+  const destroyMock = jest.fn();
   return {
     write: jest.fn(
       (
@@ -44,7 +45,8 @@ function makeWriter(options: FakeWriterOptions = {}) {
     flush: jest.fn(() => Promise.resolve(undefined)),
     close: closeMock,
     closeMock,
-    destroy: jest.fn(),
+    destroy: destroyMock,
+    destroyMock,
   };
 }
 
@@ -438,13 +440,35 @@ describe('YdbTopics: высокоуровневый фасад', () => {
 
     await topics.close();
 
-    expect(sdkWriter?.closeMock).toHaveBeenCalled();
+    // Shutdown aborts the writer instead of flushing it.
+    expect(sdkWriter?.destroyMock).toHaveBeenCalled();
+    expect(sdkWriter?.closeMock).not.toHaveBeenCalled();
     const release = acquireProducer('inflight-publish', 'live');
     expect(release).toBeInstanceOf(Function);
     release();
 
     releaseFirstFlush();
-    await expect(publishing).resolves.toBeDefined();
+    // The publish still owns its result: the shutdown abort did not drain it.
+    await expect(publishing).resolves.toEqual({
+      acknowledged: 1,
+      skipped: 0,
+      indeterminate: 0,
+    });
+  });
+
+  it('ограничивает raw.close по времени и уничтожает зависший ресурс', async () => {
+    const topics = new YdbTopics({} as Driver, { shutdownTimeoutMs: 10 });
+    const hanging = makeWriter();
+    hanging.close = jest.fn(
+      (_signal?: AbortSignal): Promise<void> =>
+        new Promise<void>(() => undefined),
+    );
+    client.createWriter.mockReturnValueOnce(hanging);
+    topics.raw.createWriter({ topic: '/local/news' });
+
+    await expect(topics.close()).resolves.toBeUndefined();
+
+    expect(hanging.destroyMock).toHaveBeenCalled();
   });
 
   it('не блокирует close(), если handler ждёт его завершения', async () => {

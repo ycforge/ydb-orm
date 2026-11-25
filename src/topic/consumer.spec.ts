@@ -525,6 +525,36 @@ describe('plain consumer', () => {
     expect(handle.stats.state).toBe('stopped');
   });
 
+  it('retries stop after a timeout instead of returning the cached rejection', async () => {
+    const controller = new AbortController();
+    const closeGate = deferred();
+    const closeStarted = deferred();
+    const { reader, readStarted } = stallingReader(() => {
+      closeStarted.resolve();
+      return closeGate.promise;
+    });
+    const handle = startPlainConsumer(
+      { reader, connectionName: 'default' },
+      topic,
+      { consumer: 'c', signal: controller.signal },
+      () => Promise.resolve(),
+    );
+    await readStarted;
+    controller.abort();
+    await closeStarted.promise;
+
+    await expect(handle.stop({ timeoutMs: 5 })).rejects.toThrow(
+      'Consumer stop timed out after 5ms',
+    );
+
+    // The stale rejection is not cached: a fresh attempt gets its own deadline.
+    const retry = handle.stop({ timeoutMs: 1000 });
+    closeGate.resolve();
+    await expect(retry).resolves.toBeUndefined();
+    await handle.done;
+    expect(handle.stats.state).toBe('stopped');
+  });
+
   it('treats a pre-aborted signal as a clean stop even if reader setup throws', async () => {
     const controller = new AbortController();
     controller.abort();

@@ -29,12 +29,16 @@ import { adaptPlainReader } from './reader-adapter.js';
 import { YdbTopicSdkFacade } from './sdk-facade.js';
 import type { YdbTopicDefinition } from './topic-definition.js';
 
-/** A high-level writer tracked for shutdown (only its close is needed). */
+/** A high-level writer tracked for shutdown. */
 type ClosableTopicWriter = {
   close(signal?: AbortSignal): Promise<void>;
+  abort(reason?: Error): Promise<void>;
 };
 
-const DEFAULT_SHUTDOWN_TIMEOUT_MS = 5_000;
+const DEFAULT_SHUTDOWN_TIMEOUT_MS = 30_000;
+// A slow handler must not hold shutdown for the whole drain budget: the
+// consumer stop is bounded separately, so a handler awaiting close() resumes.
+const CONSUMER_STOP_TIMEOUT_MS = 5_000;
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -250,14 +254,20 @@ export class YdbTopics implements AsyncDisposable {
 
   private registerWriter<T>(writer: PlainTopicWriter<T>): void {
     this.writers.add(writer);
+    const forget = (): void => {
+      this.writers.delete(writer);
+    };
     const close = writer.close.bind(writer);
     writer.close = (signal?: AbortSignal) => {
       const closing = close(signal);
-      const forget = (): void => {
-        this.writers.delete(writer);
-      };
       void closing.then(forget, forget);
       return closing;
+    };
+    const abort = writer.abort.bind(writer);
+    writer.abort = (reason?: Error) => {
+      const aborting = abort(reason);
+      void aborting.then(forget, forget);
+      return aborting;
     };
   }
 
@@ -296,29 +306,36 @@ export class YdbTopics implements AsyncDisposable {
           }
         }),
       );
-      if (!(await settleWithin(stopping, this.shutdownTimeoutMs)))
+      if (
+        !(await settleWithin(
+          stopping,
+          Math.min(this.shutdownTimeoutMs, CONSUMER_STOP_TIMEOUT_MS),
+        ))
+      )
         this.warnShutdown(
           'consumers are still stopping after the shutdown timeout',
         );
     }
     const writers = [...this.writers];
     if (writers.length > 0) {
-      const closing = Promise.all(
+      const aborting = Promise.all(
         writers.map(async (writer) => {
           try {
-            await writer.close();
+            // Abort, do not close: a shutdown flush would drain the results of
+            // an in-flight publish. abort() only destroys and releases claims.
+            await writer.abort();
           } catch (error) {
             errors.push(error);
           }
         }),
       );
-      if (!(await settleWithin(closing, this.shutdownTimeoutMs)))
+      if (!(await settleWithin(aborting, this.shutdownTimeoutMs)))
         this.warnShutdown(
-          'writers are still closing after the shutdown timeout',
+          'writers are still aborting after the shutdown timeout',
         );
     }
     try {
-      await this.raw.close();
+      await this.raw.close(AbortSignal.timeout(this.shutdownTimeoutMs));
     } catch (error) {
       // The facade already aggregates per-resource close failures: keep the
       // final aggregate flat instead of nesting one AggregateError in another.

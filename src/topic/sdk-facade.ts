@@ -27,6 +27,29 @@ export type YdbTopicTxWriter = Pick<TopicTxWriter, 'write' | 'flush'>;
 export type YdbTopicReader = TopicReader | YdbTopicTxReader;
 export type YdbTopicWriter = TopicWriter | YdbTopicTxWriter;
 
+/** Resolves true when the promise settles before the signal aborts. */
+async function settlesWithin(
+  promise: Promise<void>,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (!signal) {
+    await promise;
+    return true;
+  }
+  if (signal.aborted) return false;
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<boolean>((resolve) => {
+    const handleAbort = (): void => resolve(false);
+    onAbort = handleAbort;
+    signal.addEventListener('abort', handleAbort, { once: true });
+  });
+  try {
+    return await Promise.race([promise.then(() => true), aborted]);
+  } finally {
+    if (onAbort) signal.removeEventListener('abort', onAbort);
+  }
+}
+
 /**
  * Raw SDK surface exposed as `YdbTopics.raw`. It works with existing topics and
  * carries none of the high-level guarantees (typed payloads, producer
@@ -133,15 +156,19 @@ export class YdbTopicSdkFacade implements AsyncDisposable {
     return resource;
   }
 
-  close(): Promise<void> {
+  /**
+   * Closes every tracked resource. A graceful close is bounded by the signal:
+   * a stalled resource is destroyed so shutdown cannot hang on it. Close
+   * failures are aggregated; a timeout is not an error.
+   */
+  close(signal?: AbortSignal): Promise<void> {
     if (this.closing) return this.closing;
     this.closed = true;
     this.closing = (async () => {
+      const resources = [...this.resources];
       const results = await Promise.allSettled(
-        [...this.resources].map((resource) => resource.close()),
+        resources.map((resource) => this.closeResource(resource, signal)),
       );
-      // Release every resource even if a graceful close of one of them failed.
-      for (const resource of this.resources) resource.destroy();
       this.resources.clear();
       const errors = results
         .filter((result) => result.status === 'rejected')
@@ -154,6 +181,29 @@ export class YdbTopicSdkFacade implements AsyncDisposable {
 
   async [Symbol.asyncDispose](): Promise<void> {
     await this.close();
+  }
+
+  private async closeResource(
+    resource: TopicReader | TopicWriter,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (signal?.aborted) {
+      this.destroyResource(resource);
+      return;
+    }
+    if (await settlesWithin(resource.close(), signal)) return;
+    // The graceful close outlived the shutdown deadline: release instead of
+    // waiting. The tracking wrapper also untracks the resource on destroy.
+    this.destroyResource(resource);
+  }
+
+  private destroyResource(resource: TopicReader | TopicWriter): void {
+    try {
+      resource.destroy();
+    } catch {
+      // A failing destroy must not stop the rest of the shutdown.
+    }
+    this.resources.delete(resource);
   }
 
   private assertOpen(): void {

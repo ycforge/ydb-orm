@@ -50,6 +50,7 @@ export interface SdkWriterLike {
   ): bigint;
   flush(signal?: AbortSignal): Promise<bigint | undefined>;
   close(signal?: AbortSignal): Promise<void>;
+  destroy?(reason?: Error): void;
 }
 export type SdkWriterFactory = (options: {
   topic: string;
@@ -215,6 +216,22 @@ export class PlainTopicWriter<T> implements AsyncDisposable {
     return closing;
   }
 
+  /**
+   * Shutdown path: destroys the SDK writer without flushing.
+   *
+   * A graceful close() flushes before closing, and that flush drains the result
+   * buffer. When shutdown races an in-flight publish, the publish must still
+   * observe its own acknowledgement, so abort() never calls flush()/collect()
+   * and keeps the entries intact for the publish's own flush.
+   */
+  abort(reason?: Error): Promise<void> {
+    const existing = this.closing;
+    if (existing) return existing;
+    const aborting = Promise.resolve().then(() => this.teardownAbort(reason));
+    this.closing = aborting;
+    return aborting;
+  }
+
   async [Symbol.asyncDispose](): Promise<void> {
     await this.close();
   }
@@ -232,6 +249,15 @@ export class PlainTopicWriter<T> implements AsyncDisposable {
         this.earlyAcks.clear();
         this.releaseOwnership?.();
       }
+    }
+  }
+
+  private teardownAbort(reason?: Error): void {
+    try {
+      this.sdk.destroy?.(reason);
+    } finally {
+      this.releaseRemainingClaims();
+      this.releaseOwnership?.();
     }
   }
 
