@@ -6,6 +6,7 @@ import {
   MissingSequenceNumberError,
   MixedSequencingError,
   PublishAcknowledgementError,
+  TransactionNotSupportedError,
 } from './errors.js';
 
 export type YdbSequencing = 'auto' | 'manual';
@@ -303,4 +304,120 @@ export function createPlainWriter<T>(
   options: YdbWriterOptionsPlain & { sequencing?: YdbSequencing },
 ): PlainTopicWriter<T> {
   return new PlainTopicWriter(topic, connectionName, factory, options);
+}
+
+export interface YdbPublishOptionsBase {
+  trx?: never;
+  producer?: string;
+  metadata?: Record<string, Uint8Array | string>;
+  createdAt?: Date;
+}
+export interface YdbAutoEntry<T> {
+  value: T;
+  metadata?: Record<string, Uint8Array | string>;
+  createdAt?: Date;
+  seqNo?: never;
+}
+export interface YdbManualEntry<T> {
+  value: T;
+  seqNo: bigint;
+  metadata?: Record<string, Uint8Array | string>;
+  createdAt?: Date;
+}
+
+function assertNoTrx(options: { trx?: unknown }): void {
+  if (options.trx !== undefined) throw new TransactionNotSupportedError();
+}
+
+// Array.isArray does not narrow a readonly array out of a union, so a
+// user-defined guard is required to keep publishTopic's result typed.
+function isResultList(
+  value: readonly YdbPublishResult[] | YdbPublishAggregate,
+): value is readonly YdbPublishResult[] {
+  return Array.isArray(value);
+}
+
+// The writer always flushes during close, so a close failure is secondary and
+// must not hide the publish failure that triggered the teardown.
+async function runPlainPublish<T>(
+  writer: PlainTopicWriter<T>,
+  write: () => void,
+): Promise<readonly YdbPublishResult[] | YdbPublishAggregate> {
+  let outcome: readonly YdbPublishResult[] | YdbPublishAggregate;
+  try {
+    write();
+    outcome = await writer.flush();
+  } catch (error) {
+    await writer.close().catch(() => undefined);
+    throw error;
+  }
+  await writer.close();
+  return outcome;
+}
+
+export async function publishTopic<T>(
+  topic: YdbTopicDefinition<T>,
+  connectionName: string,
+  factory: SdkWriterFactory,
+  value: T,
+  options: YdbPublishOptionsBase & { seqNo?: bigint } = {},
+): Promise<YdbPublishResult | YdbPublishAggregate> {
+  assertNoTrx(options);
+  const manual = options.seqNo !== undefined;
+  const writer = createPlainWriter(topic, connectionName, factory, {
+    ...(options.producer ? { producer: options.producer } : {}),
+    sequencing: manual ? 'manual' : 'auto',
+  });
+  const outcome = await runPlainPublish(writer, () =>
+    writer.write(value, {
+      ...(manual ? { seqNo: options.seqNo } : {}),
+      ...(options.metadata ? { metadata: options.metadata } : {}),
+      ...(options.createdAt ? { createdAt: options.createdAt } : {}),
+    }),
+  );
+  // A manual publish always produces exactly one entry result.
+  return isResultList(outcome) ? outcome[0] : outcome;
+}
+
+export async function publishManyTopic<T>(
+  topic: YdbTopicDefinition<T>,
+  connectionName: string,
+  factory: SdkWriterFactory,
+  entries: readonly (YdbAutoEntry<T> | YdbManualEntry<T>)[],
+  options: YdbPublishOptionsBase & { sequencing?: YdbSequencing } = {},
+): Promise<readonly YdbPublishResult[] | YdbPublishAggregate> {
+  assertNoTrx(options);
+  const mode = options.sequencing ?? 'auto';
+  if (entries.length === 0) {
+    return mode === 'manual'
+      ? []
+      : { acknowledged: 0, skipped: 0, indeterminate: 0 };
+  }
+  const allManual = entries.every((e) => e.seqNo !== undefined);
+  const allAuto = entries.every((e) => e.seqNo === undefined);
+  if (!allManual && !allAuto) {
+    throw new MixedSequencingError(
+      'publishMany requires either all or none of the entries to have seqNo.',
+    );
+  }
+  if ((mode === 'manual') !== allManual) {
+    throw new MixedSequencingError(
+      `Sequencing mode "${mode}" does not match the entries.`,
+    );
+  }
+  const writer = createPlainWriter(topic, connectionName, factory, {
+    ...(options.producer ? { producer: options.producer } : {}),
+    sequencing: mode,
+  });
+  return runPlainPublish(writer, () => {
+    for (const entry of entries) {
+      writer.write(entry.value, {
+        ...(entry.seqNo !== undefined ? { seqNo: entry.seqNo } : {}),
+        metadata: { ...(options.metadata ?? {}), ...(entry.metadata ?? {}) },
+        ...((entry.createdAt ?? options.createdAt)
+          ? { createdAt: entry.createdAt ?? options.createdAt }
+          : {}),
+      });
+    }
+  });
 }

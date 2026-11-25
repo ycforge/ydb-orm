@@ -3,6 +3,8 @@ import type { StandardSchemaV1 } from '@standard-schema/spec';
 import { defineTopic } from './topic-definition.js';
 import {
   createPlainWriter,
+  publishManyTopic,
+  publishTopic,
   type PlainTopicWriter,
   type SdkWriterFactory,
 } from './publisher.js';
@@ -12,6 +14,8 @@ import {
   DuplicateSequenceNumberError,
   ProducerOwnershipError,
   SchemaValidationError,
+  MixedSequencingError,
+  TransactionNotSupportedError,
 } from './errors.js';
 
 type AckStatus = 'skipped' | 'written' | 'writtenInTx';
@@ -478,4 +482,115 @@ describe('plain typed writer', () => {
       await writer.close();
     },
   );
+});
+
+describe('publish and publishMany', () => {
+  it('auto publish returns an aggregate', async () => {
+    const db = fakeFactory();
+    expect(
+      await publishTopic(topic, 'default', db.factory, { id: '1' }),
+    ).toEqual({
+      acknowledged: 1,
+      skipped: 0,
+      indeterminate: 0,
+    });
+  });
+
+  it('manual publish returns the single entry result', async () => {
+    const db = fakeFactory();
+    expect(
+      await publishTopic(
+        topic,
+        'default',
+        db.factory,
+        { id: '1' },
+        { seqNo: 3n },
+      ),
+    ).toEqual({ seqNo: 3n, status: 'written' });
+  });
+
+  it('empty manual batch returns [] without I/O; empty auto returns zero aggregate', async () => {
+    const db = fakeFactory();
+    expect(
+      await publishManyTopic(topic, 'default', db.factory, [], {
+        sequencing: 'manual',
+      }),
+    ).toEqual([]);
+    expect(
+      await publishManyTopic(topic, 'default', db.factory, [], {}),
+    ).toEqual({
+      acknowledged: 0,
+      skipped: 0,
+      indeterminate: 0,
+    });
+    expect(db.writes).toHaveLength(0);
+  });
+
+  it('rejects mixed entries and mismatched mode', async () => {
+    const db = fakeFactory();
+    await expect(
+      publishManyTopic(
+        topic,
+        'default',
+        db.factory,
+        [{ value: { id: '1' } }, { value: { id: '2' }, seqNo: 2n }] as never,
+        {},
+      ),
+    ).rejects.toBeInstanceOf(MixedSequencingError);
+    await expect(
+      publishManyTopic(topic, 'default', db.factory, [{ value: { id: '1' } }], {
+        sequencing: 'manual',
+      }),
+    ).rejects.toBeInstanceOf(MixedSequencingError);
+  });
+
+  it('rejects a second concurrent owner', async () => {
+    const db = fakeFactory();
+    const writer = createPlainWriter(topic, 'default', db.factory, {
+      producer: 'p1',
+    });
+    await expect(
+      publishTopic(
+        topic,
+        'default',
+        db.factory,
+        { id: '1' },
+        { producer: 'p1' },
+      ),
+    ).rejects.toBeInstanceOf(ProducerOwnershipError);
+    await writer.close();
+  });
+
+  it('rejects trx explicitly in the plain plan', async () => {
+    const db = fakeFactory();
+    await expect(
+      publishTopic(
+        topic,
+        'default',
+        db.factory,
+        { id: '1' },
+        { trx: {} as never },
+      ),
+    ).rejects.toBeInstanceOf(TransactionNotSupportedError);
+  });
+
+  it('releases producer ownership after a successful publish', async () => {
+    const db = fakeFactory();
+    await publishTopic(
+      topic,
+      'default',
+      db.factory,
+      { id: '1' },
+      { producer: 'p1' },
+    );
+    await expect(
+      publishTopic(
+        topic,
+        'default',
+        db.factory,
+        { id: '2' },
+        { producer: 'p1' },
+      ),
+    ).resolves.toEqual({ acknowledged: 1, skipped: 0, indeterminate: 0 });
+  });
 });
