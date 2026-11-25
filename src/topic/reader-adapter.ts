@@ -14,25 +14,43 @@ export function adaptPlainReader(reader: YdbTopicReader): SdkReaderLike {
       'Transactional topic readers are not part of the plain consumer.',
     );
   }
+  // Commit validates the SDK message itself (TopicMessage.alive), so the
+  // reduced consumer shape must be mapped back to the original object: casting
+  // a wrapper to TopicMessage makes the SDK reject it as a dead message.
+  const originals = new WeakMap<object, TopicMessage>();
   return {
     async *read(options) {
       for await (const batch of reader.read(options)) {
-        yield batch.map((message: TopicMessage): SdkMessageLike => ({
-          partitionSession: message.partitionSession,
-          ...(message.offset !== undefined ? { offset: message.offset } : {}),
-          producer: message.producer,
-          seqNo: message.seqNo,
-          ...(message.createdAt !== undefined
-            ? { createdAt: new Date(message.createdAt) }
-            : {}),
-          ...(message.metadataItems
-            ? { metadataItems: message.metadataItems }
-            : {}),
-          payload: message.payload,
-        }));
+        yield batch.map((message: TopicMessage): SdkMessageLike => {
+          const adapted: SdkMessageLike = {
+            partitionSession: message.partitionSession,
+            ...(message.offset !== undefined ? { offset: message.offset } : {}),
+            producer: message.producer,
+            seqNo: message.seqNo,
+            ...(message.createdAt !== undefined
+              ? { createdAt: new Date(message.createdAt) }
+              : {}),
+            ...(message.metadataItems
+              ? { metadataItems: message.metadataItems }
+              : {}),
+            payload: message.payload,
+          };
+          originals.set(adapted, message);
+          return adapted;
+        });
       }
     },
-    commit: (messages) => reader.commit(messages as unknown as TopicMessage[]),
+    commit: (messages) => {
+      const sdkMessages = messages.map((message) => {
+        const original = originals.get(message);
+        if (!original)
+          throw new Error(
+            'Cannot commit a topic message that was not read by this reader.',
+          );
+        return original;
+      });
+      return reader.commit(sdkMessages);
+    },
     close: () => reader.close(),
   };
 }

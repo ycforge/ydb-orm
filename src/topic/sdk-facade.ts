@@ -38,7 +38,7 @@ export class YdbTopicSdkFacade implements AsyncDisposable {
    * it in a follow-up plan; the raw reader/writer routing resolves ambient
    * transactions from the async context instead.
    */
-  readonly transactions?: YdbTransactionManager;
+  private readonly transactions?: YdbTransactionManager;
   private readonly client: TopicClient;
   private readonly resources = new Set<TopicReader | TopicWriter>();
   private closed = false;
@@ -50,6 +50,16 @@ export class YdbTopicSdkFacade implements AsyncDisposable {
   ) {
     this.transactions = transactions;
     this.client = topic(driver);
+  }
+
+  /**
+   * Whether a resource created right now would be transactional. Resolution is
+   * side-effect free: no SDK resource is created, but the same transaction
+   * errors (mixing, escaping a non-ambient transaction) are thrown.
+   */
+  usesTransaction(operation?: YdbTopicOperationOptions): boolean {
+    this.assertOpen();
+    return this.resolveTransaction(operation) !== undefined;
   }
 
   createReader(
@@ -99,11 +109,14 @@ export class YdbTopicSdkFacade implements AsyncDisposable {
   }
 
   private track<T extends TopicReader | TopicWriter>(resource: T): T {
-    const close = resource.close.bind(resource);
+    // The tracking wrapper must keep the cancellation argument: plain writers
+    // close with a signal that has to reach the SDK writer.
+    const close: (signal?: AbortSignal) => Promise<void> =
+      resource.close.bind(resource);
     const destroy = resource.destroy.bind(resource);
-    resource.close = async () => {
+    resource.close = async (signal?: AbortSignal) => {
       try {
-        await close();
+        await close(signal);
       } finally {
         destroy();
         this.resources.delete(resource);

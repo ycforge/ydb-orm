@@ -29,6 +29,11 @@ import { adaptPlainReader } from './reader-adapter.js';
 import { YdbTopicSdkFacade } from './sdk-facade.js';
 import type { YdbTopicDefinition } from './topic-definition.js';
 
+/** A high-level writer tracked for shutdown (only its close is needed). */
+type ClosableTopicWriter = {
+  close(signal?: AbortSignal): Promise<void>;
+};
+
 /**
  * High-level topic facade. Publishing is typed and validated, plain consumption
  * owns the reader; `raw` keeps the SDK-level reader/writer surface.
@@ -37,6 +42,10 @@ export class YdbTopics implements AsyncDisposable {
   readonly raw: YdbTopicSdkFacade;
   readonly connectionName: string;
   private readonly producer?: string;
+  private readonly writers = new Set<ClosableTopicWriter>();
+  private readonly consumers = new Set<YdbConsumerHandle>();
+  private closed = false;
+  private closing?: Promise<void>;
 
   constructor(
     driver: Driver,
@@ -54,12 +63,18 @@ export class YdbTopics implements AsyncDisposable {
   /**
    * Plain publishing owns and closes its writer. A transactional writer means
    * the call runs inside an ambient transaction: it has no close() and its
-   * messages would be committed with that transaction, so fail closed instead
-   * of escaping it.
+   * messages would be committed with that transaction, so fail closed before
+   * any SDK resource is created.
    */
   private readonly createPublishWriter: SdkWriterFactory = (
     options,
   ): SdkWriterLike => {
+    this.assertOpen();
+    if (this.raw.usesTransaction())
+      throw new Error(
+        'Plain topic publishing cannot run inside a transaction: ' +
+          'publish outside the transaction or use topics.raw.',
+      );
     const writer = this.raw.createWriter(options);
     if (!('close' in writer))
       throw new Error(
@@ -135,7 +150,7 @@ export class YdbTopics implements AsyncDisposable {
     topic: YdbTopicDefinition<T>,
     options: YdbWriterOptionsPlain & { sequencing?: YdbSequencing } = {},
   ): PlainTopicWriter<T> {
-    return createPlainWriter(
+    const writer = createPlainWriter(
       topic,
       this.connectionName,
       this.createPublishWriter,
@@ -144,6 +159,8 @@ export class YdbTopics implements AsyncDisposable {
         producer: options.producer ?? this.producer,
       },
     );
+    this.registerWriter(writer);
+    return writer;
   }
 
   consume<T>(
@@ -154,6 +171,11 @@ export class YdbTopics implements AsyncDisposable {
       ctx: YdbConsumeContext,
     ) => void | Promise<void>,
   ): YdbConsumerHandle {
+    this.assertOpen();
+    if (this.raw.usesTransaction())
+      throw new Error(
+        'Transactional topic readers are not part of the plain consumer.',
+      );
     const { from, ...readerOptions } = options.readerOptions ?? {};
     const reader = this.raw.createReader({
       topic: {
@@ -172,19 +194,93 @@ export class YdbTopics implements AsyncDisposable {
       if ('close' in reader) void reader.close().catch(() => undefined);
       throw error;
     }
-    return startPlainConsumer(
+    const handle = startPlainConsumer(
       { reader: adapted, connectionName: this.connectionName },
       topic,
       options,
       handler,
     );
+    this.registerConsumer(handle);
+    return handle;
   }
 
   close(): Promise<void> {
-    return this.raw.close();
+    const existing = this.closing;
+    if (existing) return existing;
+    this.closed = true;
+    this.closing = this.dispose();
+    return this.closing;
   }
 
   async [Symbol.asyncDispose](): Promise<void> {
     await this.close();
+  }
+
+  private registerWriter<T>(writer: PlainTopicWriter<T>): void {
+    this.writers.add(writer);
+    const close = writer.close.bind(writer);
+    writer.close = (signal?: AbortSignal) => {
+      const closing = close(signal);
+      const forget = (): void => {
+        this.writers.delete(writer);
+      };
+      void closing.then(forget, forget);
+      return closing;
+    };
+  }
+
+  private registerConsumer(handle: YdbConsumerHandle): void {
+    this.consumers.add(handle);
+    const stop = handle.stop.bind(handle);
+    handle.stop = (stopOptions) => {
+      const stopping = stop(stopOptions);
+      const forget = (): void => {
+        this.consumers.delete(handle);
+      };
+      void stopping.then(forget, forget);
+      return stopping;
+    };
+  }
+
+  /** Stops consumers, releases writer claims, then closes raw SDK resources. */
+  private async dispose(): Promise<void> {
+    const errors: unknown[] = [];
+    const consumers = [...this.consumers];
+    this.consumers.clear();
+    await Promise.all(
+      consumers.map(async (handle) => {
+        try {
+          await handle.stop();
+        } catch (error) {
+          errors.push(error);
+        }
+      }),
+    );
+    const writers = [...this.writers];
+    this.writers.clear();
+    await Promise.all(
+      writers.map(async (writer) => {
+        try {
+          await writer.close();
+        } catch (error) {
+          errors.push(error);
+        }
+      }),
+    );
+    try {
+      await this.raw.close();
+    } catch (error) {
+      // The facade already aggregates per-resource close failures: keep the
+      // final aggregate flat instead of nesting one AggregateError in another.
+      if (error instanceof AggregateError)
+        errors.push(...(error.errors as unknown[]));
+      else errors.push(error);
+    }
+    if (errors.length)
+      throw new AggregateError(errors, 'Failed to close topic resources.');
+  }
+
+  private assertOpen(): void {
+    if (this.closed) throw new Error('YdbTopics is closed.');
   }
 }
