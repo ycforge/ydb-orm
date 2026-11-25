@@ -316,7 +316,12 @@ export function validateTopicValue<T>(
   value: unknown,
 ): T {
   const result = schema['~standard'].validate(value);
-  if (result instanceof Promise) throw new AsynchronousSchemaError();
+  if (result instanceof Promise) {
+    // Attach a rejection handler so a rejecting validator cannot become an
+    // unhandled rejection (Node would terminate the process).
+    void result.catch(() => undefined);
+    throw new AsynchronousSchemaError();
+  }
   if ('value' in result) return result.value;
   throw new SchemaValidationError(
     result.issues.map((issue) => ({ message: String(issue.message) })),
