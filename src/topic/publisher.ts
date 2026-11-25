@@ -98,10 +98,9 @@ export class PlainTopicWriter<T> implements AsyncDisposable {
   private readonly token = Symbol('topic-writer');
   private readonly claims = new Set<bigint>();
   private readonly inFlight = new Map<bigint, number>();
-  private readonly earlyAcks = new Map<bigint, AckStatus | undefined>();
   private entries: PublishEntry[] = [];
   private closing?: Promise<void>;
-  private inSdkWrite = false;
+  private ackSink?: Map<bigint, AckStatus | undefined>;
 
   constructor(
     private readonly topic: YdbTopicDefinition<T>,
@@ -169,7 +168,11 @@ export class PlainTopicWriter<T> implements AsyncDisposable {
         );
       }
       let seqNo: bigint;
-      this.inSdkWrite = true;
+      // Each SDK write attempt owns a private sink: a reentrant write() must not
+      // be able to discard an outer attempt's buffered ACK.
+      const previousSink = this.ackSink;
+      const sink = new Map<bigint, AckStatus | undefined>();
+      this.ackSink = sink;
       try {
         seqNo = this.sdk.write(this.topic.codec.encode(validated), {
           ...(extra?.seqNo !== undefined ? { seqNo: extra.seqNo } : {}),
@@ -177,14 +180,11 @@ export class PlainTopicWriter<T> implements AsyncDisposable {
           ...(Object.keys(metadata).length ? { metadataItems: metadata } : {}),
         });
       } finally {
-        this.inSdkWrite = false;
+        this.ackSink = previousSink;
       }
-      this.register(seqNo);
+      this.register(seqNo, sink);
       return { seqNo };
     } catch (error) {
-      // The write failed, so no ACK from it may survive: a buffered early ACK
-      // would otherwise be consumed by a later write reusing this seqNo.
-      this.earlyAcks.clear();
       if (extra?.seqNo !== undefined) this.releaseClaim(extra.seqNo);
       throw error;
     }
@@ -223,21 +223,23 @@ export class PlainTopicWriter<T> implements AsyncDisposable {
         this.releaseRemainingClaims();
         this.entries = [];
         this.inFlight.clear();
-        this.earlyAcks.clear();
         this.releaseOwnership?.();
       }
     }
   }
 
-  private register(seqNo: bigint): void {
+  private register(
+    seqNo: bigint,
+    acks: Map<bigint, AckStatus | undefined>,
+  ): void {
     const index = this.entries.length;
     this.entries.push({ seqNo });
-    if (!this.earlyAcks.has(seqNo)) {
+    if (!acks.has(seqNo)) {
       this.inFlight.set(seqNo, index);
       return;
     }
-    const status = this.earlyAcks.get(seqNo);
-    this.earlyAcks.delete(seqNo);
+    const status = acks.get(seqNo);
+    acks.delete(seqNo);
     this.entries[index].status = toStatus(status);
     this.releaseClaim(seqNo);
   }
@@ -250,11 +252,9 @@ export class PlainTopicWriter<T> implements AsyncDisposable {
       this.releaseClaim(seqNo);
       return;
     }
-    if (this.inSdkWrite) {
-      // An adapter may acknowledge synchronously from inside write(); keep the
-      // status until write() can register the entry.
-      this.earlyAcks.set(seqNo, status);
-    }
+    // An adapter may acknowledge synchronously from inside write(); keep the
+    // status in the current attempt's sink until write() registers the entry.
+    this.ackSink?.set(seqNo, status);
     // A late ACK still releases the claim it owns.
     this.releaseClaim(seqNo);
   }

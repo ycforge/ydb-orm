@@ -1,4 +1,5 @@
 import { describe, it, expect } from '@jest/globals';
+import type { StandardSchemaV1 } from '@standard-schema/spec';
 import { defineTopic } from './topic-definition.js';
 import {
   createPlainWriter,
@@ -10,6 +11,7 @@ import {
   MissingSequenceNumberError,
   DuplicateSequenceNumberError,
   ProducerOwnershipError,
+  SchemaValidationError,
 } from './errors.js';
 
 type AckStatus = 'skipped' | 'written' | 'writtenInTx';
@@ -52,6 +54,22 @@ function fakeFactory(status: AckStatus = 'written', autoAck = true) {
 }
 
 const topic = defineTopic<{ id: string }>({ path: '/local/news' });
+
+const validatedTopic = defineTopic<{ id: string }>({
+  path: '/local/validated',
+  schema: {
+    '~standard': {
+      version: 1,
+      vendor: 'test',
+      validate: (value) =>
+        typeof value === 'object' &&
+        value !== null &&
+        (value as { id?: unknown }).id !== 'bad'
+          ? { value: value as { id: string } }
+          : { issues: [{ message: 'invalid' }] },
+    },
+  } satisfies StandardSchemaV1<{ id: string }>,
+});
 
 describe('plain typed writer', () => {
   it('encodes, tracks acks and returns a ticket', async () => {
@@ -372,5 +390,38 @@ describe('plain typed writer', () => {
       PublishAcknowledgementError,
     );
     await writer.close().catch(() => undefined);
+  });
+
+  it('keeps the outer ACK when a nested write fails validation', async () => {
+    const holder: { writer?: PlainTopicWriter<{ id: string }> } = {};
+    let innerError: unknown;
+    const factory: SdkWriterFactory = (options) => ({
+      write(_payload, extra) {
+        const seqNo = extra?.seqNo ?? 1n;
+        options.onAck?.(seqNo, 'written');
+        try {
+          holder.writer?.write({ id: 'bad' });
+        } catch (error) {
+          innerError = error;
+        }
+        return seqNo;
+      },
+      flush() {
+        return Promise.resolve(undefined);
+      },
+      close() {
+        return Promise.resolve();
+      },
+    });
+    const writer = createPlainWriter(validatedTopic, 'default', factory, {});
+    holder.writer = writer;
+    expect(writer.write({ id: 'ok' })).toEqual({ seqNo: 1n });
+    expect(innerError).toBeInstanceOf(SchemaValidationError);
+    expect(await writer.flush()).toEqual({
+      acknowledged: 1,
+      skipped: 0,
+      indeterminate: 0,
+    });
+    await writer.close();
   });
 });
