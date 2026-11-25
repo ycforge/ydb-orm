@@ -121,6 +121,7 @@ suite('YDB Topics: high-level publish and plain consume', () => {
     expect(published.acknowledged).toBe(1);
 
     const delivered = deferred<readonly YdbConsumedMessage<{ id: string }>[]>();
+    let contextTopicPath: string | undefined;
     // stop() waits for the handler to return, so the test stops the consumer
     // after `delivered` resolves; calling stop() inside the handler deadlocks.
     const handle = topics.consume(
@@ -130,7 +131,8 @@ suite('YDB Topics: high-level publish and plain consume', () => {
         waitMs: 500,
         onError: failDelivered(delivered),
       },
-      (batch) => {
+      (batch, context) => {
+        contextTopicPath = context.topicPath;
         delivered.resolve(batch);
       },
     );
@@ -142,8 +144,11 @@ suite('YDB Topics: high-level publish and plain consume', () => {
     expect(message.value).toEqual({ id: '1' });
     // A freshly created topic starts at offset 0.
     expect(message.offset).toBe(0n);
-    // The SDK reports the topic path relative to the database.
-    expect(`${ctx.dbPath}/${message.topicPath}`).toBe(path);
+    // The consumed message and the handler context both report the absolute
+    // topic path, the same one the definition carries.
+    expect(message.topicPath).toBe(path);
+    expect(message.messageId.startsWith(`${path}:`)).toBe(true);
+    expect(contextTopicPath).toBe(path);
     expect(decoder.decode(message.metadata['content-type'])).toBe(
       'application/json',
     );
