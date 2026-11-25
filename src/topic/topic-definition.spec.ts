@@ -43,4 +43,27 @@ describe('defineTopic', () => {
       AsynchronousSchemaError,
     );
   });
+
+  it('does not leave a rejected validation promise unhandled', async () => {
+    const rejections: unknown[] = [];
+    const onUnhandledRejection = (reason: unknown) => rejections.push(reason);
+    process.on('unhandledRejection', onUnhandledRejection);
+    try {
+      const rejectingSchema: StandardSchemaV1<string> = {
+        '~standard': {
+          version: 1,
+          vendor: 'test',
+          validate: () => Promise.reject(new Error('async validation failed')),
+        },
+      };
+      expect(() => validateTopicValue(rejectingSchema, 'x')).toThrow(
+        AsynchronousSchemaError,
+      );
+      // Yield a macrotask so a missing rejection handler would surface here.
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(rejections).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandledRejection);
+    }
+  });
 });

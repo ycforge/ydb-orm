@@ -30,7 +30,12 @@ export function validateTopicValue<T>(
   value: unknown,
 ): T {
   const result = schema['~standard'].validate(value);
-  if (result instanceof Promise) throw new AsynchronousSchemaError();
+  if (result instanceof Promise) {
+    // The synchronous error is the contract; swallow the async result so a
+    // rejection cannot surface as an unhandled rejection.
+    void result.catch(() => undefined);
+    throw new AsynchronousSchemaError();
+  }
   if ('value' in result) return result.value;
   throw new SchemaValidationError(
     result.issues.map((issue) => ({ message: String(issue.message) })),
