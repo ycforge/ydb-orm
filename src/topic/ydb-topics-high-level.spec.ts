@@ -54,10 +54,9 @@ const encoder = new TextEncoder();
 
 /** Mimics the SDK message: commit validates `alive` on the original object. */
 class FakeSdkMessage {
-  readonly partitionSession = new WeakRef({
-    partitionId: 1n,
-    topicPath: '/local/news',
-  });
+  // Strong reference: the WeakRef below must stay dereferenceable at commit.
+  readonly session = { partitionId: 1n, topicPath: '/local/news' };
+  readonly partitionSession = new WeakRef(this.session);
   readonly producer = 'source';
   readonly seqNo = 3n;
   readonly createdAt = Date.now();
@@ -469,6 +468,49 @@ describe('YdbTopics: высокоуровневый фасад', () => {
     await expect(topics.close()).resolves.toBeUndefined();
 
     expect(hanging.destroyMock).toHaveBeenCalled();
+  });
+
+  it('применяет дедлайн, если raw.close уже начат без сигнала', async () => {
+    const topics = new YdbTopics({} as Driver, { shutdownTimeoutMs: 10 });
+    const hanging = makeWriter();
+    hanging.close = jest.fn(
+      (_signal?: AbortSignal): Promise<void> =>
+        new Promise<void>(() => undefined),
+    );
+    client.createWriter.mockReturnValueOnce(hanging);
+    topics.raw.createWriter({ topic: '/local/news' });
+
+    // The unbounded raw close is already in flight and caches its promise.
+    const unbounded = topics.raw.close();
+    await Promise.resolve();
+
+    // A later bounded close must still apply the deadline to the shared core.
+    await expect(topics.close()).resolves.toBeUndefined();
+
+    expect(hanging.destroyMock).toHaveBeenCalled();
+    // The core settled after the deadline aborted its graceful waits.
+    await expect(unbounded).resolves.toBeUndefined();
+  });
+
+  it('валидирует shutdownTimeoutMs', () => {
+    expect(
+      () => new YdbTopics({} as Driver, { shutdownTimeoutMs: 1.5 }),
+    ).toThrow(RangeError);
+    expect(
+      () => new YdbTopics({} as Driver, { shutdownTimeoutMs: -1 }),
+    ).toThrow(RangeError);
+    expect(
+      () =>
+        new YdbTopics({} as Driver, {
+          shutdownTimeoutMs: Number.POSITIVE_INFINITY,
+        }),
+    ).toThrow(RangeError);
+    expect(
+      () => new YdbTopics({} as Driver, { shutdownTimeoutMs: Number.NaN }),
+    ).toThrow(RangeError);
+    expect(
+      () => new YdbTopics({} as Driver, { shutdownTimeoutMs: 0 }),
+    ).not.toThrow();
   });
 
   it('не блокирует close(), если handler ждёт его завершения', async () => {

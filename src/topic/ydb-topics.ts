@@ -40,6 +40,15 @@ const DEFAULT_SHUTDOWN_TIMEOUT_MS = 30_000;
 // consumer stop is bounded separately, so a handler awaiting close() resumes.
 const CONSUMER_STOP_TIMEOUT_MS = 5_000;
 
+function resolveShutdownTimeout(value: number | undefined): number {
+  if (value === undefined) return DEFAULT_SHUTDOWN_TIMEOUT_MS;
+  if (!Number.isInteger(value) || value < 0)
+    throw new RangeError(
+      `shutdownTimeoutMs must be a finite non-negative integer, got: ${value}`,
+    );
+  return value;
+}
+
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -84,8 +93,7 @@ export class YdbTopics implements AsyncDisposable {
   ) {
     this.connectionName = options.connectionName ?? 'default';
     this.producer = options.producer;
-    this.shutdownTimeoutMs =
-      options.shutdownTimeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS;
+    this.shutdownTimeoutMs = resolveShutdownTimeout(options.shutdownTimeoutMs);
     this.raw = new YdbTopicSdkFacade(driver, options.transactions);
   }
 

@@ -36,7 +36,13 @@ async function settlesWithin(
     await promise;
     return true;
   }
-  if (signal.aborted) return false;
+  if (signal.aborted) {
+    // The graceful close is abandoned below, but its eventual rejection must
+    // still be observed: attaching a handler keeps it from surfacing as an
+    // unhandled rejection.
+    void promise.catch(() => undefined);
+    return false;
+  }
   let onAbort: (() => void) | undefined;
   const aborted = new Promise<boolean>((resolve) => {
     const handleAbort = (): void => resolve(false);
@@ -64,6 +70,7 @@ export class YdbTopicSdkFacade implements AsyncDisposable {
   private readonly transactions?: YdbTransactionManager;
   private readonly client: TopicClient;
   private readonly resources = new Set<TopicReader | TopicWriter>();
+  private readonly closeController = new AbortController();
   private closed = false;
   private closing?: Promise<void>;
 
@@ -157,17 +164,30 @@ export class YdbTopicSdkFacade implements AsyncDisposable {
   }
 
   /**
-   * Closes every tracked resource. A graceful close is bounded by the signal:
-   * a stalled resource is destroyed so shutdown cannot hang on it. Close
-   * failures are aggregated; a timeout is not an error.
+   * Closes every tracked resource. The core close is cached and, without a
+   * signal, unbounded. With a signal the returned per-call promise is bounded:
+   * on timeout/abort the core's graceful waits are aborted (each tracked
+   * resource is destroyed) and the call settles instead of hanging. A core
+   * close already started without a signal still gets the deadline.
    */
   close(signal?: AbortSignal): Promise<void> {
-    if (this.closing) return this.closing;
+    const core = this.closing ?? this.startClose();
+    if (!signal) return core;
+    return this.closeWithin(core, signal);
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.close();
+  }
+
+  private startClose(): Promise<void> {
     this.closed = true;
-    this.closing = (async () => {
+    const core = (async () => {
       const resources = [...this.resources];
       const results = await Promise.allSettled(
-        resources.map((resource) => this.closeResource(resource, signal)),
+        resources.map((resource) =>
+          this.closeResource(resource, this.closeController.signal),
+        ),
       );
       this.resources.clear();
       const errors = results
@@ -176,11 +196,20 @@ export class YdbTopicSdkFacade implements AsyncDisposable {
       if (errors.length)
         throw new AggregateError(errors, 'Failed to close topic resources.');
     })();
-    return this.closing;
+    this.closing = core;
+    return core;
   }
 
-  async [Symbol.asyncDispose](): Promise<void> {
-    await this.close();
+  private async closeWithin(
+    core: Promise<void>,
+    signal: AbortSignal,
+  ): Promise<void> {
+    if (await settlesWithin(core, signal)) return;
+    // The deadline elapsed: abort the core's per-resource graceful waits so
+    // the core settles (every tracked resource is destroyed) instead of
+    // remaining pending forever.
+    this.closeController.abort(signal.reason);
+    await core.catch(() => undefined);
   }
 
   private async closeResource(
