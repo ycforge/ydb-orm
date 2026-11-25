@@ -337,22 +337,51 @@ function isResultList(
   return Array.isArray(value);
 }
 
-// The writer always flushes during close, so a close failure is secondary and
-// must not hide the publish failure that triggered the teardown.
+// Cleanup runs in `finally`, so its failure would replace a publication
+// failure. The publication error keeps precedence and carries the cleanup
+// error as `cause` for diagnostics.
+function preservePrimaryError(primary: unknown, cleanup: unknown): void {
+  if (!(primary instanceof Error) || primary.cause !== undefined) return;
+  try {
+    primary.cause = cleanup;
+  } catch {
+    // Frozen errors keep their original shape.
+  }
+}
+
+type PlainPublishAttempt =
+  | {
+      readonly ok: true;
+      readonly value: readonly YdbPublishResult[] | YdbPublishAggregate;
+    }
+  | { readonly ok: false; readonly error: unknown };
+
 async function runPlainPublish<T>(
   writer: PlainTopicWriter<T>,
   write: () => void,
 ): Promise<readonly YdbPublishResult[] | YdbPublishAggregate> {
-  let outcome: readonly YdbPublishResult[] | YdbPublishAggregate;
+  let attempt: PlainPublishAttempt;
+  let cleanupFailure: { error: unknown } | undefined;
   try {
     write();
-    outcome = await writer.flush();
+    attempt = { ok: true, value: await writer.flush() };
   } catch (error) {
-    await writer.close().catch(() => undefined);
-    throw error;
+    attempt = { ok: false, error };
+  } finally {
+    try {
+      await writer.close();
+    } catch (error) {
+      cleanupFailure = { error };
+    }
   }
-  await writer.close();
-  return outcome;
+  if (!attempt.ok) {
+    if (cleanupFailure !== undefined) {
+      preservePrimaryError(attempt.error, cleanupFailure.error);
+    }
+    throw attempt.error;
+  }
+  if (cleanupFailure !== undefined) throw cleanupFailure.error;
+  return attempt.value;
 }
 
 export async function publishTopic<T>(
@@ -379,6 +408,15 @@ export async function publishTopic<T>(
   return isResultList(outcome) ? outcome[0] : outcome;
 }
 
+/**
+ * Publishes a batch through a single writer and closes it.
+ *
+ * The batch is not atomic. Entries are handed to the SDK one by one, and the
+ * writer flushes on close, so when a later entry fails the entries accepted
+ * before it may still be published by that flush. A rejected batch therefore
+ * does not mean nothing was published, and retrying an auto-sequenced batch
+ * can duplicate messages.
+ */
 export async function publishManyTopic<T>(
   topic: YdbTopicDefinition<T>,
   connectionName: string,

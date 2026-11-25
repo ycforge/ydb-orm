@@ -511,19 +511,23 @@ describe('publish and publishMany', () => {
 
   it('empty manual batch returns [] without I/O; empty auto returns zero aggregate', async () => {
     const db = fakeFactory();
+    let factoryCalls = 0;
+    const factory: SdkWriterFactory = (options) => {
+      factoryCalls++;
+      return db.factory(options);
+    };
     expect(
-      await publishManyTopic(topic, 'default', db.factory, [], {
+      await publishManyTopic(topic, 'default', factory, [], {
         sequencing: 'manual',
       }),
     ).toEqual([]);
-    expect(
-      await publishManyTopic(topic, 'default', db.factory, [], {}),
-    ).toEqual({
+    expect(await publishManyTopic(topic, 'default', factory, [], {})).toEqual({
       acknowledged: 0,
       skipped: 0,
       indeterminate: 0,
     });
     expect(db.writes).toHaveLength(0);
+    expect(factoryCalls).toBe(0);
   });
 
   it('rejects mixed entries and mismatched mode', async () => {
@@ -592,5 +596,167 @@ describe('publish and publishMany', () => {
         { producer: 'p1' },
       ),
     ).resolves.toEqual({ acknowledged: 1, skipped: 0, indeterminate: 0 });
+  });
+
+  it('publishes a non-empty auto batch in order as an aggregate', async () => {
+    const db = fakeFactory();
+    const result = await publishManyTopic(
+      topic,
+      'default',
+      db.factory,
+      [{ value: { id: '1' } }, { value: { id: '2' } }],
+      {},
+    );
+    expect(result).toEqual({ acknowledged: 2, skipped: 0, indeterminate: 0 });
+    expect(db.writes.map((write) => write.seqNo)).toEqual([1n, 2n]);
+    expect(
+      db.writes.map((write) =>
+        JSON.parse(new TextDecoder().decode(write.payload)),
+      ),
+    ).toEqual([{ id: '1' }, { id: '2' }]);
+  });
+
+  it('publishes a non-empty manual batch in order as per-entry results', async () => {
+    const db = fakeFactory();
+    const result = await publishManyTopic(
+      topic,
+      'default',
+      db.factory,
+      [
+        { value: { id: '1' }, seqNo: 4n },
+        { value: { id: '2' }, seqNo: 9n },
+      ],
+      { sequencing: 'manual' },
+    );
+    expect(result).toEqual([
+      { seqNo: 4n, status: 'written' },
+      { seqNo: 9n, status: 'written' },
+    ]);
+    expect(db.writes.map((write) => write.seqNo)).toEqual([4n, 9n]);
+  });
+
+  it('merges metadata and lets per-entry createdAt and metadata win over options', async () => {
+    const batchCreatedAt = new Date('2026-01-01T00:00:00.000Z');
+    const entryCreatedAt = new Date('2026-02-02T00:00:00.000Z');
+    const captured: Array<{
+      seqNo: bigint;
+      createdAt?: Date;
+      metadataItems?: Record<string, Uint8Array>;
+    }> = [];
+    const factory: SdkWriterFactory = (options) => {
+      let next = 0n;
+      return {
+        write(_payload, extra) {
+          const seqNo = extra?.seqNo ?? ++next;
+          captured.push({
+            seqNo,
+            createdAt: extra?.createdAt,
+            metadataItems: extra?.metadataItems,
+          });
+          queueMicrotask(() => options.onAck?.(seqNo, 'written'));
+          return seqNo;
+        },
+        flush() {
+          return Promise.resolve(undefined);
+        },
+        close() {
+          return Promise.resolve();
+        },
+      };
+    };
+    await publishManyTopic(
+      topic,
+      'default',
+      factory,
+      [
+        { value: { id: '1' }, metadata: { 'x-entry': 'entry-1' } },
+        { value: { id: '2' }, createdAt: entryCreatedAt },
+      ],
+      {
+        metadata: { 'x-batch': 'batch', 'x-entry': 'batch' },
+        createdAt: batchCreatedAt,
+      },
+    );
+    const text = (bytes: Uint8Array | undefined) =>
+      bytes === undefined ? undefined : new TextDecoder().decode(bytes);
+    expect(captured[0].createdAt).toBe(batchCreatedAt);
+    expect(text(captured[0].metadataItems?.['x-batch'])).toBe('batch');
+    expect(text(captured[0].metadataItems?.['x-entry'])).toBe('entry-1');
+    expect(text(captured[0].metadataItems?.['content-type'])).toBe(
+      'application/json',
+    );
+    expect(captured[1].createdAt).toBe(entryCreatedAt);
+    expect(text(captured[1].metadataItems?.['x-batch'])).toBe('batch');
+    // Batch metadata applies to every entry; only the colliding key is overridden.
+    expect(text(captured[1].metadataItems?.['x-entry'])).toBe('batch');
+  });
+
+  it('preserves the publish error when cleanup also fails and releases the producer', async () => {
+    const publishError = new Error('flush failed');
+    const cleanupError = new Error('close failed');
+    const factory: SdkWriterFactory = () => ({
+      write(_payload, extra) {
+        return extra?.seqNo ?? 1n;
+      },
+      flush() {
+        return Promise.reject(publishError);
+      },
+      close() {
+        return Promise.reject(cleanupError);
+      },
+    });
+    const publishing = publishTopic(
+      topic,
+      'default',
+      factory,
+      { id: '1' },
+      { producer: 'p1' },
+    );
+    await expect(publishing).rejects.toBe(publishError);
+    await expect(publishing).rejects.toMatchObject({ cause: cleanupError });
+    const retry = createPlainWriter(topic, 'default', fakeFactory().factory, {
+      producer: 'p1',
+    });
+    await retry.close();
+  });
+
+  it('flushes the accepted prefix when a later entry fails (a batch is not atomic)', async () => {
+    const writeError = new Error('second write failed');
+    const writes: bigint[] = [];
+    let flushes = 0;
+    let closes = 0;
+    const factory: SdkWriterFactory = (options) => ({
+      write(_payload, extra) {
+        if (writes.length === 1) throw writeError;
+        const seqNo = extra?.seqNo ?? 1n;
+        writes.push(seqNo);
+        queueMicrotask(() => options.onAck?.(seqNo, 'written'));
+        return seqNo;
+      },
+      flush() {
+        flushes++;
+        return Promise.resolve(writes.at(-1));
+      },
+      close() {
+        closes++;
+        return Promise.resolve();
+      },
+    });
+    await expect(
+      publishManyTopic(
+        topic,
+        'default',
+        factory,
+        [{ value: { id: '1' } }, { value: { id: '2' } }],
+        { producer: 'p1' },
+      ),
+    ).rejects.toBe(writeError);
+    expect(writes).toEqual([1n]);
+    expect(flushes).toBe(1);
+    expect(closes).toBe(1);
+    const retry = createPlainWriter(topic, 'default', fakeFactory().factory, {
+      producer: 'p1',
+    });
+    await retry.close();
   });
 });
