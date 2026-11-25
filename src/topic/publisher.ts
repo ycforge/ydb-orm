@@ -391,6 +391,8 @@ export async function publishTopic<T>(
   factory: SdkWriterFactory,
   value: T,
   options: YdbPublishOptionsBase & { seqNo?: bigint } = {},
+  // Shutdown tracking hook: the writer is registered before the first write.
+  onWriter?: (writer: PlainTopicWriter<T>) => void,
 ): Promise<YdbPublishResult | YdbPublishAggregate> {
   assertNoTrx(options);
   const manual = options.seqNo !== undefined;
@@ -398,6 +400,7 @@ export async function publishTopic<T>(
     ...(options.producer ? { producer: options.producer } : {}),
     sequencing: manual ? 'manual' : 'auto',
   });
+  onWriter?.(writer);
   const outcome = await runPlainPublish(writer, () =>
     writer.write(value, {
       ...(manual ? { seqNo: options.seqNo } : {}),
@@ -424,6 +427,8 @@ export async function publishManyTopic<T>(
   factory: SdkWriterFactory,
   entries: readonly (YdbAutoEntry<T> | YdbManualEntry<T>)[],
   options: YdbPublishOptionsBase & { sequencing?: YdbSequencing } = {},
+  // Shutdown tracking hook: the writer is registered before the first write.
+  onWriter?: (writer: PlainTopicWriter<T>) => void,
 ): Promise<readonly YdbPublishResult[] | YdbPublishAggregate> {
   assertNoTrx(options);
   const mode = options.sequencing ?? 'auto';
@@ -448,6 +453,7 @@ export async function publishManyTopic<T>(
     ...(options.producer ? { producer: options.producer } : {}),
     sequencing: mode,
   });
+  onWriter?.(writer);
   return runPlainPublish(writer, () => {
     for (const entry of entries) {
       writer.write(entry.value, {

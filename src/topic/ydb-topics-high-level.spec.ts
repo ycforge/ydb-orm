@@ -1,4 +1,11 @@
-import { beforeEach, describe, expect, it, jest } from '@jest/globals';
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  jest,
+} from '@jest/globals';
 import type { Driver } from '@ydbjs/core';
 import type { TX } from '@ydbjs/query';
 import type { YdbExecutor } from '../core/interfaces.js';
@@ -110,12 +117,34 @@ function idleReader(events: string[] = []) {
   };
 }
 
+/** Yields one batch, then stays idle until the consumer signal aborts. */
+function batchReader(message: FakeSdkMessage, events: string[] = []) {
+  const reader = idleReader(events);
+  return {
+    ...reader,
+    read: async function* (options: { signal?: AbortSignal }) {
+      yield [message];
+      await new Promise<void>((resolve) => {
+        if (options.signal?.aborted) resolve();
+        else
+          options.signal?.addEventListener('abort', () => resolve(), {
+            once: true,
+          });
+      });
+    },
+  };
+}
+
 beforeEach(() => {
   writers = [];
   client.createReader.mockReset();
   client.createWriter.mockClear();
   client.createTxWriter.mockClear();
   client.createTxReader.mockClear();
+});
+
+afterEach(() => {
+  jest.restoreAllMocks();
 });
 
 describe('YdbTopics: высокоуровневый фасад', () => {
@@ -321,5 +350,135 @@ describe('YdbTopics: высокоуровневый фасад', () => {
     await writer.close(controller.signal);
 
     expect(writers[0].closeMock).toHaveBeenCalledWith(controller.signal);
+  });
+
+  it('не теряет consumer, если stop не уложился в shutdown-таймаут', async () => {
+    const warn = jest
+      .spyOn(console, 'warn')
+      .mockImplementation(() => undefined);
+    const topics = new YdbTopics({} as Driver, { shutdownTimeoutMs: 20 });
+    client.createReader.mockReturnValueOnce(
+      batchReader(
+        new FakeSdkMessage(0n, encoder.encode(JSON.stringify({ id: '1' }))),
+      ),
+    );
+    let releaseHandler!: () => void;
+    const handlerGate = new Promise<void>(
+      (resolve) => (releaseHandler = resolve),
+    );
+    let started!: () => void;
+    const startedPromise = new Promise<void>((resolve) => (started = resolve));
+    const handle = topics.consume(
+      topic,
+      { consumer: 'processor' },
+      async () => {
+        started();
+        await handlerGate;
+      },
+    );
+    await startedPromise;
+    const stop = jest.spyOn(handle, 'stop');
+    let settled = false;
+    void handle.done.then(
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      },
+    );
+
+    await topics.close();
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(settled).toBe(false);
+    expect(warn).toHaveBeenCalledTimes(1);
+
+    // Still registered: a later close retries the stop.
+    await topics.close();
+    expect(stop).toHaveBeenCalledTimes(2);
+
+    releaseHandler();
+    await handle.done;
+    await Promise.resolve();
+    expect(settled).toBe(true);
+
+    // Removed once `done` settles.
+    await topics.close();
+    expect(stop).toHaveBeenCalledTimes(2);
+  });
+
+  it('закрывает writer in-flight публикации и освобождает producer', async () => {
+    const topics = new YdbTopics({} as Driver, {
+      connectionName: 'inflight-publish',
+    });
+    let releaseFirstFlush!: () => void;
+    let flushCalls = 0;
+    let sdkWriter: ReturnType<typeof makeWriter> | undefined;
+    client.createWriter.mockImplementationOnce((options: FakeWriterOptions) => {
+      const writer = makeWriter(options);
+      writer.flush = jest.fn((): Promise<undefined> => {
+        flushCalls += 1;
+        if (flushCalls === 1)
+          return new Promise<undefined>((resolve) => {
+            releaseFirstFlush = () => resolve(undefined);
+          });
+        return Promise.resolve(undefined);
+      });
+      sdkWriter = writer;
+      return writer;
+    });
+
+    const publishing = topics.publish(
+      topic,
+      { id: 'inflight' },
+      { producer: 'live' },
+    );
+    // The publish is in flight: it is waiting for its first flush.
+    expect(flushCalls).toBe(1);
+
+    await topics.close();
+
+    expect(sdkWriter?.closeMock).toHaveBeenCalled();
+    const release = acquireProducer('inflight-publish', 'live');
+    expect(release).toBeInstanceOf(Function);
+    release();
+
+    releaseFirstFlush();
+    await expect(publishing).resolves.toBeDefined();
+  });
+
+  it('не блокирует close(), если handler ждёт его завершения', async () => {
+    const warn = jest
+      .spyOn(console, 'warn')
+      .mockImplementation(() => undefined);
+    const topics = new YdbTopics({} as Driver, { shutdownTimeoutMs: 20 });
+    client.createReader.mockReturnValueOnce(
+      batchReader(
+        new FakeSdkMessage(0n, encoder.encode(JSON.stringify({ id: '1' }))),
+      ),
+    );
+    let closePromise: Promise<void> | undefined;
+    let handlerFinished = false;
+    let started!: () => void;
+    const startedPromise = new Promise<void>((resolve) => (started = resolve));
+
+    const handle = topics.consume(
+      topic,
+      { consumer: 'processor' },
+      async () => {
+        closePromise = topics.close();
+        started();
+        await closePromise;
+        handlerFinished = true;
+      },
+    );
+
+    await startedPromise;
+    await closePromise!;
+    await handle.done;
+
+    expect(handlerFinished).toBe(true);
+    expect(handle.stats.state).toBe('stopped');
+    expect(warn).toHaveBeenCalled();
   });
 });

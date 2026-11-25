@@ -34,6 +34,26 @@ type ClosableTopicWriter = {
   close(signal?: AbortSignal): Promise<void>;
 };
 
+const DEFAULT_SHUTDOWN_TIMEOUT_MS = 5_000;
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** Resolves true when the promise settles within the bound, false otherwise. */
+function settleWithin(
+  promise: Promise<unknown>,
+  timeoutMs: number,
+): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(false), timeoutMs);
+  });
+  return Promise.race([promise.then(() => true), timeout]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
 /**
  * High-level topic facade. Publishing is typed and validated, plain consumption
  * owns the reader; `raw` keeps the SDK-level reader/writer surface.
@@ -42,6 +62,7 @@ export class YdbTopics implements AsyncDisposable {
   readonly raw: YdbTopicSdkFacade;
   readonly connectionName: string;
   private readonly producer?: string;
+  private readonly shutdownTimeoutMs: number;
   private readonly writers = new Set<ClosableTopicWriter>();
   private readonly consumers = new Set<YdbConsumerHandle>();
   private closed = false;
@@ -53,10 +74,14 @@ export class YdbTopics implements AsyncDisposable {
       producer?: string;
       transactions?: YdbTransactionManager;
       connectionName?: string;
+      /** Upper bound for draining consumers and writers on close. */
+      shutdownTimeoutMs?: number;
     } = {},
   ) {
     this.connectionName = options.connectionName ?? 'default';
     this.producer = options.producer;
+    this.shutdownTimeoutMs =
+      options.shutdownTimeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS;
     this.raw = new YdbTopicSdkFacade(driver, options.transactions);
   }
 
@@ -108,6 +133,7 @@ export class YdbTopics implements AsyncDisposable {
         ...options,
         producer: options.producer ?? this.producer,
       },
+      (writer) => this.registerWriter(writer),
     );
   }
 
@@ -135,6 +161,7 @@ export class YdbTopics implements AsyncDisposable {
         ...options,
         producer: options.producer ?? this.producer,
       },
+      (writer) => this.registerWriter(writer),
     );
   }
 
@@ -205,11 +232,16 @@ export class YdbTopics implements AsyncDisposable {
   }
 
   close(): Promise<void> {
-    const existing = this.closing;
-    if (existing) return existing;
+    const running = this.closing;
+    if (running) return running;
     this.closed = true;
-    this.closing = this.dispose();
-    return this.closing;
+    const closing = this.dispose();
+    this.closing = closing;
+    const release = (): void => {
+      if (this.closing === closing) this.closing = undefined;
+    };
+    void closing.then(release, release);
+    return closing;
   }
 
   async [Symbol.asyncDispose](): Promise<void> {
@@ -229,44 +261,62 @@ export class YdbTopics implements AsyncDisposable {
     };
   }
 
+  /**
+   * Consumers stay registered until their loop ends: a stop timeout must not
+   * drop a still-running consumer, so a later close can retry it.
+   */
   private registerConsumer(handle: YdbConsumerHandle): void {
     this.consumers.add(handle);
-    const stop = handle.stop.bind(handle);
-    handle.stop = (stopOptions) => {
-      const stopping = stop(stopOptions);
-      const forget = (): void => {
+    void handle.done
+      .finally(() => {
         this.consumers.delete(handle);
-      };
-      void stopping.then(forget, forget);
-      return stopping;
-    };
+      })
+      .catch(() => undefined);
   }
 
-  /** Stops consumers, releases writer claims, then closes raw SDK resources. */
+  /**
+   * Stops consumers, releases writer claims, then closes raw SDK resources.
+   * Draining is bounded: a slow handler or writer is reported and shutdown
+   * continues so that close() cannot deadlock on a handler awaiting close().
+   */
   private async dispose(): Promise<void> {
     const errors: unknown[] = [];
     const consumers = [...this.consumers];
-    this.consumers.clear();
-    await Promise.all(
-      consumers.map(async (handle) => {
-        try {
-          await handle.stop();
-        } catch (error) {
-          errors.push(error);
-        }
-      }),
-    );
+    if (consumers.length > 0) {
+      const stopping = Promise.all(
+        consumers.map(async (handle) => {
+          try {
+            await handle.stop();
+          } catch (error) {
+            // The failure is already visible through the handle's statistics
+            // and onError; shutdown must not reject because a handler is slow.
+            this.warnShutdown(
+              `a consumer did not stop gracefully (${errorMessage(error)})`,
+            );
+          }
+        }),
+      );
+      if (!(await settleWithin(stopping, this.shutdownTimeoutMs)))
+        this.warnShutdown(
+          'consumers are still stopping after the shutdown timeout',
+        );
+    }
     const writers = [...this.writers];
-    this.writers.clear();
-    await Promise.all(
-      writers.map(async (writer) => {
-        try {
-          await writer.close();
-        } catch (error) {
-          errors.push(error);
-        }
-      }),
-    );
+    if (writers.length > 0) {
+      const closing = Promise.all(
+        writers.map(async (writer) => {
+          try {
+            await writer.close();
+          } catch (error) {
+            errors.push(error);
+          }
+        }),
+      );
+      if (!(await settleWithin(closing, this.shutdownTimeoutMs)))
+        this.warnShutdown(
+          'writers are still closing after the shutdown timeout',
+        );
+    }
     try {
       await this.raw.close();
     } catch (error) {
@@ -278,6 +328,12 @@ export class YdbTopics implements AsyncDisposable {
     }
     if (errors.length)
       throw new AggregateError(errors, 'Failed to close topic resources.');
+  }
+
+  private warnShutdown(detail: string): void {
+    console.warn(
+      `[ydb-orm] YdbTopics "${this.connectionName}" shutdown: ${detail}.`,
+    );
   }
 
   private assertOpen(): void {
