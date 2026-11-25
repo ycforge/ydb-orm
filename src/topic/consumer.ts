@@ -104,6 +104,47 @@ export interface SdkReaderLike {
   close(): Promise<void>;
 }
 
+function abortReason(signal: AbortSignal): Error {
+  return signal.reason instanceof Error
+    ? signal.reason
+    : new Error('Consumer aborted.');
+}
+
+/**
+ * Pulls the next reader step with cancellation scoped to that single read: the
+ * signal is checked before pulling (so no new read starts after abort) and the
+ * abort listener is removed as soon as the read settles.
+ */
+function readNext(
+  iterator: AsyncIterator<SdkMessageLike[]>,
+  signal: AbortSignal,
+): Promise<IteratorResult<SdkMessageLike[]>> {
+  if (signal.aborted) return Promise.reject(abortReason(signal));
+  const pull = iterator.next();
+  return new Promise<IteratorResult<SdkMessageLike[]>>((resolve, reject) => {
+    const onAbort = (): void => {
+      signal.removeEventListener('abort', onAbort);
+      reject(abortReason(signal));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    if (signal.aborted) onAbort();
+    pull.then(
+      (step) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(step);
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(
+          error instanceof Error
+            ? error
+            : new Error('Topic reader failed.', { cause: error }),
+        );
+      },
+    );
+  });
+}
+
 export function startPlainConsumer<T>(
   deps: { reader: SdkReaderLike; connectionName: string },
   topic: YdbTopicDefinition<T>,
@@ -137,33 +178,6 @@ export function startPlainConsumer<T>(
   let busy = false;
   let stopping: Promise<void> | undefined;
   const started = Promise.resolve();
-  // A reader may register its abort listener only after the signal has already
-  // fired (stop lands while the handler runs), so iteration is raced against
-  // the signal instead of relying on the reader to observe it.
-  let abortListener: (() => void) | undefined;
-  const aborted = new Promise<never>((_, reject) => {
-    const fail = (): void => {
-      reject(
-        mergedSignal.reason instanceof Error
-          ? mergedSignal.reason
-          : new Error('Consumer aborted.'),
-      );
-    };
-    if (mergedSignal.aborted) {
-      fail();
-      return;
-    }
-    abortListener = fail;
-    mergedSignal.addEventListener('abort', fail, { once: true });
-  });
-  // The loop may finish without the signal firing; keep the rejection handled.
-  void aborted.catch(() => undefined);
-  let resolveDone!: () => void;
-  let rejectDone!: (error: unknown) => void;
-  const done = new Promise<void>((resolve, reject) => {
-    resolveDone = resolve;
-    rejectDone = reject;
-  });
   stats.state = 'running';
 
   const notify = (failure: YdbConsumerFailure): void => {
@@ -193,7 +207,16 @@ export function startPlainConsumer<T>(
     for (const group of groups.values()) await deps.reader.commit(group);
   };
 
-  void (async () => {
+  const withPhase = (
+    phase: YdbConsumerFailure['phase'],
+    message: string,
+    error: unknown,
+  ): TopicConsumerError =>
+    error instanceof TopicConsumerError
+      ? error
+      : new TopicConsumerError(phase, message, error);
+
+  const main = async (): Promise<void> => {
     let iterator: AsyncIterator<SdkMessageLike[]> | undefined;
     try {
       iterator = deps.reader
@@ -204,10 +227,21 @@ export function startPlainConsumer<T>(
         })
         [Symbol.asyncIterator]();
       for (;;) {
-        const step = await Promise.race([iterator.next(), aborted]);
+        let step: IteratorResult<SdkMessageLike[]>;
+        try {
+          step = await readNext(iterator, mergedSignal);
+        } catch (error) {
+          // Cancellation is suppressed only at the read boundary; everything
+          // that fails while a batch is in flight stays observable.
+          if (stopRequested || mergedSignal.aborted) {
+            stats.state = 'stopped';
+            return;
+          }
+          throw error;
+        }
         if (step.done) break;
-        const sdkBatch = step.value;
         if (stopRequested || mergedSignal.aborted) break;
+        const sdkBatch = step.value;
         if (sdkBatch.length === 0) continue;
         stats.batches++;
         const batch: YdbConsumedMessage<T>[] = [];
@@ -248,48 +282,56 @@ export function startPlainConsumer<T>(
         }
         busy = true;
         try {
-          await handler(batch, ctx);
+          try {
+            await handler(batch, ctx);
+          } catch (error) {
+            throw withPhase('handler', 'Topic handler failed.', error);
+          }
           stats.messages += batch.length;
           stats.lastSuccessAt = new Date();
-          await commitBySession(sdkBatch);
+          try {
+            await commitBySession(sdkBatch);
+          } catch (error) {
+            throw withPhase('commit', 'Failed to commit topic offsets.', error);
+          }
         } finally {
           busy = false;
           if (stopRequested) controller.abort();
         }
       }
-      if (!stopRequested)
+      if (!stopRequested && !mergedSignal.aborted)
         throw new TopicConsumerError(
           'read',
           'Topic read stream ended unexpectedly.',
         );
       stats.state = 'stopped';
-      resolveDone();
     } catch (error) {
-      if (stopRequested || mergedSignal.aborted) {
-        stats.state = 'stopped';
-        resolveDone();
-        return;
-      }
-      const phase = error instanceof TopicConsumerError ? error.phase : 'read';
       stats.state = 'failed';
       notify({
-        phase,
+        phase: error instanceof TopicConsumerError ? error.phase : 'read',
         error,
         connectionName: ctx.connectionName,
         topicPath: ctx.topicPath,
         consumer: ctx.consumer,
         attempt: ctx.attempt,
       });
-      rejectDone(error);
+      throw error;
     } finally {
-      if (abortListener)
-        mergedSignal.removeEventListener('abort', abortListener);
-      const finalized = iterator?.return?.();
-      if (finalized) void finalized.catch(() => undefined);
-      stats.state = stats.state === 'failed' ? 'failed' : 'stopped';
+      try {
+        const finalized = iterator?.return?.();
+        if (finalized) void finalized.catch(() => undefined);
+      } catch {
+        // A broken iterator must not prevent closing the reader.
+      }
       await deps.reader.close().catch(() => undefined);
+      if (stats.state !== 'failed') stats.state = 'stopped';
     }
-  })();
+  };
+
+  const done = main();
+  // A caller may only observe failures through onError; keep the rejection from
+  // surfacing as unhandled while still rejecting for anyone awaiting done.
+  void done.catch(() => undefined);
 
   return {
     started,
@@ -297,6 +339,8 @@ export function startPlainConsumer<T>(
     stats,
     stop(stopOptions = {}) {
       if (stopping) return stopping;
+      if (stats.state === 'stopped' || stats.state === 'failed')
+        return done.catch(() => undefined);
       stopRequested = true;
       stats.state = 'stopping';
       if (stopOptions.mode === 'abort' || !busy) controller.abort();
