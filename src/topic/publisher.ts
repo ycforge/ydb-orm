@@ -144,7 +144,7 @@ export class PlainTopicWriter<T> implements AsyncDisposable {
       );
     }
     if (extra?.seqNo !== undefined) {
-      if (this.inFlight.has(extra.seqNo))
+      if (this.inFlight.has(extra.seqNo) || this.claims.has(extra.seqNo))
         throw new DuplicateSequenceNumberError(extra.seqNo);
       if (this.sharedKey) {
         const claimed =
@@ -182,6 +182,9 @@ export class PlainTopicWriter<T> implements AsyncDisposable {
       this.register(seqNo);
       return { seqNo };
     } catch (error) {
+      // The write failed, so no ACK from it may survive: a buffered early ACK
+      // would otherwise be consumed by a later write reusing this seqNo.
+      this.earlyAcks.clear();
       if (extra?.seqNo !== undefined) this.releaseClaim(extra.seqNo);
       throw error;
     }
@@ -199,9 +202,9 @@ export class PlainTopicWriter<T> implements AsyncDisposable {
   close(signal?: AbortSignal): Promise<void> {
     const existing = this.closing;
     if (existing) return existing;
-    // The closing state is published before the first await so concurrent
-    // callers share one teardown and new writes are rejected immediately.
-    const closing = this.teardown(signal);
+    // Publish the closing state synchronously, before any SDK call may run, so
+    // reentrant close() shares this promise and reentrant write() is rejected.
+    const closing = Promise.resolve().then(() => this.teardown(signal));
     this.closing = closing;
     return closing;
   }

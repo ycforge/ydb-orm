@@ -1,6 +1,10 @@
 import { describe, it, expect } from '@jest/globals';
 import { defineTopic } from './topic-definition.js';
-import { createPlainWriter, type SdkWriterFactory } from './publisher.js';
+import {
+  createPlainWriter,
+  type PlainTopicWriter,
+  type SdkWriterFactory,
+} from './publisher.js';
 import {
   PublishAcknowledgementError,
   MissingSequenceNumberError,
@@ -292,5 +296,81 @@ describe('plain typed writer', () => {
       producer: 'p1',
     });
     await retry.close();
+  });
+
+  it('rejects reusing an unacknowledged seqNo without a producer', async () => {
+    const db = fakeFactory('written', false);
+    const writer = createPlainWriter(topic, 'default', db.factory, {
+      sequencing: 'manual',
+    });
+    writer.write({ id: '1' }, { seqNo: 5n });
+    await expect(writer.flush()).rejects.toBeInstanceOf(
+      PublishAcknowledgementError,
+    );
+    expect(() => writer.write({ id: '2' }, { seqNo: 5n })).toThrow(
+      DuplicateSequenceNumberError,
+    );
+    await writer.close().catch(() => undefined);
+  });
+
+  it('keeps the closing state when SDK flush reenters close() and write()', async () => {
+    const holder: { writer?: PlainTopicWriter<{ id: string }> } = {};
+    let reentrantClose: Promise<void> | undefined;
+    let writeError: unknown;
+    const factory: SdkWriterFactory = (_options) => ({
+      write(_payload, extra) {
+        return extra?.seqNo ?? 1n;
+      },
+      flush() {
+        reentrantClose = holder.writer?.close();
+        try {
+          holder.writer?.write({ id: 'x' });
+        } catch (error) {
+          writeError = error;
+        }
+        return Promise.resolve(undefined);
+      },
+      close() {
+        return Promise.resolve();
+      },
+    });
+    const writer = createPlainWriter(topic, 'default', factory, {});
+    holder.writer = writer;
+    const closing = writer.close();
+    await closing;
+    expect(reentrantClose).toBe(closing);
+    expect(writeError).toBeInstanceOf(Error);
+    expect((writeError as Error).message).toMatch(/closing/);
+  });
+
+  it('does not reuse a synchronous ACK buffered by a failed sdk.write()', async () => {
+    let failNext = true;
+    const factory: SdkWriterFactory = (options) => ({
+      write(_payload, extra) {
+        const seqNo = extra?.seqNo ?? 1n;
+        if (!failNext) return seqNo;
+        failNext = false;
+        options.onAck?.(seqNo, 'written');
+        throw new Error('write failed');
+      },
+      flush() {
+        return Promise.resolve(undefined);
+      },
+      close() {
+        return Promise.resolve();
+      },
+    });
+    const writer = createPlainWriter(topic, 'default', factory, {
+      sequencing: 'manual',
+    });
+    expect(() => writer.write({ id: '1' }, { seqNo: 5n })).toThrow(
+      'write failed',
+    );
+    // The failed write's ACK must not mark the retried write as written.
+    writer.write({ id: '2' }, { seqNo: 5n });
+    await expect(writer.flush()).rejects.toBeInstanceOf(
+      PublishAcknowledgementError,
+    );
+    await writer.close().catch(() => undefined);
   });
 });
