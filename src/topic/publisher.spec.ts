@@ -720,6 +720,40 @@ describe('publish and publishMany', () => {
     await retry.close();
   });
 
+  it('keeps the primary error when its cause getter throws and cleanup also fails', async () => {
+    const publishError = new Error('flush failed');
+    Object.defineProperty(publishError, 'cause', {
+      get() {
+        throw new Error('cause getter failed');
+      },
+      configurable: true,
+    });
+    const cleanupError = new Error('close failed');
+    const factory: SdkWriterFactory = () => ({
+      write(_payload, extra) {
+        return extra?.seqNo ?? 1n;
+      },
+      flush() {
+        return Promise.reject(publishError);
+      },
+      close() {
+        return Promise.reject(cleanupError);
+      },
+    });
+    const publishing = publishTopic(
+      topic,
+      'default',
+      factory,
+      { id: '1' },
+      { producer: 'p1' },
+    );
+    await expect(publishing).rejects.toBe(publishError);
+    const retry = createPlainWriter(topic, 'default', fakeFactory().factory, {
+      producer: 'p1',
+    });
+    await retry.close();
+  });
+
   it('flushes the accepted prefix when a later entry fails (a batch is not atomic)', async () => {
     const writeError = new Error('second write failed');
     const writes: bigint[] = [];

@@ -339,13 +339,14 @@ function isResultList(
 
 // Cleanup runs in `finally`, so its failure would replace a publication
 // failure. The publication error keeps precedence and carries the cleanup
-// error as `cause` for diagnostics.
+// error as `cause` for diagnostics. Best-effort only: a throwing `cause`
+// getter or a frozen error must never replace the primary error.
 function preservePrimaryError(primary: unknown, cleanup: unknown): void {
-  if (!(primary instanceof Error) || primary.cause !== undefined) return;
   try {
+    if (!(primary instanceof Error) || primary.cause !== undefined) return;
     primary.cause = cleanup;
   } catch {
-    // Frozen errors keep their original shape.
+    // Annotation is optional; the primary error stays untouched.
   }
 }
 
