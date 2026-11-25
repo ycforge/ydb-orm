@@ -508,9 +508,58 @@ describe('YdbTopics: высокоуровневый фасад', () => {
     expect(
       () => new YdbTopics({} as Driver, { shutdownTimeoutMs: Number.NaN }),
     ).toThrow(RangeError);
+    // AbortSignal.timeout() accepts [0, 2^32 - 1].
+    expect(
+      () => new YdbTopics({} as Driver, { shutdownTimeoutMs: 2 ** 32 }),
+    ).toThrow(RangeError);
     expect(
       () => new YdbTopics({} as Driver, { shutdownTimeoutMs: 0 }),
     ).not.toThrow();
+    expect(
+      () => new YdbTopics({} as Driver, { shutdownTimeoutMs: 2 ** 32 - 1 }),
+    ).not.toThrow();
+  });
+
+  it('при уже отменённом сигнале уничтожает ресурсы без graceful close', async () => {
+    const topics = new YdbTopics({} as Driver);
+    const writer = makeWriter();
+    client.createWriter.mockReturnValueOnce(writer);
+    topics.raw.createWriter({ topic: '/local/news' });
+    const controller = new AbortController();
+    controller.abort();
+
+    await expect(topics.raw.close(controller.signal)).resolves.toBeUndefined();
+
+    expect(writer.closeMock).not.toHaveBeenCalled();
+    expect(writer.destroyMock).toHaveBeenCalled();
+  });
+
+  it('не маскирует ошибку закрытия ресурса дедлайном', async () => {
+    const topics = new YdbTopics({} as Driver, { shutdownTimeoutMs: 10 });
+    const failure = new Error('close boom');
+    const failing = makeWriter();
+    failing.close = jest.fn(() => Promise.reject(failure));
+    const hanging = makeWriter();
+    hanging.close = jest.fn(
+      (_signal?: AbortSignal): Promise<void> =>
+        new Promise<void>(() => undefined),
+    );
+    client.createWriter
+      .mockReturnValueOnce(failing)
+      .mockReturnValueOnce(hanging);
+    topics.raw.createWriter({ topic: '/local/news' });
+    topics.raw.createWriter({ topic: '/local/processed' });
+
+    let caught: unknown;
+    try {
+      await topics.close();
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(AggregateError);
+    expect((caught as AggregateError).errors).toContain(failure);
+    expect(hanging.destroyMock).toHaveBeenCalled();
   });
 
   it('не блокирует close(), если handler ждёт его завершения', async () => {

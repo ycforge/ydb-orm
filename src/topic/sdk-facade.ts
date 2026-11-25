@@ -169,11 +169,22 @@ export class YdbTopicSdkFacade implements AsyncDisposable {
    * on timeout/abort the core's graceful waits are aborted (each tracked
    * resource is destroyed) and the call settles instead of hanging. A core
    * close already started without a signal still gets the deadline.
+   *
+   * A signal that is already aborted destroys the resources immediately: a
+   * graceful close is never started for a shutdown that was already requested.
    */
   close(signal?: AbortSignal): Promise<void> {
-    const core = this.closing ?? this.startClose();
-    if (!signal) return core;
-    return this.closeWithin(core, signal);
+    if (this.closing)
+      return signal ? this.closeWithin(this.closing, signal) : this.closing;
+    if (signal?.aborted) {
+      this.closed = true;
+      this.closeController.abort(signal.reason);
+      this.destroyTracked();
+      this.closing = Promise.resolve();
+      return this.closing;
+    }
+    const core = this.startClose();
+    return signal ? this.closeWithin(core, signal) : core;
   }
 
   async [Symbol.asyncDispose](): Promise<void> {
@@ -204,12 +215,20 @@ export class YdbTopicSdkFacade implements AsyncDisposable {
     core: Promise<void>,
     signal: AbortSignal,
   ): Promise<void> {
+    // The core result is authoritative when it settles before the deadline: a
+    // real close failure must not be masked by a timeout that raced it.
     if (await settlesWithin(core, signal)) return;
     // The deadline elapsed: abort the core's per-resource graceful waits so
-    // the core settles (every tracked resource is destroyed) instead of
-    // remaining pending forever.
+    // the core settles (every remaining tracked resource is destroyed) instead
+    // of remaining pending forever. The settled result still propagates, so an
+    // independent close failure is reported alongside the timeout.
     this.closeController.abort(signal.reason);
-    await core.catch(() => undefined);
+    await core;
+  }
+
+  private destroyTracked(): void {
+    for (const resource of [...this.resources]) this.destroyResource(resource);
+    this.resources.clear();
   }
 
   private async closeResource(

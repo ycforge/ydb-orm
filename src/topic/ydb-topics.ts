@@ -39,12 +39,15 @@ const DEFAULT_SHUTDOWN_TIMEOUT_MS = 30_000;
 // A slow handler must not hold shutdown for the whole drain budget: the
 // consumer stop is bounded separately, so a handler awaiting close() resumes.
 const CONSUMER_STOP_TIMEOUT_MS = 5_000;
+// AbortSignal.timeout() rejects delays above 2^32 - 1.
+const MAX_SHUTDOWN_TIMEOUT_MS = 2 ** 32 - 1;
 
 function resolveShutdownTimeout(value: number | undefined): number {
   if (value === undefined) return DEFAULT_SHUTDOWN_TIMEOUT_MS;
-  if (!Number.isInteger(value) || value < 0)
+  if (!Number.isInteger(value) || value < 0 || value > MAX_SHUTDOWN_TIMEOUT_MS)
     throw new RangeError(
-      `shutdownTimeoutMs must be a finite non-negative integer, got: ${value}`,
+      'shutdownTimeoutMs must be an integer between 0 and ' +
+        `${MAX_SHUTDOWN_TIMEOUT_MS}, got: ${value}`,
     );
   return value;
 }
