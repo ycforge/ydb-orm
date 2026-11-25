@@ -176,9 +176,10 @@ function decodeBatch<T>(
   topic: YdbTopicDefinition<T>,
   policy: YdbConsumeOptions['onInvalidMessage'],
   stats: YdbConsumerStats,
-): YdbConsumedMessage<T>[] {
+): { messages: YdbConsumedMessage<T>[]; skipped: number } {
   const decoded: YdbConsumedMessage<T>[] = [];
   const seen = new Set<string>();
+  let skipped = 0;
   for (const raw of batch) {
     const session = raw.partitionSession.deref();
     if (!session || raw.offset === undefined) {
@@ -197,7 +198,7 @@ function decodeBatch<T>(
       }
     } catch (error) {
       if (policy === 'skip') {
-        stats.skipped++;
+        skipped++;
         continue;
       }
       throw new TopicConsumerError(
@@ -214,17 +215,18 @@ function decodeBatch<T>(
     seen.add(key);
     decoded.push({
       value,
-      topicPath: session.topicPath,
+      // The SDK session path is DB-relative; the definition path is absolute.
+      topicPath: topic.path,
       partitionId: session.partitionId,
       offset: raw.offset,
       producer: raw.producer,
       seqNo: raw.seqNo,
       ...(raw.createdAt ? { createdAt: raw.createdAt } : {}),
       metadata: raw.metadataItems ?? {},
-      messageId: `${session.topicPath}:${key}`,
+      messageId: `${topic.path}:${key}`,
     });
   }
-  return decoded;
+  return { messages: decoded, skipped };
 }
 
 function abortReason(signal: AbortSignal): Error {
@@ -321,60 +323,62 @@ export function startPlainConsumer<T>(
       // A signal that is already aborted must end the consumer cleanly instead
       // of surfacing reader setup as a failure.
       if (mergedSignal.aborted) return;
-      iterator = deps.reader
-        .read({
-          limit: options.batchSize ?? 1,
-          waitMs: options.waitMs ?? 1000,
-          signal: mergedSignal,
-        })
-        [Symbol.asyncIterator]();
-      for (;;) {
-        let step: IteratorResult<SdkMessageLike[]>;
-        try {
-          step = await readNext(iterator, mergedSignal);
-        } catch (error) {
-          // Cancellation is suppressed only at the read boundary; everything
-          // that fails while a batch is in flight stays observable.
-          if (stopRequested || mergedSignal.aborted) return;
-          throw error;
-        }
-        if (step.done) break;
-        if (stopRequested || mergedSignal.aborted) break;
-        const sdkBatch = step.value;
-        if (sdkBatch.length === 0) continue;
-        stats.batches++;
-        const batch = decodeBatch(
-          sdkBatch,
-          topic,
-          options.onInvalidMessage,
-          stats,
-        );
-        busy = true;
-        try {
-          if (batch.length > 0) {
-            try {
-              await handler(batch, ctx);
-            } catch (error) {
-              throw new TopicConsumerError(
-                'handler',
-                'Topic handler failed.',
-                error,
-              );
-            }
+      // A bounded reader (limit messages or one waitMs window) completes after
+      // every window. A normal completion means "no more data right now", so a
+      // fresh read is started; only a reader failure stays terminal.
+      outer: while (!stopRequested && !mergedSignal.aborted) {
+        iterator = deps.reader
+          .read({
+            limit: options.batchSize ?? 1,
+            waitMs: options.waitMs ?? 1000,
+            signal: mergedSignal,
+          })
+          [Symbol.asyncIterator]();
+        for (;;) {
+          let step: IteratorResult<SdkMessageLike[]>;
+          try {
+            step = await readNext(iterator, mergedSignal);
+          } catch (error) {
+            // Cancellation is suppressed only at the read boundary; everything
+            // that fails while a batch is in flight stays observable.
+            if (stopRequested || mergedSignal.aborted) return;
+            throw error;
           }
-          stats.messages += batch.length;
-          stats.lastSuccessAt = new Date();
-          await commitBySession(deps.reader, sdkBatch);
-        } finally {
-          busy = false;
-          if (stopRequested) controller.abort();
+          if (step.done) continue outer;
+          if (stopRequested || mergedSignal.aborted) break outer;
+          const sdkBatch = step.value;
+          if (sdkBatch.length === 0) continue;
+          stats.batches++;
+          const { messages: batch, skipped } = decodeBatch(
+            sdkBatch,
+            topic,
+            options.onInvalidMessage,
+            stats,
+          );
+          busy = true;
+          try {
+            if (batch.length > 0) {
+              try {
+                await handler(batch, ctx);
+              } catch (error) {
+                throw new TopicConsumerError(
+                  'handler',
+                  'Topic handler failed.',
+                  error,
+                );
+              }
+            }
+            stats.messages += batch.length;
+            stats.lastSuccessAt = new Date();
+            await commitBySession(deps.reader, sdkBatch);
+            // Skipped messages exist only once their batch is committed.
+            stats.skipped += skipped;
+          } finally {
+            busy = false;
+            if (stopRequested) controller.abort();
+          }
         }
       }
-      if (!stopRequested && !mergedSignal.aborted)
-        throw new TopicConsumerError(
-          'read',
-          'Topic read stream ended unexpectedly.',
-        );
     } catch (error) {
       failed = true;
       const phase = error instanceof TopicConsumerError ? error.phase : 'read';

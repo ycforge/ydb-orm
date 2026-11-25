@@ -120,6 +120,65 @@ function oneBatchThenStall(
   return { reader, pulls: () => pulls };
 }
 
+/**
+ * Bounded reader: every read() yields one batch and then completes, like the
+ * SDK returning after `limit` messages or one `waitMs` window. Once the
+ * configured batches are consumed, reads wait for abort.
+ */
+function boundedReader(batches: SdkMessageLike[][]) {
+  const commits: SdkMessageLike[][] = [];
+  let reads = 0;
+  let closed = false;
+  const idle = deferred();
+  const reader: SdkReaderLike = {
+    read({ signal }) {
+      const batch = batches[reads++];
+      if (batch === undefined) idle.resolve();
+      let served = false;
+      return {
+        [Symbol.asyncIterator]: () => ({
+          next: () => {
+            if (batch !== undefined && !served) {
+              served = true;
+              return Promise.resolve<IteratorResult<SdkMessageLike[]>>({
+                done: false,
+                value: batch,
+              });
+            }
+            if (batch !== undefined)
+              return Promise.resolve<IteratorResult<SdkMessageLike[]>>({
+                done: true,
+                value: undefined,
+              });
+            return new Promise<IteratorResult<SdkMessageLike[]>>(
+              (_, reject) => {
+                const onAbort = () => reject(new Error('aborted'));
+                if (signal?.aborted) onAbort();
+                else signal?.addEventListener('abort', onAbort, { once: true });
+              },
+            );
+          },
+        }),
+      };
+    },
+    commit(messages) {
+      commits.push([...messages]);
+      return Promise.resolve();
+    },
+    close() {
+      closed = true;
+      return Promise.resolve();
+    },
+  };
+  return {
+    reader,
+    commits,
+    reads: () => reads,
+    isClosed: () => closed,
+    idle: idle.promise,
+  };
+}
+
 async function nextTick(): Promise<void> {
   await new Promise<void>((resolve) => setImmediate(resolve));
 }
@@ -594,11 +653,7 @@ describe('plain consumer', () => {
     const reader: SdkReaderLike = {
       read: () => ({
         [Symbol.asyncIterator]: () => ({
-          next: () =>
-            Promise.resolve<IteratorResult<SdkMessageLike[]>>({
-              done: true,
-              value: undefined,
-            }),
+          next: () => Promise.reject(new Error('reader disposed')),
         }),
       }),
       commit: () => Promise.resolve(),
@@ -612,12 +667,95 @@ describe('plain consumer', () => {
       { consumer: 'c', onError: (failure) => failures.push(failure) },
       () => Promise.resolve(),
     );
-    await expect(handle.done).rejects.toThrow(
-      'Topic read stream ended unexpectedly.',
-    );
+    await expect(handle.done).rejects.toThrow('reader disposed');
     expect(handle.stats.state).toBe('failed');
     expect(failures.map((failure) => failure.phase)).toEqual(['read']);
     await expect(handle.stop()).resolves.toBeUndefined();
+  });
+
+  it('restarts a bounded read after a normal completion', async () => {
+    const db = boundedReader([[message(1n, 1n)], [message(2n, 2n)]]);
+    const seen: bigint[] = [];
+    const handler = jest.fn<Handler>((batch) => {
+      seen.push(...batch.map((m) => m.offset));
+      return Promise.resolve();
+    });
+    const handle = startPlainConsumer(
+      { reader: db.reader, connectionName: 'default' },
+      topic,
+      { consumer: 'c', batchSize: 1 },
+      handler,
+    );
+    await db.idle;
+    expect(handler).toHaveBeenCalledTimes(2);
+    expect(seen).toEqual([1n, 2n]);
+    expect(db.reads()).toBeGreaterThanOrEqual(3);
+    expect(handle.stats.state).toBe('running');
+    expect(handle.stats.failures).toBe(0);
+    await handle.stop({ mode: 'abort' });
+    await handle.done;
+    expect(handle.stats.state).toBe('stopped');
+    expect(db.commits).toHaveLength(2);
+    expect(db.isClosed()).toBe(true);
+  });
+
+  it('uses the configured absolute topic path on consumed messages', async () => {
+    const relative = new WeakRef({ partitionId: 5n, topicPath: 'news' });
+    const db = fakeReader([[messageIn(relative, 7n)]]);
+    const processed = deferred();
+    let received: YdbConsumedMessage<{ id: string }> | undefined;
+    const handle = startPlainConsumer(
+      { reader: db.reader, connectionName: 'default' },
+      topic,
+      { consumer: 'c' },
+      (batch) => {
+        received = batch[0];
+        processed.resolve();
+        return Promise.resolve();
+      },
+    );
+    await processed.promise;
+    await handle.stop({ mode: 'abort' });
+    await handle.done;
+    expect(received?.topicPath).toBe('/local/news');
+    expect(received?.partitionId).toBe(5n);
+    expect(received?.offset).toBe(7n);
+    expect(received?.messageId).toBe('/local/news:5:7');
+  });
+
+  it('does not count skipped messages when their batch fails to commit', async () => {
+    const partitionSession = session();
+    const malformed = messageIn(partitionSession, 1n);
+    malformed.payload = new Uint8Array([0xff]);
+    const validatedTopic = defineTopic<{ id: string }>({
+      path: topic.path,
+      schema: {
+        '~standard': {
+          version: 1,
+          vendor: 'test',
+          validate: (value) =>
+            typeof value === 'object' &&
+            value !== null &&
+            'id' in value &&
+            typeof value.id === 'string'
+              ? { value: { id: value.id } }
+              : { issues: [{ message: 'Expected a string id' }] },
+        },
+      },
+    });
+    const db = fakeReader([[malformed]]);
+    db.reader.commit = () => Promise.reject(new Error('commit boom'));
+    const handle = startPlainConsumer(
+      { reader: db.reader, connectionName: 'default' },
+      validatedTopic,
+      { consumer: 'c', onInvalidMessage: 'skip' },
+      () => Promise.resolve(),
+    );
+    await expect(handle.done).rejects.toThrow(
+      'Failed to commit topic offsets.',
+    );
+    expect(handle.stats.skipped).toBe(0);
+    expect(db.commits).toHaveLength(0);
   });
 
   it('keeps terminal state when stop is called after completion', async () => {
