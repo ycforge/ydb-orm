@@ -10,12 +10,25 @@ describe('producer registry', () => {
     );
     release();
     release();
-    expect(() => acquireProducer('default', 'p1')).not.toThrow();
+    const reacquired = acquireProducer('default', 'p1');
+    release();
+    expect(() => acquireProducer('default', 'p1')).toThrow(
+      ProducerOwnershipError,
+    );
+    reacquired();
   });
 
   it('isolates connections', () => {
     const a = acquireProducer('a', 'p');
-    expect(() => acquireProducer('b', 'p')).not.toThrow();
+    const b = acquireProducer('b', 'p');
     a();
+    b();
+  });
+
+  it('does not collide on delimiter-like names', () => {
+    const releaseA = acquireProducer('a\u0000b', 'c');
+    const releaseB = acquireProducer('a', 'b\u0000c');
+    releaseA();
+    releaseB();
   });
 });
