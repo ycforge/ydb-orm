@@ -280,6 +280,12 @@ export function createExecutor(
   opts: YdbModuleOptions,
 ): YdbExecutor {
   validatePoolOptions(opts.poolOptions);
+  // @ydbjs/query builds its SessionPool lazily and no longer touches the
+  // driver during query(driver, ...). Read the stable driver identity eagerly
+  // so a broken driver still fails executor creation synchronously: the Nest
+  // YDB_QUERY factory (#232) relies on this to close the owned driver and
+  // release the connection-name claim instead of leaking both.
+  void driver.identity;
   const client = query(driver, {
     poolOptions: opts.poolOptions
       ? Object.fromEntries(
