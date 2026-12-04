@@ -13,7 +13,7 @@
 - **Runtime**: Node.js ≥ 22.18.0 (`engines`), ESM (`"type": "module"`, `module: nodenext` в tsconfig). Пакетный менеджер — **yarn**.
 - **YDB**: драйвер `@ydbjs/core` + `@ydbjs/query` (новое поколение SDK, не `ydb-sdk`); аутентификация только через готовый `AuthManager` из `@ycforge/auth` (опция `auth` в `YdbModuleOptions`, адаптер `createYdbCredentialsProvider(auth, YDB_AUTH_USAGE, options)` из `@ycforge/auth/ydb`) или через явный `CredentialsProvider`.
 - **NestJS**: `@nestjs/common` / `@nestjs/core` — **optional peerDependencies** (интеграция вынесена в подпакет `@ycforge/ydb-orm/nest`: `YdbOrmModule` / `YdbCoreModule`); для тестов — `@nestjs/testing` (devDependency). Основной пакет ядра NestJS-нейтрален.
-- **Протобуф**: `@ydbjs/api` + `@bufbuild/protobuf` (schema sync ходит в Table service `DescribeTable`). Версия `@bufbuild/protobuf` запинена ровно на `2.12.0` — на `^` ломается типизация `anyUnpack` из-за расхождения branded-типов с `@ydbjs/*`.
+- **Протобуф**: `@ydbjs/api` + `@bufbuild/protobuf` (schema sync ходит в Table service `DescribeTable`). Версия `@bufbuild/protobuf` запинена ровно на `2.17.0` — должна совпадать с копией внутри `@ydbjs/*`: расхождение даёт дубли модуля, из-за которых ломается брендированная типизация `anyUnpack` и `instanceof YDBError` между копиями. По той же причине в `resolutions` зафиксирован единый `@grpc/grpc-js@1.14.7` (credentials из одной копии, канал — из другой, иначе `Channel credentials must be a ChannelCredentials object`).
 - **Тесты**: Jest 30 + ts-jest (ESM-режим, `NODE_OPTIONS=--experimental-vm-modules`); конфиг jest — в `package.json`.
 - **Линт/форматирование**: ESLint 9 (flat config) + Prettier.
 
