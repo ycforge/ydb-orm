@@ -92,15 +92,6 @@ suite('YDB Topics 6.2.0 gate: multi-partition commit and tx staging', () => {
     }
   }
 
-  function partitionsOf(batch: TopicMessage[]): Set<bigint> {
-    const out = new Set<bigint>();
-    for (const m of batch) {
-      const ps = m.partitionSession.deref();
-      if (ps) out.add(ps.partitionId);
-    }
-    return out;
-  }
-
   it('plain commit spanning partitions resolves and advances every partition', async () => {
     const path = await provision('multipart_plain', 3n);
     await seedSpread(path);
