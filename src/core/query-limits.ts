@@ -87,6 +87,14 @@ export const DEFAULT_RETRIEVE_LIMIT = 100;
 export const MAX_RETRIEVE_LIMIT = 1000;
 
 /**
+ * Stand-in LIMIT for "all rows from OFFSET" queries. YDB YQL rejects a bare
+ * `OFFSET` without `LIMIT`, so an unbounded read with an explicit offset is
+ * expressed as `LIMIT 2^53-1 OFFSET n` (verified against a real YDB: the
+ * value is accepted and behaves as no effective cap).
+ */
+export const UNBOUNDED_RETRIEVE_LIMIT = Number.MAX_SAFE_INTEGER;
+
+/**
  * Resolves the effective LIMIT for an explicitly set value (#133):
  * - positive integer — up to MAX_RETRIEVE_LIMIT (ceiling);
  * - `0` — LIMIT 0 (empty result), NOT clamped to 1;

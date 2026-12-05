@@ -201,7 +201,7 @@ describe('Related-entity filters (#17): findAll({ relation: { column } })', () =
     // Semi-join rather than a JOIN: duplicate root rows are impossible.
     expect(sql.toUpperCase()).not.toContain('JOIN');
     expect(sql).not.toContain("'admin'");
-    expect(sql).toMatch(/OFFSET 0$/);
+    expect(sql).not.toMatch(/OFFSET/);
     expect(sql).not.toContain('LIMIT');
   });
 
@@ -333,8 +333,9 @@ describe('Related-entity filters (#17): findAll({ relation: { column } })', () =
     const none = await RfUser.findAll({ roles: {} });
     expect(none).toEqual([]);
     expect(emptyMock.queries[0].sql).toContain(
-      '`uuid` IN (SELECT `user_uuid` FROM `rf_roles`) OFFSET',
+      '`uuid` IN (SELECT `user_uuid` FROM `rf_roles`)',
     );
+    expect(emptyMock.queries[0].sql).not.toMatch(/OFFSET/);
 
     // Related rows exist, but the predicate does not match — empty root result.
     const noMatchMock = mockRuntime([[]]);

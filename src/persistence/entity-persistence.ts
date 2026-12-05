@@ -42,6 +42,7 @@ import {
   MAX_RETRIEVE_LIMIT,
   resolveRetrieveLimit,
   resolveRetrieveOffset,
+  UNBOUNDED_RETRIEVE_LIMIT,
 } from '../core/query-limits.js';
 import { executeYdbQuery } from '../core/execute-query.js';
 import { toSafeCount } from '../core/safe-count.js';
@@ -1727,11 +1728,18 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     const selectClause = effectiveSelect?.length
       ? effectiveSelect.map(quoteIdentifier).join(', ')
       : this.buildDefaultSelect(meta);
-    const limitClause =
-      options?.limit === undefined
-        ? ''
-        : `LIMIT ${resolveRetrieveLimit(options.limit)} `;
-    const sql = `SELECT ${selectClause} FROM ${quoteIdentifier(meta.tableName)} ${whereClause} ${limitClause}OFFSET ${resolveRetrieveOffset(options?.offset)}`;
+    const offset = resolveRetrieveOffset(options?.offset);
+    // YDB YQL rejects a bare OFFSET without LIMIT, so the tail is built as:
+    // explicit limit → LIMIT n OFFSET m; no limit and no offset → no tail at
+    // all; offset without limit → LIMIT 2^53-1 (effectively unbounded, the
+    // server accepts it as no effective cap).
+    const tail =
+      options?.limit !== undefined
+        ? `LIMIT ${resolveRetrieveLimit(options.limit)} OFFSET ${offset}`
+        : offset > 0
+          ? `LIMIT ${UNBOUNDED_RETRIEVE_LIMIT} OFFSET ${offset}`
+          : '';
+    const sql = `SELECT ${selectClause} FROM ${quoteIdentifier(meta.tableName)} ${whereClause}${tail ? ` ${tail}` : ''}`;
 
     const query = exec([sql] as unknown as TemplateStringsArray);
     this.bindNormalizedParams(query, values, keys, dbSchema, fields);

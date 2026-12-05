@@ -144,6 +144,27 @@ describe('BaseEntity CRUD (mock executor)', () => {
       expect(q.sql).toContain('OFFSET 20');
     });
 
+    it('omits LIMIT and OFFSET entirely when neither is set (YQL rejects bare OFFSET)', async () => {
+      const mock = createMockExecutor([[]]);
+      UserEntity.setExecutor(mock.executor);
+
+      await UserEntity.findAll({});
+
+      const [q] = mock.queries;
+      expect(q.sql).not.toContain('LIMIT');
+      expect(q.sql).not.toContain('OFFSET');
+    });
+
+    it('uses an effectively unbounded LIMIT for offset without limit (YQL requires LIMIT alongside OFFSET)', async () => {
+      const mock = createMockExecutor([[]]);
+      UserEntity.setExecutor(mock.executor);
+
+      await UserEntity.findAll({}, { offset: 20 });
+
+      const [q] = mock.queries;
+      expect(q.sql).toContain(`LIMIT ${Number.MAX_SAFE_INTEGER} OFFSET 20`);
+    });
+
     it('clamps limit to MAX_RETRIEVE_LIMIT and allows limit 0', async () => {
       const mock = createMockExecutor([[]]);
       UserEntity.setExecutor(mock.executor);
@@ -169,14 +190,14 @@ describe('BaseEntity CRUD (mock executor)', () => {
       );
     });
 
-    it('omits LIMIT without an explicit limit and uses offset 0', async () => {
+    it('omits LIMIT and OFFSET entirely when neither is set (YQL rejects bare OFFSET)', async () => {
       const mock = createMockExecutor([[]]);
       UserEntity.setExecutor(mock.executor);
 
       await UserEntity.findAll();
       const [q] = mock.queries;
       expect(q.sql).not.toContain('LIMIT');
-      expect(q.sql).toContain('OFFSET 0');
+      expect(q.sql).not.toContain('OFFSET');
     });
 
     it('applies WHERE conditions', async () => {
