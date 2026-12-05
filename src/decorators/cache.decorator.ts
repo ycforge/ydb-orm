@@ -7,7 +7,12 @@ export const YDB_CACHE_KEY = 'ydb:cache';
 export interface YdbCacheOptions {
   ttlMs: number;
   keyPrefix?: string;
-  only?: Array<'find' | 'findAll' | 'count' | 'query'>;
+  /**
+   * Read operations covered by the policy. 'query' also covers builder-level
+   * counts (getCount, keyed separately as 'query-count'); 'count' covers the
+   * repository count(). An explicit 'query-count' entry is accepted too.
+   */
+  only?: Array<'find' | 'findAll' | 'count' | 'query' | 'query-count'>;
   tags?: string[];
 }
 

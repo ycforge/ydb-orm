@@ -302,6 +302,37 @@ describe('simple query cache (scripted)', () => {
     db.assertComplete();
   });
 
+  it('query builder getCount() caches and returns a number on hit', async () => {
+    const db = createScriptedExecutor();
+    const cache = configure(db);
+    db.expect('SELECT COUNT').returnsRows({ cnt: 2 });
+    const first = await CacheWidget.query()
+      .where({ name: 'a' })
+      .cache(60_000)
+      .getCount();
+    expect(first).toBe(2);
+    const second = await CacheWidget.query()
+      .where({ name: 'a' })
+      .cache(60_000)
+      .getCount();
+    expect(second).toBe(2);
+    expect(typeof second).toBe('number');
+    db.assertComplete();
+    expect(cache.stats().hits).toBe(1);
+  });
+
+  it('query and query-count use different keys for the same SQL', async () => {
+    const { buildQueryCacheKey } = await import('../src/index.js');
+    const base = {
+      table: 'cache_widgets',
+      sql: 'SELECT COUNT(*) AS cnt FROM `cache_widgets`',
+      params: {},
+    };
+    const selectKey = buildQueryCacheKey({ ...base, op: 'query' });
+    const countKey = buildQueryCacheKey({ ...base, op: 'query-count' });
+    expect(selectKey).not.toBe(countKey);
+  });
+
   it('repeated writes in one tx flush once on commit', async () => {
     const db = createScriptedExecutor();
     const cache = configure(db);

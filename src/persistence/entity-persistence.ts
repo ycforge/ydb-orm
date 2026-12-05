@@ -1635,7 +1635,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
   }
 
   private resolveReadCache(
-    op: 'find' | 'findAll' | 'count' | 'query',
+    op: 'find' | 'findAll' | 'count' | 'query' | 'query-count',
     sql: string,
     values: Record<string, any>,
     projection: string[] | undefined,
@@ -1689,7 +1689,10 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     }
     const policy = getYdbCacheOptions(this.entityClass);
     if (!policy) return undefined;
-    if (policy.only && !policy.only.includes(op)) return undefined;
+    // Builder-level counts share the 'query' policy slot, but keep a distinct
+    // cache key (see buildQueryCacheKey input below).
+    const policyOp = op === 'query-count' ? 'query' : op;
+    if (policy.only && !policy.only.includes(policyOp)) return undefined;
     assertValidCacheTtl(policy.ttlMs);
     const scope = this.getCacheScope();
     const prefix = policy.keyPrefix ? `${policy.keyPrefix}:` : '';
@@ -1699,7 +1702,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
   }
 
   private async readThrough<T>(
-    op: 'find' | 'findAll' | 'count' | 'query',
+    op: 'find' | 'findAll' | 'count' | 'query' | 'query-count',
     sql: string,
     values: Record<string, any>,
     projection: string[] | undefined,
@@ -1720,7 +1723,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       Record<string, any>[] | undefined;
     if (cached !== undefined) {
       const rows = this.cloneCacheRows(cached);
-      if (op === 'count')
+      if (op === 'count' || op === 'query-count')
         return (rows[0]?.cnt !== undefined ? rows[0].cnt : cached) as T;
       const hydrated = await this.hydrate(rows, options);
       if (op === 'find')
@@ -2195,7 +2198,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     fields?: Record<string, string>,
   ): Promise<number> {
     return this.readThrough<number>(
-      'query',
+      'query-count',
       sql,
       values,
       undefined,
