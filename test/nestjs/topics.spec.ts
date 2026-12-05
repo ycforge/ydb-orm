@@ -43,6 +43,10 @@ describe('NestJS: топики (#265)', () => {
       const primary = module.get(YdbTopics);
       const other = module.get<YdbTopics>(getTopicsToken('topics-other'));
       expect(primary).not.toBe(other);
+      // The high-level facade reports its configuration name (producer claims
+      // and consumer statistics are scoped by it).
+      expect(primary.connectionName).toBe('default');
+      expect(other.connectionName).toBe('topics-other');
       // Verify the close order for BOTH configurations: topics before
       // their own driver.
       const primaryClose = primary.close.bind(primary);

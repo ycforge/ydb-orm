@@ -1,3 +1,4 @@
+import { rawJson } from './json-value.js';
 import {
   Uuid,
   Utf8,
@@ -291,7 +292,7 @@ describe('mapToYdb', () => {
 
   describe('Json', () => {
     it('wraps a string into Json value', () => {
-      const val = mapToYdb('Json', '{"a":1}');
+      const val = mapToYdb('Json', rawJson('{"a":1}'));
       expect(val).toBeInstanceOf(Json);
       expect((val as any).value).toBe('{"a":1}');
     });
@@ -310,7 +311,7 @@ describe('mapToYdb', () => {
 
   describe('JsonDocument', () => {
     it('wraps a string into JsonDocument value', () => {
-      const val = mapToYdb('JsonDocument', '{"a":1}');
+      const val = mapToYdb('JsonDocument', rawJson('{"a":1}'));
       expect(val).toBeInstanceOf(JsonDocument);
       expect((val as any).value).toBe('{"a":1}');
     });
@@ -381,5 +382,26 @@ describe('mapToYdb', () => {
       expect(msg).toContain('YDB type Int64');
       expect(msg).toContain('4.5');
     });
+  });
+});
+
+describe('mapToYdb crafted-object guards (parameterization boundary)', () => {
+  it('rejects a non-string value for Utf8 before it reaches the YDB wrapper', () => {
+    // A duck-shaped object would otherwise flow through the unvalidated YDB
+    // value wrapper and end up in the protobuf envelope with an
+    // attacker-chosen payload oneof.
+    const crafted = { value: { case: 'int64Value', value: 1n } } as any;
+    expect(() => mapToYdb('Utf8', crafted)).toThrow(
+      /Utf8 value must be a string/,
+    );
+    expect(() => mapToYdb('Utf8', 42 as any)).toThrow(
+      /Utf8 value must be a string/,
+    );
+  });
+
+  it('rejects a non-Uint8Array value for Bytes', () => {
+    expect(() => mapToYdb('Bytes', 'a string' as any)).toThrow(
+      /Bytes value must be a Uint8Array/,
+    );
   });
 });

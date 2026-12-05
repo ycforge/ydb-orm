@@ -56,8 +56,11 @@ describe('YdbTopics: маршрутизация SDK', () => {
     const writerDestroy = rawWriter.destroy;
     client.createReader.mockReturnValueOnce(rawReader);
     client.createWriter.mockReturnValueOnce(rawWriter);
-    const reader = topics.createReader({ topic: 'news', consumer: 'search' });
-    const writer = topics.createWriter({ topic: 'news' });
+    const reader = topics.raw.createReader({
+      topic: 'news',
+      consumer: 'search',
+    });
+    const writer = topics.raw.createWriter({ topic: 'news' });
     expect('commit' in reader).toBe(true);
     await expect(topics.close()).rejects.toThrow(AggregateError);
     expect(readerDestroy).toHaveBeenCalled();
@@ -70,7 +73,7 @@ describe('YdbTopics: маршрутизация SDK', () => {
     const driver = {} as Driver;
     const trx = txFixture(driver);
     const topics = new YdbTopics(driver);
-    const reader = topics.createReader(
+    const reader = topics.raw.createReader(
       { topic: 'news', consumer: 'search' },
       { trx },
     );
@@ -84,7 +87,7 @@ describe('YdbTopics: маршрутизация SDK', () => {
         ambient: true,
       }),
       async () => {
-        const writer = topics.createWriter({ topic: 'results' });
+        const writer = topics.raw.createWriter({ topic: 'results' });
         expect('close' in writer).toBe(false);
         writer.write(new Uint8Array([1]));
         await writer.flush();
@@ -112,7 +115,7 @@ describe('YdbTopics: маршрутизация SDK', () => {
       }),
       async () => {
         expect(() =>
-          topics.createWriter({ topic: 'news' }, { trx: foreign }),
+          topics.raw.createWriter({ topic: 'news' }, { trx: foreign }),
         ).toThrow('mixing');
         await Promise.resolve();
       },
@@ -132,17 +135,17 @@ describe('YdbTopics: маршрутизация SDK', () => {
         ambient: false,
       }),
       async () => {
-        expect(() => topics.createWriter({ topic: 'news' })).toThrow(
+        expect(() => topics.raw.createWriter({ topic: 'news' })).toThrow(
           'escape the active transaction',
         );
         expect(() =>
-          topics.createReader({ topic: 'news', consumer: 'search' }),
+          topics.raw.createReader({ topic: 'news', consumer: 'search' }),
         ).toThrow('escape the active transaction');
         await Promise.resolve();
       },
     );
     // Outside a transaction resources are still created without restrictions.
-    expect('close' in topics.createWriter({ topic: 'news' })).toBe(true);
+    expect('close' in topics.raw.createWriter({ topic: 'news' })).toBe(true);
     await topics.close();
   });
 
@@ -158,7 +161,7 @@ describe('YdbTopics: маршрутизация SDK', () => {
         ambient: true,
       }),
       async () => {
-        const writer = topics.createWriter({ topic: 'news' }, { trx });
+        const writer = topics.raw.createWriter({ topic: 'news' }, { trx });
         expect('close' in writer).toBe(false);
         // Same SDK TX snapshot as the ambient transaction: no mixing error.
         const expected = resolveTopicTransaction(trx, driver);
@@ -182,12 +185,12 @@ describe('YdbTopics: маршрутизация SDK', () => {
         ambient: false,
       }),
       async () => {
-        const writer = topics.createWriter({ topic: 'news' }, { trx });
+        const writer = topics.raw.createWriter({ topic: 'news' }, { trx });
         expect('close' in writer).toBe(false);
 
         const foreign = txFixture(driver);
         expect(() =>
-          topics.createWriter({ topic: 'news' }, { trx: foreign }),
+          topics.raw.createWriter({ topic: 'news' }, { trx: foreign }),
         ).toThrow('mixing');
         await Promise.resolve();
       },
@@ -197,7 +200,7 @@ describe('YdbTopics: маршрутизация SDK', () => {
 
   it('treats an explicitly undefined options.tx as absent', async () => {
     const topics = new YdbTopics({} as Driver);
-    const writer = topics.createWriter({
+    const writer = topics.raw.createWriter({
       topic: 'news',
       tx: undefined,
     } as never);
@@ -225,7 +228,7 @@ describe('YdbTopics: маршрутизация SDK', () => {
     const manager = new YdbTransactionManager(db);
 
     await manager.runInTransaction(async (transactionExecutor) => {
-      const writer = topics.createWriter(
+      const writer = topics.raw.createWriter(
         { topic: 'news' },
         { trx: transactionExecutor },
       );
@@ -250,7 +253,7 @@ describe('YdbTopics: маршрутизация SDK', () => {
         ambient: false,
       }),
       async () => {
-        const writer = topics.createWriter({ topic: 'news' });
+        const writer = topics.raw.createWriter({ topic: 'news' });
         expect('close' in writer).toBe(true);
         await Promise.resolve();
       },
