@@ -87,11 +87,14 @@ export const DEFAULT_RETRIEVE_LIMIT = 100;
 export const MAX_RETRIEVE_LIMIT = 1000;
 
 /**
- * Resolves the effective LIMIT with explicit semantics (#133):
- * - limit not set — safety default DEFAULT_RETRIEVE_LIMIT;
- * - `0` — LIMIT 0 (empty result), NOT clamped to 1;
+ * Resolves the effective LIMIT for an explicitly set value (#133):
  * - positive integer — up to MAX_RETRIEVE_LIMIT (ceiling);
+ * - `0` — LIMIT 0 (empty result), NOT clamped to 1;
  * - negative, fractional or non-finite value — error.
+ *
+ * When the limit is not set, the QueryBuilder falls back to the safety
+ * default DEFAULT_RETRIEVE_LIMIT; `findAll` instead omits LIMIT entirely
+ * and returns all matching rows.
  *
  * Single definition point of the semantics shared by the query builder and
  * persistence (#158): previously persistence silently clamped limit: 0 → 1

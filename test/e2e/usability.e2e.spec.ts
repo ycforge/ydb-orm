@@ -124,14 +124,13 @@ suite('serverless usability against YDB', () => {
     });
   }, 30000);
 
-  it('does not silently truncate findAll; paged reads return more than 100 rows', async () => {
+  it('findAll returns all rows without an explicit limit', async () => {
     await Entry.insertMany(
       Array.from({ length: 105 }, (_, index) =>
         Object.assign(new Entry(), { id: index + 100 }),
       ),
     );
-    await expect(Entry.findAll()).rejects.toThrow('findAllPaged');
-    const rows = await Entry.findAllPaged({}, { pageSize: 25 });
+    const rows = await Entry.findAll();
     expect(rows).toHaveLength(113);
     expect(new Set(rows.map((row) => row.id)).size).toBe(113);
   }, 30000);

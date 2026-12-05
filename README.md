@@ -30,9 +30,13 @@ yarn add @nestjs/common @nestjs/core reflect-metadata rxjs
 
 ```ts
 import {
-  YdbBaseEntity, YdbEntity, YdbPrimaryColumn, YdbColumn,
+  YdbBaseEntity,
+  YdbEntity,
+  YdbPrimaryColumn,
+  YdbColumn,
   configureEntities,
-  createDriver, createExecutor,
+  createDriver,
+  createExecutor,
   YdbTransactionManager,
 } from '@ycforge/ydb-orm';
 import { createAuth, authKeyFromFile } from '@ycforge/auth';
@@ -51,7 +55,8 @@ class UserEntity extends YdbBaseEntity {
 
 ```ts
 const opts = {
-  endpoint: 'grpcs://ydb.serverless.yandexcloud.net:2135/?database=/ru-central1/...',
+  endpoint:
+    'grpcs://ydb.serverless.yandexcloud.net:2135/?database=/ru-central1/...',
   auth: createAuth(authKeyFromFile('./authorized_key.json')),
 };
 
@@ -76,7 +81,7 @@ const admins = await UserEntity.findAll({ is_admin: true }, { limit: 50 });
 // INSERT/UPDATE
 const u = new UserEntity();
 u.name = 'Ivan';
-await UserEntity.save(u);  // uuid генерируется автоматически (v7)
+await UserEntity.save(u); // uuid генерируется автоматически (v7)
 
 // транзакции
 const txManager = new YdbTransactionManager(executor);
@@ -124,7 +129,8 @@ await postRepo.updateBy({ status: 'draft' }, { status: 'published' });
 await postRepo.deleteBy({ status: 'archived' });
 
 // QueryBuilder
-const popular = await postRepo.query()
+const popular = await postRepo
+  .query()
   .where({ is_public: true })
   .orderBy('views', 'DESC')
   .limit(20)
@@ -186,7 +192,8 @@ export class UserEntity extends YdbBaseEntity {
   imports: [
     YdbCoreModule.forRootAsync({
       useFactory: () => ({
-        endpoint: 'grpcs://ydb.serverless.yandexcloud.net:2135/?database=/ru-central1/...',
+        endpoint:
+          'grpcs://ydb.serverless.yandexcloud.net:2135/?database=/ru-central1/...',
         auth: createAuth(authKeyFromFile('./authorized_key.json')),
         sync: true, // как synchronize в TypeORM — только для dev!
       }),
@@ -240,12 +247,20 @@ export class UserService {
 ### Standalone
 
 ```ts
-import { createOrmScope, configureEntities, createDriver, createExecutor } from '@ycforge/ydb-orm';
+import {
+  createOrmScope,
+  configureEntities,
+  createDriver,
+  createExecutor,
+} from '@ycforge/ydb-orm';
 import { createAuth } from '@ycforge/auth';
 
 // Конфигурация 'default' (как обычно)
 const defaultExecutor = createExecutor(
-  createDriver({ endpoint: 'grpcs://default...', auth: createAuth({ type: 'metadata' }) }),
+  createDriver({
+    endpoint: 'grpcs://default...',
+    auth: createAuth({ type: 'metadata' }),
+  }),
 );
 configureEntities([UserEntity], { executor: defaultExecutor });
 
@@ -254,9 +269,15 @@ const reportingScope = createOrmScope('reporting', {
   transactions: { ambient: true, warnOutsideTransaction: true },
 });
 const reportingExecutor = createExecutor(
-  createDriver({ endpoint: 'grpcs://reporting...', auth: createAuth({ type: 'metadata' }) }),
+  createDriver({
+    endpoint: 'grpcs://reporting...',
+    auth: createAuth({ type: 'metadata' }),
+  }),
 );
-configureEntities([ReportEntity], { executor: reportingExecutor, scope: reportingScope });
+configureEntities([ReportEntity], {
+  executor: reportingExecutor,
+  scope: reportingScope,
+});
 ```
 
 Без `scope` сущности привязываются к процессному скоупу `'default'` — прежнее поведение.
@@ -332,15 +353,15 @@ export class ReportService {
 
 ### Публичные API для именованных конфигураций
 
-| API | Описание |
-|---|---|
-| `YdbModuleAsyncOptions.name` | Имя конфигурации в `YdbCoreModule.forRootAsync()`. `'default'` (по умолчанию) — единственная конфигурация; именованные создают изолированный набор DI-токенов. |
-| `YdbOrmModule.forFeature(entities, connectionName?)` | Регистрирует сущности в конфигурацию. `connectionName` по умолчанию `'default'`. |
-| `getRepositoryToken(Entity, connectionName?)` | DI-токен репозитория. Для `'default'` — исторический формат; для именованных — токен суффицируется `@<name>`. |
-| `@InjectRepository(Entity, connectionName?)` | Декоратор для инъекции репозитория. |
-| `getTransactionManagerToken(name)` | DI-токен `YdbTransactionManager`. Для `'default'` — класс-токен; для именованных — символ. |
-| `createOrmScope(name, { transactions })` | Standalone: создаёт скоуп конфигурации. Передаётся в `configureEntities(..., { scope })`. |
-| `releaseOrmScope(scope)` | Освобождает все сущности скоупа (вызывается автоматически `app.close()` в NestJS). |
+| API                                                  | Описание                                                                                                                                                       |
+| ---------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `YdbModuleAsyncOptions.name`                         | Имя конфигурации в `YdbCoreModule.forRootAsync()`. `'default'` (по умолчанию) — единственная конфигурация; именованные создают изолированный набор DI-токенов. |
+| `YdbOrmModule.forFeature(entities, connectionName?)` | Регистрирует сущности в конфигурацию. `connectionName` по умолчанию `'default'`.                                                                               |
+| `getRepositoryToken(Entity, connectionName?)`        | DI-токен репозитория. Для `'default'` — исторический формат; для именованных — токен суффицируется `@<name>`.                                                  |
+| `@InjectRepository(Entity, connectionName?)`         | Декоратор для инъекции репозитория.                                                                                                                            |
+| `getTransactionManagerToken(name)`                   | DI-токен `YdbTransactionManager`. Для `'default'` — класс-токен; для именованных — символ.                                                                     |
+| `createOrmScope(name, { transactions })`             | Standalone: создаёт скоуп конфигурации. Передаётся в `configureEntities(..., { scope })`.                                                                      |
+| `releaseOrmScope(scope)`                             | Освобождает все сущности скоупа (вызывается автоматически `app.close()` в NestJS).                                                                             |
 
 ### Изоляция настроек транзакций
 
@@ -363,15 +384,15 @@ export class ReportService {
 ## Active Record
 
 ```ts
-await UserEntity.find({ uuid });                    // одна запись или null
+await UserEntity.find({ uuid }); // одна запись или null
 await UserEntity.findAll({ name: 'Ivan' }, { limit: 50, offset: 0 });
 await UserEntity.count({ name: 'Ivan' });
-await UserEntity.save(user);                        // insert (uuid генерируется, по умолчанию v7) или update по uuid
-await UserEntity.insertMany([u1, u2]);              // батчи по 100
+await UserEntity.save(user); // insert (uuid генерируется, по умолчанию v7) или update по uuid
+await UserEntity.insertMany([u1, u2]); // батчи по 100
 await user.loadRelations(['roles']);
 ```
 
-`QueryOptions`: `trx`, `timeout` (мс), `signal` (AbortSignal), `idempotent`, `limit`, `offset`, `select`. Явный `limit` имеет семантику билдера (0 → пустой результат, максимум 1000, отрицательное/дробное → ошибка). Без `limit` метод `findAll` возвращает не более 100 строк и отклоняет переполнение; для всех страниц используйте `findAllPaged`. У QueryBuilder остаётся защитный предел 100 по умолчанию.
+`QueryOptions`: `trx`, `timeout` (мс), `signal` (AbortSignal), `idempotent`, `limit`, `offset`, `select`. Явный `limit` имеет семантику билдера (0 → пустой результат, максимум 1000, отрицательное/дробное → ошибка). Без `limit` метод `findAll` возвращает все matching строки без неявного LIMIT. Метод `findAllPaged` считается устаревшим (deprecated) — используйте `findAll`. У QueryBuilder остаётся защитный предел 100 по умолчанию.
 
 `insertMany()` обрабатывает вход батчами по 100 строк: шифрование и удержание данных ограничены текущим батчем. Как и при ошибке записи SQL-батча, сбой предобработки/шифрования в более позднем батче оставляет ранее записанные батчи в БД (частичная вставка); операция целиком не откатывается.
 
@@ -393,9 +414,11 @@ const photos = await PhotoEntity.query()
   .offset(10)
   .getMany();
 
-await PhotoEntity.query().where({ is_public: true }).getOne();   // первая или null
+await PhotoEntity.query().where({ is_public: true }).getOne(); // первая или null
 await PhotoEntity.query().where({ is_public: true }).getCount(); // COUNT(*)
-const { sql, values } = await PhotoEntity.query().where({ is_public: true }).toYql(); // без выполнения
+const { sql, values } = await PhotoEntity.query()
+  .where({ is_public: true })
+  .toYql(); // без выполнения
 ```
 
 Билдер переиспользуем: `getOne()`/`getMany()`/`toYql()` не меняют его состояние,
@@ -404,13 +427,13 @@ const { sql, values } = await PhotoEntity.query().where({ is_public: true }).toY
 
 Явная семантика `limit()` (без молчаливого clamp в 1..1000):
 
-| вызов | итоговый `LIMIT` |
-| --- | --- |
-| лимит не задан | `100` — защитный дефолт (константа `DEFAULT_RETRIEVE_LIMIT`) |
-| `limit(0)` | `0` — гарантированно пустой результат |
-| `limit(n)`, 1 ≤ n ≤ 1000 | `n` |
-| `limit(n)`, n > 1000 | `1000` — защитный потолок (`MAX_RETRIEVE_LIMIT`) |
-| `limit(отрицательное / дробное / неконечное)` | ошибка `Invalid LIMIT` |
+| вызов                                         | итоговый `LIMIT`                                             |
+| --------------------------------------------- | ------------------------------------------------------------ |
+| лимит не задан                                | `100` — защитный дефолт (константа `DEFAULT_RETRIEVE_LIMIT`) |
+| `limit(0)`                                    | `0` — гарантированно пустой результат                        |
+| `limit(n)`, 1 ≤ n ≤ 1000                      | `n`                                                          |
+| `limit(n)`, n > 1000                          | `1000` — защитный потолок (`MAX_RETRIEVE_LIMIT`)             |
+| `limit(отрицательное / дробное / неконечное)` | ошибка `Invalid LIMIT`                                       |
 
 WHERE поддерживает операторы сравнения, логические группы `$or`/`$and` и JSON-операторы. Поля в WHERE/ORDER BY валидируются по метаданным сущности.
 
@@ -418,10 +441,7 @@ WHERE поддерживает операторы сравнения, логич
 
 ```ts
 await UserEntity.findAll({
-  $or: [
-    { balance: { $gte: 100 } },
-    { is_admin: true },
-  ],
+  $or: [{ balance: { $gte: 100 } }, { is_admin: true }],
   is_banned: false,
 });
 ```
@@ -454,26 +474,23 @@ await UserEntity.findAll({ userRoles: { is_global: true } });
 // Несколько related-предикатов + обычные условия корня (AND)
 await PhotoWithTagsEntity.findAll({
   title: { $like: '%sunset%' },
-  tags: { name: 'nature' },          // many-to-many через join-таблицу
-  author: { status: 'active' },      // many-to-one
+  tags: { name: 'nature' }, // many-to-many через join-таблицу
+  author: { status: 'active' }, // many-to-one
 });
 
 // Логические группы смешивают колонки корня и связи
 await UserEntity.findAll({
-  $or: [
-    { uuid: someUuid },
-    { userRoles: { role_uuid: adminRoleUuid } },
-  ],
+  $or: [{ uuid: someUuid }, { userRoles: { role_uuid: adminRoleUuid } }],
 });
 ```
 
 Поддержанные формы связи и генерируемый YQL (полуслияние `IN` с некоррелированным подзапросом — семантика `EXISTS`; коррелированные подзапросы ядром YQL не поддерживаются, а такой `IN` не порождает дубликатов корневых строк, поэтому `DISTINCT`/`JOIN` не нужны):
 
-| связь | условие |
-| --- | --- |
-| one-to-many | `root.pk IN (SELECT child.fk FROM target WHERE pred)` |
-| many-to-one / one-to-one | `root.fk IN (SELECT target.pk FROM target WHERE pred)` |
-| many-to-many | `root.pk IN (SELECT jt.owner FROM jt WHERE jt.inverse IN (SELECT target.pk FROM target WHERE pred))` |
+| связь                    | условие                                                                                              |
+| ------------------------ | ---------------------------------------------------------------------------------------------------- |
+| one-to-many              | `root.pk IN (SELECT child.fk FROM target WHERE pred)`                                                |
+| many-to-one / one-to-one | `root.fk IN (SELECT target.pk FROM target WHERE pred)`                                               |
+| many-to-many             | `root.pk IN (SELECT jt.owner FROM jt WHERE jt.inverse IN (SELECT target.pk FROM target WHERE pred))` |
 
 Пустой предикат `{ tags: {} }` означает «есть хотя бы одна связанная строка». Связи можно вкладывать (`{ linkedUser: { roles: { role: 'admin' } } }`). В bulk-операциях (`updateBy`/`deleteBy`) такой пустой предикат не считается значимым условием WHERE: если он единственный, операция отвергается как потенциально full-table.
 
@@ -512,15 +529,21 @@ await UserEntity.findAll({
 ```ts
 @YdbEntity('events')
 @YdbTtl({ interval: 'P30D', column: 'created_at' })
-class EventEntity extends YdbBaseEntity { /* ... */ }
+class EventEntity extends YdbBaseEntity {
+  /* ... */
+}
 
 // Своя таблица: колонки родителя наследуются, TTL/индексы — нет
 @YdbEntity('audit_events')
-class AuditEventEntity extends EventEntity { /* ... */ }
+class AuditEventEntity extends EventEntity {
+  /* ... */
+}
 
 // Ошибка: Duplicate table name "events"
 @YdbEntity('events')
-class BrokenChildEntity extends EventEntity { /* ... */ }
+class BrokenChildEntity extends EventEntity {
+  /* ... */
+}
 ```
 
 ```ts
@@ -549,13 +572,13 @@ class Tag extends YdbBaseEntity {
 
 Декораторы `@BeforeInsert`, `@AfterInsert`, `@BeforeUpdate`, `@AfterFind`, `@BeforeRemove` навешивают хуки на методы сущности. Семантика вызовов единая для всех путей чтения и записи:
 
-| Хук | Когда вызывается |
-| --- | --- |
-| `@BeforeInsert` | `save()` новой сущности; каждый элемент `insertMany()` — до валидации, шифрования и формирования параметров, мутации полей попадают в БД |
-| `@AfterInsert` | после успешной записи (`insert()`, каждый элемент `insertMany()`) |
-| `@BeforeUpdate` | `save()` существующей сущности (по PK) |
-| `@AfterFind` | все пути чтения: `find()`/`findOneBy()`, `findAll()`/`findBy()`, `query().getMany()`/`getOne()`, а также внутренние выборки — eager-загрузка связей и `loadRelations()` (batch `IN (...)`) и загрузка инстанса внутри `delete()` |
-| `@BeforeRemove` | только `delete()`; сущность предварительно загружается через `find()` |
+| Хук             | Когда вызывается                                                                                                                                                                                                                 |
+| --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `@BeforeInsert` | `save()` новой сущности; каждый элемент `insertMany()` — до валидации, шифрования и формирования параметров, мутации полей попадают в БД                                                                                         |
+| `@AfterInsert`  | после успешной записи (`insert()`, каждый элемент `insertMany()`)                                                                                                                                                                |
+| `@BeforeUpdate` | `save()` существующей сущности (по PK)                                                                                                                                                                                           |
+| `@AfterFind`    | все пути чтения: `find()`/`findOneBy()`, `findAll()`/`findBy()`, `query().getMany()`/`getOne()`, а также внутренние выборки — eager-загрузка связей и `loadRelations()` (batch `IN (...)`) и загрузка инстанса внутри `delete()` |
+| `@BeforeRemove` | только `delete()`; сущность предварительно загружается через `find()`                                                                                                                                                            |
 
 Гарантии:
 
@@ -774,7 +797,11 @@ await executor.transaction().execute(async (trx) => {
 ### Standalone
 
 ```ts
-import { YdbTransactionManager, createExecutor, createDriver } from '@ycforge/ydb-orm';
+import {
+  YdbTransactionManager,
+  createExecutor,
+  createDriver,
+} from '@ycforge/ydb-orm';
 import { createAuth } from '@ycforge/auth';
 
 const driver = createDriver({
@@ -818,10 +845,10 @@ await txManager.runInTransaction(
     await OrderEntity.save(order, { trx });
   },
   {
-    isolation: 'snapshotReadWrite',   // serializableReadWrite (по умолчанию) | snapshotReadOnly | snapshotReadWrite
-    timeout: 5_000,                    // таймаут НА КАЖДУЮ ПОПЫТКУ (см. ниже)
-    signal: controller.signal,         // ГЛОБАЛЬНАЯ отмена: вся операция, все попытки
-    idempotent: true,                  // см. «Retry-семантика» ниже
+    isolation: 'snapshotReadWrite', // serializableReadWrite (по умолчанию) | snapshotReadOnly | snapshotReadWrite
+    timeout: 5_000, // таймаут НА КАЖДУЮ ПОПЫТКУ (см. ниже)
+    signal: controller.signal, // ГЛОБАЛЬНАЯ отмена: вся операция, все попытки
+    idempotent: true, // см. «Retry-семантика» ниже
   },
 );
 ```
@@ -854,9 +881,12 @@ await txManager.runInTransaction(async () => {
 });
 
 await txManager.runInTransaction(async () => {
-  await txManager.runInTransaction(async (sameTrx) => {
-    // та же транзакция, что и снаружи
-  }, { reuse: true });
+  await txManager.runInTransaction(
+    async (sameTrx) => {
+      // та же транзакция, что и снаружи
+    },
+    { reuse: true },
+  );
 });
 ```
 
@@ -877,10 +907,13 @@ YdbCoreModule.forRootAsync({
 
 // Standalone: через опции модуля (YdbModuleOptions)
 // или точечно, на один вызов:
-await txManager.runInTransaction(async () => {
-  await OrderEntity.save(order);          // уйдёт в транзакцию автоматически
-  await OrderEntity.save(other, { trx }); // явный trx тоже работает
-}, { ambient: true });
+await txManager.runInTransaction(
+  async () => {
+    await OrderEntity.save(order); // уйдёт в транзакцию автоматически
+    await OrderEntity.save(other, { trx }); // явный trx тоже работает
+  },
+  { ambient: true },
+);
 ```
 
 Правила безопасности:
@@ -895,7 +928,9 @@ await txManager.runInTransaction(async () => {
 Для отладки можно включить предупреждение о каждом запросе вне какой бы то ни было транзакции:
 
 ```ts
-transactions: { warnOutsideTransaction: true } // предупреждение на каждый такой запрос
+transactions: {
+  warnOutsideTransaction: true;
+} // предупреждение на каждый такой запрос
 ```
 
 По умолчанию выключено — предупреждения не шумят.
@@ -937,11 +972,11 @@ SDK (`@ydbjs/query`) при `idempotent: true` повторяет **весь к�
 
 SDK (`@ydbjs/query`) ретраит одиночные запросы и тело транзакции **внутри себя** (неограниченный бюджет по умолчанию, настройкам не поддаётся). ORM подключает свою политику **плагинами** в executor и транзакции так, чтобы слои повтора не перемножались. Приоритет слоёв детерминирован:
 
-| Конфигурация | Кто ретраит | Попытки |
-|---|---|---|
-| Политика выключена (по умолчанию) | только SDK (как в #98) | без изменений |
-| `retry` на executor'е / `YdbModuleOptions` | политика ORM для ЯВНО помеченных идемпотентных запросов; внутренний цикл SDK гасится через событие `retry` запроса | ровно `maxAttempts` обращений к БД |
-| `retry` в `runInTransaction()` | политика ORM: одна попытка тела на попытку политики (внутренний цикл SDK гасится защитным лимитом) | ровно `maxAttempts` исполнений колбэка |
+| Конфигурация                               | Кто ретраит                                                                                                        | Попытки                                |
+| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------ | -------------------------------------- |
+| Политика выключена (по умолчанию)          | только SDK (как в #98)                                                                                             | без изменений                          |
+| `retry` на executor'е / `YdbModuleOptions` | политика ORM для ЯВНО помеченных идемпотентных запросов; внутренний цикл SDK гасится через событие `retry` запроса | ровно `maxAttempts` обращений к БД     |
+| `retry` в `runInTransaction()`             | политика ORM: одна попытка тела на попытку политики (внутренний цикл SDK гасится защитным лимитом)                 | ровно `maxAttempts` исполнений колбэка |
 
 #### Правило идемпотентности (#27, fail-safe)
 
@@ -959,7 +994,7 @@ await OrderEntity.findBy({ status: 'new' }); // тоже один раз
 // ABORTED / UNAVAILABLE / OVERLOADED.
 const users = await UserEntity.findAll({}, { idempotent: true });
 await UserEntity.save(user, { idempotent: true }); // операция устойчива к повтору
-await executor`SELECT ...`.idempotent(true);       // прямой executor
+await executor`SELECT ...`.idempotent(true); // прямой executor
 ```
 
 Почему так: после двусмысленного сбоя транспорта (`UNAVAILABLE` и т.п.) невозможно знать, применилась ли запись на сервере. Повтор незнакомой записи может продублировать побочные эффекты, поэтому по умолчанию любой непомеченный запрос выполняется ровно один раз (внутренний цикл SDK для него тоже гасится). Помечайте `{ idempotent: true }` только операции, устойчивые к повтору. Пометка пробрасывается в SDK как `.idempotent(true)`.
@@ -972,7 +1007,10 @@ await executor`SELECT ...`.idempotent(true);       // прямой executor
 import { createAuth } from '@ycforge/auth';
 import { createExecutor, createDriver } from '@ycforge/ydb-orm';
 
-const driver = createDriver({ endpoint: '...', auth: createAuth({ type: 'anonymous' }) });
+const driver = createDriver({
+  endpoint: '...',
+  auth: createAuth({ type: 'anonymous' }),
+});
 
 // standalone:
 const executor = createExecutor(driver, { retry: { maxAttempts: 5 } });
@@ -1002,8 +1040,8 @@ await txManager.runInTransaction(
     await OrderEntity.save(order, { trx });
   },
   {
-    idempotent: true,   // семантика #98: колбэк обязан быть устойчивым к повтору
-    retry: true,        // или объект политики; нельзя совмещать с reuse
+    idempotent: true, // семантика #98: колбэк обязан быть устойчивым к повтору
+    retry: true, // или объект политики; нельзя совмещать с reuse
     maxAttempts: 5,
   },
 );
@@ -1028,22 +1066,31 @@ await txManager.runInTransaction(
 ```ts
 import { runWithRetry } from '@ycforge/ydb-orm';
 
-const result = await runWithRetry(async () => {
-  const user = await UserEntity.find({ uuid }, {});
-  const orders = await OrderEntity.findBy({ userId: user.uuid }, { limit: 50 });
-  return buildReport(user, orders);
-}, { maxAttempts: 5 });
+const result = await runWithRetry(
+  async () => {
+    const user = await UserEntity.find({ uuid }, {});
+    const orders = await OrderEntity.findBy(
+      { userId: user.uuid },
+      { limit: 50 },
+    );
+    return buildReport(user, orders);
+  },
+  { maxAttempts: 5 },
+);
 ```
 
 Не вкладывайте `runWithRetry()` внутрь уже покрытых политикой executor'а/`runInTransaction()` — это то самое перемножение, которое встроенные интеграции исключают. Точка расширения для нестандартных обёрток ошибок — `shouldRetry(error)`; утилиты `classifyYdbError()` / `isTransientYdbError()` доступны отдельно.
-
 
 ## Логирование запросов
 
 ### Standalone
 
 ```ts
-import { createExecutor, createDriver, ConsoleQueryLogger } from '@ycforge/ydb-orm';
+import {
+  createExecutor,
+  createDriver,
+  ConsoleQueryLogger,
+} from '@ycforge/ydb-orm';
 import { createAuth, authKeyFromFile } from '@ycforge/auth';
 
 const driver = createDriver({
@@ -1079,7 +1126,7 @@ YdbCoreModule.forRootAsync({
   - `string[]` — только перечисленные имена параметров или логические поля (для WHERE/SET ORM сравнивает и с `paramFields`, например `"email_encrypted_bi"`);
   - `RegExp` — только имена/логические поля по маске;
   - `(name) => boolean` — предикат приложения (получает и имя параметра, и логическое поле).
-  При opt-in длинные строки обрезаются до 64 символов. Blind-index хеши — обычные строки: по умолчанию маскируются, раскрываются только при явном opt-in на их имя.
+    При opt-in длинные строки обрезаются до 64 символов. Blind-index хеши — обычные строки: по умолчанию маскируются, раскрываются только при явном opt-in на их имя.
 
 ## Аутентификация
 
@@ -1226,7 +1273,10 @@ export class CreateUsers1755000000000 implements YdbMigration {
   readonly name = '1755000000000-CreateUsers';
 
   async up(executor: YdbExecutor): Promise<void> {
-    await executeSql(executor, 'CREATE TABLE `users` (`uuid` Uuid, PRIMARY KEY (`uuid`))');
+    await executeSql(
+      executor,
+      'CREATE TABLE `users` (`uuid` Uuid, PRIMARY KEY (`uuid`))',
+    );
   }
 
   async down(executor: YdbExecutor): Promise<void> {
@@ -1268,14 +1318,14 @@ ydb-orm completion bash                   # скрипт shell-автодопо�
 
 `migration:check`, `migration:status` и `migration:show` используют единый **read-only** workflow: команды только читают состояние (`DescribeTable` для `ydb_migrations` + голый `SELECT` записей; для сущностей — `DescribeTable`) и ничего не меняют — в частности, таблица учёта **не создаётся и не изменяется** (никакого `CREATE TABLE`/`ALTER TABLE`). Различимые состояния:
 
-| Состояние      | Exit-код | Значение |
-| -------------- | -------- | -------- |
-| готово         | 0        | все миграции применены; схема совпадает, если проверялась |
-| `pending`      | 1        | есть неприменённые миграции |
+| Состояние      | Exit-код | Значение                                                                                                                       |
+| -------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| готово         | 0        | все миграции применены; схема совпадает, если проверялась                                                                      |
+| `pending`      | 1        | есть неприменённые миграции                                                                                                    |
 | `interrupted`  | 2        | есть прерванные миграции (`state='started'`, #101): прошлый запуск оборвался посреди миграции, БД может быть частично изменена |
-| `schema-drift` | 3        | схема БД расходится с метаданными сущностей (проверяется только если в конфиге задан массив `entities`) |
-| `modified`     | 4        | содержимое применённой миграции изменилось после применения (#101) |
-| ошибка команды | 5        | не удалось подключиться/прочитать состояние/неожиданный сбой |
+| `schema-drift` | 3        | схема БД расходится с метаданными сущностей (проверяется только если в конфиге задан массив `entities`)                        |
+| `modified`     | 4        | содержимое применённой миграции изменилось после применения (#101)                                                             |
+| ошибка команды | 5        | не удалось подключиться/прочитать состояние/неожиданный сбой                                                                   |
 
 Прерванные и изменённые миграции явно НЕ считаются успешно применёнными; orphan-записи (файл удалён после применения) выводятся в отчёте, но сами по себе готовность не ломают. При нескольких состояниях exit-код выбирается по приоритету: `interrupted` → `modified` → `pending` → `schema-drift`.
 
@@ -1310,7 +1360,12 @@ const created = createEntityFileFromSpec('./src', {
   tableName: 'orders',
   columns: [
     { name: 'uuid', type: 'Uuid', primary: true },
-    { name: 'status', type: 'Utf8', enumValues: ['active'], enumStorage: 'Utf8' },
+    {
+      name: 'status',
+      type: 'Utf8',
+      enumValues: ['active'],
+      enumStorage: 'Utf8',
+    },
     { name: 'created_at', type: 'Timestamp', createDate: true },
   ],
 });
@@ -1381,7 +1436,7 @@ import { UserEntity } from './src/user.entity.js';
 export default {
   endpoint: process.env.YDB_ENDPOINT!,
   auth: createAuth(authKeyFromFile('./authorized_key.json')),
-  entities: [UserEntity],        // нужно для migration:generate
+  entities: [UserEntity], // нужно для migration:generate
   migrationsDir: './migrations', // опционально
 };
 ```
@@ -1429,7 +1484,12 @@ Service и `UpdateOffsetsInTransaction`; доступность зависит �
 коду: замены общей транзакции независимыми операциями нет.
 
 ```ts
-import { YdbTopics, YdbTransactionManager, createDriver, createExecutor } from '@ycforge/ydb-orm';
+import {
+  YdbTopics,
+  YdbTransactionManager,
+  createDriver,
+  createExecutor,
+} from '@ycforge/ydb-orm';
 
 const driver = await createDriver(options); // endpoint + auth или credentialsProvider
 const executor = createExecutor(driver, options);
@@ -1438,12 +1498,18 @@ const transactions = new YdbTransactionManager(executor);
 
 try {
   // Вне транзакции: явная отправка и фиксация прочитанного offset.
-  const writer = topics.raw.createWriter({ topic: '/local/news', producer: 'publisher-1' });
+  const writer = topics.raw.createWriter({
+    topic: '/local/news',
+    producer: 'publisher-1',
+  });
   writer.write(new TextEncoder().encode('NewsPublished'));
   await writer.flush();
   if ('close' in writer) await writer.close();
 
-  const reader = topics.raw.createReader({ topic: '/local/news', consumer: 'search-indexer' });
+  const reader = topics.raw.createReader({
+    topic: '/local/news',
+    consumer: 'search-indexer',
+  });
   for await (const batch of reader.read({ limit: 10, waitMs: 1000 })) {
     for (const message of batch) await processMessage(message.payload);
     if ('commit' in reader) await reader.commit(batch);
@@ -1451,24 +1517,47 @@ try {
   if ('close' in reader) await reader.close();
 
   // Таблица + событие: единый commit или rollback.
-  await transactions.runInTransaction(async (trx) => {
-    await NewsEntity.save(news, { trx });
-    const writer = topics.raw.createWriter({ topic: '/local/news', producer: 'publisher-1' }, { trx });
-    writer.write(new TextEncoder().encode(JSON.stringify({ type: 'NewsPublished', id: news.uuid })));
-    // Перед commit SDK дождётся flush; вручную закрывать этот writer нельзя.
-  }, { idempotent: false });
+  await transactions.runInTransaction(
+    async (trx) => {
+      await NewsEntity.save(news, { trx });
+      const writer = topics.raw.createWriter(
+        { topic: '/local/news', producer: 'publisher-1' },
+        { trx },
+      );
+      writer.write(
+        new TextEncoder().encode(
+          JSON.stringify({ type: 'NewsPublished', id: news.uuid }),
+        ),
+      );
+      // Перед commit SDK дождётся flush; вручную закрывать этот writer нельзя.
+    },
+    { idempotent: false },
+  );
 
   // Входной offset + таблица + выходной топик: единая транзакция.
-  await transactions.runInTransaction(async (trx, signal) => {
-    const reader = topics.raw.createReader({ topic: '/local/news', consumer: 'processor' }, { trx });
-    const writer = topics.raw.createWriter({ topic: '/local/processed', producer: 'processor-1' });
-    for await (const batch of reader.read({ limit: 10, waitMs: 1000, signal })) {
-      for (const message of batch) {
-        await processInDatabase(message, trx);
-        writer.write(message.payload);
+  await transactions.runInTransaction(
+    async (trx, signal) => {
+      const reader = topics.raw.createReader(
+        { topic: '/local/news', consumer: 'processor' },
+        { trx },
+      );
+      const writer = topics.raw.createWriter({
+        topic: '/local/processed',
+        producer: 'processor-1',
+      });
+      for await (const batch of reader.read({
+        limit: 10,
+        waitMs: 1000,
+        signal,
+      })) {
+        for (const message of batch) {
+          await processInDatabase(message, trx);
+          writer.write(message.payload);
+        }
       }
-    }
-  }, { ambient: true, idempotent: false, signal: AbortSignal.timeout(30_000) });
+    },
+    { ambient: true, idempotent: false, signal: AbortSignal.timeout(30_000) },
+  );
 } finally {
   await topics.close(); // также доступен await using
   driver.close();
@@ -1533,7 +1622,8 @@ import { YdbTopics, getTopicsToken } from '@ycforge/ydb-orm/nest';
 class NewsService {
   constructor(
     private readonly topics: YdbTopics,
-    @Inject(getTopicsToken('reporting')) private readonly reportingTopics: YdbTopics,
+    @Inject(getTopicsToken('reporting'))
+    private readonly reportingTopics: YdbTopics,
   ) {}
 }
 ```
@@ -1644,17 +1734,10 @@ async function bootstrap() {
 
 ### Изменения поведения и переход существующих приложений
 
-- `findAll()` без `limit` запрашивает 101 строку для проверки границы. Если
-  совпадений больше 100, выбрасывает ошибку с предложением `findAllPaged()`;
-  первые 100 больше не возвращаются как якобы полный результат. При явном
-  `limit` остаётся ограниченная выборка (максимум 1000 строк).
-- `await Entity.findAllPaged(where, { pageSize: 500 })` возвращает все строки
-  страницами с сортировкой по полному PK; опциональный `limit` задаёт общий
-  предел, `offset` — начальную позицию. Метод есть и у Repository. Результат
-  накапливается в памяти; при больших объёмах выбирайте ограниченную выборку.
-  Между страницами без транзакции возможны изменения набора строк; для
-  согласованного снимка передавайте один `{ trx }` на всё чтение. OFFSET
-  увеличивает стоимость поздних страниц, особенно на больших таблицах.
+- `findAll()` без `limit` возвращает все matching строки без неявного
+  LIMIT. При явном `limit` остаётся ограниченная выборка (максимум
+  1000 строк). Метод `findAllPaged()` считается устаревшим — используйте
+  `findAll()`.
 - В JSON-полях обычная строка теперь всегда является **JSON-значением**:
   `'hello'` записывается как `"hello"`; `'123'` остаётся строкой при чтении.
   Для уже сериализованного текста используйте `rawJson('{"x":1}')` из основного
