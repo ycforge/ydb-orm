@@ -249,7 +249,8 @@ export class YdbCoreModule {
       providers: [
         {
           provide: tokens.topics,
-          useFactory: (driver: Driver) => new YdbTopics(driver),
+          useFactory: (driver: Driver) =>
+            new YdbTopics(driver, { connectionName: name }),
           inject: [tokens.driver],
         },
         {

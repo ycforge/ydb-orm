@@ -84,7 +84,10 @@ suite('YDB Topics: реальные commit/rollback (#265)', () => {
   }
 
   async function readMessages(path: string): Promise<TopicMessage[]> {
-    const reader = topics.createReader({ topic: path, consumer: 'processor' });
+    const reader = topics.raw.createReader({
+      topic: path,
+      consumer: 'processor',
+    });
     const messages: TopicMessage[] = [];
     try {
       for await (const batch of reader.read({
@@ -101,7 +104,7 @@ suite('YDB Topics: реальные commit/rollback (#265)', () => {
 
   it('вне транзакции offset фиксируется только явным commit(batch)', async () => {
     const path = await provision('manual_commit');
-    const writer = topics.createWriter({
+    const writer = topics.raw.createWriter({
       topic: path,
       producer: 'manual_commit',
     });
@@ -109,7 +112,10 @@ suite('YDB Topics: реальные commit/rollback (#265)', () => {
     await writer.flush();
     if ('close' in writer) await writer.close();
     expect(await readMessages(path)).toHaveLength(1);
-    const reader = topics.createReader({ topic: path, consumer: 'processor' });
+    const reader = topics.raw.createReader({
+      topic: path,
+      consumer: 'processor',
+    });
     try {
       let count = 0;
       for await (const batch of reader.read({
@@ -130,7 +136,10 @@ suite('YDB Topics: реальные commit/rollback (#265)', () => {
   it('retry создаёт новые ресурсы и не фиксирует offset или публикацию неуспешной попытки', async () => {
     const input = await provision('retry_in');
     const output = await provision('retry_out');
-    const seed = topics.createWriter({ topic: input, producer: 'retry_seed' });
+    const seed = topics.raw.createWriter({
+      topic: input,
+      producer: 'retry_seed',
+    });
     seed.write(new TextEncoder().encode('source'));
     await seed.flush();
     if ('close' in seed) await seed.close();
@@ -140,7 +149,7 @@ suite('YDB Topics: реальные commit/rollback (#265)', () => {
       async (trx, signal) => {
         attempts += 1;
         first ??= trx;
-        const reader = topics.createReader(
+        const reader = topics.raw.createReader(
           { topic: input, consumer: 'processor' },
           { trx },
         );
@@ -152,7 +161,7 @@ suite('YDB Topics: реальные commit/rollback (#265)', () => {
         }))
           count += batch.length;
         expect(count).toBe(1);
-        const writer = topics.createWriter(
+        const writer = topics.raw.createWriter(
           { topic: output, producer: 'retry_result' },
           { trx },
         );
@@ -166,7 +175,7 @@ suite('YDB Topics: реальные commit/rollback (#265)', () => {
     );
     expect(attempts).toBe(2);
     expect(() =>
-      topics.createWriter({ topic: output }, { trx: first }),
+      topics.raw.createWriter({ topic: output }, { trx: first }),
     ).toThrow('live transaction');
     expect(await readMessages(output)).toHaveLength(1);
     expect(await readMessages(input)).toHaveLength(0);
@@ -179,7 +188,10 @@ suite('YDB Topics: реальные commit/rollback (#265)', () => {
         const input = await provision(`${name}_in`);
         const output = await provision(`${name}_out`);
         if (scenario !== 'table-topic') {
-          const writer = topics.createWriter({ topic: input, producer: name });
+          const writer = topics.raw.createWriter({
+            topic: input,
+            producer: name,
+          });
           writer.write(new TextEncoder().encode('source'));
           await writer.flush();
           if ('close' in writer) await writer.close();
@@ -187,7 +199,7 @@ suite('YDB Topics: реальные commit/rollback (#265)', () => {
         const result = manager.runInTransaction(
           async (trx, signal) => {
             if (scenario !== 'table-topic') {
-              const reader = topics.createReader(
+              const reader = topics.raw.createReader(
                 { topic: input, consumer: 'processor' },
                 { trx },
               );
@@ -206,7 +218,7 @@ suite('YDB Topics: реальные commit/rollback (#265)', () => {
               )`UPSERT INTO ${identifier(table)} (id) VALUES (${name})`;
             if (scenario !== 'topic-table') {
               // Exercise ambient together with an explicit trx for reader and SQL.
-              const writer = topics.createWriter({
+              const writer = topics.raw.createWriter({
                 topic: output,
                 producer: `${name}_result`,
               });

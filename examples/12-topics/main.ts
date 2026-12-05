@@ -60,7 +60,7 @@ async function main(): Promise<void> {
     await tx.runInTransaction(
       async (trx) => {
         await NewsEntity.save(news, { trx });
-        const writer = topics.createWriter(
+        const writer = topics.raw.createWriter(
           { topic: NEWS_TOPIC, producer: 'news-publisher' },
           { trx },
         );
@@ -78,11 +78,11 @@ async function main(): Promise<void> {
     // --- Обработка: offset входа + таблица + выход одним commit ---
     await tx.runInTransaction(
       async (trx, attemptSignal) => {
-        const reader = topics.createReader(
+        const reader = topics.raw.createReader(
           { topic: NEWS_TOPIC, consumer: CONSUMER },
           { trx },
         );
-        const writer = topics.createWriter(
+        const writer = topics.raw.createWriter(
           { topic: PROCESSED_TOPIC, producer: 'news-processor' },
           { trx },
         );

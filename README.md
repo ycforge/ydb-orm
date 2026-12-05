@@ -344,7 +344,7 @@ export class ReportService {
 
 ### Изоляция настроек транзакций
 
-Настройки `ambient` и `warnOutsideTransaction` привязаны к конкретной конфигурации через её скоуп. Изолированность гарантирована: `ambient: true` в конфигурации `'reporting'` не влияет на `'default'`, и наоборот.
+Настройки `ambient` и `warnOutsideTransaction` привязаны к конкретной конфигурации через её скоуп. Изолированность гарантирована: `ambient: true` в конфигурации `'reporting'` не влияет на `'default'`, и наоборот. При активной ambient-транзакции запрос сущности другой конфигурации завершается ошибкой до отправки SQL, в том числе при явной передаче `{ trx }` этой транзакции. Выполняйте операции другой БД вне этого контекста или в её собственной транзакции. Ambient-контекст не заменяет регистрацию сущности через `forFeature`/`configureEntities`.
 
 ### Миграция с одиночной конфигурации
 
@@ -371,7 +371,13 @@ await UserEntity.insertMany([u1, u2]);              // батчи по 100
 await user.loadRelations(['roles']);
 ```
 
-`QueryOptions`: `trx`, `timeout` (мс), `signal` (AbortSignal), `limit` (по умолчанию 100, макс 1000; семантика та же, что у `limit()` билдера — см. таблицу ниже: `0` → пустой результат, отрицательное/дробное — ошибка `Invalid LIMIT`), `offset`.
+`QueryOptions`: `trx`, `timeout` (мс), `signal` (AbortSignal), `idempotent`, `limit`, `offset`, `select`. Явный `limit` имеет семантику билдера (0 → пустой результат, максимум 1000, отрицательное/дробное → ошибка). Без `limit` метод `findAll` возвращает не более 100 строк и отклоняет переполнение; для всех страниц используйте `findAllPaged`. У QueryBuilder остаётся защитный предел 100 по умолчанию.
+
+`insertMany()` обрабатывает вход батчами по 100 строк: шифрование и удержание данных ограничены текущим батчем. Как и при ошибке записи SQL-батча, сбой предобработки/шифрования в более позднем батче оставляет ранее записанные батчи в БД (частичная вставка); операция целиком не откатывается.
+
+Явная проекция (`select` в `find`/`findAll` или `select()` в QueryBuilder) при выборе `@YdbEncrypted`-поля автоматически добавляет в SQL недостающие `@YdbSecurityAAD`-колонки — иначе дешифровка построила бы неполный аутентифицированный контекст. Эти добавленные поля будут присутствовать и в возвращённом инстансе (и в `toJSON()`). Поля с `aadOverride` дополнительных колонок не требуют.
+
+`count()` возвращает `Promise<number>`. YDB отдаёт `COUNT(*)` как Int64, который может прийти из драйвера в виде `bigint`, `number` или `string`. Значения до `Number.MAX_SAFE_INTEGER` (2^53 − 1 = `9007199254740991`) возвращаются точно; значение выше диапазона безопасных целых не представимо типом `number` без потери точности, поэтому вместо молчаливого округления `count()` бросает ошибку с фактическим значением. Сужайте выборку через `where`, чтобы считать меньше строк. `QueryBuilder.getCount()` использует ту же семантику.
 
 `insertMany()` обрабатывает вход батчами по 100 строк: шифрование и удержание данных ограничены текущим батчем. Как и при ошибке записи SQL-батча, сбой предобработки/шифрования в более позднем батче оставляет ранее записанные батчи в БД (частичная вставка); операция целиком не откатывается.
 
@@ -495,7 +501,7 @@ await UserEntity.findAll({
 - `@OneToMany` / `@ManyToOne` / `@OneToOne` / `@ManyToMany` — relations; `@EagerLoad([...])` — batch-загрузка одним `IN (...)` запросом (без N+1). `@ManyToMany` требует `@JoinTable('join_table_name')` на владеющей стороне; join-таблица попадает в schema sync и миграции автоматически.
 - `@YdbIndex({ columns, name? })` — вторичный индекс (GLOBAL SYNC); класс-декоратор, можно несколько. Имя по умолчанию `{table}__{col1}_{col2}`. Попадает в CREATE TABLE при schema sync и в `migration:generate` для новых таблиц.
 - `@YdbEnum({ values, storage? })` — enum-колонка. `storage: 'Utf8'` (по умолчанию) хранит строковое значение enum; `storage: 'Int32'` — порядковый номер значения в `values`. Навешивается на свойство вместе с `@YdbColumn` соответствующего типа (`Utf8` или `Int32`).
-- `@YdbCreateDateColumn()` / `@YdbUpdateDateColumn()` — колонка автоматически заполняется `new Date()`: `@YdbCreateDateColumn` — на вставке (при значении `undefined` → если задано явно, не перезаписывается); `@YdbUpdateDateColumn` — на вставке и на обновлении: `save()` существующей записи перезаписывает поле всегда, `updateBy` и `insertMany` заполняют только если значение не задано. Объявляется на свойстве вместе с `@YdbColumn('Timestamp')`.
+- `@YdbCreateDateColumn()` / `@YdbUpdateDateColumn()` — колонка автоматически заполняется `new Date()`: `@YdbCreateDateColumn` — на вставке (при значении `undefined` → если задано явно, не перезаписывается); `@YdbUpdateDateColumn` — на вставке и на обновлении: `save()` существующей записи перезаписывает поле всегда, `updateBy` и `insertMany` заполняют только если значение не задано. Сам объявляет `Timestamp`, если тип колонки не задан явно.
 - `@YdbTtl({ interval, column, unit? })` — декларативный TTL таблицы (класс-декоратор, один раз на класс). `interval` — ISO 8601 duration (`"PT2H"`, `"P30D"`); `column` — обязательная колонка, объявленная через `@YdbColumn` (типы `Date`/`Datetime`/`Timestamp` без `unit`, либо числовые `Uint32`/`Uint64`/`DyNumber` — тогда обязателен `unit`); `unit` — единица для числовой колонки (`seconds` | `milliseconds` | `microseconds` | `nanoseconds`). Генерирует секцию `WITH (TTL = Interval(...) ON column)` в CREATE TABLE. Ошибки формата бросаются сразу при декорировании, несовместимость со схемой сущности — при инициализации модуля.
 - `@BeforeInsert` / `@AfterInsert` / `@BeforeUpdate` / `@AfterFind` / `@BeforeRemove` — lifecycle-хуки (метод-декораторы без скобок). Подробности и гарантии вызовов — в разделе [Lifecycle hooks](#lifecycle-hooks).
 
@@ -604,7 +610,16 @@ WARNING при использовании) вынесена в отдельны�
 только в тестах через `devDependencies`. Готовые боевые провайдеры (AES-256-GCM,
 HMAC-SHA256, KMS) — в пакете `@ycforge/orm-security-providers`.
 
-При `updateBy()` для зашифрованного поля ORM собирает AAD из значений AAD-полей, зафиксированных в `where` (например, по PK). Если AAD не может быть однозначно определён из предиката, ORM бросает ошибку — для явного переопределения можно использовать `aadOverride` в `@YdbEncrypted({ aadOverride: '...' })`.
+При `updateBy()` для зашифрованного поля все компоненты PK должны быть заданы
+прямыми равенствами или `{ $eq: value }` на верхнем уровне where. AAD берётся из
+тех же однозначных значений. `aadOverride` меняет только дополнительный AAD и
+не отключает привязку к PK. Для массового изменения зашифрованного поля нужно
+читать строки и вызывать `save()` для каждой (при необходимости в одной транзакции).
+Очистка поля через `null` не создаёт ciphertext и допускает массовый фильтр.
+
+**`updateBy()` не меняет `@YdbSecurityAAD`-поля.** AAD аутентифицируется в каждом ciphertext, а bulk-обновление не перешифровывает существующие значения. Поэтому патч, содержащий AAD-поле (обычно это PK), отвергается до выполнения запроса: иначе строки стали бы нерасшифровываемыми. Используйте `save()` для перешифровки сущности или обновляйте только не-AAD поля.
+
+**Контракт `updateBy()` для lazy-полей — только plaintext.** В отличие от `save()`, `updateBy()` принимает обычный патч и не знает, что значение скопировано из ещё не расшифрованного `@YdbEncrypted({ lazy: true })` поля. Поэтому ciphertext (`Uint8Array`/`Buffer`) в патче отвергается до выполнения запроса: сначала получите plaintext через `await entity.decryptField('field')` / `await entity.decryptLazyFields()` и передайте его, либо не включайте поле в патч, чтобы оставить значение в БД без изменений. Обычные `string`/`number`/`boolean` значения шифруются как прежде.
 
 **`updateBy()` не меняет `@YdbSecurityAAD`-поля.** AAD аутентифицируется в каждом ciphertext, а bulk-обновление не перешифровывает существующие значения. Поэтому патч, содержащий AAD-поле (обычно это PK), отвергается до выполнения запроса: иначе строки стали бы нерасшифровываемыми. Используйте `save()` для перешифровки сущности или обновляйте только не-AAD поля.
 
@@ -699,6 +714,72 @@ YdbCoreModule.forRootAsync({
 - **Graceful shutdown**: драйвер, созданный модулем, закрывается в `onApplicationShutdown` (включите `app.enableShutdownHooks()`). Драйверы, переданные извне через `overrideProvider`, не закрываются. Опция `driverFactory` позволяет подставить собственную фабрику драйвера — такой драйвер считается принадлежащим модулю и тоже закрывается.
 
 ## Транзакции
+
+### Нативная транзакция SDK и YDB Topics (getNativeTransaction)
+
+Внутри транзакционного колбэка можно получить **нативный объект транзакции SDK**
+(`@ydbjs/query` TX) и передать его напрямую в транзакционные writer/reader
+`@ydbjs/topic` (`createTxWriter` / `createTxReader`). Это позволяет одной
+YDB-транзакцией атомарно изменить таблицу и записать сообщение в топик — например,
+вместо паттерна outbox, когда таблица и топик живут в одной БД:
+
+```ts
+import { topic as createTopicClient } from '@ydbjs/topic';
+import { getNativeTransaction } from '@ycforge/ydb-orm';
+
+const topics = createTopicClient(driver);
+
+await txManager.runInTransaction(async (trx) => {
+  const nativeTx = getNativeTransaction(trx); // тот же объект, что отдал SDK
+
+  // Изменение таблицы через ORM — как обычно.
+  await OrderEntity.save(order, { trx });
+
+  // Транзакционный writer Topics на ТОЙ ЖЕ транзакции.
+  const writer = topics.createTxWriter(nativeTx, {
+    topic: `${dbPath}/orders-events`,
+    producer: 'order-service',
+  });
+  writer.write(new TextEncoder().encode(JSON.stringify(eventPayload)));
+  await writer.flush();
+  // Commit/close writer вручную НЕ нужны: хук onCommit у writer сработает
+  // до коммита транзакции (SDK сам завершит транзакцию после возврата колбэка).
+});
+```
+
+Работает и на уровне executor'а:
+
+```ts
+await executor.transaction().execute(async (trx) => {
+  const writer = topics.createTxWriter(getNativeTransaction(trx), { topic });
+  await trx`UPSERT INTO orders ...`;
+  writer.write(...);
+  await writer.flush();
+});
+```
+
+Свойства и границы гарантии:
+
+- **Атомарность — это атомарность изменений YDB** (строка таблицы + сообщение
+  топика в одной БД), а не «ровно один раз» для внешних систем: HTTP-вызов или
+  отправка в ГАС внутри транзакции не откатываются и не повторяются —
+  такие эффекты остаются на совести приложения.
+- **Жизненный цикл транзакции управляется ORM и SDK**: приложение не коммитит,
+  не откатывает и не закрывает транзакцию; при исключении в колбэке SDK
+  откатывает и строку, и сообщение (сервер мог подтвердить отправку как
+  `writtenInTx`, но после отката сообщение потребителю недоступно).
+- **Каждая попытка — новая транзакция**: при retry-политике/`idempotent`
+  колбэк исполняется заново и получает новый объект транзакции; writer
+  предыдущей попытки использовать нельзя (его хуки уже отработали). Регистрируйте
+  writer внутри колбэка на каждой попытке.
+- `getNativeTransaction()` вне транзакции (или после её завершения) бросает
+  понятную ошибку — обычный executor не «притворяется» активной транзакцией.
+  Обёртки executor'а (логирование, retry-политика) и вложенные вызовы с
+  `reuse: true` видят ту же нативную транзакцию.
+- YQL `INSERT INTO topic` **не** заменяет транзакционный writer.
+- Альтернатива: `YdbTopics` из самой ORM уже умеет транзакционные
+  reader/writer через `{ trx }` — `getNativeTransaction` нужен, когда
+  приложение работает с `@ydbjs/topic` напрямую.
 
 ### Standalone
 
@@ -1367,12 +1448,12 @@ const transactions = new YdbTransactionManager(executor);
 
 try {
   // Вне транзакции: явная отправка и фиксация прочитанного offset.
-  const writer = topics.createWriter({ topic: '/local/news', producer: 'publisher-1' });
+  const writer = topics.raw.createWriter({ topic: '/local/news', producer: 'publisher-1' });
   writer.write(new TextEncoder().encode('NewsPublished'));
   await writer.flush();
   if ('close' in writer) await writer.close();
 
-  const reader = topics.createReader({ topic: '/local/news', consumer: 'search-indexer' });
+  const reader = topics.raw.createReader({ topic: '/local/news', consumer: 'search-indexer' });
   for await (const batch of reader.read({ limit: 10, waitMs: 1000 })) {
     for (const message of batch) await processMessage(message.payload);
     if ('commit' in reader) await reader.commit(batch);
@@ -1382,15 +1463,15 @@ try {
   // Таблица + событие: единый commit или rollback.
   await transactions.runInTransaction(async (trx) => {
     await NewsEntity.save(news, { trx });
-    const writer = topics.createWriter({ topic: '/local/news', producer: 'publisher-1' }, { trx });
+    const writer = topics.raw.createWriter({ topic: '/local/news', producer: 'publisher-1' }, { trx });
     writer.write(new TextEncoder().encode(JSON.stringify({ type: 'NewsPublished', id: news.uuid })));
     // Перед commit SDK дождётся flush; вручную закрывать этот writer нельзя.
   }, { idempotent: false });
 
   // Входной offset + таблица + выходной топик: единая транзакция.
   await transactions.runInTransaction(async (trx, signal) => {
-    const reader = topics.createReader({ topic: '/local/news', consumer: 'processor' }, { trx });
-    const writer = topics.createWriter({ topic: '/local/processed', producer: 'processor-1' });
+    const reader = topics.raw.createReader({ topic: '/local/news', consumer: 'processor' }, { trx });
+    const writer = topics.raw.createWriter({ topic: '/local/processed', producer: 'processor-1' });
     for await (const batch of reader.read({ limit: 10, waitMs: 1000, signal })) {
       for (const message of batch) {
         await processInDatabase(message, trx);
@@ -1404,7 +1485,7 @@ try {
 }
 ```
 
-`createReader`/`createWriter` принимают вторым аргументом `{ trx }`. Без него
+`topics.raw.createReader`/`topics.raw.createWriter` принимают вторым аргументом `{ trx }`. Без него
 они присоединяются к активной ambient-транзакции, если она включена. Внутри
 активной транзакции без ambient создание ресурса без `{ trx }` — ошибка:
 ресурс не может тихо выйти из транзакции (writer опубликовал бы сообщение
@@ -1426,6 +1507,23 @@ try {
 в каждой попытке callback; их закрытием управляют хуки SDK. Методы ручного
 закрытия у транзакционных фасадов намеренно отсутствуют: раннее закрытие reader
 удалило бы накопленные offset до commit.
+
+### Высокоуровневый API
+
+Поверх `topics.raw.*` доступен типизированный слой: `defineTopic` (кодек и
+schema), `publish`/`publishMany`, `writer` (собственный буфер, `flush`,
+`abort`) и `consume` (plain consumer: дедупликация в пределах батча, commit,
+`stop`). Он работает вне транзакций; `topics.raw.*` остаётся SDK escape hatch
+для транзакционных сценариев, а `getNativeTransaction(trx)` — доступ к нативной
+транзакции SDK, например для совместной записи в таблицу и топик.
+
+При `topics.close()` потребители останавливаются отдельным ограничением (не
+более 5 с), user-held writer'ы сначала сливаются (`drain`), а при истечении
+`shutdownTimeoutMs` (по умолчанию 30 000, максимум `2^31 - 1`) прерываются
+через `abort()` с предупреждением и числом невыданных результатов. Writer'ы
+одноразовых `publish`/`publishMany` при shutdown прерываются, чтобы не
+отнимать результат у незавершённой публикации. `writer.abort()` освобождает
+producer сразу, не дожидаясь flush.
 
 При rollback изменения таблиц, выходные сообщения и продвижение входного offset
 не сохраняются. После ошибки commit результат может быть неизвестен вызывающему
@@ -1469,3 +1567,115 @@ YDB_ENDPOINT=grpc://localhost:2136/local YDB_AUTH_TYPE=anonymous \
 
 Тесты создают уникальные временные топики, consumer и таблицу, а затем удаляют
 их. Используйте тестовую БД и учётную запись с соответствующими правами.
+
+## Привязка шифрования к записи
+
+`YdbEncryptionContext.primaryKeyValue` для encrypt/decrypt — канонический JSON:
+`["pk:v1", [[имя, тип YDB, значение], ...]]`. Все компоненты обязательны;
+отсутствующий PK не заменяется частичной строкой. Значения нормализуются к
+представлению, сохраняемому SDK: UUID, точность Date/Datetime/Timestamp, Bytes,
+Int64 и enum. Blind-index поиск не требует PK; провайдер должен разделять
+индексы по таблице и полю, не включая идентичность конкретной строки.
+
+Явная проекция зашифрованного поля автоматически включает полный PK, даже при
+`aadOverride`, а также необходимые AAD-поля. Eager и lazy decrypt получают одну
+и ту же идентичность записи. `save()` не переиспользует pending lazy ciphertext,
+если PK или AAD изменились: сначала вызовите `decryptField()`/`decryptLazyFields()`,
+**до изменения привязки**, затем меняйте поля и сохраняйте plaintext. Иначе
+запись отклоняется до SQL. Lazy decrypt после изменения привязки также
+отклоняется; сначала восстановите исходные значения ключа/AAD.
+
+Боевые провайдеры `orm-security-providers` дополнительно аутентифицируют
+таблицу, поле, полный PK и AAD. При использовании одного ключа для нескольких
+БД задавайте разные `domain` у провайдеров. Новый формат beta-провайдеров и
+blind indexes несовместим со старым; автоматический legacy-read для них не
+предусмотрен. Кастомным провайдерам, использующим primaryKeyValue, нужно учесть
+новый формат PK перед обновлением.
+
+## Serverless: безопасные настройки и сборка
+
+```ts
+import { serverlessYdbOptions } from '@ycforge/ydb-orm';
+
+const options = serverlessYdbOptions({
+  endpoint: process.env.YDB_ENDPOINT!,
+  auth, // готовый AuthManager
+  // Переопределяйте лимит с учётом параллельности и RU-бюджета.
+  poolOptions: { maxSize: 4 },
+});
+```
+
+Профиль задаёт `sync: false`, `minSize: 0`, `maxSize: 4`,
+`waitQueueFactor: 2`, `ydb.sdk.ready_timeout_ms: 10000` и
+`ydb.sdk.discovery_timeout_ms: 5000`. Это отправная точка, а не оптимальные
+значения для любой нагрузки. Явно заданные параметры имеют приоритет.
+
+Пул принадлежит экземпляру приложения: 20 тёплых функций с `maxSize: 4`
+могут создать до 80 сессий. Начните с 1–4 сессий на функцию, измеряйте очередь,
+задержку запросов и перегрузки, затем увеличивайте лимит. `minSize` у текущего
+SDK не прогревает сессии заранее. `poolOptions.sessionTimeout` SDK не
+поддерживает: теперь неизвестные опции отвергаются вместо молчаливого
+игнорирования. Для idle-соединений смотрите
+`driverOptions['ydb.sdk.connection_idle_timeout_ms']` — это таймаут соединения,
+а не сессии пула.
+
+Задавайте дедлайн операции явно, например
+`{ signal: AbortSignal.timeout(5000), timeout: 3000 }`. Общий бюджет функции
+должен включать ready/discovery, запросы и возможные повторы. Создавайте
+Driver/ORM один раз вне handler и переиспользуйте на тёплых вызовах; не
+закрывайте общий Driver после каждого запроса.
+
+Для production применяйте миграции при развёртывании, оставляя `sync: false`.
+При `sync: true` библиотека обязана проверить актуальную схему: описание таблиц
+теперь выполняется группами до четырёх параллельных RPC, а DDL — последовательно
+после успешной проверки описаний. Между холодными экземплярами кеша схемы нет;
+задержка проверки не может исчезнуть без отказа от проверки. На serverless
+ответ `SCHEME_ERROR` без issues дополнительно проверяется через
+Scheme.DescribePath; неоднозначные и permission-ошибки не превращаются в
+CREATE TABLE. Для такого fallback нужны права вызова Scheme API.
+
+### CommonJS и NestJS/esbuild
+
+Основная сборка остаётся ESM; для CommonJS есть асинхронный мост, не зависящий
+от синхронного `require(esm)` и не создающий вторую копию ORM:
+
+```js
+const { load, loadNest } = require('@ycforge/ydb-orm/cjs');
+async function bootstrap() {
+  const { YdbSchemaSyncer } = await load();
+  const { YdbCoreModule } = await loadNest(); // требует NestJS peer dependencies
+}
+```
+
+Синхронный `require('@ycforge/ydb-orm')` не является переносимым способом
+потребления ESM. Поддерживаемый runtime — Node ≥22.18.0. Полный проверяемый
+пример `tsc → esbuild`, настройки metadata для DI и external dependencies:
+[examples/serverless-nest](examples/serverless-nest/README.md).
+
+### Изменения поведения и переход существующих приложений
+
+- `findAll()` без `limit` запрашивает 101 строку для проверки границы. Если
+  совпадений больше 100, выбрасывает ошибку с предложением `findAllPaged()`;
+  первые 100 больше не возвращаются как якобы полный результат. При явном
+  `limit` остаётся ограниченная выборка (максимум 1000 строк).
+- `await Entity.findAllPaged(where, { pageSize: 500 })` возвращает все строки
+  страницами с сортировкой по полному PK; опциональный `limit` задаёт общий
+  предел, `offset` — начальную позицию. Метод есть и у Repository. Результат
+  накапливается в памяти; при больших объёмах выбирайте ограниченную выборку.
+  Между страницами без транзакции возможны изменения набора строк; для
+  согласованного снимка передавайте один `{ trx }` на всё чтение. OFFSET
+  увеличивает стоимость поздних страниц, особенно на больших таблицах.
+- В JSON-полях обычная строка теперь всегда является **JSON-значением**:
+  `'hello'` записывается как `"hello"`; `'123'` остаётся строкой при чтении.
+  Для уже сериализованного текста используйте `rawJson('{"x":1}')` из основного
+  пакета. Маркер проверяет валидность JSON до отправки запроса. Это изменение
+  контракта: прежние вызовы с готовым JSON-текстом нужно перевести на rawJson.
+  Объекты и массивы работают как прежде. Native Json/JsonDocument читаются как
+  значения, уже декодированные SDK; custom executor должен соблюдать этот
+  контракт. `@YdbJson` на Utf8 декодируется ORM. Старые невалидные строки в Utf8
+  необходимо мигрировать отдельно; автоматически исправлять данные при чтении
+  библиотека не пытается.
+- `@YdbCreateDateColumn()` / `@YdbUpdateDateColumn()` сами объявляют Timestamp,
+  если колонка ещё не объявлена. Существующий явный `@YdbColumn` сохраняется.
+- `orderBy` / `addOrderBy` принимают ключи сущности на уровне типов и проверяют
+  наличие колонки сразу при вызове; опечатка больше не ждёт выполнения запроса.
