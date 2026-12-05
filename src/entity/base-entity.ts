@@ -144,6 +144,7 @@ export class YdbBaseEntity {
 
   /**
    * Finds all entities matching the criteria.
+   * @deprecated Use findAll() instead.
    * @param where - Filter criteria (column-value pairs). Defaults to {} (all rows).
    * @param options - Query options (transaction, timeout, limit, offset, signal, idempotent).
    * @returns Array of entity instances.
@@ -156,6 +157,13 @@ export class YdbBaseEntity {
     return getOrCreateRepository<T>(this).findAllPaged(where, options);
   }
 
+  /**
+   * Finds all entities matching the criteria. Without an explicit limit
+   * returns all matching rows.
+   * @param where - Filter criteria (column-value pairs). Defaults to {} (all rows).
+   * @param options - Query options (transaction, timeout, limit, offset, signal, idempotent).
+   * @returns Array of entity instances.
+   */
   static async findAll<T extends YdbBaseEntity>(
     this: { new (): T } & typeof YdbBaseEntity,
     where: Record<string, any> = {},

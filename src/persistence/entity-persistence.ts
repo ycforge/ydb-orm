@@ -39,10 +39,10 @@ import { getEntityRuntime } from '../entity/entity-runtime.js';
 import {
   chunkInValues,
   dedupeInValues,
-  DEFAULT_RETRIEVE_LIMIT,
   MAX_RETRIEVE_LIMIT,
   resolveRetrieveLimit,
   resolveRetrieveOffset,
+  UNBOUNDED_RETRIEVE_LIMIT,
 } from '../core/query-limits.js';
 import { executeYdbQuery } from '../core/execute-query.js';
 import { toSafeCount } from '../core/safe-count.js';
@@ -1708,8 +1708,8 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
   }
 
   /**
-   * Finds all entities matching the conditions. With no conditions it returns
-   * at most 100 rows, rejecting overflow unless a limit is explicit.
+   * Finds all entities matching the conditions. With no explicit limit it
+   * returns all matching rows (no implicit LIMIT).
    * @param where filter conditions (defaults to an empty filter).
    * @param options query options (limit/offset semantics, transaction, etc.).
    * @returns the matching entities.
@@ -1728,7 +1728,18 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     const selectClause = effectiveSelect?.length
       ? effectiveSelect.map(quoteIdentifier).join(', ')
       : this.buildDefaultSelect(meta);
-    const sql = `SELECT ${selectClause} FROM ${quoteIdentifier(meta.tableName)} ${whereClause} LIMIT ${options?.limit === undefined ? DEFAULT_RETRIEVE_LIMIT + 1 : resolveRetrieveLimit(options.limit)} OFFSET ${resolveRetrieveOffset(options?.offset)}`;
+    const offset = resolveRetrieveOffset(options?.offset);
+    // YDB YQL rejects a bare OFFSET without LIMIT, so the tail is built as:
+    // explicit limit → LIMIT n OFFSET m; no limit and no offset → no tail at
+    // all; offset without limit → LIMIT 2^53-1 (effectively unbounded, the
+    // server accepts it as no effective cap).
+    const tail =
+      options?.limit !== undefined
+        ? `LIMIT ${resolveRetrieveLimit(options.limit)} OFFSET ${offset}`
+        : offset > 0
+          ? `LIMIT ${UNBOUNDED_RETRIEVE_LIMIT} OFFSET ${offset}`
+          : '';
+    const sql = `SELECT ${selectClause} FROM ${quoteIdentifier(meta.tableName)} ${whereClause}${tail ? ` ${tail}` : ''}`;
 
     const query = exec([sql] as unknown as TemplateStringsArray);
     this.bindNormalizedParams(query, values, keys, dbSchema, fields);
@@ -1738,18 +1749,13 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       options,
     );
 
-    if (
-      options?.limit === undefined &&
-      (rows[0]?.length ?? 0) > DEFAULT_RETRIEVE_LIMIT
-    ) {
-      throw new Error(
-        `findAll() exceeds the implicit ${DEFAULT_RETRIEVE_LIMIT}-row safety limit. Use findAllPaged() or pass an explicit limit.`,
-      );
-    }
     return this.hydrate(rows[0] ?? [], options);
   }
 
-  /** Reads all matching rows in ordered pages. Use a transaction for a consistent snapshot. */
+  /**
+   * Reads all matching rows in ordered pages. Use a transaction for a consistent snapshot.
+   * @deprecated Use findAll() instead.
+   */
   async findAllPaged(
     where: Record<string, any> = {},
     options?: QueryOptions & { pageSize?: number },

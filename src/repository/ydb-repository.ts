@@ -48,6 +48,9 @@ export class YdbRepository<T extends YdbBaseEntity> {
     return this.persistence.findOneBy(where, options);
   }
 
+  /**
+   * @deprecated Use findAll() instead.
+   */
   findAllPaged(
     where?: Record<string, any>,
     options?: QueryOptions & { pageSize?: number },

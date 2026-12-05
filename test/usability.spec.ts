@@ -27,13 +27,13 @@ class Row extends YdbBaseEntity {
 }
 
 describe('serverless usability', () => {
-  it('does not silently truncate an implicit findAll and allows explicit bounded reads', async () => {
+  it('returns all rows without an explicit limit and honors explicit bounded reads', async () => {
     const rows = Array.from({ length: 101 }, (_, id) => ({ id }));
     const mock = createMockExecutor([rows]);
     Row.setExecutor(mock.executor);
-    await expect(Row.findAll()).rejects.toThrow('findAllPaged');
+    await expect(Row.findAll()).resolves.toHaveLength(101);
     expect(mock.queries).toHaveLength(1);
-    expect(mock.queries[0].sql).toContain('LIMIT 101');
+    expect(mock.queries[0].sql).not.toContain('LIMIT');
     const bounded = createMockExecutor([rows.slice(0, 100)]);
     Row.setExecutor(bounded.executor);
     await expect(Row.findAll({}, { limit: 100 })).resolves.toHaveLength(100);

@@ -30,9 +30,13 @@ The sub-path `@ycforge/ydb-orm/nest` is an **import sub-path** of the same packa
 
 ```ts
 import {
-  YdbBaseEntity, YdbEntity, YdbPrimaryColumn, YdbColumn,
+  YdbBaseEntity,
+  YdbEntity,
+  YdbPrimaryColumn,
+  YdbColumn,
   configureEntities,
-  createDriver, createExecutor,
+  createDriver,
+  createExecutor,
   YdbTransactionManager,
 } from '@ycforge/ydb-orm';
 import { createAuth, authKeyFromFile } from '@ycforge/auth';
@@ -51,7 +55,8 @@ class UserEntity extends YdbBaseEntity {
 
 ```ts
 const opts = {
-  endpoint: 'grpcs://ydb.serverless.yandexcloud.net:2135/?database=/ru-central1/...',
+  endpoint:
+    'grpcs://ydb.serverless.yandexcloud.net:2135/?database=/ru-central1/...',
   auth: createAuth(authKeyFromFile('./authorized_key.json')),
 };
 
@@ -76,7 +81,7 @@ const admins = await UserEntity.findAll({ is_admin: true }, { limit: 50 });
 // INSERT/UPDATE
 const u = new UserEntity();
 u.name = 'Ivan';
-await UserEntity.save(u);  // uuid is generated automatically (v7)
+await UserEntity.save(u); // uuid is generated automatically (v7)
 
 // transactions
 const txManager = new YdbTransactionManager(executor);
@@ -124,7 +129,8 @@ await postRepo.updateBy({ status: 'draft' }, { status: 'published' });
 await postRepo.deleteBy({ status: 'archived' });
 
 // QueryBuilder
-const popular = await postRepo.query()
+const popular = await postRepo
+  .query()
   .where({ is_public: true })
   .orderBy('views', 'DESC')
   .limit(20)
@@ -186,7 +192,8 @@ export class UserEntity extends YdbBaseEntity {
   imports: [
     YdbCoreModule.forRootAsync({
       useFactory: () => ({
-        endpoint: 'grpcs://ydb.serverless.yandexcloud.net:2135/?database=/ru-central1/...',
+        endpoint:
+          'grpcs://ydb.serverless.yandexcloud.net:2135/?database=/ru-central1/...',
         auth: createAuth(authKeyFromFile('./authorized_key.json')),
         sync: true, // like synchronize in TypeORM — dev only!
       }),
@@ -240,12 +247,20 @@ A single process can serve several independent YDB configurations (different end
 ### Standalone
 
 ```ts
-import { createOrmScope, configureEntities, createDriver, createExecutor } from '@ycforge/ydb-orm';
+import {
+  createOrmScope,
+  configureEntities,
+  createDriver,
+  createExecutor,
+} from '@ycforge/ydb-orm';
 import { createAuth } from '@ycforge/auth';
 
 // The 'default' configuration (as usual)
 const defaultExecutor = createExecutor(
-  createDriver({ endpoint: 'grpcs://default...', auth: createAuth({ type: 'metadata' }) }),
+  createDriver({
+    endpoint: 'grpcs://default...',
+    auth: createAuth({ type: 'metadata' }),
+  }),
 );
 configureEntities([UserEntity], { executor: defaultExecutor });
 
@@ -254,9 +269,15 @@ const reportingScope = createOrmScope('reporting', {
   transactions: { ambient: true, warnOutsideTransaction: true },
 });
 const reportingExecutor = createExecutor(
-  createDriver({ endpoint: 'grpcs://reporting...', auth: createAuth({ type: 'metadata' }) }),
+  createDriver({
+    endpoint: 'grpcs://reporting...',
+    auth: createAuth({ type: 'metadata' }),
+  }),
 );
-configureEntities([ReportEntity], { executor: reportingExecutor, scope: reportingScope });
+configureEntities([ReportEntity], {
+  executor: reportingExecutor,
+  scope: reportingScope,
+});
 ```
 
 Without a `scope`, entities are bound to the process-level `'default'` scope — the previous behavior.
@@ -332,15 +353,15 @@ For the `'default'` configuration, tokens and names match the historical ones:
 
 ### Public API for named configurations
 
-| API | Description |
-|---|---|
-| `YdbModuleAsyncOptions.name` | The configuration name in `YdbCoreModule.forRootAsync()`. `'default'` (by default) is the single configuration; named ones create an isolated set of DI tokens. |
-| `YdbOrmModule.forFeature(entities, connectionName?)` | Registers entities into a configuration. `connectionName` defaults to `'default'`. |
-| `getRepositoryToken(Entity, connectionName?)` | The repository DI token. For `'default'` — the historical format; for named ones, the token is suffixed with `@<name>`. |
-| `@InjectRepository(Entity, connectionName?)` | A decorator for injecting a repository. |
-| `getTransactionManagerToken(name)` | The `YdbTransactionManager` DI token. For `'default'` — a class token; for named ones — a symbol. |
-| `createOrmScope(name, { transactions })` | Standalone: creates a configuration scope. Passed to `configureEntities(..., { scope })`. |
-| `releaseOrmScope(scope)` | Releases all entities of the scope (called automatically by `app.close()` in NestJS). |
+| API                                                  | Description                                                                                                                                                     |
+| ---------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `YdbModuleAsyncOptions.name`                         | The configuration name in `YdbCoreModule.forRootAsync()`. `'default'` (by default) is the single configuration; named ones create an isolated set of DI tokens. |
+| `YdbOrmModule.forFeature(entities, connectionName?)` | Registers entities into a configuration. `connectionName` defaults to `'default'`.                                                                              |
+| `getRepositoryToken(Entity, connectionName?)`        | The repository DI token. For `'default'` — the historical format; for named ones, the token is suffixed with `@<name>`.                                         |
+| `@InjectRepository(Entity, connectionName?)`         | A decorator for injecting a repository.                                                                                                                         |
+| `getTransactionManagerToken(name)`                   | The `YdbTransactionManager` DI token. For `'default'` — a class token; for named ones — a symbol.                                                               |
+| `createOrmScope(name, { transactions })`             | Standalone: creates a configuration scope. Passed to `configureEntities(..., { scope })`.                                                                       |
+| `releaseOrmScope(scope)`                             | Releases all entities of the scope (called automatically by `app.close()` in NestJS).                                                                           |
 
 ### Isolation of transaction settings
 
@@ -363,15 +384,15 @@ Entities cannot be shared between configurations: if `UserEntity` is needed both
 ## Active Record
 
 ```ts
-await UserEntity.find({ uuid });                    // a single record or null
+await UserEntity.find({ uuid }); // a single record or null
 await UserEntity.findAll({ name: 'Ivan' }, { limit: 50, offset: 0 });
 await UserEntity.count({ name: 'Ivan' });
-await UserEntity.save(user);                        // insert (uuid generated, v7 by default) or update by uuid
-await UserEntity.insertMany([u1, u2]);              // batches of 100
+await UserEntity.save(user); // insert (uuid generated, v7 by default) or update by uuid
+await UserEntity.insertMany([u1, u2]); // batches of 100
 await user.loadRelations(['roles']);
 ```
 
-`QueryOptions`: `trx`, `timeout` (ms), `signal` (AbortSignal), `limit` (default 100, max 1000; the semantics are the same as for the builder's `limit()` — see the table below: `0` → empty result, negative/fractional — `Invalid LIMIT` error), `offset`.
+`QueryOptions`: `trx`, `timeout` (ms), `signal` (AbortSignal), `limit` (no implicit default for `findAll` — all matching rows; max 1000 when set; the semantics are the same as for the builder's `limit()` — see the table below: `0` → empty result, negative/fractional — `Invalid LIMIT` error), `offset`.
 
 ## QueryBuilder
 
@@ -387,22 +408,24 @@ const photos = await PhotoEntity.query()
   .offset(10)
   .getMany();
 
-await PhotoEntity.query().where({ is_public: true }).getOne();   // the first one or null
+await PhotoEntity.query().where({ is_public: true }).getOne(); // the first one or null
 await PhotoEntity.query().where({ is_public: true }).getCount(); // COUNT(*)
-const { sql, values } = await PhotoEntity.query().where({ is_public: true }).toYql(); // without executing
+const { sql, values } = await PhotoEntity.query()
+  .where({ is_public: true })
+  .toYql(); // without executing
 ```
 
 The builder is reusable: `getOne()`/`getMany()`/`toYql()` do not mutate its state; the same builder can be executed multiple times (for example, `getOne()`, then `getMany()` with the retained limit).
 
 The explicit `limit()` semantics (no silent clamp into 1..1000):
 
-| call | resulting `LIMIT` |
-| --- | --- |
-| limit not set | `100` — protective default (constant `DEFAULT_RETRIEVE_LIMIT`) |
-| `limit(0)` | `0` — guaranteed empty result |
-| `limit(n)`, 1 ≤ n ≤ 1000 | `n` |
-| `limit(n)`, n > 1000 | `1000` — protective ceiling (`MAX_RETRIEVE_LIMIT`) |
-| `limit(negative / fractional / non-finite)` | `Invalid LIMIT` error |
+| call                                        | resulting `LIMIT`                                              |
+| ------------------------------------------- | -------------------------------------------------------------- |
+| limit not set                               | `100` — protective default (constant `DEFAULT_RETRIEVE_LIMIT`) |
+| `limit(0)`                                  | `0` — guaranteed empty result                                  |
+| `limit(n)`, 1 ≤ n ≤ 1000                    | `n`                                                            |
+| `limit(n)`, n > 1000                        | `1000` — protective ceiling (`MAX_RETRIEVE_LIMIT`)             |
+| `limit(negative / fractional / non-finite)` | `Invalid LIMIT` error                                          |
 
 WHERE supports comparison operators, the logical groups `$or`/`$and`, and JSON operators. Fields in WHERE/ORDER BY are validated against the entity metadata.
 
@@ -410,10 +433,7 @@ WHERE supports comparison operators, the logical groups `$or`/`$and`, and JSON o
 
 ```ts
 await UserEntity.findAll({
-  $or: [
-    { balance: { $gte: 100 } },
-    { is_admin: true },
-  ],
+  $or: [{ balance: { $gte: 100 } }, { is_admin: true }],
   is_banned: false,
 });
 ```
@@ -446,26 +466,23 @@ await UserEntity.findAll({ userRoles: { is_global: true } });
 // Several related predicates + ordinary root conditions (AND)
 await PhotoWithTagsEntity.findAll({
   title: { $like: '%sunset%' },
-  tags: { name: 'nature' },          // many-to-many through a join table
-  author: { status: 'active' },      // many-to-one
+  tags: { name: 'nature' }, // many-to-many through a join table
+  author: { status: 'active' }, // many-to-one
 });
 
 // Logical groups mix root columns and relations
 await UserEntity.findAll({
-  $or: [
-    { uuid: someUuid },
-    { userRoles: { role_uuid: adminRoleUuid } },
-  ],
+  $or: [{ uuid: someUuid }, { userRoles: { role_uuid: adminRoleUuid } }],
 });
 ```
 
 Supported relation forms and the generated YQL (a semi-join `IN` with a non-correlated subquery — the `EXISTS` semantics; the YQL core does not support correlated subqueries, and such an `IN` does not produce duplicate root rows, so `DISTINCT`/`JOIN` are not needed):
 
-| relation | condition |
-| --- | --- |
-| one-to-many | `root.pk IN (SELECT child.fk FROM target WHERE pred)` |
-| many-to-one / one-to-one | `root.fk IN (SELECT target.pk FROM target WHERE pred)` |
-| many-to-many | `root.pk IN (SELECT jt.owner FROM jt WHERE jt.inverse IN (SELECT target.pk FROM target WHERE pred))` |
+| relation                 | condition                                                                                            |
+| ------------------------ | ---------------------------------------------------------------------------------------------------- |
+| one-to-many              | `root.pk IN (SELECT child.fk FROM target WHERE pred)`                                                |
+| many-to-one / one-to-one | `root.fk IN (SELECT target.pk FROM target WHERE pred)`                                               |
+| many-to-many             | `root.pk IN (SELECT jt.owner FROM jt WHERE jt.inverse IN (SELECT target.pk FROM target WHERE pred))` |
 
 An empty predicate `{ tags: {} }` means «there is at least one related row». Relations can be nested (`{ linkedUser: { roles: { role: 'admin' } } }`).
 
@@ -504,15 +521,21 @@ Decorator inheritance rules between a parent and a child class (#92):
 ```ts
 @YdbEntity('events')
 @YdbTtl({ interval: 'P30D', column: 'created_at' })
-class EventEntity extends YdbBaseEntity { /* ... */ }
+class EventEntity extends YdbBaseEntity {
+  /* ... */
+}
 
 // Its own table: the parent's columns are inherited, TTL/indexes — not
 @YdbEntity('audit_events')
-class AuditEventEntity extends EventEntity { /* ... */ }
+class AuditEventEntity extends EventEntity {
+  /* ... */
+}
 
 // Error: Duplicate table name "events"
 @YdbEntity('events')
-class BrokenChildEntity extends EventEntity { /* ... */ }
+class BrokenChildEntity extends EventEntity {
+  /* ... */
+}
 ```
 
 ```ts
@@ -541,13 +564,13 @@ class Tag extends YdbBaseEntity {
 
 The decorators `@BeforeInsert`, `@AfterInsert`, `@BeforeUpdate`, `@AfterFind`, `@BeforeRemove` attach hooks to entity methods. The call semantics are uniform across all read and write paths:
 
-| Hook | When it is called |
-| --- | --- |
-| `@BeforeInsert` | `save()` of a new entity; each element of `insertMany()` — before validation, encryption, and parameter building; field mutations get into the DB |
-| `@AfterInsert` | after a successful write (`insert()`, each element of `insertMany()`) |
-| `@BeforeUpdate` | `save()` of an existing entity (by PK) |
-| `@AfterFind` | all read paths: `find()`/`findOneBy()`, `findAll()`/`findBy()`, `query().getMany()`/`getOne()`, as well as internal fetches — eager-loading of relations and `loadRelations()` (batch `IN (...)`) and the instance loading inside `delete()` |
-| `@BeforeRemove` | only `delete()`; the entity is first loaded via `find()` |
+| Hook            | When it is called                                                                                                                                                                                                                            |
+| --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `@BeforeInsert` | `save()` of a new entity; each element of `insertMany()` — before validation, encryption, and parameter building; field mutations get into the DB                                                                                            |
+| `@AfterInsert`  | after a successful write (`insert()`, each element of `insertMany()`)                                                                                                                                                                        |
+| `@BeforeUpdate` | `save()` of an existing entity (by PK)                                                                                                                                                                                                       |
+| `@AfterFind`    | all read paths: `find()`/`findOneBy()`, `findAll()`/`findBy()`, `query().getMany()`/`getOne()`, as well as internal fetches — eager-loading of relations and `loadRelations()` (batch `IN (...)`) and the instance loading inside `delete()` |
+| `@BeforeRemove` | only `delete()`; the entity is first loaded via `find()`                                                                                                                                                                                     |
 
 Guarantees:
 
@@ -684,7 +707,11 @@ The `YDB_SCHEMA_SYNC` provider is exported from `YdbCoreModule` (the `nest` sub-
 ### Standalone
 
 ```ts
-import { YdbTransactionManager, createExecutor, createDriver } from '@ycforge/ydb-orm';
+import {
+  YdbTransactionManager,
+  createExecutor,
+  createDriver,
+} from '@ycforge/ydb-orm';
 import { createAuth } from '@ycforge/auth';
 
 const driver = createDriver({
@@ -728,10 +755,10 @@ await txManager.runInTransaction(
     await OrderEntity.save(order, { trx });
   },
   {
-    isolation: 'snapshotReadWrite',   // serializableReadWrite (by default) | snapshotReadOnly | snapshotReadWrite
-    timeout: 5_000,                    // timeout PER ATTEMPT (see below)
-    signal: controller.signal,         // GLOBAL cancellation: the whole operation, all attempts
-    idempotent: true,                  // see «Retry semantics» below
+    isolation: 'snapshotReadWrite', // serializableReadWrite (by default) | snapshotReadOnly | snapshotReadWrite
+    timeout: 5_000, // timeout PER ATTEMPT (see below)
+    signal: controller.signal, // GLOBAL cancellation: the whole operation, all attempts
+    idempotent: true, // see «Retry semantics» below
   },
 );
 ```
@@ -764,9 +791,12 @@ await txManager.runInTransaction(async () => {
 });
 
 await txManager.runInTransaction(async () => {
-  await txManager.runInTransaction(async (sameTrx) => {
-    // the same transaction as the outer one
-  }, { reuse: true });
+  await txManager.runInTransaction(
+    async (sameTrx) => {
+      // the same transaction as the outer one
+    },
+    { reuse: true },
+  );
 });
 ```
 
@@ -787,10 +817,13 @@ YdbCoreModule.forRootAsync({
 
 // Standalone: via module options (YdbModuleOptions)
 // or pointwise, for a single call:
-await txManager.runInTransaction(async () => {
-  await OrderEntity.save(order);          // will join the transaction automatically
-  await OrderEntity.save(other, { trx }); // an explicit trx also works
-}, { ambient: true });
+await txManager.runInTransaction(
+  async () => {
+    await OrderEntity.save(order); // will join the transaction automatically
+    await OrderEntity.save(other, { trx }); // an explicit trx also works
+  },
+  { ambient: true },
+);
 ```
 
 Safety rules:
@@ -805,7 +838,9 @@ Safety rules:
 For debugging, you can enable a warning about every query that runs outside any transaction:
 
 ```ts
-transactions: { warnOutsideTransaction: true } // a warning for every such query
+transactions: {
+  warnOutsideTransaction: true;
+} // a warning for every such query
 ```
 
 Off by default — warnings do not add noise.
@@ -839,11 +874,11 @@ The callback must be resilient to a replay. Without `idempotent: true` there are
 
 The SDK (`@ydbjs/query`) retries single queries and the transaction body **inside itself** (unlimited budget by default, not configurable). The ORM plugs in its own policy with **wrappers** on the executor and transactions so that the retry layers do not multiply. The layer priority is deterministic:
 
-| Configuration | Who retries | Attempts |
-|---|---|---|
-| Policy off (by default) | only the SDK (as in #98) | unchanged |
-| `retry` on executor / `YdbModuleOptions` | the ORM policy for EXPLICITLY marked idempotent queries; the SDK inner loop is suppressed via the query's `retry` event | exactly `maxAttempts` accesses to the DB |
-| `retry` in `runInTransaction()` | the ORM policy: one attempt of the body per policy attempt (the SDK inner loop is suppressed with a protective limit) | exactly `maxAttempts` executions of the callback |
+| Configuration                            | Who retries                                                                                                             | Attempts                                         |
+| ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------ |
+| Policy off (by default)                  | only the SDK (as in #98)                                                                                                | unchanged                                        |
+| `retry` on executor / `YdbModuleOptions` | the ORM policy for EXPLICITLY marked idempotent queries; the SDK inner loop is suppressed via the query's `retry` event | exactly `maxAttempts` accesses to the DB         |
+| `retry` in `runInTransaction()`          | the ORM policy: one attempt of the body per policy attempt (the SDK inner loop is suppressed with a protective limit)   | exactly `maxAttempts` executions of the callback |
 
 #### Idempotency rule (#27, fail-safe)
 
@@ -861,7 +896,7 @@ await OrderEntity.findBy({ status: 'new' }); // also once
 // ABORTED / UNAVAILABLE / OVERLOADED.
 const users = await UserEntity.findAll({}, { idempotent: true });
 await UserEntity.save(user, { idempotent: true }); // the operation is replay-safe
-await executor`SELECT ...`.idempotent(true);       // direct executor
+await executor`SELECT ...`.idempotent(true); // direct executor
 ```
 
 Why: after an ambiguous transport failure (`UNAVAILABLE` etc.) it is impossible to know whether the record was applied on the server. Retrying an unfamiliar record can duplicate side effects, so by default any unmarked query runs exactly once (its SDK inner loop is also suppressed). Mark only operations that are replay-safe with `{ idempotent: true }`. The mark is forwarded to the SDK as `.idempotent(true)`.
@@ -874,7 +909,10 @@ Transactions are a separate contract: the `retry` option in `runInTransaction()`
 import { createAuth } from '@ycforge/auth';
 import { createExecutor, createDriver } from '@ycforge/ydb-orm';
 
-const driver = createDriver({ endpoint: '...', auth: createAuth({ type: 'anonymous' }) });
+const driver = createDriver({
+  endpoint: '...',
+  auth: createAuth({ type: 'anonymous' }),
+});
 
 // standalone:
 const executor = createExecutor(driver, { retry: { maxAttempts: 5 } });
@@ -904,8 +942,8 @@ await txManager.runInTransaction(
     await OrderEntity.save(order, { trx });
   },
   {
-    idempotent: true,   // #98 semantics: the callback must be replay-safe
-    retry: true,        // or a policy object; cannot be combined with reuse
+    idempotent: true, // #98 semantics: the callback must be replay-safe
+    retry: true, // or a policy object; cannot be combined with reuse
     maxAttempts: 5,
   },
 );
@@ -930,11 +968,17 @@ For composite flows outside a transaction, an explicit wrapper is also available
 ```ts
 import { runWithRetry } from '@ycforge/ydb-orm';
 
-const result = await runWithRetry(async () => {
-  const user = await UserEntity.find({ uuid }, {});
-  const orders = await OrderEntity.findBy({ userId: user.uuid }, { limit: 50 });
-  return buildReport(user, orders);
-}, { maxAttempts: 5 });
+const result = await runWithRetry(
+  async () => {
+    const user = await UserEntity.find({ uuid }, {});
+    const orders = await OrderEntity.findBy(
+      { userId: user.uuid },
+      { limit: 50 },
+    );
+    return buildReport(user, orders);
+  },
+  { maxAttempts: 5 },
+);
 ```
 
 Do not nest `runWithRetry()` inside an already policy-covered executor/`runInTransaction()` — this is exactly the layer multiplication that the built-in integrations rule out. The extension point for non-standard error wrappers is `shouldRetry(error)`; the utilities `classifyYdbError()` / `isTransientYdbError()` are available separately.
@@ -944,7 +988,11 @@ Do not nest `runWithRetry()` inside an already policy-covered executor/`runInTra
 ### Standalone
 
 ```ts
-import { createExecutor, createDriver, ConsoleQueryLogger } from '@ycforge/ydb-orm';
+import {
+  createExecutor,
+  createDriver,
+  ConsoleQueryLogger,
+} from '@ycforge/ydb-orm';
 import { createAuth, authKeyFromFile } from '@ycforge/auth';
 
 const driver = createDriver({
@@ -980,7 +1028,7 @@ YdbCoreModule.forRootAsync({
   - `string[]` — only the listed parameter names;
   - `RegExp` — only names matching the pattern;
   - `(name) => boolean` — an application predicate.
-  On opt-in, long strings are truncated to 64 characters. Blind-index hashes are ordinary strings: masked by default, disclosed only with an explicit opt-in on their name.
+    On opt-in, long strings are truncated to 64 characters. Blind-index hashes are ordinary strings: masked by default, disclosed only with an explicit opt-in on their name.
 
 ## Authentication
 
@@ -1111,7 +1159,10 @@ export class CreateUsers1755000000000 implements YdbMigration {
   readonly name = '1755000000000-CreateUsers';
 
   async up(executor: YdbExecutor): Promise<void> {
-    await executeSql(executor, 'CREATE TABLE `users` (`uuid` Uuid, PRIMARY KEY (`uuid`))');
+    await executeSql(
+      executor,
+      'CREATE TABLE `users` (`uuid` Uuid, PRIMARY KEY (`uuid`))',
+    );
   }
 
   async down(executor: YdbExecutor): Promise<void> {
@@ -1153,14 +1204,14 @@ Options: `--dir <path>` (the migrations directory, default `./migrations`; for `
 
 `migration:check`, `migration:status`, and `migration:show` use a single **read-only** workflow: the commands only read the state (`DescribeTable` for `ydb_migrations` + a bare `SELECT` of records; for entities — `DescribeTable`) and change nothing — in particular, the bookkeeping table is **not created and not modified** (no `CREATE TABLE`/`ALTER TABLE`). Distinguishable states:
 
-| State | Exit code | Meaning |
-| --- | --- | --- |
-| ready | 0 | all migrations are applied; the schema matches, if it was checked |
-| `pending` | 1 | there are unapplied migrations |
-| `interrupted` | 2 | there are interrupted migrations (`state='started'`, #101): a previous run was cut off in the middle of a migration, the DB may be partially changed |
-| `schema-drift` | 3 | the DB schema diverges from the entity metadata (only checked if an `entities` array is set in the config) |
-| `modified` | 4 | the contents of an applied migration changed after application (#101) |
-| command error | 5 | failed to connect/read the state/an unexpected failure |
+| State          | Exit code | Meaning                                                                                                                                              |
+| -------------- | --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| ready          | 0         | all migrations are applied; the schema matches, if it was checked                                                                                    |
+| `pending`      | 1         | there are unapplied migrations                                                                                                                       |
+| `interrupted`  | 2         | there are interrupted migrations (`state='started'`, #101): a previous run was cut off in the middle of a migration, the DB may be partially changed |
+| `schema-drift` | 3         | the DB schema diverges from the entity metadata (only checked if an `entities` array is set in the config)                                           |
+| `modified`     | 4         | the contents of an applied migration changed after application (#101)                                                                                |
+| command error  | 5         | failed to connect/read the state/an unexpected failure                                                                                               |
 
 Interrupted and modified migrations are explicitly NOT considered successfully applied; orphan records (a file deleted after application) are shown in the report, but on their own they do not break readiness. With several states at once, the exit code is chosen by priority: `interrupted` → `modified` → `pending` → `schema-drift`.
 
@@ -1190,7 +1241,12 @@ const created = createEntityFileFromSpec('./src', {
   tableName: 'orders',
   columns: [
     { name: 'uuid', type: 'Uuid', primary: true },
-    { name: 'status', type: 'Utf8', enumValues: ['active'], enumStorage: 'Utf8' },
+    {
+      name: 'status',
+      type: 'Utf8',
+      enumValues: ['active'],
+      enumStorage: 'Utf8',
+    },
     { name: 'created_at', type: 'Timestamp', createDate: true },
   ],
 });
@@ -1259,7 +1315,7 @@ import { UserEntity } from './src/user.entity.js';
 export default {
   endpoint: process.env.YDB_ENDPOINT!,
   auth: createAuth(authKeyFromFile('./authorized_key.json')),
-  entities: [UserEntity],        // needed for migration:generate
+  entities: [UserEntity], // needed for migration:generate
   migrationsDir: './migrations', // optional
 };
 ```
@@ -1294,6 +1350,7 @@ The tests do not touch the network: the NestJS integration tests (`test/nestjs/`
 
 - The `@bufbuild/protobuf` version is pinned to `2.12.0`: on `^`, the `anyUnpack` typings break due to a branded-type mismatch with `@ydbjs/*`.
 - Queries to YDB are parameterized (`query.parameter(...)`) — values are never concatenated into SQL.
+
 ## Serverless and migration notes
 
-See the updated [serverless guide and behavior changes](README.md#serverless-безопасные-настройки-и-сборка) and [NestJS packaging example](examples/serverless-nest/README.md). This change adds an async CommonJS bridge (`@ycforge/ydb-orm/cjs`), explicit findAll overflow errors plus findAllPaged, JSON string values and rawJson, and self-declaring timestamp decorators. Existing callers passing serialized JSON strings must use rawJson.
+See the updated [serverless guide and behavior changes](README.md#serverless-безопасные-настройки-и-сборка) and [NestJS packaging example](examples/serverless-nest/README.md). This change adds an async CommonJS bridge (`@ycforge/ydb-orm/cjs`), JSON string values and rawJson, and self-declaring timestamp decorators. `findAll()` without an explicit `limit` returns all matching rows; `findAllPaged()` is deprecated — use `findAll()` instead. Existing callers passing serialized JSON strings must use rawJson.
