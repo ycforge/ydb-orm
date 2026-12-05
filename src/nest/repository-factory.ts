@@ -5,6 +5,7 @@ import {
   YDB_ENCRYPTION_PROVIDER,
   YDB_BLIND_INDEX_PROVIDER,
   YDB_VALIDATION_PROVIDER,
+  YDB_CACHE_PROVIDER,
   YDB_CORE_SCOPE,
   YDB_ORM_SCOPE,
   DEFAULT_CONNECTION_NAME,
@@ -17,6 +18,7 @@ import {
   YdbEncryptionProvider,
 } from '../encryption/ydb-encryption-provider.interface.js';
 import type { YdbValidationProvider } from '../validation/ydb-validate.interface.js';
+import type { YdbQueryCacheProvider } from '../core/query-cache.js';
 import { YdbBaseEntity } from '../entity/base-entity.js';
 import {
   getEntityRuntime,
@@ -66,6 +68,7 @@ export function createActiveRecordEntityProvider(
       entityScope?: YdbEntityAppScope,
       ormScope?: YdbOrmScope,
       coreCleanup?: () => Promise<void>,
+      cacheProvider?: YdbQueryCacheProvider,
     ) => {
       let runtimeSnapshot: ReturnType<typeof snapshotEntityRuntime> | undefined;
       let newlyClaimed: ReturnType<typeof claimEntitiesForScopeWithTracking> =
@@ -125,6 +128,9 @@ export function createActiveRecordEntityProvider(
         entityClass.setEncryptionProvider(encryptionProvider);
         entityClass.setBlindIndexProvider(blindIndexProvider);
         entityClass.setValidationProvider(validationProvider);
+        entityClass.setCacheProvider(
+          cacheProvider ?? opts.cacheProvider ?? opts.cache?.provider,
+        );
         entityClass.setAadFormat(opts.aadFormat);
         entityClass.setAadReadFallback(opts.aadReadFallback);
 
@@ -167,6 +173,10 @@ export function createActiveRecordEntityProvider(
       { token: getScopedToken(YDB_CORE_SCOPE, connectionName), optional: true },
       { token: getScopedToken(YDB_ORM_SCOPE, connectionName), optional: true },
       { token: getCoreCleanupToken(connectionName), optional: true },
+      {
+        token: getScopedToken(YDB_CACHE_PROVIDER, connectionName),
+        optional: true,
+      },
     ],
   };
 }

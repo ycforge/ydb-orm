@@ -1,0 +1,80 @@
+import 'reflect-metadata';
+import {
+  YdbCache,
+  getYdbCacheOptions,
+} from '../src/decorators/cache.decorator.js';
+import { YdbEntity } from '../src/decorators/entity.decorator.js';
+import { YdbPrimaryColumn } from '../src/decorators/column.decorator.js';
+import type { Uuid } from '../src/core/types.js';
+import { YdbBaseEntity } from '../src/entity/base-entity.js';
+
+@YdbEntity('cache_parent')
+@YdbCache(30_000)
+class CacheParent extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  declare id: Uuid;
+}
+
+class CacheChildNoDecorator extends CacheParent {}
+
+@YdbEntity('cache_child_own')
+@YdbCache({ ttlMs: 5_000, keyPrefix: 'child' })
+class CacheChildOwn extends CacheParent {}
+
+describe('@YdbCache', () => {
+  it('inherits the parent policy without its own decorator', () => {
+    expect(getYdbCacheOptions(CacheChildNoDecorator)).toEqual({
+      ttlMs: 30_000,
+    });
+  });
+
+  it('replaces the parent policy with its own decorator', () => {
+    expect(getYdbCacheOptions(CacheChildOwn)).toEqual({
+      ttlMs: 5_000,
+      keyPrefix: 'child',
+    });
+    expect(getYdbCacheOptions(CacheParent)).toEqual({ ttlMs: 30_000 });
+  });
+
+  it('returns undefined when no policy is declared', () => {
+    @YdbEntity('cache_none')
+    class NoCache extends YdbBaseEntity {
+      @YdbPrimaryColumn('Uuid')
+      declare id: Uuid;
+    }
+    expect(getYdbCacheOptions(NoCache)).toBeUndefined();
+  });
+
+  it('rejects invalid TTL values', () => {
+    for (const bad of [0, -1, NaN, Infinity]) {
+      expect(() => YdbCache(bad)).toThrow('Invalid cache TTL');
+    }
+  });
+
+  it('lets a grandchild override while the child still inherits', () => {
+    @YdbEntity('cache_grandchild')
+    @YdbCache({ ttlMs: 1_000, keyPrefix: 'gc' })
+    class CacheGrandchild extends CacheChildNoDecorator {}
+
+    expect(getYdbCacheOptions(CacheGrandchild)).toEqual({
+      ttlMs: 1_000,
+      keyPrefix: 'gc',
+    });
+    // The intermediate child and the parent are unaffected.
+    expect(getYdbCacheOptions(CacheChildNoDecorator)).toEqual({
+      ttlMs: 30_000,
+    });
+    expect(getYdbCacheOptions(CacheParent)).toEqual({ ttlMs: 30_000 });
+  });
+
+  it('returns an isolated copy: mutating it does not affect the policy', () => {
+    const first = getYdbCacheOptions(CacheChildNoDecorator);
+    expect(first).toEqual({ ttlMs: 30_000 });
+    (first as unknown as Record<string, unknown>).ttlMs = 1;
+    (first as unknown as Record<string, unknown>).tags = ['mutated'];
+    expect(getYdbCacheOptions(CacheChildNoDecorator)).toEqual({
+      ttlMs: 30_000,
+    });
+    expect(getYdbCacheOptions(CacheParent)).toEqual({ ttlMs: 30_000 });
+  });
+});

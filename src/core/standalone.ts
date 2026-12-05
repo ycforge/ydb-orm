@@ -4,6 +4,7 @@ import type {
   YdbEncryptionProvider,
 } from '../encryption/ydb-encryption-provider.interface.js';
 import type { YdbValidationProvider } from '../validation/ydb-validate.interface.js';
+import type { YdbQueryCacheProvider } from '../core/query-cache.js';
 import type { AadFormat } from '../encryption/aad.js';
 import { YdbBaseEntity } from '../entity/base-entity.js';
 import {
@@ -50,6 +51,13 @@ export function configureEntities(
     encryptionProvider?: YdbEncryptionProvider;
     blindIndexProvider?: YdbBlindIndexProvider;
     validationProvider?: YdbValidationProvider;
+    /**
+     * Read-through query cache provider. Takes precedence over
+     * `cache.provider` when both are set.
+     */
+    cacheProvider?: YdbQueryCacheProvider;
+    /** Read-through query cache settings. Precedence: `cacheProvider ?? cache.provider`. */
+    cache?: { provider: YdbQueryCacheProvider };
     /** Version of generated UUIDs for PK: v7 (default) or v4. */
     uuidVersion?: 'v4' | 'v7';
     /**
@@ -130,6 +138,9 @@ export function configureEntities(
       entityClass.setEncryptionProvider(options.encryptionProvider);
       entityClass.setBlindIndexProvider(options.blindIndexProvider);
       entityClass.setValidationProvider(options.validationProvider);
+      entityClass.setCacheProvider(
+        options.cacheProvider ?? options.cache?.provider,
+      );
       entityClass.setAadFormat(options.aadFormat);
       entityClass.setAadReadFallback(options.aadReadFallback);
 

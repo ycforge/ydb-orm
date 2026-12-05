@@ -59,6 +59,30 @@ export type {
   JoinColumnResolutionContext,
 } from './decorators/relation.decorators.js';
 export { EagerLoad, getEagerRelations } from './decorators/eager.decorator.js';
+export {
+  YdbCache,
+  getYdbCacheOptions,
+  YDB_CACHE_KEY,
+} from './decorators/cache.decorator.js';
+export type { YdbCacheOptions } from './decorators/cache.decorator.js';
+export {
+  InMemoryQueryCache,
+  buildQueryCacheKey,
+  buildQueryCacheTags,
+  assertValidCacheTtl,
+} from './core/query-cache.js';
+export type {
+  YdbQueryCacheProvider,
+  YdbQueryCacheEntry,
+  QueryCacheOption,
+} from './core/query-cache.js';
+export {
+  queueCacheEvict,
+  flushCacheEvictsForContext,
+  discardCacheEvictsForContext,
+} from './core/cache-tx.js';
+export type { PendingCacheEvict } from './core/cache-tx.js';
+export { YDB_CACHE_PROVIDER } from './nest/constants.js';
 export { YdbJson, getJsonColumns } from './decorators/json.decorator.js';
 export {
   YdbCreateDateColumn,
@@ -329,6 +353,7 @@ export {
 } from './cli/metadata-dump.js';
 export type {
   MetadataDump,
+  DumpedCachePolicy,
   DumpedEntity,
   DumpedColumn,
   DumpedIndex,

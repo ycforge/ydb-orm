@@ -7,6 +7,7 @@ import type {
 } from '../encryption/ydb-encryption-provider.interface.js';
 import type { AadFormat } from '../encryption/aad.js';
 import type { YdbValidationProvider } from '../validation/ydb-validate.interface.js';
+import type { YdbQueryCacheProvider } from '../core/query-cache.js';
 import type { YdbBaseEntity } from './base-entity.js';
 import type { YdbRepository } from '../repository/ydb-repository.js';
 
@@ -38,6 +39,8 @@ export interface EntityRuntime {
    * undefined = true (safe legacy → v2 transition).
    */
   aadReadFallback?: boolean;
+  /** Read-through query cache provider of the owning configuration. */
+  cacheProvider?: YdbQueryCacheProvider;
   /** Cached entity repository (lazily created from deps). */
   repository?: YdbRepository<YdbBaseEntity>;
   /** Snapshot of deps used to create the repository. */

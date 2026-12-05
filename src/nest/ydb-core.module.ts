@@ -23,6 +23,7 @@ import {
   YDB_ENCRYPTION_PROVIDER,
   YDB_BLIND_INDEX_PROVIDER,
   YDB_VALIDATION_PROVIDER,
+  YDB_CACHE_PROVIDER,
   YDB_SCHEMA_SYNC,
   YDB_CORE_LIFECYCLE,
   YDB_CORE_SCOPE,
@@ -216,6 +217,7 @@ export class YdbCoreModule {
       encryption: getScopedToken(YDB_ENCRYPTION_PROVIDER, name),
       blindIndex: getScopedToken(YDB_BLIND_INDEX_PROVIDER, name),
       validation: getScopedToken(YDB_VALIDATION_PROVIDER, name),
+      cache: getScopedToken(YDB_CACHE_PROVIDER, name),
       schemaSync: getScopedToken(YDB_SCHEMA_SYNC, name),
       coreScope: getScopedToken(YDB_CORE_SCOPE, name),
       ormScope: getScopedToken(YDB_ORM_SCOPE, name),
@@ -372,6 +374,13 @@ export class YdbCoreModule {
           inject: [tokens.options],
         },
 
+        {
+          provide: tokens.cache,
+          useFactory: (opts: YdbModuleOptions) =>
+            opts.cacheProvider ?? opts.cache?.provider,
+          inject: [tokens.options],
+        },
+
         /**
          * DB schema synchronizer. Only created here; the actual sync runs in
          * onApplicationBootstrap (see YdbCoreModuleLifecycle): by then all
@@ -414,6 +423,7 @@ export class YdbCoreModule {
         tokens.encryption,
         tokens.blindIndex,
         tokens.validation,
+        tokens.cache,
         tokens.schemaSync,
         tokens.coreScope,
         tokens.ormScope,

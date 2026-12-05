@@ -86,6 +86,17 @@ export class YdbBaseEntity {
   }
 
   /**
+   * Sets the read-through query cache provider. Passing undefined resets it.
+   */
+  static setCacheProvider(
+    this: typeof YdbBaseEntity,
+    provider?: import('../core/query-cache.js').YdbQueryCacheProvider,
+  ): void {
+    getEntityRuntime(this).cacheProvider = provider;
+    this.clearRepository();
+  }
+
+  /**
    * Controls automatic AAD format detection on decryption (#165).
    * Default (undefined → true): on primary format failure, a second
    * attempt is made with the other format — records written in legacy
