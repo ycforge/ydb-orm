@@ -35,6 +35,9 @@ import {
   flushCacheEvictsForContext,
   discardCacheEvictsForContext,
 } from '../core/cache-tx.js';
+
+/** Guards hookCommitFlush so one transaction subscribes commit/rollback once. */
+const flushedTxContexts = new WeakSet<object>();
 import {
   BLIND_INDEX_SUFFIX,
   blindIndexColumnName,
@@ -1588,19 +1591,25 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     }
   }
 
-  private cloneCacheRows(rows: Record<string, any>[]): Record<string, any>[] {
-    return rows.map((row) => {
-      const copy: Record<string, any> = {};
-      for (const [key, value] of Object.entries(row)) {
-        if (value instanceof Uint8Array) copy[key] = new Uint8Array(value);
-        else if (value instanceof Date) copy[key] = new Date(value.getTime());
-        else if (Array.isArray(value)) copy[key] = [...value];
-        else if (value !== null && typeof value === 'object')
-          copy[key] = { ...(value as Record<string, any>) };
-        else copy[key] = value;
+  private cloneCacheValue(value: unknown): unknown {
+    if (value instanceof Uint8Array) return new Uint8Array(value);
+    if (value instanceof Date) return new Date(value.getTime());
+    if (Array.isArray(value))
+      return value.map((item) => this.cloneCacheValue(item));
+    if (value !== null && typeof value === 'object') {
+      const copy: Record<string, unknown> = {};
+      for (const [key, item] of Object.entries(
+        value as Record<string, unknown>,
+      )) {
+        copy[key] = this.cloneCacheValue(item);
       }
       return copy;
-    });
+    }
+    return value;
+  }
+
+  private cloneCacheRows(rows: Record<string, any>[]): Record<string, any>[] {
+    return rows.map((row) => this.cloneCacheValue(row) as Record<string, any>);
   }
 
   private tableTag(): string {
@@ -1773,6 +1782,8 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     trxExec: YdbExecutor | undefined,
   ): void {
     if (!trxExec) return;
+    if (flushedTxContexts.has(active)) return;
+    flushedTxContexts.add(active);
     try {
       const native = getNativeTransaction(trxExec);
       native.onCommit(() => void flushCacheEvictsForContext(active));

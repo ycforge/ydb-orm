@@ -67,14 +67,20 @@ describe('@YdbCache', () => {
     expect(getYdbCacheOptions(CacheParent)).toEqual({ ttlMs: 30_000 });
   });
 
-  it('returns an isolated copy: mutating it does not affect the policy', () => {
-    const first = getYdbCacheOptions(CacheChildNoDecorator);
-    expect(first).toEqual({ ttlMs: 30_000 });
-    (first as unknown as Record<string, unknown>).ttlMs = 1;
-    (first as unknown as Record<string, unknown>).tags = ['mutated'];
-    expect(getYdbCacheOptions(CacheChildNoDecorator)).toEqual({
-      ttlMs: 30_000,
+  it('deep-copies only/tags arrays so callers cannot mutate the policy', () => {
+    @YdbEntity('cache_arrays')
+    @YdbCache({ ttlMs: 10_000, only: ['find'], tags: ['a'] })
+    class CacheArrays extends YdbBaseEntity {
+      @YdbPrimaryColumn('Uuid')
+      declare id: Uuid;
+    }
+    const first = getYdbCacheOptions(CacheArrays)!;
+    first.only!.push('count');
+    first.tags!.push('b');
+    expect(getYdbCacheOptions(CacheArrays)).toEqual({
+      ttlMs: 10_000,
+      only: ['find'],
+      tags: ['a'],
     });
-    expect(getYdbCacheOptions(CacheParent)).toEqual({ ttlMs: 30_000 });
   });
 });

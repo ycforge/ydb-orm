@@ -122,6 +122,36 @@ describe('buildQueryCacheKey', () => {
       buildQueryCacheKey({ ...input, scope: 'b' }),
     );
   });
+
+  it('sorts nested objects so key order does not matter', () => {
+    const base = {
+      table: 'users',
+      sql: 'SELECT 1',
+      params: {
+        w0: {
+          $and: [
+            { b: 2, a: 1 },
+            { d: 4, c: 3 },
+          ],
+        },
+      },
+      op: 'findAll',
+    };
+    const reordered = {
+      table: 'users',
+      sql: 'SELECT 1',
+      params: {
+        w0: {
+          $and: [
+            { a: 1, b: 2 },
+            { c: 3, d: 4 },
+          ],
+        },
+      },
+      op: 'findAll',
+    };
+    expect(buildQueryCacheKey(reordered)).toBe(buildQueryCacheKey(base));
+  });
 });
 
 describe('assertValidCacheTtl', () => {

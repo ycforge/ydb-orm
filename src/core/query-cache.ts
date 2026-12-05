@@ -197,6 +197,8 @@ export class InMemoryQueryCache implements YdbQueryCacheProvider {
   }
 
   delByTags(tags: string[]): Promise<void> {
+    // O(tagged keys): the secondary tag->keys index resolves each tag
+    // directly, so cost scales with the evicted keys, not the cache size.
     const keys = new Set<string>();
     for (const tag of tags) {
       const tagged = this.tagKeys.get(tag);

@@ -18,10 +18,24 @@ export interface YdbCacheOptions {
  */
 export function YdbCache(ttlMs: number | YdbCacheOptions): ClassDecorator {
   const options: YdbCacheOptions =
-    typeof ttlMs === 'number' ? { ttlMs } : { ...ttlMs };
+    typeof ttlMs === 'number'
+      ? { ttlMs }
+      : {
+          ...ttlMs,
+          ...(ttlMs.only ? { only: [...ttlMs.only] } : {}),
+          ...(ttlMs.tags ? { tags: [...ttlMs.tags] } : {}),
+        };
   assertValidCacheTtl(options.ttlMs);
   return (target) => {
-    Reflect.defineMetadata(YDB_CACHE_KEY, { ...options }, target);
+    Reflect.defineMetadata(
+      YDB_CACHE_KEY,
+      {
+        ...options,
+        ...(options.only ? { only: [...options.only] } : {}),
+        ...(options.tags ? { tags: [...options.tags] } : {}),
+      },
+      target,
+    );
   };
 }
 
@@ -31,5 +45,10 @@ export function getYdbCacheOptions(
 ): YdbCacheOptions | undefined {
   const options = Reflect.getMetadata(YDB_CACHE_KEY, target) as
     YdbCacheOptions | undefined;
-  return options ? { ...options } : undefined;
+  if (!options) return undefined;
+  return {
+    ...options,
+    ...(options.only ? { only: [...options.only] } : {}),
+    ...(options.tags ? { tags: [...options.tags] } : {}),
+  };
 }

@@ -16,6 +16,7 @@ import {
   runWithTransactionContext,
 } from '../src/transaction/transaction-context.js';
 import { flushCacheEvictsForContext } from '../src/index.js';
+import { discardCacheEvictsForContext } from '../src/index.js';
 
 @YdbEntity('cache_widgets')
 @YdbCache(60_000)
@@ -250,6 +251,85 @@ describe('simple query cache (scripted)', () => {
     await CacheWidget.findAll({}, { cache: { ttlMs: 60_000 } });
     const hitMs = performance.now() - hitStart;
     expect(hitMs).toBeLessThanOrEqual(Math.max(missMs, 1));
+    db.assertComplete();
+  });
+
+  it('mutating a hit row (nested) does not corrupt the cache', async () => {
+    const db = createScriptedExecutor();
+    configure(db);
+    const id = '88888888-8888-8888-8888-888888888888';
+    db.expect('SELECT').returnsRows({ uuid: id, name: 'n' });
+    const first = await CacheWidget.findAll(
+      { uuid: id },
+      { cache: { ttlMs: 60_000 } },
+    );
+    // Mutate the hydrated instance, including a nested object/array.
+    (first[0] as Record<string, unknown>).name = 'MUTATED';
+    (first[0] as Record<string, unknown>).nested = { a: [1, 2] };
+    const second = await CacheWidget.findAll(
+      { uuid: id },
+      { cache: { ttlMs: 60_000 } },
+    );
+    expect((second[0] as Record<string, unknown>).name).toBe('n');
+    expect((second[0] as Record<string, unknown>).nested).toBeUndefined();
+    db.assertComplete();
+  });
+
+  it('rollback discards queued evicts: the cache stays warm', async () => {
+    const db = createScriptedExecutor();
+    const cache = configure(db);
+    const id = '99999999-9999-9999-9999-999999999999';
+    db.expect('SELECT').returnsRows({ uuid: id, name: 'v1' });
+    await CacheWidget.find({ uuid: id }, { cache: { ttlMs: 60_000 } });
+    const ctx = createTransactionContext({
+      transactionId: Symbol('tx-rollback'),
+      trx: db.executor,
+      db: db.executor,
+      ambient: false,
+    });
+    await runWithTransactionContext(ctx, async () => {
+      db.expect('UPDATE').returnsRows({ uuid: id });
+      await CacheWidget.updateBy({ uuid: id }, { name: 'v2' });
+    });
+    discardCacheEvictsForContext(ctx);
+    // No fresh SELECT needed: the pre-tx entry survived the rollback.
+    const after = await CacheWidget.find(
+      { uuid: id },
+      { cache: { ttlMs: 60_000 } },
+    );
+    expect(after?.name).toBe('v1');
+    expect(cache.stats().hits).toBe(1);
+    db.assertComplete();
+  });
+
+  it('repeated writes in one tx flush once on commit', async () => {
+    const db = createScriptedExecutor();
+    const cache = configure(db);
+    const id = 'aaaaaaaa-0000-4000-8000-aaaaaaaaaaaa';
+    db.expect('SELECT').returnsRows({ uuid: id, name: 'orig' });
+    await CacheWidget.find({ uuid: id }, { cache: { ttlMs: 60_000 } });
+    const ctx = createTransactionContext({
+      transactionId: Symbol('tx-multi'),
+      trx: db.executor,
+      db: db.executor,
+      ambient: false,
+    });
+    await runWithTransactionContext(ctx, async () => {
+      db.expect('UPDATE').returnsRows({ uuid: id });
+      await CacheWidget.updateBy({ uuid: id }, { name: 'w1' });
+      db.expect('UPDATE').returnsRows({ uuid: id });
+      await CacheWidget.updateBy({ uuid: id }, { name: 'w2' });
+    });
+    const evictsBefore = cache.stats().evicts;
+    await flushCacheEvictsForContext(ctx);
+    // One PK-tag evict total, not one per write.
+    expect(cache.stats().evicts).toBe(evictsBefore + 1);
+    db.expect('SELECT').returnsRows({ uuid: id, name: 'w2' });
+    const after = await CacheWidget.find(
+      { uuid: id },
+      { cache: { ttlMs: 60_000 } },
+    );
+    expect(after?.name).toBe('w2');
     db.assertComplete();
   });
 });
