@@ -5,7 +5,17 @@ export const YDB_CACHE_KEY = 'ydb:cache';
 
 /** Class-level default cache policy for reads. */
 export interface YdbCacheOptions {
-  ttlMs: number;
+  /**
+   * Cache TTL in milliseconds. Required unless `disabled` is set;
+   * validated as a finite number > 0.
+   */
+  ttlMs?: number;
+  /**
+   * Disables caching for the entity, overriding any inherited policy.
+   * When set, the decorator-level default never caches; an explicit
+   * per-call `{ cache: { ttlMs } }` still opts a single read in.
+   */
+  disabled?: boolean;
   keyPrefix?: string;
   /**
    * Read operations covered by the policy. 'query' also covers builder-level
@@ -19,7 +29,8 @@ export interface YdbCacheOptions {
 /**
  * Default read-through cache policy for the entity (TTL is required, no default).
  * Inheritance: a child without its own @YdbCache inherits the parent policy;
- * a child with its own @YdbCache fully replaces it.
+ * a child with its own @YdbCache fully replaces it — including
+ * `@YdbCache({ disabled: true })`, which switches the inherited cache off.
  */
 export function YdbCache(ttlMs: number | YdbCacheOptions): ClassDecorator {
   const options: YdbCacheOptions =
@@ -30,7 +41,7 @@ export function YdbCache(ttlMs: number | YdbCacheOptions): ClassDecorator {
           ...(ttlMs.only ? { only: [...ttlMs.only] } : {}),
           ...(ttlMs.tags ? { tags: [...ttlMs.tags] } : {}),
         };
-  assertValidCacheTtl(options.ttlMs);
+  if (!options.disabled) assertValidCacheTtl(options.ttlMs);
   return (target) => {
     Reflect.defineMetadata(
       YDB_CACHE_KEY,

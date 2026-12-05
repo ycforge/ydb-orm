@@ -136,7 +136,8 @@ export interface DumpedRelation {
 }
 
 export interface DumpedCachePolicy {
-  ttlMs: number;
+  ttlMs?: number;
+  disabled?: boolean;
   keyPrefix?: string;
   only?: string[];
   tags?: string[];
@@ -299,7 +300,8 @@ function dumpCachePolicy(Entity: EntityCtor): DumpedCachePolicy | null {
   const policy = getYdbCacheOptions(Entity);
   if (!policy) return null;
   return {
-    ttlMs: policy.ttlMs,
+    ...(policy.ttlMs !== undefined ? { ttlMs: policy.ttlMs } : {}),
+    ...(policy.disabled !== undefined ? { disabled: policy.disabled } : {}),
     ...(policy.keyPrefix !== undefined ? { keyPrefix: policy.keyPrefix } : {}),
     ...(policy.only !== undefined ? { only: [...policy.only] } : {}),
     ...(policy.tags !== undefined ? { tags: [...policy.tags] } : {}),

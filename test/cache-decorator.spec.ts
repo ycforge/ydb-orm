@@ -67,6 +67,20 @@ describe('@YdbCache', () => {
     expect(getYdbCacheOptions(CacheParent)).toEqual({ ttlMs: 30_000 });
   });
 
+  it('disables the inherited cache with { disabled: true }', () => {
+    @YdbEntity('cache_off')
+    @YdbCache({ disabled: true })
+    class CacheOff extends CacheParent {}
+    expect(getYdbCacheOptions(CacheOff)).toEqual({ disabled: true });
+    // The parent policy is unaffected.
+    expect(getYdbCacheOptions(CacheParent)).toEqual({ ttlMs: 30_000 });
+  });
+
+  it('does not require ttlMs when disabled, still requires it otherwise', () => {
+    expect(() => YdbCache({ disabled: true })).not.toThrow();
+    expect(() => YdbCache({})).toThrow('Invalid cache TTL');
+  });
+
   it('deep-copies only/tags arrays so callers cannot mutate the policy', () => {
     @YdbEntity('cache_arrays')
     @YdbCache({ ttlMs: 10_000, only: ['find'], tags: ['a'] })
