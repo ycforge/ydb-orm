@@ -1083,7 +1083,7 @@ const result = await runWithRetry(
 
 ## Кеширование запросов
 
-Read-through кеш горячих чтений — строго opt-in: без провайдера и явной опции кеша каждый вызов идёт в YDB.
+Read-through кеш горячих чтений — строго opt-in: без провайдера и явного включения кеша (per-call `{ cache: {...} }`/`.cache()` либо декоратор `@YdbCache`) каждый вызов идёт в YDB.
 
 ```ts
 import {
@@ -1127,19 +1127,23 @@ const fresh = await User.findOneBy({ id }, { cache: false });
 import { YdbCache } from '@ycforge/ydb-orm';
 
 @YdbEntity('users')
-@YdbCache({ ttlMs: 30_000, only: ['find', 'count'] })
+@YdbCache({ ttlMs: 30_000, only: ['find', 'query'] })
 export class User extends YdbBaseEntity {
   /* ... */
 }
 ```
 
-`only` ограничивает покрытие (`'find' | 'findAll' | 'count' | 'query' | 'query-count'`); `'query'` покрывает и builder-`getCount` (ключ у него отдельный), `'count'` — репозиторный `count()`. Явный `'query-count'` тоже принимается.
+`only` ограничивает покрытие (`'find' | 'findAll' | 'count' | 'query' | 'query-count'`); `'query'` покрывает и builder-`getCount()` (ключ у него отдельный), а `'count'` — **только** репозиторный `count()`, но **не** builder-`getCount()` (для него нужен `'query'` или явный `'query-count'`).
 
-Инвалидация — автоматическая: `save`/`updateBy`/`deleteBy` сносят кеш точечно по полному PK, иначе — по тегу таблицы. Ручной сброс — через теги/ключи провайдера. Что кеш никогда не делает:
+Инвалидация — автоматическая: запись с полным PK (`save` сущности, `updateBy`/`deleteBy` по PK) сносит кеш **только** по PK-тегу, любая другая запись — по тегу таблицы. Ручной сброс — через теги/ключи провайдера.
+
+> ⚠️ Gotcha: точечная запись **не** сносит тег таблицы. `save()` одной строки оставляет тёплыми все `findAll`-кеши (`WHERE` без полного PK, явные `key:` — теги у них всё равно `[tableTag]`), и повторный `findAll` может вернуть stale-данные. Если консистентность списков важна — пишите через `updateBy`/`deleteBy` с не-PK `WHERE` (сносит весь тег таблицы) либо читайте точечно `findOneBy({ pk })` (его ключ сносится всегда).
+
+Что кеш никогда не делает:
 
 - чтение/запись внутри живой транзакции (явный `{ trx }`, ambient-контекст или тело `runInTransaction`) — всегда мимо кеша; записи в транзакции инвалидируют кеш только после успешного коммита, откат ничего не сносит;
 - хранение расшифрованного текста: `@YdbEncrypted` кешируется шифротекстом, дешифровка — после хита;
-- молчаливый ключ: без `ttlMs` кеш не включается.
+- включение без TTL: без явного `ttlMs` (в `@YdbCache` или в `options.cache`) кеш не включается — невалидный TTL кидает `Invalid cache TTL`.
 
 Наблюдаемость — `provider.stats?.()` (`hits`/`misses`/`evicts`). Для прод-вычитки с нескольких инстансов реализуйте `YdbQueryCacheProvider` поверх Valkey (`get`/`set(key, value, ttlMs, tags?)`/`delByKeys`/`delByTags`/`clear`) и передайте его так же через `cacheProvider` — теги едут четвёртым аргументом `set()`, утилита `buildQueryCacheTags(name, pkFingerprint?, scope?)` строит теги, совместимые с внутренними. Полный пример — `examples/13-cache/`.
 

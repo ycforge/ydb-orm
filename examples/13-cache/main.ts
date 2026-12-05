@@ -59,11 +59,32 @@ async function main(): Promise<void> {
     const total = await repo.query().where({}).cache(30_000).getCount();
     console.log('Всего постов (закэшировано):', total, typeof total);
 
-    // --- 3. Запись инвалидирует кеш: после save читаем свежее ---
+    // --- 3. Запись инвалидирует кеш: тот же PK-ключ после save свежий ---
+    // Читаем строку по PK дважды (второй раз — HIT), затем меняем её save().
+    // save() сносит ровно PK-тег, поэтому повторное чтение по тому же ключу —
+    // MISS с новыми данными, а не stale-хит.
+    const byPk = { uuid: post.uuid };
+    await PostEntity.findOneBy(byPk, opts);
+    await PostEntity.findOneBy(byPk, opts); // HIT
     post.views = 100;
     await PostEntity.save(post);
-    const fresh = await PostEntity.findAll({ views: 100 }, opts);
-    console.log('После save views=100, строк:', fresh.length);
+    const fresh = await PostEntity.findOneBy(byPk, opts);
+    console.log(
+      'После save views =',
+      fresh?.views,
+      '(ожидалось 100, stats:',
+      cache.stats(),
+      ')',
+    );
+    // Важно: save по полному PK сносит ТОЛЬКО PK-тег, но не тег таблицы.
+    // Поэтому findAll-кеш из секции 1 (тег [posts]) остался тёплым:
+    // не-PK выборки после точечной записи могут вернуть stale — для них
+    // используйте updateBy/deleteBy с не-PK WHERE (сносит весь тег таблицы).
+    const staleList = await PostEntity.findAll(where, opts); // HIT, views=42
+    console.log(
+      'findAll({ views: 42 }) после save — всё ещё хит со старыми данными, строк:',
+      staleList.length,
+    );
 
     // --- 4. Точечный отказ: мимо декораторов и политик ---
     const noCache = await PostEntity.findAll(where, { cache: false });
