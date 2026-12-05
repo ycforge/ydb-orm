@@ -353,7 +353,9 @@ describe('simple query cache (scripted)', () => {
     });
     const evictsBefore = cache.stats().evicts;
     await flushCacheEvictsForContext(ctx);
-    // One PK-tag evict total, not one per write.
+    // Both writes target the same PK, so the queued evicts share one PK tag:
+    // +1 eviction total (the queue is NOT deduped — two different PKs would
+    // yield +2, see the test below).
     expect(cache.stats().evicts).toBe(evictsBefore + 1);
     db.expect('SELECT').returnsRows({ uuid: id, name: 'w2' });
     const after = await CacheWidget.find(
@@ -361,6 +363,67 @@ describe('simple query cache (scripted)', () => {
       { cache: { ttlMs: 60_000 } },
     );
     expect(after?.name).toBe('w2');
+    db.assertComplete();
+  });
+
+  it('two different PKs in one tx flush two evictions (no dedup)', async () => {
+    const db = createScriptedExecutor();
+    const cache = configure(db);
+    const idA = 'bbbbbbbb-0000-4000-8000-bbbbbbbbbbbb';
+    const idB = 'cccccccc-0000-4000-8000-cccccccccccc';
+    db.expect('SELECT').returnsRows({ uuid: idA, name: 'a' });
+    await CacheWidget.find({ uuid: idA }, { cache: { ttlMs: 60_000 } });
+    db.expect('SELECT').returnsRows({ uuid: idB, name: 'b' });
+    await CacheWidget.find({ uuid: idB }, { cache: { ttlMs: 60_000 } });
+    const ctx = createTransactionContext({
+      transactionId: Symbol('tx-two-pk'),
+      trx: db.executor,
+      db: db.executor,
+      ambient: false,
+    });
+    await runWithTransactionContext(ctx, async () => {
+      db.expect('UPDATE').returnsRows({ uuid: idA });
+      await CacheWidget.updateBy({ uuid: idA }, { name: 'a2' });
+      db.expect('UPDATE').returnsRows({ uuid: idB });
+      await CacheWidget.updateBy({ uuid: idB }, { name: 'b2' });
+    });
+    const evictsBefore = cache.stats().evicts;
+    await flushCacheEvictsForContext(ctx);
+    // One eviction per PK tag — the queue does not dedupe.
+    expect(cache.stats().evicts).toBe(evictsBefore + 2);
+    db.assertComplete();
+  });
+
+  it("only:['query-count'] covers builder getCount but not findAll", async () => {
+    @YdbEntity('cache_counters')
+    @YdbCache({ ttlMs: 60_000, only: ['query-count'] })
+    class CacheCounter extends YdbBaseEntity {
+      @YdbPrimaryColumn('Uuid')
+      declare uuid: Uuid;
+
+      @YdbColumn('Utf8')
+      declare name: Utf8;
+    }
+    const db = createScriptedExecutor();
+    configureEntities([CacheCounter], {
+      executor: db.executor as never,
+      cache: { provider: new InMemoryQueryCache() },
+    });
+    db.expect('SELECT COUNT').returnsRows({ cnt: 3 });
+    expect(await CacheCounter.query().cache(60_000).getCount()).toBe(3);
+    // Decorator-only call: covered by only:['query-count'].
+    expect(await CacheCounter.query().getCount()).toBe(3);
+    // findAll is outside only:['query-count'] — bypasses the cache.
+    db.expect('SELECT').returnsRows({
+      uuid: 'dddddddd-0000-4000-8000-dddddddddddd',
+      name: 'x',
+    });
+    db.expect('SELECT').returnsRows({
+      uuid: 'dddddddd-0000-4000-8000-dddddddddddd',
+      name: 'x',
+    });
+    await CacheCounter.findAll({});
+    await CacheCounter.findAll({});
     db.assertComplete();
   });
 });

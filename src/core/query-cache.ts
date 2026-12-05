@@ -95,14 +95,18 @@ export function buildQueryCacheKey(input: {
     : `ydb-cache:${input.table}:${hash}`;
 }
 
-/** Builds the default tag set for an entity read. */
+/**
+ * Builds the default tag set for an entity read. Pass the ORM scope name
+ * (see YdbOrmScope) so manual tags match the scope-prefixed internal tags;
+ * without it the tags only match the default scope.
+ */
 export function buildQueryCacheTags(
   entityName: string,
   pkFingerprint?: string,
+  scope?: string,
 ): string[] {
-  return pkFingerprint
-    ? [entityName, `${entityName}:${pkFingerprint}`]
-    : [entityName];
+  const table = scope ? `${scope}:${entityName}` : entityName;
+  return pkFingerprint ? [table, `${table}:${pkFingerprint}`] : [table];
 }
 
 interface CacheRecord {

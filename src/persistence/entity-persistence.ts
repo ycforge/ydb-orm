@@ -1689,10 +1689,15 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     }
     const policy = getYdbCacheOptions(this.entityClass);
     if (!policy) return undefined;
-    // Builder-level counts share the 'query' policy slot, but keep a distinct
-    // cache key (see buildQueryCacheKey input below).
-    const policyOp = op === 'query-count' ? 'query' : op;
-    if (policy.only && !policy.only.includes(policyOp)) return undefined;
+    // Builder-level counts (op 'query-count') keep a distinct cache key (see
+    // buildQueryCacheKey input below) and are covered by an explicit
+    // 'query-count' entry or by the broader 'query' entry.
+    if (policy.only) {
+      const allowed =
+        policy.only.includes(op) ||
+        (op === 'query-count' && policy.only.includes('query'));
+      if (!allowed) return undefined;
+    }
     assertValidCacheTtl(policy.ttlMs);
     const scope = this.getCacheScope();
     const prefix = policy.keyPrefix ? `${policy.keyPrefix}:` : '';
@@ -1723,8 +1728,18 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       Record<string, any>[] | undefined;
     if (cached !== undefined) {
       const rows = this.cloneCacheRows(cached);
-      if (op === 'count' || op === 'query-count')
-        return (rows[0]?.cnt !== undefined ? rows[0].cnt : cached) as T;
+      if (op === 'count' || op === 'query-count') {
+        // SELECT COUNT(*) always yields exactly one row; anything else means
+        // a corrupt/foreign entry under this key — fail loudly instead of
+        // leaking an array through the number-typed API.
+        if (rows[0]?.cnt === undefined) {
+          throw new Error(
+            `Invalid cache entry for ${op} on ${this.entityClass.name}: ` +
+              'expected a single row with a cnt column.',
+          );
+        }
+        return rows[0].cnt as T;
+      }
       const hydrated = await this.hydrate(rows, options);
       if (op === 'find')
         return ((hydrated as unknown as unknown[])[0] ?? null) as T;
