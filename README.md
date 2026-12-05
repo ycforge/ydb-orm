@@ -1081,6 +1081,72 @@ const result = await runWithRetry(
 
 Не вкладывайте `runWithRetry()` внутрь уже покрытых политикой executor'а/`runInTransaction()` — это то самое перемножение, которое встроенные интеграции исключают. Точка расширения для нестандартных обёрток ошибок — `shouldRetry(error)`; утилиты `classifyYdbError()` / `isTransientYdbError()` доступны отдельно.
 
+## Кеширование запросов
+
+Read-through кеш горячих чтений — строго opt-in: без провайдера и явного включения кеша (per-call `{ cache: {...} }`/`.cache()` либо декоратор `@YdbCache`) каждый вызов идёт в YDB.
+
+```ts
+import {
+  InMemoryQueryCache,
+  YdbCache,
+  configureEntities,
+} from '@ycforge/ydb-orm';
+
+const cache = new InMemoryQueryCache(1000); // LRU + TTL, для одного инстанса
+configureEntities([User], { executor, cache: { provider: cache } });
+```
+
+Чтение — явным указанием TTL (дефолта нет):
+
+```ts
+// Точечное чтение: MISS идёт в YDB, повтор — HIT (0 запросов).
+const user = await User.findOneBy({ id }, { cache: { ttlMs: 60_000 } });
+
+// Явный ключ — для справочников, читаемых под разным where.
+const settings = await Settings.findAll(
+  {},
+  { cache: { key: 'settings:v1', ttlMs: 300_000 } },
+);
+
+// QueryBuilder: .cache() для getMany/getOne/getCount, .noCache() — отказ.
+const top = await Photo.query()
+  .where({ is_public: true })
+  .orderBy('rating', 'DESC')
+  .limit(20)
+  .cache(30_000)
+  .getMany();
+const total = await Photo.query().where({}).cache(15_000).getCount(); // number, не сущности
+
+// Отказ точечно — мимо любого декоратора/политики.
+const fresh = await User.findOneBy({ id }, { cache: false });
+```
+
+Дефолт на сущность — классовый декоратор (только дефолт, переопределяется per-call):
+
+```ts
+import { YdbCache } from '@ycforge/ydb-orm';
+
+@YdbEntity('users')
+@YdbCache({ ttlMs: 30_000, only: ['find', 'query'] })
+export class User extends YdbBaseEntity {
+  /* ... */
+}
+```
+
+`only` ограничивает покрытие (`'find' | 'findAll' | 'count' | 'query' | 'query-count'`); `'query'` покрывает и builder-`getCount()` (ключ у него отдельный), а `'count'` — **только** репозиторный `count()`, но **не** builder-`getCount()` (для него нужен `'query'` или явный `'query-count'`).
+
+Инвалидация — автоматическая: запись с полным PK (`save` сущности, `updateBy`/`deleteBy` по PK) сносит кеш **только** по PK-тегу, любая другая запись — по тегу таблицы. Ручной сброс — через теги/ключи провайдера.
+
+> ⚠️ Gotcha: точечная запись **не** сносит тег таблицы. `save()` одной строки оставляет тёплыми все `findAll`-кеши (`WHERE` без полного PK, явные `key:` — теги у них всё равно `[tableTag]`), и повторный `findAll` может вернуть stale-данные. Если консистентность списков важна — пишите через `updateBy`/`deleteBy` с не-PK `WHERE` (сносит весь тег таблицы) либо читайте точечно `findOneBy({ pk })` (его ключ сносится всегда).
+
+Что кеш никогда не делает:
+
+- чтение/запись внутри живой транзакции (явный `{ trx }`, ambient-контекст или тело `runInTransaction`) — всегда мимо кеша; записи в транзакции инвалидируют кеш только после успешного коммита, откат ничего не сносит;
+- хранение расшифрованного текста: `@YdbEncrypted` кешируется шифротекстом, дешифровка — после хита;
+- включение без TTL: без явного `ttlMs` (в `@YdbCache` или в `options.cache`) кеш не включается — невалидный TTL кидает `Invalid cache TTL`.
+
+Наблюдаемость — `provider.stats?.()` (`hits`/`misses`/`evicts`). Для прод-вычитки с нескольких инстансов реализуйте `YdbQueryCacheProvider` поверх Valkey (`get`/`set(key, value, ttlMs, tags?)`/`delByKeys`/`delByTags`/`clear`) и передайте его так же через `cacheProvider` — теги едут четвёртым аргументом `set()`, утилита `buildQueryCacheTags(name, pkFingerprint?, scope?)` строит теги, совместимые с внутренними. Полный пример — `examples/13-cache/`.
+
 ## Логирование запросов
 
 ### Standalone

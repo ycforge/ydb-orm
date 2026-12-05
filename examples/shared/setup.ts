@@ -11,6 +11,7 @@ import {
   YdbSchemaSyncer,
   YdbEncryptionProvider,
   YdbBlindIndexProvider,
+  YdbQueryCacheProvider,
 } from '../../src/index.js';
 import { buildYdbOptions } from './options.js';
 import { createEncryptionProvider } from './providers/aes-gcm-encryption.provider.js';
@@ -25,6 +26,11 @@ export interface SetupOptions {
   encryption?: boolean;
   encryptionProvider?: YdbEncryptionProvider;
   blindIndexProvider?: YdbBlindIndexProvider;
+  /**
+   * Read-through провайдер кеша запросов (например,
+   * new InMemoryQueryCache()). Без него опции { cache } игнорируются.
+   */
+  cacheProvider?: YdbQueryCacheProvider;
 }
 
 export interface YdbSetup {
@@ -49,6 +55,7 @@ export async function connectToYdb(
       executor,
       encryptionProvider: options.encryptionProvider ?? providers,
       blindIndexProvider: options.blindIndexProvider ?? providers,
+      cacheProvider: options.cacheProvider,
     });
 
     // В DEV-режиме создаём недостающие таблицы и колонки автоматически.

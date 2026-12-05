@@ -17,6 +17,7 @@ examples/
 ├── 10-repository/     YdbRepository / YdbEntityManager без DI
 ├── 11-advanced/       продвинутые декораторы: enum, json, TTL, индексы, таймстампы, хуки
 ├── 12-topics/         топики YDB: writer/reader, общие транзакции таблиц и сообщений
+├── 13-cache/          кеширование запросов: InMemoryQueryCache, MISS→HIT, инвалидация
 └── nestjs/            примеры интеграции с NestJS (подпакет @ycforge/ydb-orm/nest)
     ├── 01-crud/           модуль, Active Record и инжектируемый репозиторий
     ├── 02-transactions/   транзакции через YdbTransactionManager из DI
