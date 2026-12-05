@@ -47,6 +47,7 @@ import {
 } from '../decorators/enum.decorator.js';
 import type { YdbTtlUnit } from '../decorators/ttl.decorator.js';
 import { getEagerRelations } from '../decorators/eager.decorator.js';
+import { getYdbCacheOptions } from '../decorators/cache.decorator.js';
 import { requireEntityMeta } from './migration-verify.js';
 import { compareStrings } from './sort.js';
 
@@ -134,6 +135,13 @@ export interface DumpedRelation {
   joinTable: DumpedJoinTableRef | null;
 }
 
+export interface DumpedCachePolicy {
+  ttlMs: number;
+  keyPrefix?: string;
+  only?: string[];
+  tags?: string[];
+}
+
 export interface DumpedEntity {
   className: string;
   table: string;
@@ -150,6 +158,8 @@ export interface DumpedEntity {
   jsonColumns: string[];
   /** Relations auto-loaded during find/findAll (#107). */
   eagerLoad: string[];
+  /** Default read-through cache policy (@YdbCache); null when absent. */
+  cache: DumpedCachePolicy | null;
   relations: DumpedRelation[];
 }
 
@@ -280,7 +290,19 @@ function dumpEntity(
     aadFields: [...meta.aadFields],
     jsonColumns: [...meta.jsonColumns].sort(compareStrings),
     eagerLoad: [...getEagerRelations(Entity)],
+    cache: dumpCachePolicy(Entity),
     relations,
+  };
+}
+
+function dumpCachePolicy(Entity: EntityCtor): DumpedCachePolicy | null {
+  const policy = getYdbCacheOptions(Entity);
+  if (!policy) return null;
+  return {
+    ttlMs: policy.ttlMs,
+    ...(policy.keyPrefix !== undefined ? { keyPrefix: policy.keyPrefix } : {}),
+    ...(policy.only !== undefined ? { only: [...policy.only] } : {}),
+    ...(policy.tags !== undefined ? { tags: [...policy.tags] } : {}),
   };
 }
 

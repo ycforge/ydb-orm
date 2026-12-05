@@ -1,4 +1,5 @@
-import { YdbExecutor } from './interfaces.js';
+import type { YdbExecutor } from './interfaces.js';
+import type { QueryCacheOption } from './query-cache.js';
 
 export interface QueryOptions {
   /** Transaction / executor */
@@ -25,4 +26,10 @@ export interface QueryOptions {
   offset?: number;
   /** Specific columns for SELECT (instead of SELECT *) */
   select?: string[];
+  /**
+   * Read-through cache control: false bypasses the @YdbCache policy,
+   * an object enables caching with an explicit TTL (ttlMs > 0, finite).
+   * Ignored whenever a transaction is active (read-your-writes).
+   */
+  cache?: QueryCacheOption;
 }

@@ -19,6 +19,25 @@ import { v7 as uuidv7 } from 'uuid';
 import type { QueryOptions } from '../core/query-options.js';
 import { quoteIdentifier } from '../core/sql-utils.js';
 import { getEagerRelations } from '../decorators/eager.decorator.js';
+import { getYdbCacheOptions } from '../decorators/cache.decorator.js';
+import {
+  assertValidCacheTtl,
+  buildQueryCacheKey,
+  type YdbQueryCacheProvider,
+} from '../core/query-cache.js';
+import {
+  getActiveTransaction,
+  type ActiveTransactionContext,
+} from '../transaction/transaction-context.js';
+import { getNativeTransaction } from '../core/native-transaction.js';
+import {
+  queueCacheEvict,
+  flushCacheEvictsForContext,
+  discardCacheEvictsForContext,
+} from '../core/cache-tx.js';
+
+/** Guards hookCommitFlush so one transaction subscribes commit/rollback once. */
+const flushedTxContexts = new WeakSet<object>();
 import {
   BLIND_INDEX_SUFFIX,
   blindIndexColumnName,
@@ -1538,6 +1557,275 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     return executeYdbQuery<U>(query, options);
   }
 
+  private getCacheProvider(): YdbQueryCacheProvider | undefined {
+    return getEntityRuntime(this.entityClass).cacheProvider;
+  }
+
+  private getCacheScope(): string | undefined {
+    return getEntityRuntime(this.entityClass).scope?.name;
+  }
+
+  private isFullPkWhere(
+    meta: YdbEntityMetadata,
+    where: Record<string, any>,
+  ): { full: boolean; fingerprint?: string } {
+    try {
+      const pkFields = this.getPkFields(meta);
+      const parts: string[] = [];
+      for (const field of pkFields) {
+        const raw = where[field];
+        if (raw === undefined || raw === null) return { full: false };
+        let operand = raw;
+        if (typeof raw === 'object' && !Array.isArray(raw) && raw !== null) {
+          const keys = Object.keys(raw);
+          if (keys.length !== 1 || keys[0] !== '$eq') return { full: false };
+          operand = (raw as Record<string, unknown>).$eq;
+          if (operand === undefined || operand === null) return { full: false };
+        }
+        if (typeof operand === 'object') return { full: false };
+        parts.push(`${field}=${this.canonicalKeyValue(field, operand)}`);
+      }
+      return { full: true, fingerprint: parts.join('&') };
+    } catch {
+      return { full: false };
+    }
+  }
+
+  private cloneCacheValue(value: unknown): unknown {
+    if (value instanceof Uint8Array) return new Uint8Array(value);
+    if (value instanceof Date) return new Date(value.getTime());
+    if (Array.isArray(value))
+      return value.map((item) => this.cloneCacheValue(item));
+    if (value !== null && typeof value === 'object') {
+      const copy: Record<string, unknown> = {};
+      for (const [key, item] of Object.entries(
+        value as Record<string, unknown>,
+      )) {
+        copy[key] = this.cloneCacheValue(item);
+      }
+      return copy;
+    }
+    return value;
+  }
+
+  private cloneCacheRows(rows: Record<string, any>[]): Record<string, any>[] {
+    return rows.map((row) => this.cloneCacheValue(row) as Record<string, any>);
+  }
+
+  private tableTag(): string {
+    const scope = this.getCacheScope();
+    return scope ? `${scope}:${this.entityClass.name}` : this.entityClass.name;
+  }
+
+  private pkTag(fingerprint: string): string {
+    const scope = this.getCacheScope();
+    return scope
+      ? `${scope}:${this.entityClass.name}:${fingerprint}`
+      : `${this.entityClass.name}:${fingerprint}`;
+  }
+
+  /** Keeps only PK components — eviction fingerprints a row, not its payload. */
+  private pickPk(
+    meta: YdbEntityMetadata,
+    source: Record<string, any>,
+  ): Record<string, any> {
+    const out: Record<string, any> = {};
+    for (const field of this.getPkFields(meta)) out[field] = source[field];
+    return out;
+  }
+
+  private resolveReadCache(
+    op: 'find' | 'findAll' | 'count' | 'query' | 'query-count',
+    sql: string,
+    values: Record<string, any>,
+    projection: string[] | undefined,
+    options?: QueryOptions,
+    where?: Record<string, any>,
+  ):
+    | {
+        provider: YdbQueryCacheProvider;
+        key: string;
+        ttlMs: number;
+        tags: string[];
+      }
+    | undefined {
+    // Any live transaction (ALS context or an explicit { trx } passed outside
+    // it) bypasses the cache: read-your-writes and retry re-execution (#27).
+    if (options?.trx !== undefined || getActiveTransaction() !== undefined)
+      return undefined;
+    if (options?.cache === false) return undefined;
+    const provider = this.getCacheProvider();
+    if (!provider) return undefined;
+    const meta = this.getMeta();
+    const tableTag = this.tableTag();
+    // Single-row reads carry the PK fingerprint tag so a full-PK write can
+    // evict exactly that key without touching sibling rows.
+    let pkTag: string | undefined;
+    if (where) {
+      const { full, fingerprint } = this.isFullPkWhere(meta, where);
+      if (full && fingerprint) pkTag = this.pkTag(fingerprint);
+    }
+    const explicit = options?.cache;
+    if (explicit !== undefined) {
+      assertValidCacheTtl(explicit.ttlMs);
+      const scope = this.getCacheScope();
+      const key =
+        explicit.key ??
+        buildQueryCacheKey({
+          scope,
+          table: meta.tableName,
+          sql,
+          params: values,
+          projection,
+          eager: getEagerRelations(this.entityClass),
+          op,
+        });
+      const tags = [
+        tableTag,
+        ...(pkTag ? [pkTag] : []),
+        ...(explicit.tags ?? []),
+      ];
+      return { provider, key, ttlMs: explicit.ttlMs, tags };
+    }
+    const policy = getYdbCacheOptions(this.entityClass);
+    if (!policy) return undefined;
+    // Builder-level counts (op 'query-count') keep a distinct cache key (see
+    // buildQueryCacheKey input below) and are covered by an explicit
+    // 'query-count' entry or by the broader 'query' entry.
+    if (policy.only) {
+      const allowed =
+        policy.only.includes(op) ||
+        (op === 'query-count' && policy.only.includes('query'));
+      if (!allowed) return undefined;
+    }
+    assertValidCacheTtl(policy.ttlMs);
+    const scope = this.getCacheScope();
+    const prefix = policy.keyPrefix ? `${policy.keyPrefix}:` : '';
+    const key = `${prefix}${buildQueryCacheKey({ scope, table: meta.tableName, sql, params: values, projection, eager: getEagerRelations(this.entityClass), op })}`;
+    const tags = [tableTag, ...(pkTag ? [pkTag] : []), ...(policy.tags ?? [])];
+    return { provider, key, ttlMs: policy.ttlMs, tags };
+  }
+
+  private async readThrough<T>(
+    op: 'find' | 'findAll' | 'count' | 'query' | 'query-count',
+    sql: string,
+    values: Record<string, any>,
+    projection: string[] | undefined,
+    options: QueryOptions | undefined,
+    load: () => Promise<{ rows: Record<string, any>[]; result: T }>,
+    where?: Record<string, any>,
+  ): Promise<T> {
+    const resolved = this.resolveReadCache(
+      op,
+      sql,
+      values,
+      projection,
+      options,
+      where,
+    );
+    if (!resolved) return (await load()).result;
+    const cached = (await resolved.provider.get(resolved.key)) as
+      Record<string, any>[] | undefined;
+    if (cached !== undefined) {
+      const rows = this.cloneCacheRows(cached);
+      if (op === 'count' || op === 'query-count') {
+        // SELECT COUNT(*) always yields exactly one row; anything else means
+        // a corrupt/foreign entry under this key — fail loudly instead of
+        // leaking an array through the number-typed API.
+        if (rows[0]?.cnt === undefined) {
+          throw new Error(
+            `Invalid cache entry for ${op} on ${this.entityClass.name}: ` +
+              'expected a single row with a cnt column.',
+          );
+        }
+        return rows[0].cnt as T;
+      }
+      const hydrated = await this.hydrate(rows, options);
+      if (op === 'find')
+        return ((hydrated as unknown as unknown[])[0] ?? null) as T;
+      return hydrated as unknown as T;
+    }
+    const { rows, result } = await load();
+    const stored = this.cloneCacheRows(rows);
+    // Tag binding travels with set() so remote providers persist it.
+    await resolved.provider.set(
+      resolved.key,
+      stored,
+      resolved.ttlMs,
+      resolved.tags,
+    );
+    return result;
+  }
+
+  private async evictAfterWrite(
+    where?: Record<string, any>,
+    options?: QueryOptions,
+  ): Promise<void> {
+    const provider = this.getCacheProvider();
+    if (!provider) return;
+    const tableTag = this.tableTag();
+    let tags: string[];
+    if (!where || !Object.keys(where).length) {
+      tags = [tableTag];
+    } else {
+      const { full, fingerprint } = this.isFullPkWhere(this.getMeta(), where);
+      // Full-PK writes evict ONLY the PK tag: sibling rows stay cached.
+      tags = full && fingerprint ? [this.pkTag(fingerprint)] : [tableTag];
+    }
+    const task = (): Promise<void> => provider.delByTags(tags);
+    const active = getActiveTransaction();
+    if (options?.trx !== undefined || active !== undefined) {
+      // Inside a transaction the eviction is deferred to a successful commit:
+      // the write is invisible to others until then, and a rollback must not
+      // evict anything. The native onCommit/onRollback hooks fire on the real
+      // commit/rollback; without a binding (mocks) the queued task is flushed
+      // explicitly via flushCacheEvictsForContext().
+      if (active !== undefined) {
+        queueCacheEvict(active, task);
+        this.hookCommitFlush(active, options?.trx ?? active.trx);
+        return;
+      }
+      if (this.hookCommitTask(task, options?.trx)) return;
+      // Explicit trx outside ALS with no native binding (test doubles):
+      // evict now — staying stale would be worse than an early evict.
+      await task();
+      return;
+    }
+    await task();
+  }
+
+  /** Flushes the ALS context queue on commit, discards it on rollback. */
+  private hookCommitFlush(
+    active: ActiveTransactionContext,
+    trxExec: YdbExecutor | undefined,
+  ): void {
+    if (!trxExec) return;
+    if (flushedTxContexts.has(active)) return;
+    flushedTxContexts.add(active);
+    try {
+      const native = getNativeTransaction(trxExec);
+      native.onCommit(() => void flushCacheEvictsForContext(active));
+      native.onRollback(() => void discardCacheEvictsForContext(active));
+    } catch {
+      // No native binding (test doubles): the queued task is flushed
+      // explicitly via flushCacheEvictsForContext().
+    }
+  }
+
+  /** Runs the task on commit for an explicit trx outside ALS. */
+  private hookCommitTask(
+    task: () => Promise<void>,
+    trxExec: YdbExecutor | undefined,
+  ): boolean {
+    if (!trxExec) return false;
+    try {
+      getNativeTransaction(trxExec).onCommit(() => void task());
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   /**
    * Creates an entity instance from a DB row.
    * Synthetic {field}_bi columns (blind index) never end up on the instance.
@@ -1693,18 +1981,26 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       : this.buildDefaultSelect(meta);
     const sql = `SELECT ${selectClause} FROM ${quoteIdentifier(meta.tableName)} ${whereClause} LIMIT 1`;
 
-    const query = exec([sql] as unknown as TemplateStringsArray);
-    this.bindNormalizedParams(query, values, keys, dbSchema, fields);
-
-    const rows = await this.executeQuery<Record<string, any>[][]>(
-      query,
+    return this.readThrough<T | null>(
+      'find',
+      sql,
+      values,
+      effectiveSelect ?? undefined,
       options,
+      async () => {
+        const query = exec([sql] as unknown as TemplateStringsArray);
+        this.bindNormalizedParams(query, values, keys, dbSchema, fields);
+        const rows = await this.executeQuery<Record<string, any>[][]>(
+          query,
+          options,
+        );
+        const raw = rows[0]?.[0] ?? null;
+        if (!raw) return { rows: [], result: null };
+        const [result] = await this.hydrate([raw], options);
+        return { rows: [raw], result };
+      },
+      where,
     );
-    const raw = rows[0]?.[0] ?? null;
-    if (!raw) return null;
-
-    const [result] = await this.hydrate([raw], options);
-    return result;
   }
 
   /**
@@ -1741,15 +2037,25 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
           : '';
     const sql = `SELECT ${selectClause} FROM ${quoteIdentifier(meta.tableName)} ${whereClause}${tail ? ` ${tail}` : ''}`;
 
-    const query = exec([sql] as unknown as TemplateStringsArray);
-    this.bindNormalizedParams(query, values, keys, dbSchema, fields);
-
-    const rows = await this.executeQuery<Record<string, any>[][]>(
-      query,
+    return this.readThrough<T[]>(
+      'findAll',
+      sql,
+      values,
+      effectiveSelect ?? undefined,
       options,
+      async () => {
+        const query = exec([sql] as unknown as TemplateStringsArray);
+        this.bindNormalizedParams(query, values, keys, dbSchema, fields);
+        const rows = await this.executeQuery<Record<string, any>[][]>(
+          query,
+          options,
+        );
+        const rawRows = rows[0] ?? [];
+        const result = await this.hydrate(rawRows, options);
+        return { rows: rawRows, result };
+      },
+      where,
     );
-
-    return this.hydrate(rows[0] ?? [], options);
   }
 
   /**
@@ -1826,14 +2132,24 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       await this.buildWhere(where);
     const sql = `SELECT COUNT(*) AS cnt FROM ${quoteIdentifier(meta.tableName)} ${whereClause}`;
 
-    const query = exec([sql] as unknown as TemplateStringsArray);
-    this.bindNormalizedParams(query, values, keys, dbSchema, fields);
-
-    const rows = await this.executeQuery<Record<string, any>[][]>(
-      query,
+    return this.readThrough<number>(
+      'count',
+      sql,
+      values,
+      undefined,
       options,
+      async () => {
+        const query = exec([sql] as unknown as TemplateStringsArray);
+        this.bindNormalizedParams(query, values, keys, dbSchema, fields);
+        const rows = await this.executeQuery<Record<string, any>[][]>(
+          query,
+          options,
+        );
+        const result = toSafeCount(rows[0]?.[0]?.cnt);
+        return { rows: rows[0] ?? [], result };
+      },
+      where,
     );
-    return toSafeCount(rows[0]?.[0]?.cnt);
   }
 
   /** Alias for find(). */
@@ -1866,16 +2182,25 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     options?: QueryOptions,
     fields?: Record<string, string>,
   ): Promise<T[]> {
-    const exec = this.getExecutor(options?.trx);
-    const query = exec([sql] as unknown as TemplateStringsArray);
-    this.bindNormalizedParams(query, values, keys, dbSchema, fields);
-
-    const rows = await this.executeQuery<Record<string, any>[][]>(
-      query,
+    return this.readThrough<T[]>(
+      'query',
+      sql,
+      values,
+      undefined,
       options,
+      async () => {
+        const exec = this.getExecutor(options?.trx);
+        const query = exec([sql] as unknown as TemplateStringsArray);
+        this.bindNormalizedParams(query, values, keys, dbSchema, fields);
+        const rows = await this.executeQuery<Record<string, any>[][]>(
+          query,
+          options,
+        );
+        const rawRows = rows[0] ?? [];
+        const result = await this.hydrate(rawRows, options);
+        return { rows: rawRows, result };
+      },
     );
-
-    return this.hydrate(rows[0] ?? [], options);
   }
 
   /** @internal Bridge for YdbQueryBuilder. */
@@ -1887,15 +2212,24 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     options?: QueryOptions,
     fields?: Record<string, string>,
   ): Promise<number> {
-    const exec = this.getExecutor(options?.trx);
-    const query = exec([sql] as unknown as TemplateStringsArray);
-    this.bindNormalizedParams(query, values, keys, dbSchema, fields);
-
-    const rows = await this.executeQuery<Record<string, any>[][]>(
-      query,
+    return this.readThrough<number>(
+      'query-count',
+      sql,
+      values,
+      undefined,
       options,
+      async () => {
+        const exec = this.getExecutor(options?.trx);
+        const query = exec([sql] as unknown as TemplateStringsArray);
+        this.bindNormalizedParams(query, values, keys, dbSchema, fields);
+        const rows = await this.executeQuery<Record<string, any>[][]>(
+          query,
+          options,
+        );
+        const result = toSafeCount(rows[0]?.[0]?.cnt);
+        return { rows: rows[0] ?? [], result };
+      },
     );
-    return toSafeCount(rows[0]?.[0]?.cnt);
   }
 
   /**
@@ -1962,6 +2296,10 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     await this.executeQuery(query, options);
 
     await this.callHooks('afterInsert', entity);
+    await this.evictAfterWrite(
+      this.pickPk(meta, entity as Record<string, any>),
+      options,
+    );
 
     return entity;
   }
@@ -2036,6 +2374,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       );
     }
     await this.decryptResult(raw);
+    await this.evictAfterWrite(this.pickPk(meta, data), options);
     return this.instantiate(raw);
   }
 
@@ -2154,6 +2493,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     for (const e of entities) {
       await this.callHooks('afterInsert', e);
     }
+    await this.evictAfterWrite(undefined, options);
 
     return entities;
   }
@@ -2386,6 +2726,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       query,
       options,
     );
+    await this.evictAfterWrite(where, options);
     return rows[0]?.length ?? 0;
   }
 
@@ -2447,6 +2788,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     if (!raw) return null;
 
     await this.decryptResult(raw);
+    await this.evictAfterWrite(filter, options);
     return this.instantiate(raw);
   }
 
@@ -2490,6 +2832,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       query,
       options,
     );
+    await this.evictAfterWrite(where, options);
     return rows[0]?.length ?? 0;
   }
 

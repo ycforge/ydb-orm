@@ -3,6 +3,8 @@ import type { YdbBaseEntity } from '../entity/base-entity.js';
 import { getYdbEntityMetadata } from '../metadata/entity-metadata.js';
 import { quoteIdentifier } from '../core/sql-utils.js';
 import type { QueryOptions } from '../core/query-options.js';
+import { assertValidCacheTtl } from '../core/query-cache.js';
+import type { QueryCacheOption } from '../core/query-cache.js';
 import type { YdbPrimitive } from '../core/types.js';
 import { resolveEncryptedProjection } from '../encryption/encrypted-projection.js';
 import {
@@ -79,6 +81,7 @@ export class YdbQueryBuilder<T extends YdbBaseEntity> {
   private offsetValue?: number;
   private queryOptions?: QueryOptions;
   private selectColumns?: string[];
+  private cacheOption?: QueryCacheOption;
 
   constructor(private readonly entity: EntityClass<T>) {}
 
@@ -322,6 +325,47 @@ export class YdbQueryBuilder<T extends YdbBaseEntity> {
     return this;
   }
 
+  /**
+   * Enables the read-through cache for this query (TTL required).
+   * The key must be a non-empty string and tags an array of non-empty
+   * strings when provided; violations throw `Invalid cache key/tags`.
+   */
+  cache(
+    ttlMs: number | { ttlMs: number; key?: string; tags?: string[] },
+  ): this {
+    if (typeof ttlMs === 'number') {
+      assertValidCacheTtl(ttlMs);
+      this.cacheOption = { ttlMs };
+    } else {
+      assertValidCacheTtl(ttlMs.ttlMs);
+      if (ttlMs.key !== undefined && ttlMs.key !== null) {
+        if (typeof ttlMs.key !== 'string' || !ttlMs.key.length) {
+          throw new Error(
+            `Invalid cache key: ${String(ttlMs.key)}. Expected a non-empty string.`,
+          );
+        }
+      }
+      if (ttlMs.tags !== undefined && ttlMs.tags !== null) {
+        if (
+          !Array.isArray(ttlMs.tags) ||
+          ttlMs.tags.some((t) => typeof t !== 'string' || !t.length)
+        ) {
+          throw new Error(
+            'Invalid cache tags: expected an array of non-empty strings.',
+          );
+        }
+      }
+      this.cacheOption = { ...ttlMs };
+    }
+    return this;
+  }
+
+  /** Disables the read-through cache for this query (bypasses @YdbCache). */
+  noCache(): this {
+    this.cacheOption = false;
+    return this;
+  }
+
   /** Assembles the SQL and parameter values without executing. */
   async toYql(): Promise<BuiltQuery> {
     const { sql, values } = await this.build();
@@ -336,7 +380,7 @@ export class YdbQueryBuilder<T extends YdbBaseEntity> {
       values,
       keys,
       dbSchema,
-      this.queryOptions,
+      this.effectiveOptions(),
       fields,
     );
     return rows as T[];
@@ -371,9 +415,14 @@ export class YdbQueryBuilder<T extends YdbBaseEntity> {
       values,
       keys,
       dbSchema,
-      this.queryOptions,
+      this.effectiveOptions(),
       fields,
     );
+  }
+
+  private effectiveOptions(): QueryOptions | undefined {
+    if (this.cacheOption === undefined) return this.queryOptions;
+    return { ...this.queryOptions, cache: this.cacheOption };
   }
 
   /** Clone of the builder: executing the clone does not change the source's state. */
@@ -387,6 +436,10 @@ export class YdbQueryBuilder<T extends YdbBaseEntity> {
       ? [...this.selectColumns]
       : undefined;
     copy.queryOptions = this.queryOptions;
+    copy.cacheOption =
+      this.cacheOption === undefined || this.cacheOption === false
+        ? this.cacheOption
+        : { ...this.cacheOption };
     return copy;
   }
 

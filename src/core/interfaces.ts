@@ -8,6 +8,7 @@ import {
 } from '../encryption/ydb-encryption-provider.interface.js';
 import type { AadFormat } from '../encryption/aad.js';
 import type { YdbValidationProvider } from '../validation/ydb-validate.interface.js';
+import type { YdbQueryCacheProvider } from './query-cache.js';
 import type { QueryLogger, YdbLogParamValues } from './query-logger.js';
 import type { YdbRetryPolicyInput } from './retry.js';
 
@@ -89,6 +90,16 @@ export interface YdbModuleOptions {
    * For example, ClassValidatorProvider. Without it no validation runs.
    */
   validationProvider?: YdbValidationProvider;
+  /**
+   * Read-through query cache provider (per-scope isolation, #199).
+   * Takes precedence over `cache.provider` when both are set.
+   */
+  cacheProvider?: YdbQueryCacheProvider;
+  /**
+   * Read-through query cache settings (alternative to cacheProvider).
+   * Precedence: `cacheProvider ?? cache.provider`.
+   */
+  cache?: { provider: YdbQueryCacheProvider };
   /**
    * Version of generated UUIDs for primary keys: v7 (default, time-sortable)
    * or v4 (random, for the transition period).

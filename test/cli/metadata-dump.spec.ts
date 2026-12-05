@@ -339,6 +339,7 @@ describe('metadata:dump (#37)', () => {
       aadFields: [],
       jsonColumns: [],
       eagerLoad: [],
+      cache: null,
       relations: [],
     });
   });
