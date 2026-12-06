@@ -1,14 +1,13 @@
 {
   "name": "@ycforge/ydb-orm",
-  "version": "1.0.0",
-  "description": "TypeORM-like ORM для YDB (Yandex Database): Active Record, relations, шифрование полей, schema sync, транзакции и миграции. Опциональная интеграция с NestJS — подпакет @ycforge/ydb-orm/nest",
+  "version": "2.0.0",
+  "description": "TypeORM-like ORM for YDB (Yandex Database): Active Record, relations, field encryption, schema sync, transactions, migrations and CLI. NestJS integration is available separately as @ycforge/ydb-orm-nestjs.",
   "keywords": [
     "ydb",
     "yandex-database",
     "yandex-cloud",
     "orm",
     "typeorm",
-    "nestjs",
     "typescript"
   ],
   "author": "ycforge (https://github.com/ycforge)",
@@ -20,10 +19,6 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
-    },
-    "./nest": {
-      "types": "./dist/nest/index.d.ts",
-      "default": "./dist/nest/index.js"
     },
     "./internal": {
       "types": "./dist/internal.d.ts",
@@ -37,20 +32,25 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "README_EN.md"
   ],
-  "bin": "./dist/cli/cli.js",
+  "bin": {
+    "ydb-orm": "./dist/cli/cli.js"
+  },
   "publishConfig": {
-    "access": "public"
+    "access": "public",
+    "registry": "https://registry.npmjs.org"
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/ycforge/ydb-orm.git"
+    "url": "git+https://github.com/ycforge/ydb-orm.git",
+    "directory": "packages/ydb-orm"
   },
   "bugs": {
     "url": "https://github.com/ycforge/ydb-orm/issues"
   },
-  "homepage": "https://github.com/ycforge/ydb-orm#readme",
+  "homepage": "https://github.com/ycforge/ydb-orm/tree/main/packages/ydb-orm#readme",
   "engines": {
     "node": ">=22.18.0"
   },
@@ -65,26 +65,13 @@
     "test:e2e": "NODE_OPTIONS=--experimental-vm-modules jest --testPathPatterns=test/e2e --testTimeout=30000",
     "test:watch": "NODE_OPTIONS=--experimental-vm-modules jest --watch",
     "test:cov": "NODE_OPTIONS=--experimental-vm-modules jest --testPathIgnorePatterns=test/e2e --coverage",
-    "test:package": "yarn build && node scripts/package-smoke.mjs"
+    "test:package": "node scripts/package-smoke.mjs"
   },
   "peerDependencies": {
-    "@nestjs/common": ">=10.0.0",
-    "@nestjs/core": ">=10.0.0",
-    "class-validator": "*",
-    "reflect-metadata": ">=0.2.0",
-    "rxjs": ">=7.0.0"
+    "class-validator": "*"
   },
   "peerDependenciesMeta": {
-    "@nestjs/common": {
-      "optional": true
-    },
-    "@nestjs/core": {
-      "optional": true
-    },
     "class-validator": {
-      "optional": true
-    },
-    "rxjs": {
       "optional": true
     }
   },
@@ -102,27 +89,16 @@
     "@ydbjs/retry": "6.3.1",
     "@ydbjs/topic": "6.2.0",
     "@ydbjs/value": "6.0.9",
+    "reflect-metadata": "^0.2.2",
     "uuid": "13.0.2"
   },
   "devDependencies": {
-    "@eslint/js": "^9.18.0",
-    "@nestjs/common": "^11.0.1",
-    "@nestjs/core": "^11.0.1",
-    "@nestjs/testing": "^11.0.1",
+    "@jest/globals": "^30.0.0",
     "@types/jest": "^30.0.0",
     "@types/node": "^22.10.7",
     "@ycforge/js-dev-tools": "^0.1.1",
-    "esbuild": "0.25.12",
-    "eslint": "^9.18.0",
-    "eslint-config-prettier": "^10.0.1",
-    "eslint-plugin-prettier": "^5.2.2",
-    "globals": "^16.0.0",
     "jest": "^30.0.0",
-    "prettier": "^3.4.2",
-    "reflect-metadata": "^0.2.2",
-    "rxjs": "^7.8.1",
     "ts-jest": "^29.2.5",
-    "typescript": "^5.7.3",
-    "typescript-eslint": "^8.20.0"
+    "typescript": "^5.7.3"
   }
 }

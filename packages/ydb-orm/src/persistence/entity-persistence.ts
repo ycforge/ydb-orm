@@ -308,7 +308,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     if (!db) {
       throw new Error(
         `YDB executor not set for entity ${this.entityClass.name}. ` +
-          `Register the entity via YdbOrmModule.forFeature([${this.entityClass.name}]) (NestJS) ` +
+          `Register the entity via YdbOrmModule.forFeature([${this.entityClass.name}]) (@ycforge/ydb-orm-nestjs) ` +
           `or pass it to configureEntities([${this.entityClass.name}], { executor }) (standalone).`,
       );
     }
@@ -333,7 +333,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       throw new Error(
         `Encryption provider is not configured for entity ${this.entityClass.name} ` +
           `but it has @YdbEncrypted fields. Pass "encryptionProvider" ` +
-          `in configureEntities() options or YdbOrmModule.forRootAsync() opts (NestJS).`,
+          `in configureEntities() options or YdbOrmModule.forRootAsync() opts (@ycforge/ydb-orm-nestjs).`,
       );
     }
     return provider;

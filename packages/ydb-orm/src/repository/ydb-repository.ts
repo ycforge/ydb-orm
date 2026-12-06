@@ -14,7 +14,8 @@ export type { YdbEntityConstructor };
  *
  * Contains `YdbEntityPersistence` (CRUD, encryption, lifecycle hooks)
  * and `YdbEntityRelations` (eager/lazy relations). Serves as the public DI API:
- * `YdbOrmModule.forFeature([...])` registers an injectable `YdbRepository<Entity>`.
+ * `YdbOrmModule.forFeature([...])` from `@ycforge/ydb-orm-nestjs` registers
+ * an injectable `YdbRepository<Entity>`.
  *
  * Usage in NestJS:
  * ```ts

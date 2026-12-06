@@ -5,14 +5,13 @@ import {
 } from '../src/decorators/cache.decorator.js';
 import { YdbEntity } from '../src/decorators/entity.decorator.js';
 import { YdbPrimaryColumn } from '../src/decorators/column.decorator.js';
-import type { Uuid } from '../src/core/types.js';
 import { YdbBaseEntity } from '../src/entity/base-entity.js';
 
 @YdbEntity('cache_parent')
 @YdbCache(30_000)
 class CacheParent extends YdbBaseEntity {
   @YdbPrimaryColumn('Uuid')
-  declare id: Uuid;
+  declare id: string;
 }
 
 class CacheChildNoDecorator extends CacheParent {}
@@ -40,7 +39,7 @@ describe('@YdbCache', () => {
     @YdbEntity('cache_none')
     class NoCache extends YdbBaseEntity {
       @YdbPrimaryColumn('Uuid')
-      declare id: Uuid;
+      declare id: string;
     }
     expect(getYdbCacheOptions(NoCache)).toBeUndefined();
   });
@@ -102,7 +101,7 @@ describe('@YdbCache', () => {
     @YdbCache({ ttlMs: 10_000, only: ['find'], tags: ['a'] })
     class CacheArrays extends YdbBaseEntity {
       @YdbPrimaryColumn('Uuid')
-      declare id: Uuid;
+      declare id: string;
     }
     const first = getYdbCacheOptions(CacheArrays)!;
     first.only!.push('count');

@@ -9,7 +9,6 @@ import {
   configureEntities,
   YdbEncrypted,
 } from '../src/index.js';
-import type { Uuid, Utf8 } from '../src/index.js';
 import { createScriptedExecutor } from './helpers/ydb-mock.js';
 import {
   createTransactionContext,
@@ -22,16 +21,16 @@ import { discardCacheEvictsForContext } from '../src/index.js';
 @YdbCache(60_000)
 class CacheWidget extends YdbBaseEntity {
   @YdbPrimaryColumn('Uuid')
-  declare uuid: Uuid;
+  declare uuid: string;
 
   @YdbColumn('Utf8')
-  declare name: Utf8;
+  declare name: string;
 }
 
 @YdbEntity('cache_secrets')
 class CacheSecret extends YdbBaseEntity {
   @YdbPrimaryColumn('Uuid')
-  declare uuid: Uuid;
+  declare uuid: string;
 
   @YdbEncrypted({ lazy: true, blindIndex: false })
   declare secret: string;
@@ -99,8 +98,8 @@ describe('simple query cache (scripted)', () => {
     );
     expect(before?.name).toBe('old');
     const entity = new CacheWidget();
-    (entity as Record<string, unknown>).uuid = id;
-    (entity as Record<string, unknown>).name = 'new';
+    (entity as unknown as Record<string, unknown>).uuid = id;
+    (entity as unknown as Record<string, unknown>).name = 'new';
     db.expect('UPDATE').returnsRows({ uuid: id });
     await CacheWidget.save(entity);
     db.expect('SELECT').returnsRows({ uuid: id, name: 'new' });
@@ -154,7 +153,7 @@ describe('simple query cache (scripted)', () => {
     ).entries;
     let foundCiphertext = false;
     for (const { value } of keys.values()) {
-      const rows = value as Record<string, unknown>[];
+      const rows = value as unknown as Record<string, unknown>[];
       for (const row of rows) {
         if (row.secret instanceof Uint8Array) {
           foundCiphertext = true;
@@ -171,7 +170,9 @@ describe('simple query cache (scripted)', () => {
     );
     expect(second).toBeDefined();
     await second!.decryptField('secret');
-    expect((second as Record<string, unknown>).secret).toBe('s3cr3t');
+    expect((second as unknown as Record<string, unknown>).secret).toBe(
+      's3cr3t',
+    );
     db.assertComplete();
   });
 
@@ -279,14 +280,16 @@ describe('simple query cache (scripted)', () => {
       { cache: { ttlMs: 60_000 } },
     );
     // Mutate the hydrated instance, including a nested object/array.
-    (first[0] as Record<string, unknown>).name = 'MUTATED';
-    (first[0] as Record<string, unknown>).nested = { a: [1, 2] };
+    (first[0] as unknown as Record<string, unknown>).name = 'MUTATED';
+    (first[0] as unknown as Record<string, unknown>).nested = { a: [1, 2] };
     const second = await CacheWidget.findAll(
       { uuid: id },
       { cache: { ttlMs: 60_000 } },
     );
-    expect((second[0] as Record<string, unknown>).name).toBe('n');
-    expect((second[0] as Record<string, unknown>).nested).toBeUndefined();
+    expect((second[0] as unknown as Record<string, unknown>).name).toBe('n');
+    expect(
+      (second[0] as unknown as Record<string, unknown>).nested,
+    ).toBeUndefined();
     db.assertComplete();
   });
 
@@ -414,10 +417,10 @@ describe('simple query cache (scripted)', () => {
     @YdbCache({ ttlMs: 60_000, only: ['query-count'] })
     class CacheCounter extends YdbBaseEntity {
       @YdbPrimaryColumn('Uuid')
-      declare uuid: Uuid;
+      declare uuid: string;
 
       @YdbColumn('Utf8')
-      declare name: Utf8;
+      declare name: string;
     }
     const db = createScriptedExecutor();
     configureEntities([CacheCounter], {

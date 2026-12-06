@@ -6,8 +6,6 @@ import { createMockExecutor } from './helpers/mock-executor.js';
 import { TestOnlyEncryptionProvider } from '@ycforge/js-dev-tools';
 import { validateYdbModuleOptions } from '../src/core/driver.js';
 import { configureEntities } from '../src/core/standalone.js';
-import { YdbCoreModule } from '../src/nest/ydb-core.module.js';
-import { YDB_OPTIONS } from '../src/nest/constants.js';
 import { YdbEntity, YdbColumn, YdbBaseEntity } from '../src/index.js';
 
 /** Сущность без PK-колонки (ни @YdbPrimaryColumn, ни uuid). */
@@ -214,25 +212,13 @@ describe('error guards: понятные fail-fast ошибки', () => {
       ).toThrow(/YDB auth is required/);
     });
 
-    it('валидные опции с auth проходят', () => {
+    it('valid options with auth pass', () => {
       expect(() =>
         validateYdbModuleOptions({
           endpoint: 'grpcs://example:2135/db',
           auth: createAuth({ type: 'anonymous' }),
         }),
       ).not.toThrow();
-    });
-
-    it('YdbCoreModule.forRootAsync валидирует результат useFactory', async () => {
-      const dynamicModule = YdbCoreModule.forRootAsync({
-        useFactory: () => ({}) as any,
-      });
-      const optionsProvider = (dynamicModule.providers as any[]).find(
-        (p) => p.provide === YDB_OPTIONS,
-      );
-      await expect(optionsProvider.useFactory()).rejects.toThrow(
-        /"endpoint" is required/,
-      );
     });
   });
 });

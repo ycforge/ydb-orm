@@ -1,14 +1,5 @@
 import 'reflect-metadata';
-import { Test } from '@nestjs/testing';
-import { Module } from '@nestjs/common';
-import { createAuth } from '@ycforge/auth';
-import { YdbTransactionManager } from '../src/index.js';
-import {
-  YdbCoreModule,
-  YdbOrmModule,
-  YDB_DRIVER,
-  YDB_QUERY,
-} from '../src/nest/index.js';
+import { configureEntities, YdbTransactionManager } from '../src/index.js';
 import { createScriptedExecutor } from './helpers/ydb-mock.js';
 import { unavailableError } from './helpers/ydb-responses.js';
 import type { ScriptedMockExecutor } from './helpers/ydb-mock.js';
@@ -29,36 +20,6 @@ import {
 const UUID_A = '5ad91505-d4f6-4a81-ab65-9dbc68cf4ed5';
 const UUID_B = '6ad91505-d4f6-4a81-ab65-9dbc68cf4ed6';
 
-@Module({
-  imports: [YdbOrmModule.forFeature([OrderStatusEntity])],
-})
-class OrdersFeatureModule {}
-
-async function createTestingModule(db: ScriptedMockExecutor) {
-  const moduleRef = await Test.createTestingModule({
-    imports: [
-      YdbCoreModule.forRootAsync({
-        useFactory: () => ({
-          endpoint: 'grpc://localhost:2136/local',
-          auth: createAuth({ type: 'anonymous' }),
-          sync: false,
-        }),
-      }),
-      OrdersFeatureModule,
-    ],
-  })
-    .overrideProvider(YDB_DRIVER)
-    .useValue({})
-    .overrideProvider(YDB_QUERY)
-    .useValue(db.executor)
-    .compile();
-
-  return {
-    moduleRef,
-    txManager: moduleRef.get(YdbTransactionManager),
-  };
-}
-
 function newOrder(status: OrderStatus): OrderStatusEntity {
   // Без PK: save() идёт по пути INSERT → UPSERT INTO
   const order = new OrderStatusEntity();
@@ -76,18 +37,14 @@ function existingOrder(): OrderStatusEntity {
   return order;
 }
 
-describe('#109: транзакции через DI: точная семантика на программном моке', () => {
+describe('#109: transactions through DI: exact semantics on the scripted mock', () => {
   let db: ScriptedMockExecutor;
-  let moduleRef: Awaited<ReturnType<typeof createTestingModule>>['moduleRef'];
   let txManager: YdbTransactionManager;
 
-  beforeEach(async () => {
+  beforeEach(() => {
     db = createScriptedExecutor({ label: 'orders-db' });
-    ({ moduleRef, txManager } = await createTestingModule(db));
-  });
-
-  afterEach(async () => {
-    await moduleRef.close();
+    configureEntities([OrderStatusEntity], { executor: db.executor });
+    txManager = new YdbTransactionManager(db.executor);
   });
 
   it('успешная транзакция: begin → UPSERT внутри trx → commit; запись вне транзакции идёт в base', async () => {

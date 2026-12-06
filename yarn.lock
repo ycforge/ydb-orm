@@ -908,7 +908,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@jest/globals@npm:30.5.2":
+"@jest/globals@npm:30.5.2, @jest/globals@npm:^30.0.0":
   version: 30.5.2
   resolution: "@jest/globals@npm:30.5.2"
   dependencies:
@@ -1919,6 +1919,44 @@ __metadata:
   languageName: node
   linkType: hard
 
+"@ycforge/ydb-orm-nestjs@workspace:packages/ydb-orm-nestjs":
+  version: 0.0.0-use.local
+  resolution: "@ycforge/ydb-orm-nestjs@workspace:packages/ydb-orm-nestjs"
+  dependencies:
+    "@bufbuild/protobuf": "npm:2.17.0"
+    "@jest/globals": "npm:^30.0.0"
+    "@nestjs/common": "npm:^11.0.1"
+    "@nestjs/core": "npm:^11.0.1"
+    "@nestjs/testing": "npm:^11.0.1"
+    "@types/jest": "npm:^30.0.0"
+    "@types/node": "npm:^22.10.7"
+    "@ycforge/auth": "npm:0.3.0"
+    "@ycforge/js-dev-tools": "npm:^0.1.1"
+    "@ycforge/ydb-orm": "workspace:^"
+    "@ydbjs/api": "npm:6.1.0"
+    "@ydbjs/auth": "npm:6.3.2"
+    "@ydbjs/core": "npm:6.3.2"
+    "@ydbjs/value": "npm:6.0.9"
+    esbuild: "npm:0.25.12"
+    jest: "npm:^30.0.0"
+    reflect-metadata: "npm:^0.2.2"
+    rxjs: "npm:^7.8.1"
+    ts-jest: "npm:^29.2.5"
+    typescript: "npm:^5.7.3"
+    uuid: "npm:13.0.2"
+  peerDependencies:
+    "@nestjs/common": ">=10.0.0"
+    "@nestjs/core": ">=10.0.0"
+    "@ycforge/ydb-orm": "workspace:^"
+    class-validator: "*"
+    reflect-metadata: ">=0.2.0"
+    rxjs: ">=7.0.0"
+  peerDependenciesMeta:
+    class-validator:
+      optional: true
+  languageName: unknown
+  linkType: soft
+
 "@ycforge/ydb-orm-workspace@workspace:.":
   version: 0.0.0-use.local
   resolution: "@ycforge/ydb-orm-workspace@workspace:."
@@ -1934,16 +1972,13 @@ __metadata:
   languageName: unknown
   linkType: soft
 
-"@ycforge/ydb-orm@workspace:packages/ydb-orm":
+"@ycforge/ydb-orm@workspace:^, @ycforge/ydb-orm@workspace:packages/ydb-orm":
   version: 0.0.0-use.local
   resolution: "@ycforge/ydb-orm@workspace:packages/ydb-orm"
   dependencies:
     "@bufbuild/protobuf": "npm:2.17.0"
-    "@eslint/js": "npm:^9.18.0"
     "@grpc/grpc-js": "npm:1.14.7"
-    "@nestjs/common": "npm:^11.0.1"
-    "@nestjs/core": "npm:^11.0.1"
-    "@nestjs/testing": "npm:^11.0.1"
+    "@jest/globals": "npm:^30.0.0"
     "@standard-schema/spec": "npm:1.1.0"
     "@types/jest": "npm:^30.0.0"
     "@types/node": "npm:^22.10.7"
@@ -1958,33 +1993,15 @@ __metadata:
     "@ydbjs/retry": "npm:6.3.1"
     "@ydbjs/topic": "npm:6.2.0"
     "@ydbjs/value": "npm:6.0.9"
-    esbuild: "npm:0.25.12"
-    eslint: "npm:^9.18.0"
-    eslint-config-prettier: "npm:^10.0.1"
-    eslint-plugin-prettier: "npm:^5.2.2"
-    globals: "npm:^16.0.0"
     jest: "npm:^30.0.0"
-    prettier: "npm:^3.4.2"
     reflect-metadata: "npm:^0.2.2"
-    rxjs: "npm:^7.8.1"
     ts-jest: "npm:^29.2.5"
     typescript: "npm:^5.7.3"
-    typescript-eslint: "npm:^8.20.0"
     uuid: "npm:13.0.2"
   peerDependencies:
-    "@nestjs/common": ">=10.0.0"
-    "@nestjs/core": ">=10.0.0"
     class-validator: "*"
-    reflect-metadata: ">=0.2.0"
-    rxjs: ">=7.0.0"
   peerDependenciesMeta:
-    "@nestjs/common":
-      optional: true
-    "@nestjs/core":
-      optional: true
     class-validator:
-      optional: true
-    rxjs:
       optional: true
   bin:
     ydb-orm: ./dist/cli/cli.js
