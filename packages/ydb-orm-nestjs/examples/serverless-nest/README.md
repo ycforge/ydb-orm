@@ -20,14 +20,21 @@ production node_modules и package.json (`type: module`). Это намерен�
 
 ## Сборка именно этого примера
 
-Из корня репозитория:
+Из корня репозитория сборку и smoke именно этого примера выполняет
+`yarn test:package`:
 
 ```bash
-yarn build
-yarn workspace @ycforge/ydb-orm-nestjs examples:build   # или yarn examples:build
+yarn test:package
 ```
 
-Из каталога Nest-пакета:
+Команда собирает оба пакета, компилирует serverless-пример через tsc, собирает
+esbuild-bundle и запускает smoke-тест.
+
+`yarn examples:build` (и `yarn workspace @ycforge/ydb-orm-nestjs examples:build`)
+этот пример **не собирает**: `packages/ydb-orm-nestjs/examples/tsconfig.json`
+явно исключает `serverless-nest`.
+
+Ручные шаги из каталога Nest-пакета:
 
 ```bash
 cd packages/ydb-orm-nestjs
