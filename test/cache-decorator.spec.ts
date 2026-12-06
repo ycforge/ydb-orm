@@ -71,14 +71,30 @@ describe('@YdbCache', () => {
     @YdbEntity('cache_off')
     @YdbCache({ disabled: true })
     class CacheOff extends CacheParent {}
+
+    class CacheOffGrandchild extends CacheOff {}
+
     expect(getYdbCacheOptions(CacheOff)).toEqual({ disabled: true });
+    // The opt-out is inherited like any other policy.
+    expect(getYdbCacheOptions(CacheOffGrandchild)).toEqual({ disabled: true });
     // The parent policy is unaffected.
     expect(getYdbCacheOptions(CacheParent)).toEqual({ ttlMs: 30_000 });
   });
 
   it('does not require ttlMs when disabled, still requires it otherwise', () => {
     expect(() => YdbCache({ disabled: true })).not.toThrow();
+    // @ts-expect-error ttlMs is required unless the policy is disabled.
     expect(() => YdbCache({})).toThrow('Invalid cache TTL');
+    // A TTL that is explicitly passed alongside disabled is still validated.
+    expect(() => YdbCache({ disabled: true, ttlMs: 0 })).toThrow(
+      'Invalid cache TTL',
+    );
+  });
+
+  it('rejects a non-boolean disabled flag at runtime', () => {
+    expect(() => YdbCache({ disabled: 'yes' } as never)).toThrow(
+      'Invalid cache "disabled" flag',
+    );
   });
 
   it('deep-copies only/tags arrays so callers cannot mutate the policy', () => {

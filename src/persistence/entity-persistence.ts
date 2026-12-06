@@ -1690,7 +1690,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     const policy = getYdbCacheOptions(this.entityClass);
     // @YdbCache({ disabled: true }) switches the (possibly inherited) default
     // off; an explicit per-call { cache } above still opts in.
-    if (!policy || policy.disabled) return undefined;
+    if (!policy || policy.disabled === true) return undefined;
     // Builder-level counts (op 'query-count') keep a distinct cache key (see
     // buildQueryCacheKey input below) and are covered by an explicit
     // 'query-count' entry or by the broader 'query' entry.

@@ -1133,7 +1133,19 @@ export class User extends YdbBaseEntity {
 }
 ```
 
-`only` ограничивает покрытие (`'find' | 'findAll' | 'count' | 'query' | 'query-count'`); `'query'` покрывает и builder-`getCount()` (ключ у него отдельный), а `'count'` — **только** репозиторный `count()`, но **не** builder-`getCount()` (для него нужен `'query'` или явный `'query-count'`). Наследование отключается точечно: `@YdbCache({ disabled: true })` на наследнике выключает унаследованный кеш (явный per-call `{ cache }` при этом всё равно работает).
+`only` ограничивает покрытие (`'find' | 'findAll' | 'count' | 'query' | 'query-count'`); `'query'` покрывает и builder-`getCount()` (ключ у него отдельный), а `'count'` — **только** репозиторный `count()`, но **не** builder-`getCount()` (для него нужен `'query'` или явный `'query-count'`).
+
+Наследование отключается точечно — на наследнике (или на самой сущности):
+
+```ts
+@YdbEntity('archived_users')
+@YdbCache({ disabled: true })
+export class ArchivedUser extends User {
+  /* ... */
+}
+```
+
+В этом режиме `ttlMs` не требуется, а `keyPrefix`/`only`/`tags` инертны (в `metadata:dump` попадает только `{ disabled: true }`); явный per-call `{ cache }` при этом всё равно кеширует одиночное чтение. Программно `getYdbCacheOptions()` для такой сущности возвращает `{ disabled: true }` без `ttlMs` — проверяйте `disabled` перед чтением TTL.
 
 Инвалидация — автоматическая: запись с полным PK (`save` сущности, `updateBy`/`deleteBy` по PK) сносит кеш **только** по PK-тегу, любая другая запись — по тегу таблицы. Ручной сброс — через теги/ключи провайдера.
 
