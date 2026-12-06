@@ -1,5 +1,5 @@
 import { readFileSync, readdirSync, statSync } from 'node:fs';
-import { join, relative } from 'node:path';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 
 const root = process.cwd();
 const errors = [];
@@ -74,7 +74,10 @@ for (const file of codeFiles(join(nestDir, 'src'), ['.ts', '.mts', '.cts'])) {
   for (const match of source.matchAll(/from\s+['"]([^'"]+)['"]/g)) {
     const specifier = match[1];
     if (specifier.startsWith('./') || specifier.startsWith('../')) {
-      if (specifier.startsWith('../')) {
+      // A relative import must stay inside the Nest package sources; the
+      // health/ subdirectory uses ../constants.js legitimately.
+      const target = resolve(dirname(file), specifier);
+      if (!target.startsWith(join(nestDir, 'src') + sep)) {
         fail(
           `${relative(root, file)} must not import outside the Nest package: ${specifier}`,
         );
@@ -85,9 +88,16 @@ for (const file of codeFiles(join(nestDir, 'src'), ['.ts', '.mts', '.cts'])) {
       specifier === '@ycforge/ydb-orm' ||
       specifier === '@ycforge/ydb-orm/internal' ||
       specifier === '@nestjs/common' ||
+      specifier === '@nestjs/core' ||
       specifier === '@jest/globals' ||
       specifier === 'uuid'
     ) {
+      continue;
+    }
+    if (specifier === '@nestjs/terminus') {
+      fail(
+        `${relative(root, file)} must not import @nestjs/terminus in published sources`,
+      );
       continue;
     }
     fail(`${relative(root, file)} imports unsupported module ${specifier}`);

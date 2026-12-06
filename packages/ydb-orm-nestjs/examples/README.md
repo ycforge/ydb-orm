@@ -34,6 +34,22 @@ node dist-examples/examples/01-crud/main.js
 
 `03-encryption` требует `YDB_ORM_ENC_KEY` и `YDB_ORM_BI_KEY` (base64, 32 байта).
 
+## Health-check (05-health)
+
+[`05-health`](05-health) показывает `YdbHealthIndicator` из пакета вместе с
+`@nestjs/terminus` (Terminus 11+). Проверка выполняется запросом `SELECT 1;`
+через `YdbExecutor` конфигурации. Как и остальные примеры, запуск требует
+доступной YDB: драйвер подключается на bootstrap. Недоступная уже после
+старта база даёт `status: "error"` и код выхода 0 (health-check — это
+результат, а не падение приложения).
+
+```bash
+node packages/ydb-orm-nestjs/dist-examples/examples/05-health/main.js
+```
+
+Пример использует application context (без HTTP-сервера), но настоящий
+`HealthCheckService` и настоящий контроллер.
+
 ## Serverless
 
 [`serverless-nest`](serverless-nest/README.md) показывает сборку
@@ -44,4 +60,4 @@ node dist-examples/examples/01-crud/main.js
 
 - Node.js ≥ 22.18.
 - Собранный `@ycforge/ydb-orm` (root `yarn build` делает это автоматически).
-- Запущенная YDB для примеров 01–04 (кроме сборки serverless).
+- Запущенная YDB для примеров 01–05 (кроме сборки serverless).

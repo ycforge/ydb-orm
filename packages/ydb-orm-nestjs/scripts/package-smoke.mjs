@@ -117,6 +117,9 @@ for (const name of [
   'getTopicsToken',
   'getTransactionManagerToken',
   'getCoreCleanupToken',
+  'YdbHealthIndicator',
+  'getHealthIndicatorToken',
+  'DEFAULT_YDB_HEALTH_TIMEOUT_MS',
 ]) {
   if (typeof nest[name] === 'undefined') {
     throw new Error(`Nest entry point is missing ${name}`);
@@ -193,6 +196,7 @@ for (const file of declarationFiles) {
   const source = readFileSync(file, 'utf8');
   for (const forbidden of [
     '@ydbjs/',
+    '@nestjs/terminus',
     '../ydb-orm/src',
     'packages/ydb-orm/src',
   ]) {
@@ -247,12 +251,20 @@ execFileSync(
 writeFileSync(
   `${consumerDir}/consumer.ts`,
   `import type { YdbRepository } from '@ycforge/ydb-orm';
-import { YdbOrmModule, InjectRepository } from '@ycforge/ydb-orm-nestjs';
+import {
+  YdbOrmModule,
+  InjectRepository,
+  YdbHealthIndicator,
+  getHealthIndicatorToken,
+} from '@ycforge/ydb-orm-nestjs';
 
 declare const repo: YdbRepository<never>;
+declare const health: YdbHealthIndicator;
 void repo;
 void YdbOrmModule;
 void InjectRepository;
+void health;
+void getHealthIndicatorToken;
 `,
 );
 writeFileSync(
