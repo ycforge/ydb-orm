@@ -33,3 +33,15 @@ export {
   getCoreCleanupToken,
 } from './constants.js';
 export type { YdbOptionsFactory, YdbModuleAsyncOptions } from './interfaces.js';
+export {
+  YdbHealthIndicator,
+  DEFAULT_YDB_HEALTH_TIMEOUT_MS,
+  getHealthIndicatorToken,
+} from './health/ydb-health-indicator.js';
+export type {
+  YdbHealthIndicatorStatus,
+  YdbHealthIndicatorData,
+  YdbHealthIndicatorResult,
+  YdbPingCheckSettings,
+  YdbHealthIndicatorOptions,
+} from './health/ydb-health-indicator.js';

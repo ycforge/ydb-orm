@@ -30,6 +30,7 @@ import {
   Provider,
   Type,
 } from '@nestjs/common';
+import { ModuleRef } from '@nestjs/core';
 import {
   YDB_DRIVER,
   YDB_QUERY,
@@ -51,6 +52,10 @@ import {
   getCoreCleanupToken,
 } from './constants.js';
 import type { YdbModuleAsyncOptions, YdbOptionsFactory } from './interfaces.js';
+import {
+  YdbHealthIndicator,
+  getHealthIndicatorToken,
+} from './health/ydb-health-indicator.js';
 import {
   claimCoreModuleInit,
   releaseCoreModuleInit,
@@ -220,6 +225,7 @@ export class YdbCoreModule {
       lifecycle: getScopedToken(YDB_CORE_LIFECYCLE, name),
       transactionManager: getTransactionManagerToken(name),
       topics: getTopicsToken(name),
+      healthIndicator: getHealthIndicatorToken(name),
       cleanup: getCoreCleanupToken(name),
     };
     const state: CoreModuleState = {
@@ -347,6 +353,16 @@ export class YdbCoreModule {
         },
 
         {
+          // Terminus-compatible health indicator (#288). The factory injects
+          // the scoped executor, so an overridden YDB_QUERY is picked up.
+          // ModuleRef is used only for cross-configuration pings.
+          provide: tokens.healthIndicator,
+          useFactory: (executor: YdbExecutor, moduleRef: ModuleRef) =>
+            new YdbHealthIndicator(executor, { connection: name, moduleRef }),
+          inject: [tokens.query, ModuleRef],
+        },
+
+        {
           provide: tokens.encryption,
           useFactory: (
             opts: YdbModuleOptions,
@@ -415,6 +431,7 @@ export class YdbCoreModule {
         tokens.driver,
         tokens.query,
         tokens.transactionManager,
+        tokens.healthIndicator,
         tokens.credentials,
         tokens.encryption,
         tokens.blindIndex,

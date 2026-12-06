@@ -35,9 +35,9 @@ describe('NestJS: топики (#265)', () => {
       ],
     })
       .overrideProvider(YDB_QUERY)
-      .useValue(createMockExecutor())
+      .useValue(createMockExecutor().executor)
       .overrideProvider(getScopedToken(YDB_QUERY, 'topics-other'))
-      .useValue(createMockExecutor())
+      .useValue(createMockExecutor().executor)
       .compile();
     try {
       const primary = module.get(YdbTopics);
@@ -96,7 +96,7 @@ describe('NestJS: топики (#265)', () => {
       ],
     })
       .overrideProvider(YDB_QUERY)
-      .useValue(createMockExecutor())
+      .useValue(createMockExecutor().executor)
       // sync fails on bootstrap -> dispose({ ignoreCloseErrors: true }).
       .overrideProvider(YDB_SCHEMA_SYNC)
       .useValue({
