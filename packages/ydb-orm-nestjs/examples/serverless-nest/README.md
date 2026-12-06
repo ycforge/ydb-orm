@@ -1,4 +1,4 @@
-# NestJS и ydb-orm в serverless
+# NestJS, @ycforge/ydb-orm-nestjs и serverless
 
 Проверяемая сборка: `yarn test:package` из корня репозитория. Команда сначала
 собирает библиотеку, затем компилирует пример через tsc с
@@ -10,14 +10,19 @@ context и проверяет constructor DI; подключения к БД н�
 Используйте tsc перед esbuild или явные `@Inject(TOKEN)` для **всех** параметров
 DI. Вариант с tsc проверяется в CI на Node 22.18 и 24.
 
-В `scripts/package-smoke.mjs` задано `packages: 'external'`. Поэтому зависимости
-Nest, class-transformer и optional transports не разрешаются внутри bundle:
+В `packages/ydb-orm-nestjs/scripts/package-smoke.mjs` задано
+`packages: 'external'`. Поэтому зависимости Nest, class-transformer и optional
+transports не разрешаются внутри bundle:
 не нужны alias для `class-transformer/storage` и установка неиспользуемых
 `@nestjs/microservices`/`@nestjs/websockets`. Вместе с bundle поставляйте
 production node_modules и package.json (`type: module`). Это намеренно не
 самодостаточный однофайловый bundle.
 
 Для проекта-потребителя:
+
+```sh
+yarn add @ycforge/ydb-orm @ycforge/ydb-orm-nestjs
+```
 
 ```sh
 yarn tsc -p tsconfig.build.json

@@ -4,7 +4,7 @@
 [![NPM](https://img.shields.io/npm/l/@ycforge/ydb-orm)](./LICENSE)
 [![GitHub issues](https://img.shields.io/github/issues/ycforge/ydb-orm)](https://github.com/ycforge/ydb-orm/issues)
 
-A TypeORM-like ORM for [YDB (Yandex Database)](https://ydb.tech/) in TypeScript: Active Record, relations, field encryption with blind index, schema sync, transactions, and migrations. **The package core is framework-agnostic** — it works without NestJS; the NestJS integration is extracted into the sub-path package `@ycforge/ydb-orm/nest`.
+A TypeORM-like ORM for [YDB (Yandex Database)](https://ydb.tech/) in TypeScript: Active Record, relations, field encryption with blind index, schema sync, transactions, and migrations. **The package core is framework-agnostic** — it works without NestJS; the NestJS integration is extracted into the separate [`@ycforge/ydb-orm-nestjs`](https://www.npmjs.com/package/@ycforge/ydb-orm-nestjs) package.
 
 Principles: convenience, minimalism (in memory and CPU usage), and functionality.
 
@@ -13,14 +13,25 @@ Runtime — Node.js ≥ 22.18 (native `.ts` import via type stripping), ESM (`"t
 ## Installation
 
 ```bash
-# the only package to install (core + the @ycforge/ydb-orm/nest sub-path):
+# core only (standalone, CLI, scripts):
 yarn add @ycforge/ydb-orm
 
-# optional, for the NestJS integration — peer dependencies:
+# core + NestJS integration and its peer dependencies:
+yarn add @ycforge/ydb-orm @ycforge/ydb-orm-nestjs
 yarn add @nestjs/common @nestjs/core reflect-metadata rxjs
+
+# optional, for ClassValidatorProvider scenarios:
+yarn add class-validator
 ```
 
-The sub-path `@ycforge/ydb-orm/nest` is an **import sub-path** of the same package (`import { ... } from '@ycforge/ydb-orm/nest'`); there is no need to install it separately. `@nestjs/*`, `rxjs`, and `reflect-metadata` are optional peerDependencies; without them the core package works at full capacity (standalone, CLI, scripts).
+`@ycforge/ydb-orm-nestjs` is a separate package that **does not re-export the
+core**: `YdbBaseEntity`, decorators, `YdbRepository`, transactions and topics
+are imported from `@ycforge/ydb-orm`; modules, DI tokens and
+`InjectRepository` — from `@ycforge/ydb-orm-nestjs`.
+
+> **2.0.0:** the `@ycforge/ydb-orm/nest` sub-path has been removed. Install
+> `@ycforge/ydb-orm-nestjs` and update imports — see
+> [MIGRATION.md](../ydb-orm-nestjs/MIGRATION.md).
 
 ---
 
@@ -165,19 +176,20 @@ await syncer.sync([UserEntity]);
 
 ## Quick start (NestJS, optional)
 
-For NestJS applications — the sub-path package `@ycforge/ydb-orm/nest`:
+For NestJS applications, install [`@ycforge/ydb-orm-nestjs`](https://www.npmjs.com/package/@ycforge/ydb-orm-nestjs).
+Modules and DI tokens come from the Nest package; entities and decorators come
+from the core:
 
 ```ts
 import { Module } from '@nestjs/common';
 import { createAuth, authKeyFromFile } from '@ycforge/auth';
 import {
-  YdbCoreModule,
-  YdbOrmModule,
   YdbBaseEntity,
   YdbEntity,
   YdbPrimaryColumn,
   YdbColumn,
-} from '@ycforge/ydb-orm/nest';
+} from '@ycforge/ydb-orm';
+import { YdbCoreModule, YdbOrmModule } from '@ycforge/ydb-orm-nestjs';
 
 @YdbEntity('users')
 export class UserEntity extends YdbBaseEntity {
@@ -212,7 +224,8 @@ In addition to Active Record (`UserEntity.find(...)`), `YdbOrmModule.forFeature`
 
 ```ts
 import { Injectable } from '@nestjs/common';
-import { InjectRepository, YdbRepository } from '@ycforge/ydb-orm/nest';
+import { InjectRepository } from '@ycforge/ydb-orm-nestjs';
+import { YdbRepository } from '@ycforge/ydb-orm';
 import { UserEntity } from './user.entity.js';
 
 @Injectable()
@@ -292,9 +305,8 @@ import {
   getRepositoryToken,
   InjectRepository,
   getTransactionManagerToken,
-  YdbTransactionManager,
-  YdbRepository,
-} from '@ycforge/ydb-orm/nest';
+} from '@ycforge/ydb-orm-nestjs';
+import { YdbTransactionManager, YdbRepository } from '@ycforge/ydb-orm';
 import { UserEntity } from './user.entity.js';
 import { ReportEntity } from './report.entity.js';
 
@@ -693,7 +705,7 @@ YdbCoreModule.forRootAsync({
 });
 ```
 
-The `YDB_SCHEMA_SYNC` provider is exported from `YdbCoreModule` (the `nest` sub-path): `syncer.verify(entities)` checks the schema without changes. DDL generators (`generateCreateTableYql` etc.) are available in the public API — they can be used for migrations.
+The `YDB_SCHEMA_SYNC` provider is exported from `YdbCoreModule` (`@ycforge/ydb-orm-nestjs`): `syncer.verify(entities)` checks the schema without changes. DDL generators (`generateCreateTableYql` etc.) are available in the core public API — they can be used for migrations.
 
 #### Module lifecycle (#93)
 
@@ -1076,7 +1088,7 @@ If your project already uses `@ycforge/auth/nestjs`, you can create an `AuthMana
 ```ts
 import { Module } from '@nestjs/common';
 import { YcAuthModule, InjectAuth } from '@ycforge/auth/nestjs';
-import { YdbCoreModule } from '@ycforge/ydb-orm/nest';
+import { YdbCoreModule } from '@ycforge/ydb-orm-nestjs';
 
 @Module({
   imports: [
@@ -1128,7 +1140,7 @@ YdbCoreModule.forRootAsync({
 });
 ```
 
-The provider is also available for injection via the DI token `YDB_CREDENTIALS_PROVIDER` (exported from the `nest` sub-path). The priority of provider sources is deterministic:
+The provider is also available for injection via the DI token `YDB_CREDENTIALS_PROVIDER` (exported from `@ycforge/ydb-orm-nestjs`). The priority of provider sources is deterministic:
 
 1. `credentialsProvider` — an explicit module option;
 2. `auth` — the `AuthManager` from `@ycforge/auth`;
@@ -1336,15 +1348,19 @@ In `YdbMigrationStatus` the `applied` field equals `true` **only** for a healthi
 
 ## Development
 
+Monorepo (Yarn 4 workspaces): core — `packages/ydb-orm`, NestJS integration — `packages/ydb-orm-nestjs`.
+
 ```bash
 yarn install
-yarn build        # tsc → dist/ (ESM + .d.ts)
-yarn test         # jest (ESM), unit + NestJS integration tests
-yarn lint         # eslint --fix
-yarn format       # prettier --write
+yarn build             # both packages: tsc → dist/ (ESM + .d.ts)
+yarn test              # jest (ESM), unit + NestJS integration tests of both packages
+yarn test:e2e          # e2e against a real YDB (YDB_ENDPOINT required)
+yarn test:package      # CJS bridges, pack manifests, consumer type-check
+yarn lint              # eslint --fix
+yarn format            # prettier --write
 ```
 
-The tests do not touch the network: the NestJS integration tests (`test/nestjs/`) replace `YDB_DRIVER` / `YDB_QUERY` via `overrideProvider`.
+The tests do not touch the network: the NestJS integration tests (`packages/ydb-orm-nestjs/test/`) replace `YDB_DRIVER` / `YDB_QUERY` via `overrideProvider`.
 
 ## Notes
 
@@ -1353,4 +1369,4 @@ The tests do not touch the network: the NestJS integration tests (`test/nestjs/`
 
 ## Serverless and migration notes
 
-See the updated [serverless guide and behavior changes](README.md#serverless-безопасные-настройки-и-сборка) and [NestJS packaging example](examples/serverless-nest/README.md). This change adds an async CommonJS bridge (`@ycforge/ydb-orm/cjs`), JSON string values and rawJson, and self-declaring timestamp decorators. `findAll()` without an explicit `limit` returns all matching rows; `findAllPaged()` is deprecated — use `findAll()` instead. Existing callers passing serialized JSON strings must use rawJson.
+See the updated [serverless guide and behavior changes](README.md#serverless-безопасные-настройки-и-сборка) and [NestJS packaging example](../ydb-orm-nestjs/examples/serverless-nest/README.md). This change adds an async CommonJS bridge (`@ycforge/ydb-orm/cjs`), JSON string values and rawJson, and self-declaring timestamp decorators. `findAll()` without an explicit `limit` returns all matching rows; `findAllPaged()` is deprecated — use `findAll()` instead. Existing callers passing serialized JSON strings must use rawJson.

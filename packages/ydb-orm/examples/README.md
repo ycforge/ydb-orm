@@ -1,7 +1,8 @@
 # Примеры использования @ycforge/ydb-orm
 
 Здесь собраны готовые к запуску примеры работы с библиотекой: от простейшего
-консольного сценария до миграций и интеграции с NestJS.
+консольного сценария до миграций. NestJS-примеры живут в отдельном пакете:
+[`packages/ydb-orm-nestjs/examples`](../../ydb-orm-nestjs/examples/README.md).
 
 ```
 examples/
@@ -17,12 +18,7 @@ examples/
 ├── 10-repository/     YdbRepository / YdbEntityManager без DI
 ├── 11-advanced/       продвинутые декораторы: enum, json, TTL, индексы, таймстампы, хуки
 ├── 12-topics/         топики YDB: writer/reader, общие транзакции таблиц и сообщений
-├── 13-cache/          кеширование запросов: InMemoryQueryCache, MISS→HIT, инвалидация
-└── nestjs/            примеры интеграции с NestJS (подпакет @ycforge/ydb-orm/nest)
-    ├── 01-crud/           модуль, Active Record и инжектируемый репозиторий
-    ├── 02-transactions/   транзакции через YdbTransactionManager из DI
-    ├── 03-encryption/     шифрование через DI-провайдеры
-    └── 04-schema-sync/    sync: true при старте и ручная проверка схемы
+└── 13-cache/          кеширование запросов: InMemoryQueryCache, MISS→HIT, инвалидация
 ```
 
 Общие сущности и провайдеры лежат в `shared/`, каждый пример импортирует
@@ -56,8 +52,7 @@ node dist-examples/examples/01-users/main.js
 
 - `YDB_ENDPOINT` — endpoint YDB (`grpc://localhost:2136/local` по умолчанию).
 - `YDB_ORM_ENC_KEY` / `YDB_ORM_BI_KEY` — ключи шифрования (base64, по 32 байта),
-  обязательны только для примеров, работающих с зашифрованными полями
-  (`06-encryption`, `nestjs/03-encryption`).
+  обязательны только для примера `06-encryption`.
 
 ## Топики
 
@@ -92,9 +87,6 @@ yarn ydb-orm migration:revert
 
 - `main.ts` — точка входа: настройка подключения, `configureEntities`, сценарий.
 - опционально собственные сущности/сервисы.
-
-Для NestJS-примеров внутри папки лежит `app.module.ts` (корневой модуль),
-сервисы и `main.ts`.
 
 Комментарии в примерах — на русском (примеры служат документацией);
 комментарии в `src/` и `test/` — на английском. Идентификаторы — на английском.

@@ -1,0 +1,61 @@
+# ycforge YDB ORM
+
+A monorepo with two packages for [YDB (Yandex Database)](https://ydb.tech/):
+
+| Package                                                           | Purpose                                                                                                                                          |
+| ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| [`@ycforge/ydb-orm`](packages/ydb-orm/README_EN.md)               | TypeORM-like ORM: Active Record, relations, field encryption with blind index, schema sync, transactions, migrations and CLI. Framework-neutral. |
+| [`@ycforge/ydb-orm-nestjs`](packages/ydb-orm-nestjs/README_EN.md) | NestJS integration: `YdbOrmModule`, `YdbCoreModule`, DI tokens and `InjectRepository`.                                                           |
+
+## Installation
+
+```bash
+# core only
+yarn add @ycforge/ydb-orm
+
+# core + NestJS integration
+yarn add @ycforge/ydb-orm @ycforge/ydb-orm-nestjs
+yarn add @nestjs/common @nestjs/core reflect-metadata rxjs
+# optional:
+yarn add class-validator
+```
+
+The NestJS package **does not re-export** the core: entities, decorators,
+repositories, transactions and topics come from `@ycforge/ydb-orm`, while
+modules and DI come from `@ycforge/ydb-orm-nestjs`.
+
+> **2.0.0 migration.** The `@ycforge/ydb-orm/nest` sub-path has been removed
+> without a shim. Step-by-step guide:
+> [MIGRATION.md](packages/ydb-orm-nestjs/MIGRATION.md).
+
+## Documentation
+
+- [Core guide](packages/ydb-orm/README_EN.md) and [RU](packages/ydb-orm/README.md)
+- [NestJS integration](packages/ydb-orm-nestjs/README_EN.md) and [RU](packages/ydb-orm-nestjs/README.md)
+- [2.0.0 migration](packages/ydb-orm-nestjs/MIGRATION.md)
+- [Core examples](packages/ydb-orm/examples/README.md)
+- [NestJS examples](packages/ydb-orm-nestjs/examples/README.md)
+
+## Development
+
+Node.js ≥ 22.18 and Corepack are required.
+
+```bash
+corepack enable
+yarn install --immutable
+yarn build
+yarn test
+yarn test:e2e          # requires a real YDB (YDB_ENDPOINT)
+yarn test:package      # CJS bridges, pack manifests, consumer type-check
+yarn examples:build
+yarn lint
+yarn format
+```
+
+Package manager: Yarn 4.19.0 (`nodeLinker: node-modules`), committed via
+`packageManager`. Both packages are published from one `vX.Y.Z` tag: core
+first, then the NestJS integration.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

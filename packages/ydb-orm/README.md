@@ -4,7 +4,7 @@
 [![NPM](https://img.shields.io/npm/l/@ycforge/ydb-orm)](./LICENSE)
 [![GitHub issues](https://img.shields.io/github/issues/ycforge/ydb-orm)](https://github.com/ycforge/ydb-orm/issues)
 
-TypeORM-like ORM для [YDB (Yandex Database)](https://ydb.tech/) на TypeScript: Active Record, relations, шифрование полей с blind index, schema sync, транзакции и миграции. **Ядро пакета каркасно-нейтральное** — работает без NestJS; интеграция с NestJS вынесена в подпакет `@ycforge/ydb-orm/nest`.
+TypeORM-like ORM для [YDB (Yandex Database)](https://ydb.tech/) на TypeScript: Active Record, relations, шифрование полей с blind index, schema sync, транзакции и миграции. **Ядро пакета каркасно-нейтральное** — работает без NestJS; интеграция с NestJS вынесена в отдельный пакет [`@ycforge/ydb-orm-nestjs`](https://www.npmjs.com/package/@ycforge/ydb-orm-nestjs).
 
 Принципы: удобство, минимализм (по памяти и CPU) и функционал.
 
@@ -13,14 +13,25 @@ Runtime — Node.js ≥ 22.18 (нативный импорт `.ts` через ty
 ## Установка
 
 ```bash
-# единственный устанавливаемый пакет (ядро + подпакет @ycforge/ydb-orm/nest):
+# только ядро (standalone, CLI, скрипты):
 yarn add @ycforge/ydb-orm
 
-# опционально, для NestJS-интеграции — peer-зависимости:
+# ядро + NestJS-интеграция и её peer-зависимости:
+yarn add @ycforge/ydb-orm @ycforge/ydb-orm-nestjs
 yarn add @nestjs/common @nestjs/core reflect-metadata rxjs
+
+# опционально, для ClassValidatorProvider-сценариев:
+yarn add class-validator
 ```
 
-Подпакет `@ycforge/ydb-orm/nest` — это **субпуть импорта** того же пакета (`import { ... } from '@ycforge/ydb-orm/nest'`), отдельно его устанавливать не нужно. `@nestjs/*`, `rxjs` и `reflect-metadata` — optional peerDependencies; без них основной пакет работает в полном объёме (standalone, CLI, скрипты).
+`@ycforge/ydb-orm-nestjs` — отдельный пакет, который **не реэкспортирует ядро**:
+`YdbBaseEntity`, декораторы, `YdbRepository`, транзакции и топики импортируются
+из `@ycforge/ydb-orm`; модули, DI-токены и `InjectRepository` — из
+`@ycforge/ydb-orm-nestjs`.
+
+> **2.0.0:** подпуть `@ycforge/ydb-orm/nest` удалён. Установите
+> `@ycforge/ydb-orm-nestjs` и обновите импорты — см.
+> [MIGRATION.md](../ydb-orm-nestjs/MIGRATION.md).
 
 ---
 
@@ -165,19 +176,19 @@ await syncer.sync([UserEntity]);
 
 ## Быстрый старт (NestJS, опционально)
 
-Для NestJS-приложений — подпакет `@ycforge/ydb-orm/nest`:
+Для NestJS-приложений установите [`@ycforge/ydb-orm-nestjs`](https://www.npmjs.com/package/@ycforge/ydb-orm-nestjs).
+Модули и DI-токены импортируются из Nest-пакета, сущности и декораторы — из ядра:
 
 ```ts
 import { Module } from '@nestjs/common';
 import { createAuth, authKeyFromFile } from '@ycforge/auth';
 import {
-  YdbCoreModule,
-  YdbOrmModule,
   YdbBaseEntity,
   YdbEntity,
   YdbPrimaryColumn,
   YdbColumn,
-} from '@ycforge/ydb-orm/nest';
+} from '@ycforge/ydb-orm';
+import { YdbCoreModule, YdbOrmModule } from '@ycforge/ydb-orm-nestjs';
 
 @YdbEntity('users')
 export class UserEntity extends YdbBaseEntity {
@@ -212,7 +223,8 @@ export class AppModule {}
 
 ```ts
 import { Injectable } from '@nestjs/common';
-import { InjectRepository, YdbRepository } from '@ycforge/ydb-orm/nest';
+import { InjectRepository } from '@ycforge/ydb-orm-nestjs';
+import { YdbRepository } from '@ycforge/ydb-orm';
 import { UserEntity } from './user.entity.js';
 
 @Injectable()
@@ -292,9 +304,8 @@ import {
   getRepositoryToken,
   InjectRepository,
   getTransactionManagerToken,
-  YdbTransactionManager,
-  YdbRepository,
-} from '@ycforge/ydb-orm/nest';
+} from '@ycforge/ydb-orm-nestjs';
+import { YdbTransactionManager, YdbRepository } from '@ycforge/ydb-orm';
 import { UserEntity } from './user.entity.js';
 import { ReportEntity } from './report.entity.js';
 
@@ -717,7 +728,7 @@ YdbCoreModule.forRootAsync({
 });
 ```
 
-Провайдер `YDB_SCHEMA_SYNC` экспортируется из `YdbCoreModule` (подпакет `nest`): `syncer.verify(entities)` проверяет схему без изменений. Генераторы DDL (`generateCreateTableYql` и т.д.) доступны в публичном API — их можно использовать для миграций.
+Провайдер `YDB_SCHEMA_SYNC` экспортируется из `YdbCoreModule` (`@ycforge/ydb-orm-nestjs`): `syncer.verify(entities)` проверяет схему без изменений. Генераторы DDL (`generateCreateTableYql` и т.д.) доступны в публичном API ядра — их можно использовать для миграций.
 
 #### Жизненный цикл модуля (#93)
 
@@ -1261,7 +1272,7 @@ YdbCoreModule.forRootAsync({
 ```ts
 import { Module } from '@nestjs/common';
 import { YcAuthModule, InjectAuth } from '@ycforge/auth/nestjs';
-import { YdbCoreModule } from '@ycforge/ydb-orm/nest';
+import { YdbCoreModule } from '@ycforge/ydb-orm-nestjs';
 
 @Module({
   imports: [
@@ -1315,7 +1326,7 @@ YdbCoreModule.forRootAsync({
 ```
 
 Провайдер также доступен для инжекции через DI-токен `YDB_CREDENTIALS_PROVIDER`
-(экспортируется из подпакета `nest`). Приоритет источников провайдера детерминирован:
+(экспортируется из `@ycforge/ydb-orm-nestjs`). Приоритет источников провайдера детерминирован:
 
 1. `credentialsProvider` — явная опция модуля;
 2. `auth` — `AuthManager` из `@ycforge/auth`;
@@ -1535,15 +1546,20 @@ export default {
 
 ## Разработка
 
+Монорепозиторий (Yarn 4 workspaces): ядро — `packages/ydb-orm`, NestJS-интеграция — `packages/ydb-orm-nestjs`.
+
 ```bash
 yarn install
-yarn build        # tsc → dist/ (ESM + .d.ts)
-yarn test         # jest (ESM), unit + NestJS-интеграционные тесты
-yarn lint         # eslint --fix
-yarn format       # prettier --write
+yarn build             # оба пакета: tsc → dist/ (ESM + .d.ts)
+yarn test              # jest (ESM), unit + NestJS-интеграционные тесты обоих пакетов
+yarn test:e2e          # e2e против реальной YDB (нужен YDB_ENDPOINT)
+yarn test:package      # CJS-мосты, pack-манифесты, consumer type-check
+yarn lint              # eslint --fix
+yarn format            # prettier --write
 ```
 
-Тесты не ходят в сеть: NestJS-интеграционные тесты (`test/nestjs/`) подменяют `YDB_DRIVER` / `YDB_QUERY` через `overrideProvider`.
+Тесты не ходят в сеть: NestJS-интеграционные тесты (`packages/ydb-orm-nestjs/test/`)
+подменяют `YDB_DRIVER` / `YDB_QUERY` через `overrideProvider`.
 
 ## Замечания
 
@@ -1694,7 +1710,8 @@ producer сразу, не дожидаясь flush.
 
 ```ts
 import { Inject, Injectable } from '@nestjs/common';
-import { YdbTopics, getTopicsToken } from '@ycforge/ydb-orm/nest';
+import { getTopicsToken } from '@ycforge/ydb-orm-nestjs';
+import { YdbTopics } from '@ycforge/ydb-orm';
 
 @Injectable()
 class NewsService {
@@ -1798,20 +1815,27 @@ CREATE TABLE. Для такого fallback нужны права вызова Sc
 от синхронного `require(esm)` и не создающий вторую копию ORM:
 
 ```js
-const { load, loadNest } = require('@ycforge/ydb-orm/cjs');
+const { load } = require('@ycforge/ydb-orm/cjs');
 async function bootstrap() {
   const { YdbSchemaSyncer } = await load();
-  const { YdbCoreModule } = await loadNest(); // требует NestJS peer dependencies
 }
+
+// NestJS-интеграция — отдельный мост:
+const { load: loadPackage } = require('@ycforge/ydb-orm-nestjs/cjs');
+const { YdbCoreModule } = await loadPackage();
 ```
 
 Синхронный `require('@ycforge/ydb-orm')` не является переносимым способом
 потребления ESM. Поддерживаемый runtime — Node ≥22.18.0. Полный проверяемый
 пример `tsc → esbuild`, настройки metadata для DI и external dependencies:
-[examples/serverless-nest](examples/serverless-nest/README.md).
+[packages/ydb-orm-nestjs/examples/serverless-nest](../ydb-orm-nestjs/examples/serverless-nest/README.md).
 
 ### Изменения поведения и переход существующих приложений
 
+- **2.0.0: NestJS-интеграция вынесена в `@ycforge/ydb-orm-nestjs`.**
+  Подпуть `@ycforge/ydb-orm/nest` удалён без shim, `loadNest()` удалён из
+  `@ycforge/ydb-orm/cjs`. Ядро больше не содержит NestJS-кода и peer-зависимостей.
+  Инструкция: [MIGRATION.md](../ydb-orm-nestjs/MIGRATION.md).
 - `findAll()` без `limit` возвращает все matching строки без неявного
   LIMIT. При явном `limit` остаётся ограниченная выборка (максимум
   1000 строк). Метод `findAllPaged()` считается устаревшим — используйте
