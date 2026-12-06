@@ -93,13 +93,13 @@ describe('NestJS integration: encryption providers', () => {
       expect.objectContaining({ fieldName: 'author_email' }),
     );
 
-    // uuid сгенерирован автоматически при вставке
+    // uuid is generated automatically on insert
     expect(photo.uuid).toBeDefined();
 
     const [upsert] = mock.queries;
     expect(upsert.sql).toContain('UPSERT INTO `photos`');
     expect(upsert.sql).toContain('`author_email_bi`');
-    // параметры обёрнуты в YDB-значения: Bytes.value = ciphertext / blind index (Utf8)
+    // params are wrapped into YDB values: Bytes.value = ciphertext / blind index (Utf8)
     expect((upsert.params.author_email as any).value).toEqual(
       new TextEncoder().encode('enc:a@b.c'),
     );

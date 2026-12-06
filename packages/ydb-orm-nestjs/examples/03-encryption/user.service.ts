@@ -13,7 +13,7 @@ export class UserService {
     private readonly users: YdbRepository<EncryptedUserEntity>,
   ) {}
 
-  async register(
+  register(
     name: string,
     email: string,
     governmentId: string,
@@ -26,7 +26,7 @@ export class UserService {
   }
 
   /** Поиск по полю с blind index (email): работает, несмотря на шифрование. */
-  async findByEmail(email: string): Promise<EncryptedUserEntity | null> {
+  findByEmail(email: string): Promise<EncryptedUserEntity | null> {
     return this.users.find({ email });
   }
 

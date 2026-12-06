@@ -47,7 +47,7 @@ class McConflict extends YdbBaseEntity {
   uuid!: string;
 }
 
-/** Минимальный драйвер-заглушка: запросы всё равно идут через override YDB_QUERY. */
+/** Minimal driver stub: queries go through the YDB_QUERY override anyway. */
 function fakeDriver() {
   return { close: () => undefined } as any;
 }
@@ -103,7 +103,7 @@ describe('NestJS: несколько независимых конфигурац
     );
     await module.init();
 
-    // Каждая сущность ходит в executor СВОЕЙ конфигурации.
+    // Each entity goes to the executor of ITS configuration.
     await McUser.find({ uuid: '00000000-0000-0000-0000-000000000001' });
     await McReport.findAll();
     expect(execDefault.queries.map((q) => q.sql)).toEqual([
@@ -113,11 +113,11 @@ describe('NestJS: несколько независимых конфигурац
       expect.stringContaining('mc_reports'),
     ]);
 
-    // DI-репозитории разнесены по токенам конфигураций.
+    // DI repositories are separated by configuration tokens.
     expect(module.get(getRepositoryToken(McUser))).toBeDefined();
     expect(module.get(getRepositoryToken(McReport, 'reporting'))).toBeDefined();
 
-    // Менеджеры транзакций — отдельные инстансы на конфигурацию.
+    // Transaction managers are separate instances per configuration.
     const tmDefault = module.get(YdbTransactionManager);
     const tmReporting = module.get(getTransactionManagerToken('reporting'));
     expect(tmReporting).toBeDefined();
@@ -165,8 +165,8 @@ describe('NestJS: несколько независимых конфигурац
         .compile(),
     ).rejects.toThrow(/already registered in another YDB configuration/);
 
-    // Неудачный бутстрап не освобождает claim автоматически — чистим
-    // вручную, чтобы не влиять на следующие тесты файла.
+    // A failed bootstrap does not release the claim automatically — we clean up
+    // manually so it does not affect subsequent tests in the file.
     const scope = getEntityOrmScope(McConflict);
     if (scope) releaseOrmScope(scope);
   });
@@ -215,7 +215,7 @@ describe('NestJS: несколько независимых конфигурац
     await first.close();
     expect(getEntityOrmScope(McReport)).toBeUndefined();
 
-    // Та же сущность — теперь в дефолтной конфигурации нового приложения.
+    // The same entity — now in the default configuration of the new application.
     const second = track(
       await Test.createTestingModule({
         imports: [
@@ -265,8 +265,8 @@ describe('NestJS: несколько независимых конфигурац
           YdbOrmModule.forFeature([McReport], 'reporting'),
         ],
       })
-        // Каждая конфигурация несёт СВОЙ логгер на своём executor'е (как при
-        // logQueries в createExecutor): предупреждения не должны перетекать.
+        // Each configuration carries ITS OWN logger on its executor (as with
+        // logQueries in createExecutor): warnings must not leak.
         .overrideProvider(YDB_QUERY)
         .useValue(wrapExecutorWithLogging(execDefault.executor, loggerDefault))
         .overrideProvider(getScopedToken(YDB_QUERY, 'reporting'))
@@ -282,7 +282,7 @@ describe('NestJS: несколько независимых конфигурац
     expect(warnsDefault[0]).toMatch(
       'McUser: query executed outside any transaction',
     );
-    // Чужая конфигурация не получила предупреждение.
+    // The foreign configuration did not receive the warning.
     expect(warnsReporting).toHaveLength(0);
 
     await McReport.findAll();

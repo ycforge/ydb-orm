@@ -32,7 +32,7 @@ import { createMockExecutor, MockExecutor } from './helpers/mock-executor.js';
 })
 class TestFeatureModule {}
 
-/** Сущность без шифрованных полей — для проверки сброса на уровне фабрики. */
+/** Entity without encrypted fields — verifies factory-level resets. */
 @YdbEntity('reset_plain')
 class ResetPlain extends YdbBaseEntity {
   @YdbPrimaryColumn('Uuid')
@@ -42,7 +42,7 @@ class ResetPlain extends YdbBaseEntity {
   name!: string;
 }
 
-/** Тегированные заглушки провайдеров: по значению видно, кто использован. */
+/** Tagged provider stubs: the value shows which one was used. */
 function makeTaggedProviders(tag: string): {
   encryptionProvider: YdbEncryptionProvider;
   blindIndexProvider: YdbBlindIndexProvider;
@@ -97,7 +97,7 @@ describe('NestJS integration: сброс провайдеров при повт�
   afterEach(async () => {
     await cleanup?.();
     cleanup = undefined;
-    // Чистим runtime-состояние сущностей между тестами
+    // Clean entity runtime state between tests
     for (const e of [PhotoEntity, ResetPlain]) {
       e.setExecutor(undefined);
       e.setEncryptionProvider(undefined);
@@ -118,7 +118,7 @@ describe('NestJS integration: сброс провайдеров при повт�
     photo.author_email = 'a@b.c';
     await PhotoEntity.save(photo);
 
-    // Использованы новые провайдеры, а не оставшиеся от прошлого бутстрапа
+    // New providers are used, not the ones left from the previous bootstrap
     const [upsert] = second.mock.queries;
     expect((upsert.params.author_email as any).value).toEqual(
       new TextEncoder().encode('enc:B'),
@@ -131,8 +131,8 @@ describe('NestJS integration: сброс провайдеров при повт�
     cleanup = first.close;
     await first.close();
 
-    // У PhotoEntity есть @YdbEncrypted поля — бутстрап без encryptionProvider
-    // обязан упасть с понятной ошибкой, а не оставить прошлые провайдеры.
+    // PhotoEntity has @YdbEncrypted fields — bootstrap without encryptionProvider
+    // must fail with a clear error instead of keeping previous providers.
     await expect(bootstrap({})).rejects.toThrow(
       /PhotoEntity[\s\S]*metadata validation failed[\s\S]*no encryptionProvider is configured/,
     );
@@ -165,7 +165,7 @@ describe('NestJS integration: сброс провайдеров при повт�
       blindIndexProvider,
     );
 
-    // Повторная инициализация без провайдеров — явный сброс в undefined
+    // Repeated initialization without providers explicitly resets to undefined
     await useFactory(db, opts, undefined, undefined);
     expect(getEntityRuntime(ResetPlain).encryptionProvider).toBeUndefined();
     expect(getEntityRuntime(ResetPlain).blindIndexProvider).toBeUndefined();
@@ -199,7 +199,7 @@ describe('NestJS integration: сброс провайдеров при повт�
     const secondDb = createMockExecutor().executor;
     const { encryptionProvider, blindIndexProvider } = makeTaggedProviders('A');
 
-    // 1. Успешная конфигурация — сущность уже настроена до падающего вызова.
+    // 1. Successful configuration — the entity is configured before the failing call.
     await useFactory(
       firstDb,
       opts,
@@ -215,8 +215,8 @@ describe('NestJS integration: сброс провайдеров при повт�
     expect(repositoryBefore).toBeDefined();
     expect(before.scope).toBe(scope);
 
-    // 2. Вторая конфигурация мутирует runtime (новый executor, uuid v7,
-    //    провайдеры обнуляются, repository пересоздаётся), затем падает.
+    // 2. The second configuration mutates the runtime (new executor, uuid v7,
+    //    providers are reset, repository is recreated), then it fails.
     const setExecutorSpy = jest.spyOn(ResetPlain, 'setExecutor');
     setExecutorSpy.mockImplementationOnce(() => {
       throw new Error('simulated configuration failure');
@@ -238,7 +238,7 @@ describe('NestJS integration: сброс провайдеров при повт�
       setExecutorSpy.mockRestore();
     }
 
-    // 3. Runtime восстановлен ТОЧНО к прежнему состоянию — по ссылкам.
+    // 3. The runtime is restored EXACTLY to the previous state — by reference.
     const after = getEntityRuntime(ResetPlain);
     expect(after.executor).toBe(firstDb);
     expect(after.encryptionProvider).toBe(encryptionProvider);
@@ -248,7 +248,7 @@ describe('NestJS integration: сброс провайдеров при повт�
     expect(after.transactions).toBe(scope.transactions);
     expect(after.repository).toBe(repositoryBefore);
 
-    // 4. Владение не изменилось: сущность осталась за своим скоупом.
+    // 4. Ownership is unchanged: the entity stays with its scope.
     expect(getEntityOrmScope(ResetPlain)).toBe(scope);
   });
 });

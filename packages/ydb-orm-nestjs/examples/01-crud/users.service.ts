@@ -18,7 +18,7 @@ export class UsersService {
   // Репозиторий — тот же инстанс, что использует Active Record
   // (UserEntity.save(...) === this.users.save(...)).
 
-  async create(name: string, email: string): Promise<UserEntity> {
+  create(name: string, email: string): Promise<UserEntity> {
     const user = new UserEntity();
     user.name = name;
     user.email = email;
@@ -26,7 +26,7 @@ export class UsersService {
     return this.users.save(user);
   }
 
-  async findByName(name: string): Promise<UserEntity[]> {
+  findByName(name: string): Promise<UserEntity[]> {
     return this.users.findAll({ name });
   }
 

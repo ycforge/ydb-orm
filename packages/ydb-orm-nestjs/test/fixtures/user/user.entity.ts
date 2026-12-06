@@ -25,7 +25,7 @@ export class UserEntity extends YdbBaseEntity {
   userRoles?: UserRoleEntity[];
 
   static async findByEmail(email: string) {
-    // Поиск по blind index: колонка email_encrypted_bi
+    // Search by blind index: the email_encrypted_bi column
     return this.find({ email_encrypted: email });
   }
 

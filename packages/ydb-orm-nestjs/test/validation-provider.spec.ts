@@ -36,7 +36,7 @@ class TestFeatureModule {}
 
 const PK = '00000000-0000-4000-8000-000000000001';
 
-/** Тегированный validation-провайдер: по сообщению видно, кто использован. */
+/** Tagged validation provider: the message shows which one was used. */
 function makeTaggedValidationProvider(tag: string) {
   const validateFn = jest.fn((entity: any) =>
     Promise.resolve(
@@ -85,7 +85,7 @@ async function bootstrap(
   return {
     mock,
     close: () => moduleRef.close(),
-    // DI-токен экспортируется корневым модулем и резолвится в провайдер из опций
+    // The DI token is exported by the root module and resolves to the provider from options
     getTokenValue: () => moduleRef.get(YDB_VALIDATION_PROVIDER),
   };
 }
@@ -110,7 +110,7 @@ describe('NestJS integration: validationProvider (#95)', () => {
     expect(boot.getTokenValue()).toBe(provider);
     expect(getEntityRuntime(ValidationPlain).validationProvider).toBe(provider);
 
-    // Active Record save() идёт через прокинутый провайдер
+    // Active Record save() goes through the injected provider
     const bad = Object.assign(new ValidationPlain(), {
       uuid: PK,
       name: 'bad',
@@ -123,7 +123,7 @@ describe('NestJS integration: validationProvider (#95)', () => {
 
   it('валидная сущность сохраняется через прокинутый провайдер', async () => {
     const { provider, validateFn } = makeTaggedValidationProvider('A');
-    // UPDATE ... RETURNING * — мок возвращает строку результата
+    // UPDATE ... RETURNING * — the mock returns a result row
     const boot = await bootstrap({ validationProvider: provider }, [
       [{ uuid: PK, name: 'ok' }],
     ]);
@@ -159,7 +159,7 @@ describe('NestJS integration: validationProvider (#95)', () => {
     });
     await expect(ValidationPlain.save(bad)).rejects.toThrow(/invalid:B/);
 
-    // Провайдер из первого бутстрапа больше не используется
+    // The provider from the first bootstrap is no longer used
     expect(first.validateFn).not.toHaveBeenCalled();
     expect(second.validateFn).toHaveBeenCalledTimes(1);
   });
@@ -170,7 +170,7 @@ describe('NestJS integration: validationProvider (#95)', () => {
     const bootA = await bootstrap({ validationProvider: first.provider });
     await bootA.close();
 
-    // Бутстрап без провайдера валидации не оставляет прошлый молча
+    // Bootstrap without a validation provider does not silently keep the previous one
     const bootB = await bootstrap({}, [[{ uuid: PK, name: 'bad' }]]);
     cleanup = bootB.close;
 

@@ -107,7 +107,9 @@ if (
 ) {
   throw new Error('Packed core manifest must not have NestJS peers');
 }
-if (packed.bin?.['ydb-orm'] !== './dist/cli/cli.js') {
+const coreBin =
+  typeof packed.bin === 'string' ? packed.bin : packed.bin?.['ydb-orm'];
+if (coreBin !== './dist/cli/cli.js') {
   throw new Error('Packed core manifest bin.ydb-orm is wrong');
 }
 

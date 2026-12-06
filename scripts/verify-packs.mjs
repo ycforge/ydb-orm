@@ -45,7 +45,8 @@ for (const manifest of [core, nest]) {
     throw new Error(`${manifest.name} must publish as public`);
   }
 }
-if (core.bin?.['ydb-orm'] !== './dist/cli/cli.js') {
+const coreBin = typeof core.bin === 'string' ? core.bin : core.bin?.['ydb-orm'];
+if (coreBin !== './dist/cli/cli.js') {
   throw new Error('Core bin.ydb-orm is wrong');
 }
 if (nest.bin) {

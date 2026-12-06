@@ -45,7 +45,7 @@ async function createTestingModule(rows: any[][]) {
       TestFeatureModule,
     ],
   })
-    // Драйвер не нужен: executor подменён, sync выключен
+    // No driver needed: the executor is replaced, sync is off
     .overrideProvider(YDB_DRIVER)
     .useValue({})
     .overrideProvider(YDB_QUERY)
@@ -84,7 +84,7 @@ describe('NestJS integration: module wiring', () => {
     expect(findQuery.params.w0).toBeInstanceOf(Uuid);
     expect(String(findQuery.params.w0)).toBe(userRow.uuid);
 
-    // @EagerLoad(['userRoles']) — второй запрос: batch-загрузка ролей
+    // @EagerLoad(['userRoles']) — second query: batch loading of roles
     expect(mock.queries[1]?.sql).toContain('FROM `user_roles`');
 
     await module.close();

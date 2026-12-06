@@ -140,4 +140,4 @@ const { YdbCoreModule } = await load();
 ## Переход с 1.x
 
 Подпуть `@ycforge/ydb-orm/nest` удалён в 2.0.0. См.
-[MIGRATION.md](MIGRATION.md).
+[MIGRATION.md](https://github.com/ycforge/ydb-orm/blob/main/packages/ydb-orm-nestjs/MIGRATION.md).

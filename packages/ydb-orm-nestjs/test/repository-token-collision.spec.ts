@@ -108,13 +108,13 @@ describe('NestJS integration: коллизия DI-токенов одноимё�
     expect(viaRepoA[0]).toBeInstanceOf(DupEntityA);
     expect(viaRepoB[0]).toBeInstanceOf(DupEntityB);
 
-    // AR-путь тоже инициализирован для обоих классов
+    // the AR path is initialized for both classes too
     const viaArA = await DupEntityA.find({ uuid: UUID_A });
     const viaArB = await DupEntityB.find({ uuid: UUID_B });
     expect(viaArA?.uuid).toBe(UUID_A);
     expect(viaArB?.uuid).toBe(UUID_B);
 
-    // Запросы уходят строго в свои таблицы: A — только token_dup_a и т.д.
+    // Queries go strictly to their own tables: A — only token_dup_a, etc.
     const sqls = queries.map((q) => q.sql);
     expect(sqls.filter((s) => s.includes('token_dup_a')).length).toBe(2);
     expect(sqls.filter((s) => s.includes('token_dup_b')).length).toBe(2);
@@ -124,12 +124,12 @@ describe('NestJS integration: коллизия DI-токенов одноимё�
   it('повторная регистрация того же класса идемпотентна', async () => {
     const tokenBefore = getRepositoryToken(DupEntityA);
 
-    // #93: два живых YdbCoreModule одновременно запрещены —
-    // закрываем модуль из beforeEach перед повторным бутстрапом
+    // #93: two live YdbCoreModules at once are forbidden —
+    // close the module from beforeEach before re-bootstrapping
     await module?.close();
     module = undefined;
 
-    // Тот же класс дважды в forFeature — провайдеры не конфликтуют
+    // The same class twice in forFeature — providers do not conflict
     const mock = createMockExecutor([[{ uuid: UUID_A, title: 'again' }]]);
     const extra = await Test.createTestingModule({
       imports: [
@@ -152,7 +152,7 @@ describe('NestJS integration: коллизия DI-токенов одноимё�
       .useValue(mock.executor)
       .compile();
 
-    // Тот же класс — тот же токен; репозиторий резолвится из общего runtime
+    // Same class — same token; the repository resolves from the shared runtime
     expect(getRepositoryToken(DupEntityA)).toBe(tokenBefore);
     const resolved = extra.get<YdbRepository<DupEntityA>>(
       getRepositoryToken(DupEntityA),

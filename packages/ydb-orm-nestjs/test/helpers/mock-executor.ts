@@ -8,24 +8,24 @@ export interface RecordedQuery {
 
 export interface MockExecutor {
   executor: YdbExecutor;
-  /** Все выполненные запросы (SQL + параметры). */
+  /** All executed queries (SQL + params). */
   queries: RecordedQuery[];
   /**
-   * Опции каждого вызова transaction(options) (#98): isolation/signal/
-   * idempotent и т.п. — для проверки проброса опций в SDK.
+   * Options of every transaction(options) call (#98): isolation/signal/
+   * idempotent, etc. — to verify option forwarding into the SDK.
    */
   transactionOptions: Array<Record<string, unknown>>;
 }
 
 /**
- * Мок YdbExecutor: записывает SQL и параметры, резолвится заданными строками.
- * transaction().execute(fn) вызывает fn с тем же моком в роли trx.
- * Сети нет — используется в тестах NestJS-интеграции через overrideProvider.
+ * YdbExecutor mock: records SQL and params, resolves with predefined rows.
+ * transaction().execute(fn) invokes fn with the same mock as trx.
+ * No network — used in NestJS integration tests via overrideProvider.
  *
- * options.sequential — каждый запрос получает СВОЙ набор result sets
- * (rows[0] — первый запрос, rows[1] — второй и т.д.; последний элемент
- * повторяется для лишних запросов). По умолчанию все запросы получают
- * один и тот же массив result sets.
+ * options.sequential — every query gets its OWN result sets
+ * (rows[0] — first query, rows[1] — second, etc.; the last element
+ * is reused for extra queries). By default all queries get
+ * the same result-set array.
  */
 export function createMockExecutor(
   rows: any[][] = [[]],

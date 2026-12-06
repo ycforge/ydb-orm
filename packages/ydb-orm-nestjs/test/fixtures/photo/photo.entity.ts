@@ -8,9 +8,9 @@ import {
 } from '@ycforge/ydb-orm';
 
 /**
- * Тестовая сущность для проверки schema sync (sync: true):
- * покрывает все поддерживаемые примитивы YDB и synthetic
- * {field}_bi колонку blind index. Relations намеренно нет.
+ * Test entity for schema sync (sync: true):
+ * covers all supported YDB primitives and the synthetic
+ * the {field}_bi blind index column. Relations are intentionally absent.
  */
 @YdbEntity('photos')
 export class PhotoEntity extends YdbBaseEntity {

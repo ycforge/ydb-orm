@@ -40,7 +40,8 @@ for (const manifest of [core, nest]) {
   }
 }
 
-if (!core.bin?.['ydb-orm']) {
+const coreBin = typeof core.bin === 'string' ? core.bin : core.bin?.['ydb-orm'];
+if (coreBin !== './dist/cli/cli.js') {
   errors.push('Core package must declare the ydb-orm bin');
 }
 if (nest.bin) {

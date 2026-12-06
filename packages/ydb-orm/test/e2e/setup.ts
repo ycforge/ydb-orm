@@ -1,6 +1,7 @@
 import 'reflect-metadata';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { Driver } from '@ydbjs/core';
 import { query } from '@ydbjs/query';
@@ -95,11 +96,20 @@ export function writeCliConfig(dir: string, endpoint: string): void {
   }
   const linkedYdbjs = path.join(nodeModules, '@ydbjs');
   if (!fs.existsSync(linkedYdbjs)) {
-    fs.symlinkSync(
-      path.join(repoRoot, 'node_modules', '@ydbjs'),
-      linkedYdbjs,
-      'dir',
+    // Yarn 4 hoists workspace dependencies to the repository root, so the
+    // package-local node_modules/@ydbjs may not exist. Resolve the real entry
+    // point and link the @ydbjs directory it belongs to.
+    const ydbjsAuthEntry = createRequire(import.meta.url).resolve(
+      '@ydbjs/auth',
     );
+    let cursor = path.dirname(ydbjsAuthEntry);
+    while (
+      path.basename(cursor) !== 'node_modules' &&
+      path.dirname(cursor) !== cursor
+    ) {
+      cursor = path.dirname(cursor);
+    }
+    fs.symlinkSync(path.join(cursor, '@ydbjs'), linkedYdbjs, 'dir');
   }
   fs.writeFileSync(
     path.join(dir, 'ydb-orm.config.mjs'),

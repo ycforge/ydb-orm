@@ -15,17 +15,17 @@ import type { TestingModule } from '@nestjs/testing';
 import { createMockExecutor } from './helpers/mock-executor.js';
 
 /**
- * Регрессионные тесты #96: кастомный CredentialsProvider в опциях модуля.
+ * Regression tests #96: a custom CredentialsProvider in module options.
  *
- * Сеть не используется: драйвер и executor подменяются через overrideProvider.
- * Тот факт, что провайдер доходит до createDriver, покрывается юнит-спекой
- * src/core/driver.spec.ts (заглушка Driver фиксирует аргументы конструктора);
- * здесь проверяется DI-обвязка модуля: токен YDB_CREDENTIALS_PROVIDER
- * разрешается ровно в настроенный провайдер — именно он инжектируется
- * фабрикой YDB_DRIVER в createDriver().
+ * No network: the driver and executor are replaced via overrideProvider.
+ * The fact that the provider reaches createDriver is covered by the unit spec
+ * src/core/driver.spec.ts (the Driver stub records constructor arguments);
+ * here we verify module DI wiring: the YDB_CREDENTIALS_PROVIDER token
+ * resolves to exactly the configured provider — that is what is injected
+ * by the YDB_DRIVER factory into createDriver().
  */
 
-/** Тестовая реализация провайдера с маркером. */
+/** Test provider implementation with a marker. */
 class TaggedCredentialsProvider extends CredentialsProvider {
   constructor(private readonly tag: string) {
     super();
@@ -35,7 +35,7 @@ class TaggedCredentialsProvider extends CredentialsProvider {
   }
 }
 
-/** useExisting-паттерн: готовая конфигурация, отдающая опции модуля. */
+/** useExisting pattern: an existing config that returns module options. */
 class TaggedCredentialsConfig implements YdbOptionsFactory {
   constructor(private readonly provider: CredentialsProvider) {}
   createYdbOptions(): YdbModuleOptions {

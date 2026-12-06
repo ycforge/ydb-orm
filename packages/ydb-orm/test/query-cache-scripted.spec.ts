@@ -153,7 +153,7 @@ describe('simple query cache (scripted)', () => {
     ).entries;
     let foundCiphertext = false;
     for (const { value } of keys.values()) {
-      const rows = value as unknown as Record<string, unknown>[];
+      const rows = value as Record<string, unknown>[];
       for (const row of rows) {
         if (row.secret instanceof Uint8Array) {
           foundCiphertext = true;

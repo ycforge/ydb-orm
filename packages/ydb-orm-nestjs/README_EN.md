@@ -142,4 +142,4 @@ Synchronous `require()` of the ESM package is not supported.
 ## Migrating from 1.x
 
 The `@ycforge/ydb-orm/nest` sub-path was removed in 2.0.0. See
-[MIGRATION.md](MIGRATION.md).
+[MIGRATION.md](https://github.com/ycforge/ydb-orm/blob/main/packages/ydb-orm-nestjs/MIGRATION.md).

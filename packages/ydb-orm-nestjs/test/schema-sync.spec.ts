@@ -28,9 +28,9 @@ import { createMockExecutor } from './helpers/mock-executor.js';
 class TestFeatureModule {}
 
 /**
- * Фейковый драйвер: DescribeTable отвечает «таблица не существует» —
- * SCHEME_ERROR с явным текстом в issues (#91: только такой SCHEME_ERROR
- * трактуется как not-found) → sync должен создать все таблицы.
+ * Fake driver: DescribeTable answers "table does not exist" —
+ * SCHEME_ERROR with explicit text in issues (#91: only such SCHEME_ERROR
+ * is treated as not-found) → sync must create all tables.
  */
 function createFakeDriver() {
   const sessionResult = anyPack(
@@ -93,8 +93,8 @@ describe('NestJS integration: schema sync on bootstrap', () => {
       .useValue(mock.executor)
       .compile();
 
-    // #93: schema sync больше не выполняется в DI-фабрике —
-    // до бутстрапа DDL не выполняется ни одного
+    // #93: schema sync no longer runs in the DI factory —
+    // no DDL runs before bootstrap
     expect(mock.queries).toEqual([]);
     expect(driver.createClient).not.toHaveBeenCalled();
 
@@ -102,8 +102,8 @@ describe('NestJS integration: schema sync on bootstrap', () => {
 
     const ddl = mock.queries.map((q) => q.sql);
 
-    // Все три таблицы созданы в onApplicationBootstrap, после регистрации
-    // сущностей всех модулей
+    // All three tables are created in onApplicationBootstrap, after registration
+    // of entities from all modules
     expect(ddl.some((sql) => sql.startsWith('CREATE TABLE `users`'))).toBe(
       true,
     );
@@ -114,7 +114,7 @@ describe('NestJS integration: schema sync on bootstrap', () => {
       true,
     );
 
-    // PK и synthetic blind index колонка на месте; шифротекст хранится как Bytes
+    // PK and synthetic blind index column are present; ciphertext is stored as Bytes
     const usersDdl = ddl.find((sql) => sql.startsWith('CREATE TABLE `users`'))!;
     expect(usersDdl).toContain('PRIMARY KEY (`uuid`)');
     expect(usersDdl).toContain('`email_encrypted` Bytes');
@@ -135,7 +135,7 @@ describe('NestJS integration: schema sync on bootstrap', () => {
     expect(photosDdl).toContain('`file_size` Int64');
     expect(photosDdl).toContain('`rating` Double');
 
-    // DescribeTable шёл через Table service, сессии закрыты
+    // DescribeTable went through the Table service, sessions are closed
     expect(driver.createClient).toHaveBeenCalledWith(TableServiceDefinition);
     expect(tableClient.deleteSession).toHaveBeenCalledTimes(3);
 
@@ -165,7 +165,7 @@ describe('NestJS integration: schema sync on bootstrap', () => {
       .useValue(mock.executor)
       .compile();
 
-    // Полный бутстрап: даже после init DDL не выполняется
+    // Full bootstrap: no DDL runs even after init
     await module.init();
 
     expect(mock.queries).toEqual([]);

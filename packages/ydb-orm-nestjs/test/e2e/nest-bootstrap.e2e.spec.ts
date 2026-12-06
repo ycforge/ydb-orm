@@ -41,6 +41,9 @@ class NestE2eService {
           type: (process.env.YDB_AUTH_TYPE ?? 'anonymous') as 'anonymous',
         }),
         sync: true,
+        ...(process.env.YDB_DISABLE_DISCOVERY
+          ? { driverOptions: { 'ydb.sdk.enable_discovery': false } }
+          : {}),
       }),
     }),
     YdbOrmModule.forFeature([NestE2eItem]),

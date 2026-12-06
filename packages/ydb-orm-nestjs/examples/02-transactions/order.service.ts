@@ -45,7 +45,7 @@ export class OrderService {
     return result;
   }
 
-  async listOrders(): Promise<OrderEntity[]> {
+  listOrders(): Promise<OrderEntity[]> {
     return this.orders.findAll({});
   }
 

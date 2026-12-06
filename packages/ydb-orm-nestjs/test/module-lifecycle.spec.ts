@@ -51,9 +51,9 @@ class InvalidEntity extends YdbBaseEntity {
 class InvalidFeatureModule {}
 
 /**
- * Фейковый драйвер для schema sync. По умолчанию все таблицы «не существуют»
- * (SCHEME_ERROR not-found, #91) — sync должен выдать CREATE TABLE через executor.
- * `describePathError` позволяет переопределить ответ для конкретной таблицы.
+ * Fake driver for schema sync. By default all tables "do not exist"
+ * (SCHEME_ERROR not-found, #91) — sync must emit CREATE TABLE through the executor.
+ * `describePathError` overrides the response for a specific table.
  */
 function createFakeDriver(
   describeOverride?: (
@@ -102,7 +102,7 @@ function createFakeDriver(
   return { driver, tableClient };
 }
 
-/** Подменный драйвер для проверки владения: у объекта есть только close(). */
+/** Replacement driver for ownership checks: the object only has close(). */
 function makeClosableDriver() {
   return { closeCalls: 0, close: () => undefined };
 }
@@ -171,8 +171,8 @@ describe('NestJS integration: жизненный цикл YdbCoreModule (#93)', 
         .compile(),
     ).rejects.toThrow(/Duplicate YDB module initialization/);
 
-    // Защита lifecycle-aware: после закрытия первого приложения
-    // новый бутстрап разрешён (а не «навсегда заблокирован» флагом)
+    // Lifecycle-aware protection: after the first application closes
+    // a new bootstrap is allowed (not "permanently blocked" by a flag)
     await first.close();
     openModules.pop();
 
@@ -195,9 +195,9 @@ describe('NestJS integration: жизненный цикл YdbCoreModule (#93)', 
     const mock = createMockExecutor();
     const { driver, tableClient } = createFakeDriver();
 
-    // Сущности объявлены только через TestFeatureModule (forFeature):
-    // декораторы уже выполнились при импорте файла и больше не сработают —
-    // видимость в скоупе приложения восстанавливает сама forFeature (#142)
+    // Entities are declared only through TestFeatureModule (forFeature):
+    // decorators already ran on file import and will not run again —
+    // forFeature itself restores visibility in the application scope (#142)
 
     const module = await Test.createTestingModule({
       imports: coreImports(true),
@@ -209,7 +209,7 @@ describe('NestJS integration: жизненный цикл YdbCoreModule (#93)', 
       .compile();
     openModules.push(module);
 
-    // До бутстрапа DI-фабрика не выполняет ни одного запроса к БД
+    // Before bootstrap the DI factory performs no DB queries
     expect(mock.queries).toEqual([]);
     expect(tableClient.createSession).not.toHaveBeenCalled();
 
@@ -223,7 +223,7 @@ describe('NestJS integration: жизненный цикл YdbCoreModule (#93)', 
       true,
     );
 
-    // Сущности получили executor и работают после синхронизации схемы
+    // Entities received an executor and work after schema sync
     const count = await UserEntity.count({});
     expect(count).toBe(0);
     expect(mock.queries.some((q) => q.sql.includes('SELECT COUNT(*)'))).toBe(
@@ -235,9 +235,9 @@ describe('NestJS integration: жизненный цикл YdbCoreModule (#93)', 
 
   it('ошибка schema sync доходит до init() как исходная ошибка схемы', async () => {
     const mock = createMockExecutor();
-    // Таблица users «существует», но колонка uuid имеет тип String вместо Uuid:
-    // sync обязан бросить исходную ошибку о расхождении типов.
-    // Остальные таблицы не существуют — для них вернётся not-found и CREATE TABLE.
+    // The users table "exists", but the uuid column has type String instead of Uuid:
+    // sync must throw the original type-mismatch error.
+    // The other tables do not exist — they return not-found and CREATE TABLE.
     const { driver } = createFakeDriver((path) => {
       if (path.endsWith('/users')) {
         return {
@@ -288,7 +288,7 @@ describe('NestJS integration: жизненный цикл YdbCoreModule (#93)', 
       closeCount++;
     };
 
-    // YDB_DRIVER не подменяется: драйвер создаёт сам модуль (через driverFactory)
+    // YDB_DRIVER is not replaced: the module creates the driver itself (via driverFactory)
     const module = await Test.createTestingModule({
       imports: coreImports(false, {
         driverFactory: () => fakeDriver as unknown as Driver,
@@ -305,7 +305,7 @@ describe('NestJS integration: жизненный цикл YdbCoreModule (#93)', 
     await module.close();
     expect(closeCount).toBe(1);
 
-    // Повторный shutdown не должен закрывать драйвер второй раз
+    // Repeated shutdown must not close the driver twice
     await module.close();
     expect(closeCount).toBe(1);
 
@@ -333,7 +333,7 @@ describe('NestJS integration: жизненный цикл YdbCoreModule (#93)', 
   });
 
   it('неудача создания драйвера освобождает слот инициализации', async () => {
-    // Ошибка — исходная причина (сеть), а не обёртка DI
+    // The error is the original cause (network), not a DI wrapper
     await expect(
       Test.createTestingModule({
         imports: coreImports(false, {
@@ -342,7 +342,7 @@ describe('NestJS integration: жизненный цикл YdbCoreModule (#93)', 
       }).compile(),
     ).rejects.toThrow(/connection refused/);
 
-    // Слот освобождён: следующий бутстрап проходит без ошибки дубликата
+    // The slot is released: the next bootstrap passes without a duplicate error
     const retry = await Test.createTestingModule({
       imports: coreImports(),
     })
@@ -500,7 +500,7 @@ describe('NestJS integration: жизненный цикл YdbCoreModule (#93)', 
   describe('изоляция реестра сущностей между приложениями (#142)', () => {
     type AppImport = DynamicModule | Type<unknown>;
 
-    /** Ядро с sync:true — базовый импорт приложения в этих тестах. */
+    /** Core with sync:true — the base import of the app in these tests. */
     function syncedCoreImport(): DynamicModule {
       return YdbCoreModule.forRootAsync({
         useFactory: () => ({
@@ -513,18 +513,18 @@ describe('NestJS integration: жизненный цикл YdbCoreModule (#93)', 
       });
     }
 
-    /** Закрывает все открытые приложения теста. */
+    /** Closes all applications opened by the test. */
     async function closeOpenModules(): Promise<void> {
-      // close() модуля с неудачным init() повторно выбрасывает ошибку
-      // бутстрапа (Nest хранит initializationPromise) — глотаем её
+      // closing a module whose init() failed rethrows the error
+      // of bootstrap (Nest keeps initializationPromise) — we swallow it
       for (const m of openModules.splice(0)) {
         await m.close().catch(() => undefined);
       }
     }
 
     /**
-     * Приложение с ядром syncedCoreImport() и заданными feature-импортами;
-     * бутстрап на фейковом драйвере, возвращает DDL-запросы.
+     * Application with the syncedCoreImport() core and given feature imports;
+     * bootstraps on the fake driver and returns DDL queries.
      */
     async function bootstrappSyncedApp(
       featureImports: AppImport[] = [],
@@ -545,10 +545,10 @@ describe('NestJS integration: жизненный цикл YdbCoreModule (#93)', 
     }
 
     it('повторное приложение видит уже импортированную сущность из forFeature', async () => {
-      // Регрессия #142: UserEntity импортирован на уровне файла, его декоратор
-      // больше не выполнится (кеш ESM-модулей). Оба приложения объявляют его
-      // только через forFeature — второе обязано восстановить видимость
-      // самостоятельно.
+      // Regression #142: UserEntity is imported at file level, its decorator
+      // will not run again (ESM module cache). Both applications declare it
+      // only through forFeature — the second must restore visibility
+      // itself.
       await bootstrappSyncedApp([YdbOrmModule.forFeature([UserEntity])]);
       await closeOpenModules();
 
@@ -574,7 +574,7 @@ describe('NestJS integration: жизненный цикл YdbCoreModule (#93)', 
         uuid!: string;
       }
 
-      // 1. Приложение A успешно бутстрапится со своей сущностью
+      // 1. Application A bootstraps successfully with its own entity
       const mockA = createMockExecutor();
       const { driver: drvA } = createFakeDriver();
       const appA = await Test.createTestingModule({
@@ -588,8 +588,8 @@ describe('NestJS integration: жизненный цикл YdbCoreModule (#93)', 
       openModules.push(appA);
       await appA.init();
 
-      // 2-3. Компиляция B при живом A падает с ошибкой дубля ядра —
-      // в любом порядке резолва провайдеров
+      // 2-3. Compiling B while A is live fails with the duplicate-core error —
+      // in any provider resolution order
       const mockB = createMockExecutor();
       await expect(
         Test.createTestingModule({
@@ -602,15 +602,15 @@ describe('NestJS integration: жизненный цикл YdbCoreModule (#93)', 
           .compile(),
       ).rejects.toThrow(/Duplicate YDB module initialization/);
 
-      // 4. В реестре живого A — только его собственная сущность; EntityB,
-      // привязавшийся к неактивированному скоупу B, сюда попасть не может
+      // 4. A's live registry contains only its own entity; EntityB,
+      // bound to the non-activated scope B, cannot get here
       const scopeA: Parameters<typeof getRegisteredYdbEntities>[0] =
         appA.get(YDB_CORE_SCOPE);
       expect(getRegisteredYdbEntities(scopeA)).toContain(EntityA);
       expect(getRegisteredYdbEntities(scopeA)).not.toContain(EntityB);
 
-      // 5. После закрытия A свежее приложение видит тот же уже импортированный
-      // класс EntityB и нормально синкается
+      // 5. After A closes, a fresh application sees the same already-imported
+      // EntityB class and syncs normally
       await closeOpenModules();
       const ddl = await bootstrappSyncedApp([
         YdbOrmModule.forFeature([EntityB]),
@@ -637,8 +637,8 @@ describe('NestJS integration: жизненный цикл YdbCoreModule (#93)', 
         uuid!: string;
       }
 
-      // B объявляет только ScopedB: в его sync нет ни scoped_a_only,
-      // ни файловых фикстур (users), принятых и отпущенных скоупом A
+      // B declares only ScopedB: its sync has neither scoped_a_only,
+      // nor file fixtures (users) accepted and released by scope A
       const ddl = await bootstrappSyncedApp([
         YdbOrmModule.forFeature([ScopedB]),
       ]);
@@ -659,7 +659,7 @@ describe('NestJS integration: жизненный цикл YdbCoreModule (#93)', 
         uuid!: string;
       }
 
-      // Sync падает на таблице scoped_fail (mismatch типов uuid) — init() отклоняется
+      // Sync fails on scoped_fail (uuid type mismatch) — init() rejects
       const { driver: failingDriver } = createFakeDriver((path) => {
         if (path.endsWith('/scoped_fail')) {
           return {
@@ -764,7 +764,7 @@ describe('NestJS integration: жизненный цикл YdbCoreModule (#93)', 
     });
 
     it('повторная регистрация той же сущности идемпотентна', () => {
-      // Класс попадает в detached-набор и никого не загрязняет после себя
+      // The class enters the detached set and leaves nothing polluted behind
       @YdbEntity('scoped_dup_reg')
       class DupReg extends YdbBaseEntity {
         @YdbPrimaryColumn('Uuid')
@@ -780,9 +780,9 @@ describe('NestJS integration: жизненный цикл YdbCoreModule (#93)', 
     });
 
     it('вне Nest-приложения реестр по-прежнему глобальный', () => {
-      // Ни одно приложение не живо: getRegisteredYdbEntities отдаёт весь
-      // накопленный за жизнь процесса реестр, включая классы закрытых
-      // приложений — поведение CLI/standalone не изменилось (#142)
+      // No application is live: getRegisteredYdbEntities returns the whole
+      // registry accumulated over the process lifetime, including classes of closed
+      // applications — CLI/standalone behavior is unchanged (#142)
       const entities = getRegisteredYdbEntities();
       expect(entities).toContain(UserEntity);
       expect(entities).toContain(UserRoleEntity);

@@ -31,7 +31,7 @@ yarn add class-validator
 
 > **2.0.0:** подпуть `@ycforge/ydb-orm/nest` удалён. Установите
 > `@ycforge/ydb-orm-nestjs` и обновите импорты — см.
-> [MIGRATION.md](../ydb-orm-nestjs/MIGRATION.md).
+> [MIGRATION.md](https://github.com/ycforge/ydb-orm/blob/main/packages/ydb-orm-nestjs/MIGRATION.md).
 
 ---
 
@@ -1828,14 +1828,14 @@ const { YdbCoreModule } = await loadPackage();
 Синхронный `require('@ycforge/ydb-orm')` не является переносимым способом
 потребления ESM. Поддерживаемый runtime — Node ≥22.18.0. Полный проверяемый
 пример `tsc → esbuild`, настройки metadata для DI и external dependencies:
-[packages/ydb-orm-nestjs/examples/serverless-nest](../ydb-orm-nestjs/examples/serverless-nest/README.md).
+[packages/ydb-orm-nestjs/examples/serverless-nest](https://github.com/ycforge/ydb-orm/tree/main/packages/ydb-orm-nestjs/examples/serverless-nest).
 
 ### Изменения поведения и переход существующих приложений
 
 - **2.0.0: NestJS-интеграция вынесена в `@ycforge/ydb-orm-nestjs`.**
   Подпуть `@ycforge/ydb-orm/nest` удалён без shim, `loadNest()` удалён из
   `@ycforge/ydb-orm/cjs`. Ядро больше не содержит NestJS-кода и peer-зависимостей.
-  Инструкция: [MIGRATION.md](../ydb-orm-nestjs/MIGRATION.md).
+  Инструкция: [MIGRATION.md](https://github.com/ycforge/ydb-orm/blob/main/packages/ydb-orm-nestjs/MIGRATION.md).
 - `findAll()` без `limit` возвращает все matching строки без неявного
   LIMIT. При явном `limit` остаётся ограниченная выборка (максимум
   1000 строк). Метод `findAllPaged()` считается устаревшим — используйте

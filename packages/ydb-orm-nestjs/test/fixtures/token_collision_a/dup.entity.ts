@@ -1,5 +1,5 @@
-// Фикстура для регрессионных тестов коллизии DI-токенов (#94).
-// Имя класса намеренно совпадает с DupEntity из ../token_collision_b/dup.entity.ts.
+// Fixture for DI token collision regression tests (#94).
+// The class name intentionally matches DupEntity from ../token_collision_b/dup.entity.ts.
 import {
   YdbEntity,
   YdbPrimaryColumn,

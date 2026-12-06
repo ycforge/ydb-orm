@@ -23,12 +23,12 @@ import { UserEntity } from './fixtures/user/user.entity.js';
 import { createMockExecutor } from './helpers/mock-executor.js';
 
 /**
- * Интеграционные тесты транзакций (#98): ambient-контекст через репозитории,
- * запрет смешивания, очистка контекста после commit/rollback, независимость
- * параллельных транзакций, предупреждения о запросах вне транзакции.
+ * Transaction integration tests (#98): ambient context through repositories,
+ * mixing is forbidden, context is cleared after commit/rollback, independence
+ * of parallel transactions, and warnings for queries outside a transaction.
  *
- * Фейковый db создаёт для каждой транзакции СВОЙ executor с меткой — так
- * видно, какой executor реально выполнил запрос.
+ * The fake db creates its OWN tagged executor per transaction — so
+ * it is visible which executor actually ran the query.
  */
 
 interface TaggedQuery {
@@ -39,7 +39,7 @@ interface TaggedQuery {
 interface TaggedDb {
   base: YdbExecutor;
   queries: TaggedQuery[];
-  /** Опции каждой открытой транзакции. */
+  /** Options of every opened transaction. */
   transactionOptions: Array<Record<string, unknown>>;
 }
 
@@ -51,7 +51,7 @@ function createTaggedDb(): TaggedDb {
   const makeExecutor = (tag: string): any => {
     const exec = jest.fn((strings: TemplateStringsArray) => {
       queries.push({ tag, sql: strings[0] });
-      // count() ожидает строку с cnt.
+      // count() expects a row with cnt.
       const rows = /COUNT\(\*\)/i.test(strings[0]) ? [{ cnt: 1 }] : [];
       const query: any = {
         parameter() {
@@ -81,8 +81,8 @@ function createTaggedDb(): TaggedDb {
   ): YdbTransactionHandle => {
     const trx = makeExecutor(`trx-${++txCounter}`);
     transactionOptions.push(options ?? {});
-    // Глобальный пользовательский сигнал виден колбэку каждой попытки
-    // (имитация linkSignals в @ydbjs/query).
+    // The global user signal is visible to every attempt callback
+    // (simulation of linkSignals in @ydbjs/query).
     const globalSignal = options?.signal;
     return {
       execute: async <T>(
@@ -112,8 +112,8 @@ async function createTestingModule(
           endpoint: 'grpc://localhost:2136/local',
           auth: createAuth({ type: 'anonymous' }),
           sync: false,
-          // UserEntity содержит @YdbEncrypted-поля: без провайдеров
-          // валидация метаданных на старте упадёт.
+          // UserEntity has @YdbEncrypted fields: without providers
+          // metadata validation fails at startup.
           encryptionProvider: new TestOnlyEncryptionProvider(),
           blindIndexProvider: new TestOnlyEncryptionProvider(),
           ...(transactions ? { transactions } : {}),
@@ -155,7 +155,7 @@ describe('NestJS integration: transactions (#98)', () => {
     it('repository operation without { trx } joins the ambient transaction across async boundaries', async () => {
       await txManager.runInTransaction(
         async () => {
-          // Асинхронная граница внутри транзакции: контекст должен пережить await.
+          // Async boundary inside the transaction: the context must survive await.
           await new Promise((resolve) => setTimeout(resolve, 5));
           const count = await UserEntity.count({});
           expect(count).toBe(1);
@@ -163,7 +163,7 @@ describe('NestJS integration: transactions (#98)', () => {
         { ambient: true },
       );
 
-      // Запрос ушёл в executor ТРАНЗАКЦИИ, а не в базовый executor.
+      // The query went to the TRANSACTION executor, not the base executor.
       expect(db.queries.length).toBeGreaterThan(0);
       expect(db.queries.every((q) => q.tag.startsWith('trx-'))).toBe(true);
     });
@@ -191,7 +191,7 @@ describe('NestJS integration: transactions (#98)', () => {
         ),
       ).rejects.toThrow(/mixing detected.*different transaction is active/s);
 
-      // Запрос к постороннему executor не дошёл.
+      // The query never reached the foreign executor.
       expect(stranger).not.toHaveBeenCalled();
     });
 
@@ -242,7 +242,7 @@ describe('NestJS integration: transactions (#98)', () => {
       const trxTags = new Set(
         db.queries.filter((q) => q.tag !== 'base').map((q) => q.tag),
       );
-      // Две РАЗНЫЕ транзакции, каждая со своим executor.
+      // Two DIFFERENT transactions, each with its own executor.
       expect(trxTags.size).toBe(2);
       expect(getActiveTransaction()).toBeUndefined();
     });
@@ -254,7 +254,7 @@ describe('NestJS integration: transactions (#98)', () => {
         ),
       ).rejects.toThrow(/Nested runInTransaction\(\) detected/);
 
-      // Вложенный вызов не открыл вторую транзакцию.
+      // The nested call did not open a second transaction.
       expect(db.transactionOptions.length).toBe(1);
 
       await txManager.runInTransaction(async (outerTrx) => {
@@ -264,7 +264,7 @@ describe('NestJS integration: transactions (#98)', () => {
         );
         expect(joined).toBe(true);
       });
-      // reuse не открыл ещё одну транзакцию: итого две top-level.
+      // reuse did not open another transaction: two top-level in total.
       expect(db.transactionOptions.length).toBe(2);
     });
 
@@ -281,7 +281,7 @@ describe('NestJS integration: transactions (#98)', () => {
         { ambient: true },
       );
 
-      // Все запросы — в executor внешней (переиспользованной) транзакции.
+      // All queries go to the outer (reused) transaction executor.
       expect(db.queries.every((q) => q.tag.startsWith('trx-'))).toBe(true);
       expect(db.transactionOptions.length).toBe(1);
     });
@@ -301,9 +301,9 @@ describe('NestJS integration: transactions (#98)', () => {
 
     it('repository operation without { trx } still uses the entity executor inside a transaction', async () => {
       await txManager.runInTransaction(async (trx) => {
-        // Явный { trx } работает как раньше...
+        // Explicit { trx } works as before...
         await expect(UserEntity.count({}, { trx })).resolves.toBe(1);
-        // ...а без { trx } запрос идёт мимо транзакции (прежнее поведение).
+        // ...and without { trx } the query bypasses the transaction (previous behavior).
         await UserEntity.count({});
       });
 
@@ -328,25 +328,25 @@ describe('NestJS integration: transactions (#98)', () => {
         async () =>
           txManager.runInTransaction(
             async () => {
-              // Без явного { trx }: должно уйти в переиспользованную
-              // транзакцию благодаря ambient: true на внутреннем вызове.
+              // Without explicit { trx }: it must go into the reused
+              // transaction thanks to ambient: true on the nested call.
               await UserEntity.count({});
               return getActiveTransaction()?.trx;
             },
             { reuse: true, ambient: true },
           ),
-        // Внешний вызов БЕЗ ambient.
+        // The outer call WITHOUT ambient.
         {},
       );
 
       const tags = db.queries.map((q) => q.tag);
-      // Ровно одна транзакция, и запрос внутри внутреннего вызова попал
-      // именно в её executor, а не в base.
+      // Exactly one transaction, and the query inside the nested call went
+      // exactly into its executor, not into base.
       expect(db.transactionOptions.length).toBe(1);
       expect(tags.length).toBe(1);
       expect(tags[0]?.startsWith('trx-')).toBe(true);
 
-      // После завершения обоих вызовов контекст очищен.
+      // After both calls finish the context is cleared.
       expect(getActiveTransaction()).toBeUndefined();
       await UserEntity.count({});
       expect(db.queries[db.queries.length - 1].tag).toBe('base');
@@ -404,8 +404,8 @@ describe('NestJS integration: transactions (#98)', () => {
         log: () => undefined,
         warn: (message: string) => warnings.push(message),
       };
-      // Логгер путешествует вместе с executor'ом обёртки (как при logQueries
-      // в createExecutor): предупреждения уходят именно в него.
+      // The logger travels with the wrapper executor (as with logQueries
+      // in createExecutor): warnings go exactly to it.
       const wrapped = wrapExecutorWithLogging(db.base, configuredLogger);
 
       const { moduleRef } = await createTestingModule(
@@ -421,8 +421,8 @@ describe('NestJS integration: transactions (#98)', () => {
           '[ydb-orm] UserEntity: query executed outside any transaction ' +
             '(warnOutsideTransaction is enabled).',
         );
-        // Кастомный логгер перехватывает предупреждение — прямой console.warn
-        // не требуется.
+        // The custom logger intercepts the warning — a direct console.warn
+        // is not required.
         expect(warnSpy).not.toHaveBeenCalled();
       } finally {
         await moduleRef.close();
@@ -455,9 +455,9 @@ describe('NestJS integration: transactions (#98)', () => {
         const opts = db.transactionOptions[0];
         expect(opts.isolation).toBe('snapshotReadWrite');
         expect(opts.idempotent).toBe(true);
-        // Пользовательский сигнал уходит в SDK как есть — глобальный.
+        // The user signal goes to the SDK as-is — the global one.
         expect(opts.signal).toBe(controller.signal);
-        // Колбэк получает сигнал попытки, в который прокинут глобальный.
+        // The callback receives the attempt signal with the global one forwarded into it.
         expect(callbackSignal?.aborted).toBe(true);
       } finally {
         await moduleRef.close();

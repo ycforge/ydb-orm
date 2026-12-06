@@ -35,9 +35,7 @@
     "dist",
     "README_EN.md"
   ],
-  "bin": {
-    "ydb-orm": "./dist/cli/cli.js"
-  },
+  "bin": "./dist/cli/cli.js",
   "publishConfig": {
     "access": "public",
     "registry": "https://registry.npmjs.org"

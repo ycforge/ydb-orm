@@ -31,7 +31,7 @@ are imported from `@ycforge/ydb-orm`; modules, DI tokens and
 
 > **2.0.0:** the `@ycforge/ydb-orm/nest` sub-path has been removed. Install
 > `@ycforge/ydb-orm-nestjs` and update imports — see
-> [MIGRATION.md](../ydb-orm-nestjs/MIGRATION.md).
+> [MIGRATION.md](https://github.com/ycforge/ydb-orm/blob/main/packages/ydb-orm-nestjs/MIGRATION.md).
 
 ---
 
@@ -1369,4 +1369,4 @@ The tests do not touch the network: the NestJS integration tests (`packages/ydb-
 
 ## Serverless and migration notes
 
-See the updated [serverless guide and behavior changes](README.md#serverless-безопасные-настройки-и-сборка) and [NestJS packaging example](../ydb-orm-nestjs/examples/serverless-nest/README.md). This change adds an async CommonJS bridge (`@ycforge/ydb-orm/cjs`), JSON string values and rawJson, and self-declaring timestamp decorators. `findAll()` without an explicit `limit` returns all matching rows; `findAllPaged()` is deprecated — use `findAll()` instead. Existing callers passing serialized JSON strings must use rawJson.
+See the updated [serverless guide and behavior changes](README.md#serverless-безопасные-настройки-и-сборка) and [NestJS packaging example](https://github.com/ycforge/ydb-orm/tree/main/packages/ydb-orm-nestjs/examples/serverless-nest). This change adds an async CommonJS bridge (`@ycforge/ydb-orm/cjs`), JSON string values and rawJson, and self-declaring timestamp decorators. `findAll()` without an explicit `limit` returns all matching rows; `findAllPaged()` is deprecated — use `findAll()` instead. Existing callers passing serialized JSON strings must use rawJson.
