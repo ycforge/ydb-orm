@@ -37,6 +37,21 @@ class CacheSecret extends YdbBaseEntity {
   declare secret: string;
 }
 
+/** Counts set() calls: proves a disabled policy never writes to the provider. */
+class CountingQueryCache extends InMemoryQueryCache {
+  sets = 0;
+
+  override set(
+    key: string,
+    value: unknown,
+    ttlMs: number,
+    tags?: string[],
+  ): Promise<void> {
+    this.sets += 1;
+    return super.set(key, value, ttlMs, tags);
+  }
+}
+
 const memoryProvider = {
   encrypt(plaintext: string): Promise<Uint8Array> {
     return Promise.resolve(new TextEncoder().encode(`enc:${plaintext}`));
@@ -424,6 +439,40 @@ describe('simple query cache (scripted)', () => {
     });
     await CacheCounter.findAll({});
     await CacheCounter.findAll({});
+    db.assertComplete();
+  });
+
+  it('@YdbCache({ disabled: true }) opts the entity out of the default', async () => {
+    @YdbEntity('cache_off_widgets')
+    @YdbCache({ disabled: true })
+    class CacheOffWidget extends YdbBaseEntity {
+      @YdbPrimaryColumn('Uuid')
+      declare uuid: Uuid;
+
+      @YdbColumn('Utf8')
+      declare name: Utf8;
+    }
+    const db = createScriptedExecutor();
+    const cache = new CountingQueryCache();
+    configureEntities([CacheOffWidget], {
+      executor: db.executor as never,
+      cache: { provider: cache },
+    });
+    const id = 'eeeeeeee-0000-4000-8000-eeeeeeeeeeee';
+    db.expect('SELECT').returnsRows({ uuid: id, name: 'x' });
+    db.expect('SELECT').returnsRows({ uuid: id, name: 'x' });
+    // No decorator default → both reads hit YDB despite the provider.
+    await CacheOffWidget.find({ uuid: id }, {});
+    await CacheOffWidget.find({ uuid: id }, {});
+    expect(cache.stats().hits).toBe(0);
+    // The disabled default never writes to the provider either.
+    expect(cache.sets).toBe(0);
+    // An explicit per-call opt-in still caches a single read.
+    db.expect('SELECT').returnsRows({ uuid: id, name: 'x' });
+    await CacheOffWidget.find({ uuid: id }, { cache: { ttlMs: 60_000 } });
+    await CacheOffWidget.find({ uuid: id }, { cache: { ttlMs: 60_000 } });
+    expect(cache.stats().hits).toBe(1);
+    expect(cache.sets).toBe(1);
     db.assertComplete();
   });
 });

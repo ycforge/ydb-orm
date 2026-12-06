@@ -15,6 +15,7 @@ import {
   ManyToOne,
   ManyToMany,
   JoinTable,
+  YdbCache,
   buildMetadataDump,
   METADATA_DUMP_FORMAT,
   METADATA_DUMP_VERSION,
@@ -48,6 +49,33 @@ class MinimalEntity extends YdbBaseEntity {
 
   @YdbColumn('Utf8')
   name!: string;
+}
+
+/** Включённая политика кеша: все поля попадают в дамп. */
+@YdbEntity('md_cache_enabled')
+@YdbCache({
+  ttlMs: 1_000,
+  keyPrefix: 'md',
+  only: ['find', 'query'],
+  tags: ['t'],
+})
+class CacheEnabledEntity extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  uuid!: string;
+}
+
+/** Отключённая политика: инертные ttlMs/keyPrefix/only/tags не эмитятся. */
+@YdbEntity('md_cache_disabled')
+@YdbCache({
+  disabled: true,
+  ttlMs: 30_000,
+  keyPrefix: 'md',
+  only: ['find'],
+  tags: ['t'],
+})
+class CacheDisabledEntity extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  uuid!: string;
 }
 
 /** Составной PK: порядок объявления значим (#89). */
@@ -341,6 +369,22 @@ describe('metadata:dump (#37)', () => {
       eagerLoad: [],
       cache: null,
       relations: [],
+    });
+  });
+
+  it('cache: включённая политика целиком, отключённая — только { disabled: true }', () => {
+    const dump = buildMetadataDump([CacheEnabledEntity, CacheDisabledEntity]);
+
+    expect(findEntity(dump, 'md_cache_enabled').cache).toEqual({
+      ttlMs: 1_000,
+      keyPrefix: 'md',
+      only: ['find', 'query'],
+      tags: ['t'],
+    });
+    // ttlMs/keyPrefix/only/tags при disabled инертны — в эффективный дамп
+    // они не попадают, чтобы потребитель не принял их за действующие.
+    expect(findEntity(dump, 'md_cache_disabled').cache).toEqual({
+      disabled: true,
     });
   });
 

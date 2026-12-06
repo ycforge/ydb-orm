@@ -135,12 +135,20 @@ export interface DumpedRelation {
   joinTable: DumpedJoinTableRef | null;
 }
 
-export interface DumpedCachePolicy {
-  ttlMs: number;
-  keyPrefix?: string;
-  only?: string[];
-  tags?: string[];
-}
+/**
+ * Effective cache policy. Only fields that actually influence reads are
+ * emitted: when the policy is disabled, `ttlMs`/`keyPrefix`/`only`/`tags`
+ * are inert and therefore omitted from the dump.
+ */
+export type DumpedCachePolicy =
+  | {
+      ttlMs: number;
+      disabled?: false;
+      keyPrefix?: string;
+      only?: string[];
+      tags?: string[];
+    }
+  | { disabled: true };
 
 export interface DumpedEntity {
   className: string;
@@ -298,6 +306,7 @@ function dumpEntity(
 function dumpCachePolicy(Entity: EntityCtor): DumpedCachePolicy | null {
   const policy = getYdbCacheOptions(Entity);
   if (!policy) return null;
+  if (policy.disabled === true) return { disabled: true };
   return {
     ttlMs: policy.ttlMs,
     ...(policy.keyPrefix !== undefined ? { keyPrefix: policy.keyPrefix } : {}),
