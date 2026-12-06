@@ -4,5 +4,6 @@
     "incremental": false,
     "rootDir": "src"
   },
+  "include": ["src/**/*.ts"],
   "exclude": ["node_modules", "test", "examples", "dist", "**/*spec.ts"]
 }
