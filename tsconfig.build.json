@@ -1,8 +1,0 @@
-{
-  "extends": "./tsconfig.json",
-  "compilerOptions": {
-    "incremental": false,
-    "rootDir": "src"
-  },
-  "exclude": ["node_modules", "test", "examples", "dist", "**/*spec.ts"]
-}

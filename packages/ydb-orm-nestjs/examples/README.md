@@ -1,0 +1,47 @@
+# Примеры @ycforge/ydb-orm-nestjs
+
+Самодостаточные примеры NestJS-интеграции. Импорты разделены:
+
+- NestJS API (`YdbOrmModule`, `InjectRepository`, `YDB_SCHEMA_SYNC`) — из
+  опубликованного пакета `@ycforge/ydb-orm-nestjs` (workspace self-reference);
+- API ядра (`YdbBaseEntity`, декораторы, `YdbRepository`,
+  `YdbTransactionManager`, `YdbSchemaSyncer`) — из `@ycforge/ydb-orm`.
+
+## Запуск
+
+Root-команда сама собирает оба пакета, затем компилирует примеры:
+
+```bash
+yarn install
+yarn examples:build   # внутри: yarn build + examples:build обоих пакетов
+node packages/ydb-orm-nestjs/dist-examples/examples/01-crud/main.js
+```
+
+Если запускаете только Nest-примеры из каталога пакета, соберите зависимости
+заранее:
+
+```bash
+cd packages/ydb-orm-nestjs
+cd ../.. && yarn build       # ядро и Nest-пакет должны иметь dist/
+cd packages/ydb-orm-nestjs
+yarn examples:build
+node dist-examples/examples/01-crud/main.js
+```
+
+По умолчанию примеры используют локальный YDB
+`grpc://localhost:2136/local` с anonymous-аутентификацией. Переопределите
+`YDB_ENDPOINT` и `auth` в `shared/options.ts` для облачной базы.
+
+`03-encryption` требует `YDB_ORM_ENC_KEY` и `YDB_ORM_BI_KEY` (base64, 32 байта).
+
+## Serverless
+
+[`serverless-nest`](serverless-nest/README.md) показывает сборку
+`tsc → esbuild` и CommonJS-мост `@ycforge/ydb-orm-nestjs/cjs`. Проверка
+выполняется командой `yarn test:package`.
+
+## Требования
+
+- Node.js ≥ 22.18.
+- Собранный `@ycforge/ydb-orm` (root `yarn build` делает это автоматически).
+- Запущенная YDB для примеров 01–04 (кроме сборки serverless).

@@ -1,0 +1,442 @@
+/**
+ * ydb-orm — TypeORM-like ORM for YDB (Yandex Database).
+ * Public API of the library.
+ */
+
+// Core types and interfaces
+export type { YdbPrimitive, Uuid, Utf8 } from './core/types.js';
+export type {
+  YdbModuleOptions,
+  YdbQuery,
+  YdbExecutor,
+  YdbIsolationLevel,
+  YdbTransactionOptions,
+  YdbTransactionHandle,
+  YdbTransactionsSettings,
+  QueryOptions,
+  QueryLogger,
+  QueryLogEntry,
+} from './core/interfaces.js';
+export { mapToYdb } from './core/mapper.js';
+export { quoteIdentifier, validateIdentifier } from './core/sql-utils.js';
+export {
+  ConsoleQueryLogger,
+  wrapExecutorWithLogging,
+  getExecutorLogger,
+  resolveExecutorLogger,
+} from './core/query-logger.js';
+export type {
+  YdbLogParamValues,
+  YdbLoggingOptions,
+} from './core/query-logger.js';
+
+// Decorators
+export { YdbEntity } from './decorators/entity.decorator.js';
+export { YdbColumn, YdbPrimaryColumn } from './decorators/column.decorator.js';
+export {
+  BLIND_INDEX_SUFFIX,
+  blindIndexColumnName,
+  YdbEncrypted,
+  YdbSecurityAAD,
+} from './decorators/encryption.decorator.js';
+export type { YdbEncryptedOptions } from './decorators/encryption.decorator.js';
+export {
+  OneToMany,
+  ManyToOne,
+  OneToOne,
+  ManyToMany,
+  JoinTable,
+  getYdbRelationsMetadata,
+  getYdbJoinTableMetadata,
+  getManyToManyJoinTables,
+  resolveRelationJoinColumn,
+} from './decorators/relation.decorators.js';
+export type {
+  RelationMetadata,
+  RelationType,
+  JoinTableMetadata,
+  ManyToManyJoinTable,
+  JoinColumnResolutionContext,
+} from './decorators/relation.decorators.js';
+export { EagerLoad, getEagerRelations } from './decorators/eager.decorator.js';
+export {
+  YdbCache,
+  getYdbCacheOptions,
+  YDB_CACHE_KEY,
+} from './decorators/cache.decorator.js';
+export type { YdbCacheOptions } from './decorators/cache.decorator.js';
+export {
+  InMemoryQueryCache,
+  buildQueryCacheKey,
+  buildQueryCacheTags,
+  assertValidCacheTtl,
+} from './core/query-cache.js';
+export type {
+  YdbQueryCacheProvider,
+  YdbQueryCacheEntry,
+  QueryCacheOption,
+} from './core/query-cache.js';
+export {
+  queueCacheEvict,
+  flushCacheEvictsForContext,
+  discardCacheEvictsForContext,
+} from './core/cache-tx.js';
+export type { PendingCacheEvict } from './core/cache-tx.js';
+export { YDB_CACHE_PROVIDER } from './core/cache-provider.token.js';
+export { YdbJson, getJsonColumns } from './decorators/json.decorator.js';
+export {
+  YdbCreateDateColumn,
+  YdbUpdateDateColumn,
+} from './decorators/timestamp.decorator.js';
+export {
+  YdbIndex,
+  getYdbIndexesMetadata,
+  resolveIndexName,
+} from './decorators/index.decorator.js';
+export type {
+  YdbIndexMetadata,
+  YdbIndexOptions,
+} from './decorators/index.decorator.js';
+export { YdbEnum, getYdbEnumMetadata } from './decorators/enum.decorator.js';
+export type { YdbEnumMeta } from './decorators/enum.decorator.js';
+export { YdbTtl, getYdbTtlMetadata } from './decorators/ttl.decorator.js';
+export {
+  isoDurationToSeconds,
+  secondsToIsoDuration,
+} from './decorators/ttl.decorator.js';
+export type {
+  YdbTtlOptions,
+  YdbTtlMetadata,
+  YdbTtlUnit,
+} from './decorators/ttl.decorator.js';
+export {
+  BeforeInsert,
+  AfterInsert,
+  BeforeUpdate,
+  AfterFind,
+  BeforeRemove,
+  getLifecycleHooks,
+} from './decorators/lifecycle.decorator.js';
+export type { LifecycleHooks } from './decorators/lifecycle.decorator.js';
+
+// Active Record
+export { YdbBaseEntity } from './entity/base-entity.js';
+export { YdbQueryBuilder } from './query/query-builder.js';
+export type { BuiltQuery, OrderDirection } from './query/query-builder.js';
+export {
+  DEFAULT_RETRIEVE_LIMIT,
+  MAX_RETRIEVE_LIMIT,
+} from './query/query-builder.js';
+export {
+  MAX_IN_CLAUSE_VALUES,
+  chunkInValues,
+  dedupeInValues,
+  resolveRetrieveLimit,
+  resolveRetrieveOffset,
+} from './core/query-limits.js';
+export { executeYdbQuery } from './core/execute-query.js';
+
+// Retry policy by error type (#27)
+export {
+  runWithRetry,
+  computeRetryDelayMs,
+  classifyYdbError,
+  isTransientYdbError,
+  validateYdbRetryPolicyOptions,
+  resolveYdbRetryPolicy,
+  TRANSIENT_YDB_STATUSES,
+  DEFAULT_YDB_RETRY_POLICY_OPTIONS,
+} from './core/retry.js';
+export { withRetryPolicy } from './core/retry-executor.js';
+export type {
+  YdbRetryPolicyOptions,
+  YdbRetryPolicyInput,
+  YdbResolvedRetryPolicy,
+  YdbRetryAttemptContext,
+  YdbErrorKind,
+  YdbRetrySleepFn,
+  YdbRetryRng,
+} from './core/retry.js';
+
+// Repositories / EntityManager (DI variant over Active Record)
+export {
+  YdbRepository,
+  YdbEntityManager,
+  getOrCreateRepository,
+} from './repository/index.js';
+export type { YdbEntityConstructor } from './repository/index.js';
+
+// Persistence / Relations (new ORM core)
+export { YdbEntityPersistence } from './persistence/index.js';
+export { YdbEntityRelations } from './relations/index.js';
+export type { PersistenceDeps } from './persistence/index.js';
+export type { RelationsDeps } from './relations/index.js';
+
+// Encryption
+export type {
+  YdbEncryptionProvider,
+  YdbBlindIndexProvider,
+  YdbEncryptionContext,
+} from './encryption/ydb-encryption-provider.interface.js';
+export {
+  buildAad,
+  serializeAadV2,
+  serializeAadLegacy,
+  DEFAULT_AAD_FORMAT,
+} from './encryption/aad.js';
+export type { AadFormat } from './encryption/aad.js';
+// Test encryption stub moved to a separate package
+// @ycforge/js-dev-tools (see README). Ready-to-use KMS/HMAC providers —
+// in @ycforge/orm-security-providers.
+
+// Validation
+export type {
+  YdbValidationProvider,
+  YdbValidationOptions,
+  YdbValidationIssue,
+  YdbValidationErrorItem,
+} from './validation/ydb-validate.interface.js';
+export { ClassValidatorProvider } from './validation/ydb-validate.provider.js';
+export {
+  YdbEntityValidationError,
+  normalizeValidationIssues,
+} from './validation/validation-error.js';
+
+// Metadata and entity registry
+export { getYdbEntityMetadata } from './metadata/entity-metadata.js';
+export {
+  validateEntityMetadata,
+  validateEntityMetadataIssues,
+  validationIssueToMessage,
+  validationIssuesToMessages,
+} from './metadata/validate-entity.js';
+export {
+  validateYdbTtlAgainstSchema,
+  YDB_TTL_KEY,
+} from './decorators/ttl.decorator.js';
+export type {
+  EntityValidationContext,
+  EntityValidationIssue,
+  EntityValidationSeverity,
+} from './metadata/validate-entity.js';
+export type {
+  YdbEntityMetadata,
+  EncryptedFieldMeta,
+} from './metadata/entity-metadata.js';
+export {
+  registerYdbEntity,
+  getRegisteredYdbEntities,
+} from './metadata/entity-registry.js';
+
+// Schema sync
+export {
+  YdbSchemaSyncer,
+  buildExpectedTableSchema,
+  buildExpectedSchemas,
+  generateCreateTableYql,
+  generateTtlWithClause,
+  generateAddColumnsYql,
+  generateAddIndexYql,
+  generateDropIndexYql,
+  generateSetTtlYql,
+  generateResetTtlYql,
+  checkTableSchema,
+} from './schema/schema-sync.js';
+export type {
+  ExpectedIndex,
+  ExpectedTableSchema,
+  YdbTableDescription,
+  YdbTableTtl,
+  SchemaCheckResult,
+  YdbSchemaIssue,
+} from './schema/schema-sync.js';
+
+// Transactions
+export { YdbTransactionManager } from './transaction/transaction.manager.js';
+export type { RunInTransactionOptions } from './transaction/transaction.manager.js';
+export { getNativeTransaction } from './core/native-transaction.js';
+export type { YdbNativeTransaction } from './core/native-transaction.js';
+export {
+  configureTransactionContext,
+  getActiveTransaction,
+} from './transaction/transaction-context.js';
+export type { ActiveTransactionContext } from './transaction/transaction-context.js';
+
+// Migrations
+export type {
+  YdbMigration,
+  YdbMigrationClass,
+} from './migrations/migration.interface.js';
+export { executeSql } from './migrations/migration.interface.js';
+export {
+  YdbMigrationRunner,
+  MIGRATIONS_TABLE,
+} from './migrations/migration-runner.js';
+export type {
+  AppliedMigration,
+  MigrationRecordState,
+  YdbMigrationStatus,
+} from './migrations/migration-runner.js';
+export { loadMigrationsFromDir } from './migrations/migration-loader.js';
+export {
+  evaluateMigrationCheck,
+  migrationStateExitCode,
+  MIGRATION_STATE_EXIT_CODES,
+} from './migrations/migration-check.js';
+export type {
+  MigrationCheckState,
+  MigrationCheckVerdict,
+} from './migrations/migration-check.js';
+export { readBookkeepingSnapshot } from './migrations/migration-bookkeeping.js';
+export type {
+  MigrationBookkeepingSnapshot,
+  MigrationBookkeepingDeps,
+} from './migrations/migration-bookkeeping.js';
+export { computeMigrationStatuses } from './migrations/migration-runner.js';
+export {
+  planMigration,
+  renderMigrationFile,
+} from './migrations/migration-generator.js';
+export type { PlannedMigration } from './migrations/migration-generator.js';
+
+// Connection without NestJS (CLI, scripts)
+export {
+  resolveCredentialsProvider,
+  createDriver,
+  createExecutor,
+  validateYdbModuleOptions,
+} from './core/driver.js';
+export { configureEntities } from './core/standalone.js';
+// Independent ORM configurations in one process (#199).
+export {
+  createOrmScope,
+  getDefaultOrmScope,
+  releaseOrmScope,
+  releaseEntitiesFromScope,
+  getEntityOrmScope,
+  DEFAULT_ORM_SCOPE_NAME,
+} from './core/orm-scope.js';
+export type { YdbOrmScope } from './core/orm-scope.js';
+export type { YdbCliConfig } from './cli/config.js';
+// Entity generation without CLI (#24): programmatic entry for scripts/tools.
+export type {
+  YdbEntitySpec,
+  YdbEntityColumnSpec,
+  YdbEntityTtlSpec,
+  YdbEnumStorage,
+  CreatedFile,
+} from './cli/generators.js';
+export {
+  createEntityFile,
+  createEntityFileFromSpec,
+  validateEntitySpec,
+  renderEntityFile,
+  buildDefaultEntitySpec,
+  entityFilePath,
+  ENTITY_CREATE_TYPES,
+  toEnumMemberName,
+} from './cli/generators.js';
+export {
+  runEntityCreateCommand,
+  runEntityCreateWizard,
+} from './cli/entity-wizard.js';
+export type {
+  EntityCreateCommandOptions,
+  EntityCreateWizardOptions,
+} from './cli/entity-wizard.js';
+export { PromptCancelledError } from './cli/prompt.js';
+// Metadata dump (#37): programmatic entry for external tools (#36 etc.).
+export {
+  buildMetadataDump,
+  METADATA_DUMP_FORMAT,
+  METADATA_DUMP_VERSION,
+} from './cli/metadata-dump.js';
+export type {
+  MetadataDump,
+  DumpedCachePolicy,
+  DumpedEntity,
+  DumpedColumn,
+  DumpedIndex,
+  DumpedTtl,
+  DumpedEnum,
+  DumpedEncryptedField,
+  DumpedRelation,
+  DumpedRelationTarget,
+  DumpedJoinTable,
+  DumpedJoinTableRef,
+} from './cli/metadata-dump.js';
+// Mermaid ER diagram (#36): render on top of canonical metadata dump.
+export { buildEntityDiagram, writeDiagramFile } from './cli/entity-diagram.js';
+
+// Base credentials provider class from SDK (#96): type is re-exported
+// so users can type their implementations without a direct
+// dependency on @ydbjs/auth.
+export type { CredentialsProvider } from '@ydbjs/auth';
+
+// Topics: high-level facade and the raw SDK surface behind `topics.raw`.
+export { YdbTopics } from './topic/ydb-topics.js';
+export { YdbTopicSdkFacade } from './topic/sdk-facade.js';
+export type {
+  YdbTopicTxReader,
+  YdbTopicTxWriter,
+  YdbTopicOperationOptions,
+  YdbTopicWriterOptions,
+  YdbTopicReader,
+  YdbTopicWriter,
+} from './topic/sdk-facade.js';
+export type {
+  TopicReaderOptions,
+  TopicReader,
+  TopicTxReader,
+} from '@ydbjs/topic/reader';
+export type { TopicWriter, TopicTxWriter } from '@ydbjs/topic/writer';
+export type { TopicMessage } from '@ydbjs/topic/message';
+
+// Topic definition and codecs.
+export { defineTopic, validateTopicValue } from './topic/topic-definition.js';
+export type { YdbTopicDefinition } from './topic/topic-definition.js';
+export { bytesCodec, jsonCodec, textCodec } from './topic/codec.js';
+export type { YdbTopicCodec } from './topic/codec.js';
+
+// Typed publishing (plain mode).
+export type {
+  PlainTopicWriter,
+  YdbAutoEntry,
+  YdbManualEntry,
+  YdbPublishAggregate,
+  YdbPublishOptionsBase,
+  YdbPublishResult,
+  YdbPublishStatus,
+  YdbSequencing,
+  YdbWriteExtra,
+  YdbWriteTicket,
+  YdbWriterOptionsBase,
+  YdbWriterOptionsPlain,
+} from './topic/publisher.js';
+
+// Topic errors.
+export {
+  AsynchronousSchemaError,
+  DuplicateSequenceNumberError,
+  MissingSequenceNumberError,
+  MixedSequencingError,
+  ProducerOwnershipError,
+  PublishAcknowledgementError,
+  SchemaValidationError,
+  TransactionNotSupportedError,
+} from './topic/errors.js';
+
+// Plain consumer.
+export { TopicConsumerError } from './topic/consumer.js';
+export type {
+  YdbConsumeContext,
+  YdbConsumeOptions,
+  YdbConsumedMessage,
+  YdbConsumerFailure,
+  YdbConsumerHandle,
+  YdbConsumerStats,
+} from './topic/consumer.js';
+
+export { rawJson, RawJson } from './core/json-value.js';
+
+export { serverlessYdbOptions } from './core/serverless-options.js';

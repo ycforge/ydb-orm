@@ -1,0 +1,21 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "outDir": "../../.tmp/tsc-nest-dev",
+    "baseUrl": ".",
+    "rootDir": "../..",
+    "incremental": true,
+    "paths": {
+      "@ycforge/ydb-orm": ["../ydb-orm/src/index.ts"],
+      "@ycforge/ydb-orm/internal": ["../ydb-orm/src/internal.ts"]
+    }
+  },
+  "include": ["src/**/*.ts", "test/**/*.ts", "examples/**/*.ts"],
+  "exclude": [
+    "node_modules",
+    "dist",
+    "dist-examples",
+    ".tmp",
+    "examples/serverless-nest"
+  ]
+}
