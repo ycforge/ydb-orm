@@ -82,7 +82,7 @@ export {
   discardCacheEvictsForContext,
 } from './core/cache-tx.js';
 export type { PendingCacheEvict } from './core/cache-tx.js';
-export { YDB_CACHE_PROVIDER } from './nest/constants.js';
+export { YDB_CACHE_PROVIDER } from './core/cache-provider.token.js';
 export { YdbJson, getJsonColumns } from './decorators/json.decorator.js';
 export {
   YdbCreateDateColumn,

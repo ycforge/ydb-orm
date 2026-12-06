@@ -25,6 +25,10 @@
       "types": "./dist/nest/index.d.ts",
       "default": "./dist/nest/index.js"
     },
+    "./internal": {
+      "types": "./dist/internal.d.ts",
+      "default": "./dist/internal.js"
+    },
     "./package.json": "./package.json",
     "./cjs": {
       "types": "./dist/cjs/index.d.cts",

@@ -1,5 +1,8 @@
 import { YdbTopics } from '../topic/ydb-topics.js';
 import { YdbTransactionManager } from '../transaction/transaction.manager.js';
+import { YDB_CACHE_PROVIDER } from '../core/cache-provider.token.js';
+
+export { YDB_CACHE_PROVIDER };
 
 /** DI token of the YDB driver. */
 export const YDB_DRIVER = Symbol('YDB_DRIVER');
@@ -15,8 +18,6 @@ export const YDB_ENCRYPTION_PROVIDER = Symbol('YDB_ENCRYPTION_PROVIDER');
 export const YDB_BLIND_INDEX_PROVIDER = Symbol('YDB_BLIND_INDEX_PROVIDER');
 /** DI token of the optional validation provider. */
 export const YDB_VALIDATION_PROVIDER = Symbol('YDB_VALIDATION_PROVIDER');
-/** DI token of the optional query cache provider. */
-export const YDB_CACHE_PROVIDER = Symbol('YDB_CACHE_PROVIDER');
 /** DI token of the DB schema synchronizer. */
 export const YDB_SCHEMA_SYNC = Symbol('YDB_SCHEMA_SYNC');
 /** Entity scope of a specific core instance (#142): the value is unique per
