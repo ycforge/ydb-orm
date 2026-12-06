@@ -6,8 +6,8 @@
  * SHA-256 содержимого файла, поэтому переименование файла не вызывает
  * повторного применения.
  */
-import { executeSql } from '../../../src/index.js';
-import type { YdbMigration, YdbExecutor } from '../../../src/index.js';
+import { executeSql } from '@ycforge/ydb-orm';
+import type { YdbMigration, YdbExecutor } from '@ycforge/ydb-orm';
 
 export default class CreateDemoItems implements YdbMigration {
   async up(executor: YdbExecutor): Promise<void> {

@@ -10,7 +10,7 @@ import { Module } from '@nestjs/common';
 import { createEncryptionProvider } from '../shared/providers/aes-gcm-encryption.provider.js';
 import { EncryptedUserEntity } from '../shared/entities/index.js';
 import { buildYdbOptions } from '../shared/options.js';
-import { YdbOrmModule } from '../../src/index.js';
+import { YdbOrmModule } from '@ycforge/ydb-orm-nestjs';
 import { UserService } from './user.service.js';
 
 @Module({

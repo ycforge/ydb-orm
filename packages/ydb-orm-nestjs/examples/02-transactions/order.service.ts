@@ -2,7 +2,7 @@
  * Сервис заказов: транзакции через YdbTransactionManager (по DI).
  */
 import { Injectable, Inject } from '@nestjs/common';
-import { InjectRepository } from '../../src/index.js';
+import { InjectRepository } from '@ycforge/ydb-orm-nestjs';
 import { YdbRepository, YdbTransactionManager } from '@ycforge/ydb-orm';
 import {
   OrderEntity,

@@ -10,7 +10,7 @@
 import { Module } from '@nestjs/common';
 import { OrderEntity, UserEntity } from '../shared/entities/index.js';
 import { buildYdbOptions } from '../shared/options.js';
-import { YdbOrmModule } from '../../src/index.js';
+import { YdbOrmModule } from '@ycforge/ydb-orm-nestjs';
 import { OrderService } from './order.service.js';
 
 @Module({

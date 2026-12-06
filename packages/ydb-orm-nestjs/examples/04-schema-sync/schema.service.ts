@@ -4,7 +4,7 @@
  * поэтому verify() обычно возвращает пустой список.
  */
 import { Inject, Injectable } from '@nestjs/common';
-import { YDB_SCHEMA_SYNC } from '../../src/index.js';
+import { YDB_SCHEMA_SYNC } from '@ycforge/ydb-orm-nestjs';
 import { YdbSchemaSyncer } from '@ycforge/ydb-orm';
 import { ArticleEntity, TtlDocEntity } from '../shared/entities/index.js';
 

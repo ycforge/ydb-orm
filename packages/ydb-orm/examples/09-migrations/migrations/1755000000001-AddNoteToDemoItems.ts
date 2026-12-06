@@ -4,8 +4,8 @@
  * или ключ — такие изменения делаются новой миграцией с пересозданием
  * таблицы и копированием данных.
  */
-import { executeSql } from '../../../src/index.js';
-import type { YdbMigration, YdbExecutor } from '../../../src/index.js';
+import { executeSql } from '@ycforge/ydb-orm';
+import type { YdbMigration, YdbExecutor } from '@ycforge/ydb-orm';
 
 export default class AddNoteToDemoItems implements YdbMigration {
   async up(executor: YdbExecutor): Promise<void> {

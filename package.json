@@ -20,7 +20,7 @@
     "test:cov": "yarn workspaces foreach --all -p run test:cov",
     "test:e2e": "yarn workspace @ycforge/ydb-orm test:e2e --runInBand && yarn workspace @ycforge/ydb-orm-nestjs test:e2e --runInBand",
     "test:package": "yarn build && yarn check:versions && yarn workspaces foreach --all -p --topological-dev run test:package",
-    "examples:build": "yarn workspaces foreach --all -p --topological-dev run examples:build",
+    "examples:build": "yarn build && yarn workspaces foreach --all -p --topological-dev run examples:build",
     "check:versions": "node scripts/check-workspace-versions.mjs",
     "check:boundaries": "node scripts/check-boundaries.mjs",
     "verify:packs": "node scripts/verify-packs.mjs"

@@ -2,7 +2,6 @@ import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import {
   mkdirSync,
-  existsSync,
   readFileSync,
   readdirSync,
   rmSync,
@@ -36,21 +35,33 @@ mkdirSync('.tmp', { recursive: true });
 const tgz = '.tmp/ydb-orm-nestjs.tgz';
 execFileSync('yarn', ['pack', '--out', tgz], { stdio: 'inherit' });
 
-const coreTgz = join(process.cwd(), '..', 'ydb-orm', '.tmp', 'ydb-orm.tgz');
-if (!existsSync(coreTgz)) {
-  execFileSync('yarn', ['pack', '--out', coreTgz], {
-    cwd: join(process.cwd(), '..', 'ydb-orm'),
-    stdio: 'inherit',
-  });
-}
+// Always pack the current core workspace: a stale tarball must never satisfy
+// the peer range check or the consumer install.
+const coreTgz = join(process.cwd(), '.tmp', 'ydb-orm-core-under-test.tgz');
+rmSync(coreTgz, { force: true });
+execFileSync('yarn', ['pack', '--out', coreTgz], {
+  cwd: join(process.cwd(), '..', 'ydb-orm'),
+  stdio: 'inherit',
+});
+const corePacked = readPackageJsonFromTarball(coreTgz);
 const nestTgz = join(process.cwd(), tgz);
+
+// Derive the expected range instead of hard-coding the stable version, so a
+// beta tag (2.0.0-beta.N) passes before the stable release.
+const expectedCorePeer = (version) => `^${version}`;
+if (expectedCorePeer('2.0.0-beta.1') !== '^2.0.0-beta.1') {
+  throw new Error('Core peer range derivation is broken for prereleases');
+}
 
 const packed = readPackageJsonFromTarball(tgz);
 assertNoWorkspaceProtocol(packed, 'nestjs');
 
-if (packed.peerDependencies?.['@ycforge/ydb-orm'] !== '^2.0.0') {
+if (
+  packed.peerDependencies?.['@ycforge/ydb-orm'] !==
+  expectedCorePeer(corePacked.version)
+) {
   throw new Error(
-    `Nest core peer must be rewritten to ^2.0.0, got ${packed.peerDependencies?.['@ycforge/ydb-orm']}`,
+    `Nest core peer must be rewritten to ${expectedCorePeer(corePacked.version)}, got ${packed.peerDependencies?.['@ycforge/ydb-orm']}`,
   );
 }
 for (const peer of [

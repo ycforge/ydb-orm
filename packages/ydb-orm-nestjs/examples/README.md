@@ -3,30 +3,29 @@
 Самодостаточные примеры NestJS-интеграции. Импорты разделены:
 
 - NestJS API (`YdbOrmModule`, `InjectRepository`, `YDB_SCHEMA_SYNC`) — из
-  `packages/ydb-orm-nestjs/src` (в опубликованном пакете —
-  `@ycforge/ydb-orm-nestjs`);
+  опубликованного пакета `@ycforge/ydb-orm-nestjs` (workspace self-reference);
 - API ядра (`YdbBaseEntity`, декораторы, `YdbRepository`,
   `YdbTransactionManager`, `YdbSchemaSyncer`) — из `@ycforge/ydb-orm`.
 
-```
-examples/
-├── 01-crud/           модуль, Active Record и инжектируемый репозиторий
-├── 02-transactions/   транзакции через YdbTransactionManager из DI
-├── 03-encryption/     шифрование через DI-провайдеры
-├── 04-schema-sync/    sync: true при старте и ручная проверка схемы
-├── serverless-nest/   отдельная сборка tsc → esbuild для serverless
-└── shared/            сущности, опции подключения и AES-GCM провайдер
-```
-
 ## Запуск
 
-Из корня репозитория:
+Root-команда сама собирает оба пакета, затем компилирует примеры:
 
 ```bash
 yarn install
-yarn build                     # сначала собирает ядро, затем Nest-пакет
-yarn examples:build            # packages/ydb-orm-nestjs/dist-examples/
+yarn examples:build   # внутри: yarn build + examples:build обоих пакетов
 node packages/ydb-orm-nestjs/dist-examples/examples/01-crud/main.js
+```
+
+Если запускаете только Nest-примеры из каталога пакета, соберите зависимости
+заранее:
+
+```bash
+cd packages/ydb-orm-nestjs
+cd ../.. && yarn build       # ядро и Nest-пакет должны иметь dist/
+cd packages/ydb-orm-nestjs
+yarn examples:build
+node dist-examples/examples/01-crud/main.js
 ```
 
 По умолчанию примеры используют локальный YDB

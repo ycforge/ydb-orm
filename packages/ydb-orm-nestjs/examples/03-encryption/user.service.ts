@@ -2,7 +2,7 @@
  * Сервис пользователей с шифрованием.
  */
 import { Injectable } from '@nestjs/common';
-import { InjectRepository } from '../../src/index.js';
+import { InjectRepository } from '@ycforge/ydb-orm-nestjs';
 import { YdbRepository } from '@ycforge/ydb-orm';
 import { EncryptedUserEntity } from '../shared/entities/index.js';
 

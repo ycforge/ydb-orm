@@ -4,7 +4,7 @@
  * декоратор @InjectRepository(Entity).
  */
 import { Injectable } from '@nestjs/common';
-import { InjectRepository } from '../../src/index.js';
+import { InjectRepository } from '@ycforge/ydb-orm-nestjs';
 import { YdbRepository } from '@ycforge/ydb-orm';
 import { UserEntity } from '../shared/entities/index.js';
 

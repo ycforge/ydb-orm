@@ -9,11 +9,17 @@
  * .ts), поэтому здесь нельзя импортировать модули проекта, компилируемые
  * отдельно (src/). Только npm-пакеты (@ycforge/auth и т.п.).
  */
+import { fileURLToPath } from 'node:url';
 import { createAuth } from '@ycforge/auth';
 
 export default {
   endpoint: process.env.YDB_ENDPOINT ?? 'grpc://localhost:2136/local',
   auth: createAuth({ type: 'anonymous' }),
-  // Директория с миграциями для CLI-команд.
-  migrationsDir: './examples/09-migrations/migrations',
+  // Single-node local YDB advertises an internal hostname; disable discovery
+  // for it (the e2e setup does the same). Cloud endpoints keep discovery on.
+  ...(process.env.YDB_DISABLE_DISCOVERY
+    ? { driverOptions: { 'ydb.sdk.enable_discovery': false } }
+    : {}),
+  // Resolved from this config file, so CLI commands work from any CWD.
+  migrationsDir: fileURLToPath(new URL('./migrations', import.meta.url)),
 };

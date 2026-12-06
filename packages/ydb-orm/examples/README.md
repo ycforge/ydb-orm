@@ -27,9 +27,8 @@ examples/
 ## Требования
 
 - Node.js ≥ 22.18 и yarn.
-- Собранный пакет (`yarn build`). Примеры после компиляции запускаются
-  обычным Node против `dist/` — .ts-импорты внутри примеров (в т.ч. `../../src`)
-  компилируются отдельным tsconfig'ом в `dist-examples/`.
+- Собранный пакет (`yarn build`). Root-команда `yarn examples:build` сама
+  собирает пакеты, затем компилирует примеры в `packages/ydb-orm/dist-examples/`.
 - Для запуска против реальной БД нужен запущенный YDB. По умолчанию примеры
   рассчитаны на локальный Docker YDB: `grpc://localhost:2136/local` (anonymous).
   Можно переопределить через `YDB_ENDPOINT` и передать свой `auth`
@@ -37,10 +36,20 @@ examples/
 
 ## Запуск
 
+Из корня репозитория:
+
 ```bash
 yarn install
-yarn build                     # собрать dist/
-yarn examples:build            # скомпилировать src + examples в dist-examples/
+yarn examples:build            # build пакетов + компиляция примеров
+node packages/ydb-orm/dist-examples/examples/01-users/main.js
+```
+
+Из каталога ядра:
+
+```bash
+cd packages/ydb-orm
+yarn build
+yarn examples:build
 node dist-examples/examples/01-users/main.js
 ```
 
@@ -67,15 +76,30 @@ ydb -e grpc://localhost:2136/local topic create /local/processed --consumers nam
 ## Миграции и CLI
 
 Пример `09-migrations` показывает как программный runner, так и CLI-конфиг
-(`ydb-orm.config.ts`). Команды CLI выполняются из каталога `examples/09-migrations`
-(конфиг ищется в CWD и выше):
+`ydb-orm.config.ts`. `migrationsDir` резолвится от самого конфига, поэтому
+команды работают из любого CWD.
+
+Из каталога примера (конфиг находится автоматически):
+
+```bash
+cd packages/ydb-orm/examples/09-migrations
+YDB_DISABLE_DISCOVERY=1 yarn ydb-orm migration:status
+YDB_DISABLE_DISCOVERY=1 yarn ydb-orm migration:run
+YDB_DISABLE_DISCOVERY=1 yarn ydb-orm migration:revert
+```
+
+Из корня репозитория — с явным `--config` и собранным CLI:
 
 ```bash
 yarn build
-yarn ydb-orm migration:status
-yarn ydb-orm migration:run
-yarn ydb-orm migration:revert
+YDB_DISABLE_DISCOVERY=1 \
+  node packages/ydb-orm/dist/cli/cli.js migration:status \
+  --config packages/ydb-orm/examples/09-migrations/ydb-orm.config.ts
 ```
+
+`YDB_DISABLE_DISCOVERY=1` нужен только для одноузлового локального YDB,
+который объявляет внутренний hostname; для облачного endpoint discovery
+остаётся включённым.
 
 Для `migration:generate` добавьте массив `entities` в конфиг — сущности
 должны быть доступны нативному `import()` (скомпилированный JS). Сгенерированная
