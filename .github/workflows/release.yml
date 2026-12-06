@@ -3,10 +3,13 @@ name: Release
 on:
   push:
     tags:
-      - "v*"
+      - 'v*'
 
 permissions:
   contents: read
+
+env:
+  COREPACK_ENABLE_DOWNLOAD_PROMPT: '0'
 
 jobs:
   ci:
@@ -16,21 +19,24 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
-          node-version: 22
-          cache: yarn
-      - run: yarn install --frozen-lockfile
+          node-version: 22.18.0
+      - run: corepack enable
+      - run: corepack install
+      - run: yarn install --immutable
+      - run: yarn check:versions
+      - run: yarn check:boundaries
+      - run: yarn tsc -p packages/ydb-orm/tsconfig.test.json --noEmit
+      - run: yarn tsc -p packages/ydb-orm-nestjs/tsconfig.test.json --noEmit
       - run: yarn lint
+      - run: git diff --exit-code
       - run: yarn test
-      - run: yarn build
+      - run: yarn test:package
+      - run: yarn examples:build
 
   publish:
     name: Publish to npm
     needs: ci
     runs-on: ubuntu-latest
-    # Публикация изолирована в отдельный job (#167): write-права (GitHub
-    # Release) и id-token (npm provenance) действуют только здесь, а не на
-    # CI-gate. Секреты публикации привязываются к окружению 'release'
-    # (автоматически создаётся при первом запуске).
     environment: release
     permissions:
       contents: write
@@ -39,11 +45,13 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
-          node-version: 22
-          cache: yarn
-          registry-url: https://registry.npmjs.org
-      - run: yarn install --frozen-lockfile
+          node-version: 22.18.0
+      - run: corepack enable
+      - run: corepack install
+      - run: yarn install --immutable
       - run: yarn build
+      - run: yarn check:versions
+      - run: yarn verify:packs
 
       - name: Determine npm tag
         id: npm-tag
@@ -56,12 +64,21 @@ jobs:
             echo "prerelease=" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Publish to npm
-        run: npm publish --tag ${{ steps.npm-tag.outputs.tag }} --provenance --access public
+      - name: Publish core
+        working-directory: packages/ydb-orm
+        run: yarn npm publish --tag "${{ steps.npm-tag.outputs.tag }}" --access public --provenance --tolerate-republish
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          YARN_NPM_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
-      - name: Create GitHub Release
-        run: gh release create "$GITHUB_REF_NAME" --generate-notes ${{ steps.npm-tag.outputs.prerelease }}
+      - name: Publish Nest integration
+        working-directory: packages/ydb-orm-nestjs
+        run: yarn npm publish --tag "${{ steps.npm-tag.outputs.tag }}" --access public --provenance --tolerate-republish
+        env:
+          YARN_NPM_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      - name: Create GitHub Release (idempotent on rerun)
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 ||
+            gh release create "$GITHUB_REF_NAME" --generate-notes ${{ steps.npm-tag.outputs.prerelease }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
