@@ -4,7 +4,7 @@
  */
 
 // Core types and interfaces
-export type { YdbPrimitive } from './core/types.js';
+export type { YdbPrimitive, Uuid, Utf8 } from './core/types.js';
 export type {
   YdbModuleOptions,
   YdbQuery,

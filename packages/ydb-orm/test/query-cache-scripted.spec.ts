@@ -9,6 +9,7 @@ import {
   configureEntities,
   YdbEncrypted,
 } from '../src/index.js';
+import type { Uuid, Utf8 } from '../src/index.js';
 import { createScriptedExecutor } from './helpers/ydb-mock.js';
 import {
   createTransactionContext,
@@ -21,16 +22,16 @@ import { discardCacheEvictsForContext } from '../src/index.js';
 @YdbCache(60_000)
 class CacheWidget extends YdbBaseEntity {
   @YdbPrimaryColumn('Uuid')
-  declare uuid: string;
+  declare uuid: Uuid;
 
   @YdbColumn('Utf8')
-  declare name: string;
+  declare name: Utf8;
 }
 
 @YdbEntity('cache_secrets')
 class CacheSecret extends YdbBaseEntity {
   @YdbPrimaryColumn('Uuid')
-  declare uuid: string;
+  declare uuid: Uuid;
 
   @YdbEncrypted({ lazy: true, blindIndex: false })
   declare secret: string;
@@ -417,10 +418,10 @@ describe('simple query cache (scripted)', () => {
     @YdbCache({ ttlMs: 60_000, only: ['query-count'] })
     class CacheCounter extends YdbBaseEntity {
       @YdbPrimaryColumn('Uuid')
-      declare uuid: string;
+      declare uuid: Uuid;
 
       @YdbColumn('Utf8')
-      declare name: string;
+      declare name: Utf8;
     }
     const db = createScriptedExecutor();
     configureEntities([CacheCounter], {
