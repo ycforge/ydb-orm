@@ -549,6 +549,12 @@ Rules:
   application clears every component; an all-NULL stored tuple loads as `null`.
   A projection without FK columns likewise leaves the relation unset and never
   writes NULL.
+- **Reloads and equality** — a successful `loadRelations()`/eager reload
+  refreshes the property; a miss leaves the current value (a pending `null` or
+  object survives), and an own `null` skips the query. An object with the same
+  canonical tuple as the stored FK is unchanged and is not written. Mutating a
+  PK component of a loaded primary relation is a rekey: `save()` rejects it and
+  `delete()` uses the stored tuple.
 - **Explicit relations** — `@ManyToOne`/`@OneToOne` with a declared join column
   remain scalar-driven: a navigation object never writes, clears or conflicts
   with the declared scalar FK.

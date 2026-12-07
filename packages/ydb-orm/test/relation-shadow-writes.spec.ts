@@ -200,21 +200,20 @@ describe('shadow relation writes', () => {
     db.assertComplete();
   });
 
-  it('update clears every component on an explicit null relation', async () => {
+  it('update of an unattached fresh entity with null navigation is a no-op', async () => {
     const db = createScriptedExecutor();
     db.expect(/UPDATE `shadow_orders`/).returnsRows({
       id: ORDER_ID,
       title: 'order',
-      organizationId: null,
-      organizationRegionId: null,
     });
     Order.setExecutor(db.executor);
 
     await Order.save(order({ organization: null as any }));
 
     const sql = db.calls[0].sql;
-    expect(sql).toContain('`organizationId` = $organizationId');
-    expect(sql).toContain('`organizationRegionId` = $organizationRegionId');
+    expect(sql).toContain('`title` = $title');
+    expect(sql).not.toContain('organizationId =');
+    expect(sql).not.toContain('organizationRegionId =');
     db.assertComplete();
   });
 

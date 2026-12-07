@@ -16,6 +16,7 @@ import {
   withRetryPolicy,
   mapToYdb,
   configureEntities,
+  getOrCreateRepository,
   createOrmScope,
   releaseOrmScope,
   buildExpectedTableSchema,
@@ -328,6 +329,7 @@ class NestedLeaf extends YdbBaseEntity {
 }
 
 const OWNER = '11111111-1111-4111-8111-111111111111';
+const ORDER_ID = OWNER;
 const STATE = '22222222-2222-4222-8222-222222222222';
 const ORG_B = '33333333-3333-4333-8333-333333333333';
 
@@ -815,6 +817,15 @@ describe('typed shadow relation writes and cache fidelity', () => {
     const expected = mapToYdb('Uuid', nextAccountId) as any;
     expect(bound.low128).toBe(expected.low128);
     expect(bound.high128).toBe(expected.high128);
+
+    db.expect(/SELECT .* FROM `shadow_accounts`/).returnsRows({
+      id: nextAccountId,
+      label: 'next',
+    });
+    await order.loadRelations(['account']);
+    expect(order.account?.id).toBe(nextAccountId);
+    const reloadParam = Object.values(db.calls[4].params)[0] as any;
+    expect(reloadParam.low128).toBe(expected.low128);
     db.assertComplete();
   });
 
@@ -962,10 +973,181 @@ describe('typed shadow relation writes and cache fidelity', () => {
       configurable: true,
       writable: true,
     });
+    const clone = structuredClone(order);
+    expect(clone.organization).toMatchObject({ id: ORG_B, region_id: 'us' });
     Object.freeze(order);
     expect(Object.isFrozen(order)).toBe(true);
     await Order.save(order);
-    expect(db.calls[3].sql).toContain('`organizationId`');
+    expect(db.calls[3].sql).toContain('`title` = $title');
+    expect(db.calls[3].sql).not.toContain('organizationId =');
+    db.assertComplete();
+  });
+
+  it('keeps an assigned object across load hits and misses (R10)', async () => {
+    const db = createScriptedExecutor();
+    db.expect(/SELECT .* FROM `shadow_organizations`/).returnsRows({
+      id: ORG_B,
+      region_id: 'us',
+      name: 'Hit',
+    });
+    db.expect(/UPDATE `shadow_orders`/).returnsRows({
+      id: ORDER_ID,
+      title: 'a',
+      organizationId: ORG_B,
+      organizationRegionId: 'us',
+    });
+    db.expect(/SELECT .* FROM `shadow_organizations`/).returns([[]]);
+    db.expect(/UPDATE `shadow_orders`/).returnsRows({
+      id: ORDER_ID,
+      title: 'b',
+      organizationId: ORG_B,
+      organizationRegionId: 'us',
+    });
+    Order.setExecutor(db.executor);
+    Organization.setExecutor(db.executor);
+
+    const hit = new Order();
+    hit.id = ORDER_ID;
+    hit.title = 'a';
+    hit.organization = { id: ORG_B, region_id: 'us' } as Organization;
+    await hit.loadRelations(['organization']);
+    expect(hit.organization?.name).toBe('Hit');
+    await Order.save(hit);
+    expect(db.calls[1].sql).toContain('`organizationId` = $organizationId');
+
+    const miss = new Order();
+    miss.id = ORDER_ID;
+    miss.title = 'b';
+    miss.organization = { id: ORG_B, region_id: 'us' } as Organization;
+    await miss.loadRelations(['organization']);
+    expect(miss.organization).toMatchObject({ id: ORG_B, region_id: 'us' });
+    await Order.save(miss);
+    expect(db.calls[3].sql).toContain('`organizationId` = $organizationId');
+    db.assertComplete();
+  });
+
+  it('skips the query for a pending null and clears on save (R10)', async () => {
+    const orderId = '11111111-1111-4111-8111-111111111111';
+    const db = createScriptedExecutor();
+    db.expect(/SELECT .* FROM `shadow_orders`/).returnsRows({
+      id: orderId,
+      title: 'old',
+      organizationId: STATE,
+      organizationRegionId: 'eu',
+    });
+    db.expect(/UPDATE `shadow_orders`/).returnsRows({
+      id: orderId,
+      title: 'old',
+      organizationId: null,
+      organizationRegionId: null,
+    });
+    Order.setExecutor(db.executor);
+    Organization.setExecutor(db.executor);
+
+    const [order] = await Order.findAll({});
+    order.organization = null as any;
+    await order.loadRelations(['organization']);
+
+    expect(db.calls).toHaveLength(1);
+    await Order.save(order);
+    expect(db.calls[1].sql).toContain('`organizationId` = $organizationId');
+    expect(db.calls[1].sql).toContain(
+      '`organizationRegionId` = $organizationRegionId',
+    );
+    db.assertComplete();
+  });
+
+  it('rejects a primary rekey and deletes by the stored tuple (R10)', async () => {
+    const lineId = '11111111-1111-4111-8111-111111111111';
+    const db = createScriptedExecutor();
+    db.expect(/SELECT .* FROM `shadow_order_lines`/).returnsRows({
+      line_id: lineId,
+      quantity: 1,
+      organizationId: STATE,
+      organizationRegionId: 'eu',
+    });
+    db.expect(/SELECT .* FROM `shadow_organizations`/).returnsRows({
+      id: STATE,
+      region_id: 'eu',
+      name: 'Acme',
+    });
+    db.expect(/DELETE FROM `shadow_order_lines`/).returnsRows({
+      line_id: lineId,
+      quantity: 1,
+      organizationId: STATE,
+      organizationRegionId: 'eu',
+    });
+    OrderLine.setExecutor(db.executor);
+    Organization.setExecutor(db.executor);
+
+    const [line] = await OrderLine.findAll({});
+    await line.loadRelations(['organization']);
+    line.organization!.id = ORG_B;
+
+    await expect(OrderLine.save(line)).rejects.toThrow(
+      /primary key columns cannot be changed/,
+    );
+    expect(db.calls.some((call) => call.sql.startsWith('UPDATE'))).toBe(false);
+
+    await OrderLine.delete(line);
+    const del = db.calls[2];
+    expect(del.sql).toContain('`organizationId` = $pk_organizationId');
+    const bound = del.params.pk_organizationId as any;
+    const expected = mapToYdb('Uuid', STATE) as any;
+    expect(bound.low128).toBe(expected.low128);
+    expect((del.params.pk_organizationRegionId as any).value).toBe('eu');
+    db.assertComplete();
+  });
+
+  it('saves each owner with its own stored tuple for a shared target (R10)', async () => {
+    const db = createScriptedExecutor();
+    db.expect(/SELECT .* FROM `shadow_orders`/).returnsRows(
+      {
+        id: '11111111-1111-4111-8111-111111111111',
+        title: 'a',
+        organizationId: STATE,
+        organizationRegionId: 'eu',
+      },
+      {
+        id: '22222222-2222-4222-8222-222222222222',
+        title: 'b',
+        organizationId: STATE,
+        organizationRegionId: 'eu',
+      },
+    );
+    db.expect(/SELECT .* FROM `shadow_organizations`/).returnsRows({
+      id: STATE,
+      region_id: 'eu',
+      name: 'Shared',
+    });
+    db.expect(/UPDATE `shadow_orders`/).returnsRows({
+      id: '11111111-1111-4111-8111-111111111111',
+      title: 'a2',
+      organizationId: STATE,
+      organizationRegionId: 'eu',
+    });
+    db.expect(/UPDATE `shadow_orders`/).returnsRows({
+      id: '22222222-2222-4222-8222-222222222222',
+      title: 'b2',
+      organizationId: STATE,
+      organizationRegionId: 'eu',
+    });
+    Order.setExecutor(db.executor);
+    Organization.setExecutor(db.executor);
+
+    const orders = await Order.findAll({});
+    await getOrCreateRepository(Order).relations.loadRelations(orders, [
+      'organization',
+    ]);
+    expect(orders[0].organization).toBe(orders[1].organization);
+
+    orders[0].title = 'a2';
+    orders[1].title = 'b2';
+    await Order.save(orders[0]);
+    await Order.save(orders[1]);
+
+    expect(db.calls[2].sql).not.toContain('organizationId =');
+    expect(db.calls[3].sql).not.toContain('organizationId =');
     db.assertComplete();
   });
 
