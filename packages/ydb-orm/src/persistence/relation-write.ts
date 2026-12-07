@@ -19,7 +19,10 @@ import {
   type YdbEnumMeta,
 } from '../decorators/enum.decorator.js';
 import { getShadowValue, hasShadowValue } from './relation-shadow-store.js';
-import { getStoredRelationTuple } from './relation-stored-state.js';
+import {
+  getStoredPhysicalKey,
+  getStoredRelationTuple,
+} from './relation-stored-state.js';
 
 export type RelationWriteScope = 'insert' | 'update' | 'patch';
 
@@ -98,6 +101,34 @@ function declaredComponent(
   };
 }
 
+/**
+ * Captured (stored) value of one relation component. Sources, in order: the
+ * relation tuple captured at the last read/write, the per-instance shadow
+ * store, and the captured physical primary key (adopted/shadow PK components).
+ * The physical-key fallback keeps an attached instance "attached" even when
+ * the FK columns were omitted from an explicit projection.
+ */
+function capturedComponent(
+  source: Record<string, any>,
+  column: YdbRelationJoinColumn,
+  storedTuple: ReadonlyMap<string, unknown> | undefined,
+  physicalKey: Record<string, unknown> | undefined,
+): { present: boolean; stored: unknown } {
+  if (storedTuple?.has(column.databaseName)) {
+    return { present: true, stored: storedTuple.get(column.databaseName) };
+  }
+  if (column.shadow && hasShadowValue(source, column.databaseName)) {
+    return {
+      present: true,
+      stored: getShadowValue(source, column.databaseName),
+    };
+  }
+  if (physicalKey && Object.hasOwn(physicalKey, column.databaseName)) {
+    return { present: true, stored: physicalKey[column.databaseName] };
+  }
+  return { present: false, stored: undefined };
+}
+
 function assertNoConflict(
   owner: typeof YdbBaseEntity,
   relation: RelationMetadata,
@@ -158,6 +189,104 @@ function assertDeclaredTupleComplete(
   );
 }
 
+function rekeyError(
+  owner: typeof YdbBaseEntity,
+  relation: RelationMetadata,
+): Error {
+  return new Error(
+    `Cannot update primary relation "${relation.propertyKey}" of ${owner.name}: ` +
+      `primary key columns cannot be changed. Delete and re-insert the row instead.`,
+  );
+}
+
+function primaryClearError(
+  owner: typeof YdbBaseEntity,
+  relation: RelationMetadata,
+  columns: readonly YdbRelationJoinColumn[],
+): YdbRelationError {
+  return new YdbRelationError(
+    'RELATION_VALUE_REQUIRED',
+    `${where(owner, relation)}: primary relation component(s) ${columns
+      .map((column) => `"${column.databaseName}"`)
+      .join(', ')} cannot be null`,
+  );
+}
+
+/**
+ * One scope-aware clear decision for `nav === null` and an all-null navigation
+ * object (contract §4): insert/patch and an attached update write typed `NULL`;
+ * a fresh/detached update suppresses the FK columns (no stored identity to
+ * prove a clear); a primary relation always requires a value.
+ */
+function clearPlan(
+  owner: typeof YdbBaseEntity,
+  relation: RelationMetadata,
+  join: ResolvedRelationJoin,
+  scope: RelationWriteScope,
+  attached: boolean,
+): RelationWritePlan {
+  if (join.columns.some((column) => column.primary)) {
+    throw primaryClearError(
+      owner,
+      relation,
+      join.columns.filter((column) => column.primary),
+    );
+  }
+  if (scope === 'insert' || scope === 'patch' || attached) {
+    return nullPlan(owner, relation, join);
+  }
+  return {
+    relation,
+    join,
+    values: [],
+    suppress: join.columns.map((column) => column.databaseName),
+  };
+}
+
+/**
+ * Rejects a changed/null supplied physical component of an attached primary
+ * relation before the canonical-equal shortcut can hide it (I2/§5). Declared
+ * (adopted) scalars and navigation components are both checked against the
+ * captured tuple, so a scalar change is detected even when the navigation
+ * still equals the stored tuple.
+ */
+function assertPrimaryComponentsUnchanged(
+  owner: typeof YdbBaseEntity,
+  relation: RelationMetadata,
+  join: ResolvedRelationJoin,
+  declared: readonly { present: boolean; stored: unknown }[],
+  navStored: readonly unknown[] | undefined,
+  stored: readonly { present: boolean; stored: unknown }[],
+): void {
+  join.columns.forEach((column, index) => {
+    const supplied = navStored?.[index];
+    if (navStored !== undefined) {
+      if (supplied === null) {
+        throw primaryClearError(owner, relation, [column]);
+      }
+      if (
+        stored[index].present &&
+        canonicalOrNull(column.type, supplied) !==
+          canonicalOrNull(column.type, stored[index].stored)
+      ) {
+        throw rekeyError(owner, relation);
+      }
+    }
+    const declaredComponent = declared[index];
+    if (!declaredComponent.present) return;
+    if (declaredComponent.stored === null) {
+      throw primaryClearError(owner, relation, [column]);
+    }
+    if (
+      stored[index].present &&
+      canonicalOrNull(column.type, declaredComponent.stored) !==
+        canonicalOrNull(column.type, stored[index].stored)
+    ) {
+      throw rekeyError(owner, relation);
+    }
+  });
+}
+
 /**
  * Builds the relation write plan for one entity/patch.
  *
@@ -170,6 +299,10 @@ export function buildRelationWritePlan(
   scope: RelationWriteScope,
 ): readonly RelationWritePlan[] {
   const plans: RelationWritePlan[] = [];
+  // Attachment is defined by the captured physical key, not by whether the FK
+  // tuple happened to be projected (contract §4/§5).
+  const physicalKey = getStoredPhysicalKey(source);
+  const attached = physicalKey !== undefined;
 
   for (const relation of getYdbRelationsMetadata(owner)) {
     if (relation.type !== 'many-to-one' || relation.joinColumn !== undefined) {
@@ -179,21 +312,13 @@ export function buildRelationWritePlan(
     }
     const join = resolveRelationJoin(owner, relation);
     const primaryRelation = join.columns.some((column) => column.primary);
-    // Stored state only: a captured FK tuple or a captured shadow value.
-    // Declared scalars are input, never stored state (detached updates).
+    // Stored state only: a captured FK tuple, a captured shadow value, or a
+    // captured physical key component. Declared scalars are input, never
+    // stored state (detached updates).
     const storedTuple = getStoredRelationTuple(source, relation.propertyKey);
-    const storedComponents = join.columns.map((column) => {
-      if (storedTuple?.has(column.databaseName)) {
-        return { present: true, stored: storedTuple.get(column.databaseName) };
-      }
-      if (column.shadow && hasShadowValue(source, column.databaseName)) {
-        return {
-          present: true,
-          stored: getShadowValue(source, column.databaseName),
-        };
-      }
-      return { present: false, stored: undefined };
-    });
+    const storedComponents = join.columns.map((column) =>
+      capturedComponent(source, column, storedTuple, physicalKey),
+    );
     const hasStoredTuple = storedComponents.every(
       (component) => component.present,
     );
@@ -244,12 +369,7 @@ export function buildRelationWritePlan(
       if (nullColumns.length > 0 && nullColumns.length < components.length) {
         const primaryNull = nullColumns.filter((column) => column.primary);
         if (primaryNull.length) {
-          throw new YdbRelationError(
-            'RELATION_VALUE_REQUIRED',
-            `${where(owner, relation)}: primary relation component(s) ${primaryNull
-              .map((column) => `"${column.databaseName}"`)
-              .join(', ')} cannot be null`,
-          );
+          throw primaryClearError(owner, relation, primaryNull);
         }
         throw new YdbRelationError(
           'RELATION_VALUE_INCOMPLETE',
@@ -257,12 +377,36 @@ export function buildRelationWritePlan(
         );
       }
       if (nullColumns.length === components.length) {
-        plans.push(nullPlan(owner, relation, join));
+        // An all-null navigation object is the object form of `nav === null`
+        // and goes through the same scope-aware clear decision (contract §4).
+        plans.push(clearPlan(owner, relation, join, scope, attached));
         continue;
       }
 
       assertDeclaredTupleComplete(owner, relation, join, declaredComponents);
       const navStored = components.map((component) => component.stored);
+
+      if (primaryRelation && scope === 'patch') {
+        throw new Error(
+          `Cannot update primary relation "${relation.propertyKey}" of ${owner.name}: ` +
+            `primary key columns cannot be changed by updateBy(). ` +
+            `Delete and re-insert the row instead.`,
+        );
+      }
+      if (primaryRelation && scope === 'update' && attached) {
+        // Check every supplied physical component against the captured tuple
+        // BEFORE the canonical-equal shortcut: a changed adopted scalar must
+        // not be hidden by an unchanged navigation object.
+        assertPrimaryComponentsUnchanged(
+          owner,
+          relation,
+          join,
+          declaredComponents,
+          navStored,
+          storedComponents,
+        );
+      }
+
       const canonicalEqual =
         hasStoredTuple &&
         join.columns.every(
@@ -272,23 +416,8 @@ export function buildRelationWritePlan(
         );
       // The no-op shortcut applies ONLY to an attached update with a captured
       // tuple. Insert and stateless patch always emit the supplied values.
-      if (canonicalEqual && scope === 'update') {
+      if (canonicalEqual && scope === 'update' && attached) {
         continue;
-      }
-
-      if (primaryRelation && scope === 'patch') {
-        throw new Error(
-          `Cannot update primary relation "${relation.propertyKey}" of ${owner.name}: ` +
-            `primary key columns cannot be changed by updateBy(). ` +
-            `Delete and re-insert the row instead.`,
-        );
-      }
-      if (primaryRelation && scope === 'update' && hasStoredTuple) {
-        // Attached instance: a different tuple redefines the row identity.
-        throw new Error(
-          `Cannot update primary relation "${relation.propertyKey}" of ${owner.name}: ` +
-            `primary key columns cannot be changed. Delete and re-insert the row instead.`,
-        );
       }
 
       assertNoConflict(owner, relation, join.columns, navStored, source);
@@ -305,29 +434,7 @@ export function buildRelationWritePlan(
     }
 
     if (navOwn && nav === null) {
-      if (primaryRelation) {
-        throw new YdbRelationError(
-          'RELATION_VALUE_REQUIRED',
-          `${where(owner, relation)}: a primary relation cannot be null`,
-        );
-      }
-      if (scope === 'insert' || scope === 'patch') {
-        plans.push(nullPlan(owner, relation, join));
-        continue;
-      }
-      // Attached update: a stored tuple proves the previous identity.
-      if (hasStoredTuple) {
-        plans.push(nullPlan(owner, relation, join));
-        continue;
-      }
-      // Fresh/detached update: no stored tuple, so neither a clear nor the
-      // supplied scalar can be proven. Omit the FK columns entirely.
-      plans.push({
-        relation,
-        join,
-        values: [],
-        suppress: join.columns.map((column) => column.databaseName),
-      });
+      plans.push(clearPlan(owner, relation, join, scope, attached));
       continue;
     }
 
@@ -341,22 +448,19 @@ export function buildRelationWritePlan(
             `Delete and re-insert the row instead.`,
         );
       }
-      if (primaryRelation && scope === 'update' && hasStoredTuple) {
-        // An unchanged attached tuple is a no-op; anything else redefines the
-        // primary key of an existing row. Fresh/detached inputs address the row
-        // by their supplied key (legacy save() semantics).
-        const changed = join.columns.some(
-          (column, index) =>
-            declaredComponents[index].present &&
-            canonicalOrNull(column.type, declaredComponents[index].stored) !==
-              canonicalOrNull(column.type, storedComponents[index].stored),
+      if (primaryRelation && scope === 'update' && attached) {
+        // An unchanged attached tuple is a no-op; anything else (including an
+        // explicit clear) redefines the primary key of an existing row.
+        // Fresh/detached inputs address the row by their supplied key
+        // (legacy save() semantics, contract §9.5).
+        assertPrimaryComponentsUnchanged(
+          owner,
+          relation,
+          join,
+          declaredComponents,
+          undefined,
+          storedComponents,
         );
-        if (changed) {
-          throw new Error(
-            `Cannot update primary relation "${relation.propertyKey}" of ${owner.name}: ` +
-              `primary key columns cannot be changed. Delete and re-insert the row instead.`,
-          );
-        }
       }
       // Complete declared tuples are written by the normal scalar data path.
       continue;
@@ -380,10 +484,7 @@ export function buildRelationWritePlan(
         );
       }
       if (effective.some((component) => component.stored === null)) {
-        throw new YdbRelationError(
-          'RELATION_VALUE_REQUIRED',
-          `${where(owner, relation)}: a primary relation cannot be null`,
-        );
+        throw primaryClearError(owner, relation, join.columns);
       }
       plans.push({
         relation,
@@ -405,9 +506,10 @@ function nullPlan(
   join: ResolvedRelationJoin,
 ): RelationWritePlan {
   if (join.columns.some((column) => column.primary)) {
-    throw new YdbRelationError(
-      'RELATION_VALUE_REQUIRED',
-      `${where(owner, relation)}: a primary relation cannot be null`,
+    throw primaryClearError(
+      owner,
+      relation,
+      join.columns.filter((column) => column.primary),
     );
   }
   return {

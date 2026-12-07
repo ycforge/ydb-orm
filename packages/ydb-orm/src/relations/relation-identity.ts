@@ -166,11 +166,17 @@ export function readOwnedTuple(
     }
   }
 
+  // An all-null tuple means "no relation" only when EVERY component is known
+  // and NULL. A component that was not projected/stored is unknown: the
+  // navigation stays untouched instead of becoming `null` (contract §6).
+  const known = present + nulls;
   let state: OwnedTupleState;
-  if (present === join.columns.length) {
+  if (known < join.columns.length) {
+    state = 'absent';
+  } else if (present === join.columns.length) {
     state = 'complete';
-  } else if (present === 0) {
-    state = nulls > 0 ? 'null' : 'absent';
+  } else if (nulls === join.columns.length) {
+    state = 'null';
   } else {
     state = 'partial';
   }
