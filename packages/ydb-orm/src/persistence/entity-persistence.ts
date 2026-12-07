@@ -97,7 +97,6 @@ import {
 } from './relation-write.js';
 import { mergeShadowValues, setShadowValues } from './relation-shadow-store.js';
 import { resolveReadProjection } from './read-projection.js';
-import { installRelationAccessors } from './relation-load-state.js';
 import { canonicalStoredValue } from '../core/canonical-value.js';
 import {
   physicalTupleKey,
@@ -2426,13 +2425,6 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       }
     }
     if (shadow.size) setShadowValues(instance, shadow);
-
-    const implicitRelations = getYdbRelationsMetadata(this.entityClass)
-      .filter((relation) => relation.shadow === true)
-      .map((relation) => relation.propertyKey);
-    if (implicitRelations.length) {
-      installRelationAccessors(instance, implicitRelations);
-    }
 
     const lazyFields = meta.encryptedFields.filter((ef) => ef.lazy);
     if (lazyFields.length) {

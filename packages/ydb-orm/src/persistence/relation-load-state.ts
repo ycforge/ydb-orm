@@ -1,96 +1,95 @@
+import type { YdbBaseEntity } from '../entity/base-entity.js';
+import { canonicalStoredValue } from '../core/canonical-value.js';
+import {
+  physicalTupleKey,
+  readPhysicalKeyComponents,
+} from '../relations/relation-identity.js';
+
 /**
- * Provenance of implicit relation navigation properties on hydrated instances.
- *
- * Hydration replaces the data property with an own enumerable accessor backed
- * by a WeakMap. Loader writes go through `setLoadedRelationValue` and do not
- * mark the property as application-written; normal assignments hit the setter
- * and are marked. Reads, `in`, `Object.keys`, spread and `toJSON` keep the
- * ordinary observable shape (`null` for a missing target included).
+ * Loader-assigned navigation values of hydrated instances. Provenance is a
+ * WeakMap of plain values/snapshots — no accessors and no added keys.
  */
-const relationValues = new WeakMap<object, Map<string, unknown>>();
-const applicationWritten = new WeakMap<object, Set<string>>();
-const accessorProps = new WeakMap<object, Set<string>>();
+interface LoadedRelationRecord {
+  value: unknown;
+  /** Canonical physical tuple snapshot for object values. */
+  snapshot?: string;
+  /** Canonical per-component snapshot for object values. */
+  snapshotValues?: readonly string[];
+  target?: typeof YdbBaseEntity;
+}
 
-function valuesOf(instance: object): Map<string, unknown> {
-  let values = relationValues.get(instance);
-  if (!values) {
-    values = new Map();
-    relationValues.set(instance, values);
+const loadedRelations = new WeakMap<
+  object,
+  Map<string, LoadedRelationRecord>
+>();
+
+function recordsOf(instance: object): Map<string, LoadedRelationRecord> {
+  let records = loadedRelations.get(instance);
+  if (!records) {
+    records = new Map();
+    loadedRelations.set(instance, records);
   }
-  return values;
+  return records;
 }
 
-function writtenOf(instance: object): Set<string> {
-  let written = applicationWritten.get(instance);
-  if (!written) {
-    written = new Set();
-    applicationWritten.set(instance, written);
-  }
-  return written;
-}
-
-function installAccessor(instance: object, property: string): void {
-  const props = accessorProps.get(instance);
-  if (props?.has(property)) return;
-  const descriptor = Object.getOwnPropertyDescriptor(instance, property);
-  if (descriptor && descriptor.configurable === false) return;
-
-  const values = valuesOf(instance);
-  Object.defineProperty(instance, property, {
-    enumerable: true,
-    configurable: true,
-    get(): unknown {
-      return values.get(property);
-    },
-    set(value: unknown): void {
-      values.set(property, value);
-      writtenOf(instance).add(property);
-    },
-  });
-  if (!props) {
-    accessorProps.set(instance, new Set([property]));
-  } else {
-    props.add(property);
-  }
-}
-
-/** Installs provenance accessors for implicit relation properties. */
-export function installRelationAccessors(
-  instance: object,
-  properties: readonly string[],
-): void {
-  for (const property of properties) installAccessor(instance, property);
-}
-
-/** Loader write: visible as a normal value, but not an application write. */
+/** Records a value assigned by the relation loader. */
 export function setLoadedRelationValue(
   instance: object,
   property: string,
   value: unknown,
+  target?: typeof YdbBaseEntity,
 ): void {
-  installAccessor(instance, property);
-  valuesOf(instance).set(property, value);
-  applicationWritten.get(instance)?.delete(property);
+  const record: LoadedRelationRecord = { value, target };
+  if (target && value !== null && typeof value === 'object') {
+    record.snapshot = physicalTupleKey(target, value as Record<string, any>);
+    record.snapshotValues = readPhysicalKeyComponents(
+      target,
+      value as Record<string, any>,
+    ).map((component) =>
+      canonicalStoredValue(component.type, component.stored),
+    );
+  }
+  recordsOf(instance).set(property, record);
+}
+
+/** Canonical per-component snapshot of the loader-assigned tuple, if any. */
+export function loadedRelationSnapshot(
+  instance: object,
+  property: string,
+): readonly string[] | undefined {
+  return loadedRelations.get(instance)?.get(property)?.snapshotValues;
+}
+
+/** Clears provenance for a relation property (loader miss / absent tuple). */
+export function clearLoadedRelationValue(
+  instance: object,
+  property: string,
+): void {
+  loadedRelations.get(instance)?.delete(property);
 }
 
 /**
- * True when the property holds a loader-produced value that the application
- * has not touched since hydration. Such values are excluded from write
- * derivation and conflict detection.
+ * True when the current property value is still the loader-assigned one:
+ * reference-equal, or an object with the same canonical physical tuple.
  */
 export function isUntouchedLoadedRelation(
   instance: object,
   property: string,
+  target: typeof YdbBaseEntity,
 ): boolean {
-  return (
-    accessorProps.get(instance)?.has(property) === true &&
-    applicationWritten.get(instance)?.has(property) !== true
-  );
-}
-
-/** Clears provenance for all properties (tests / defensive reuse). */
-export function clearRelationProvenance(instance: object): void {
-  relationValues.delete(instance);
-  applicationWritten.delete(instance);
-  accessorProps.delete(instance);
+  const record = loadedRelations.get(instance)?.get(property);
+  if (!record) return false;
+  const current = (instance as Record<string, unknown>)[property];
+  if (current === record.value) return true;
+  if (
+    record.snapshot !== undefined &&
+    current !== null &&
+    typeof current === 'object'
+  ) {
+    return (
+      physicalTupleKey(target, current as Record<string, any>) ===
+      record.snapshot
+    );
+  }
+  return false;
 }

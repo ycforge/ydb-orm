@@ -19,7 +19,10 @@ import {
   type YdbEnumMeta,
 } from '../decorators/enum.decorator.js';
 import { getShadowValue, hasShadowValue } from './relation-shadow-store.js';
-import { isUntouchedLoadedRelation } from './relation-load-state.js';
+import {
+  isUntouchedLoadedRelation,
+  loadedRelationSnapshot,
+} from './relation-load-state.js';
 
 export type RelationWriteScope = 'insert' | 'update' | 'patch';
 
@@ -117,6 +120,36 @@ function assertNoConflict(
   });
 }
 
+function assertDeclaredTupleComplete(
+  owner: typeof YdbBaseEntity,
+  relation: RelationMetadata,
+  join: ResolvedRelationJoin,
+  declared: readonly { present: boolean; stored: unknown }[],
+): void {
+  const present = declared.filter((component) => component.present);
+  if (present.length === 0 || present.length === join.columns.length) return;
+
+  const missingColumns = join.columns.filter(
+    (_, index) => !declared[index].present,
+  );
+  const primaryMissing = missingColumns.filter((column) => column.primary);
+  if (primaryMissing.length) {
+    throw new YdbRelationError(
+      'RELATION_VALUE_REQUIRED',
+      `${where(owner, relation)}: primary relation component(s) ${primaryMissing
+        .map((column) => `"${column.databaseName}"`)
+        .join(', ')} are not supplied`,
+    );
+  }
+  throw new YdbRelationError(
+    'RELATION_VALUE_INCOMPLETE',
+    `${where(owner, relation)}: a composite foreign key must be supplied completely; ` +
+      `missing component(s) ${missingColumns
+        .map((column) => `"${column.databaseName}"`)
+        .join(', ')}`,
+  );
+}
+
 /**
  * Builds the relation write plan for one entity/patch.
  *
@@ -139,14 +172,42 @@ export function buildRelationWritePlan(
     }
     const join = resolveRelationJoin(owner, relation);
     const primaryRelation = join.columns.some((column) => column.primary);
-    const untouchedLoaded = isUntouchedLoadedRelation(
+    const declared = join.columns.map((column) =>
+      declaredComponent(owner, column, source),
+    );
+    let untouchedLoaded = isUntouchedLoadedRelation(
       source,
       relation.propertyKey,
+      join.target,
     );
-    if (untouchedLoaded && !(scope === 'insert' && primaryRelation)) {
-      // Loader-produced values never derive, clear or conflict on writes.
-      // A primary INSERT may still fall back to the stored physical tuple.
-      continue;
+    if (untouchedLoaded) {
+      const snapshot = loadedRelationSnapshot(source, relation.propertyKey);
+      if (snapshot) {
+        join.columns.forEach((column, index) => {
+          if (!column.shadow) return;
+          if (!hasShadowValue(source, column.databaseName)) return;
+          if (
+            canonicalStoredValue(
+              column.type,
+              getShadowValue(source, column.databaseName),
+            ) !== snapshot[index]
+          ) {
+            // loadRelations() refreshed a pending assignment: the property now
+            // holds a different identity than the stored tuple.
+            untouchedLoaded = false;
+          }
+        });
+      }
+    }
+    if (untouchedLoaded) {
+      // The loader value is untouched, but a partially supplied declared
+      // scalar tuple is still invalid before SQL.
+      assertDeclaredTupleComplete(owner, relation, join, declared);
+      if (!(scope === 'insert' && primaryRelation)) {
+        // Loader-produced values never derive, clear or conflict on writes.
+        // A primary INSERT may still fall back to the stored physical tuple.
+        continue;
+      }
     }
     const navOwn = untouchedLoaded
       ? false
@@ -262,9 +323,6 @@ export function buildRelationWritePlan(
       continue;
     }
 
-    const declared = join.columns.map((column) =>
-      declaredComponent(owner, column, source),
-    );
     // INSERT may persist an already-known stored shadow tuple (e.g. a row
     // loaded with a dangling FK). UPDATE/patch never rewrites stored values
     // unless the caller supplies them.

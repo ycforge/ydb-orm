@@ -46,7 +46,10 @@ import {
 } from './relation-identity.js';
 import { getYdbEnumMetadata } from '../decorators/enum.decorator.js';
 import { YdbRelationError } from '../core/relation-error.js';
-import { setLoadedRelationValue } from '../persistence/relation-load-state.js';
+import {
+  setLoadedRelationValue,
+  clearLoadedRelationValue,
+} from '../persistence/relation-load-state.js';
 
 /** Canonical value key for relations (#174): Bytes and Date are compared by
  * value, not by reference (hydration creates independent Uint8Array/Date
@@ -684,10 +687,11 @@ export class YdbEntityRelations<T extends YdbBaseEntity> {
       if (rel.shadow === true) {
         for (let index = 0; index < items.length; index += 1) {
           const tuple = tuples[index];
-          if (tuple.state === 'absent') {
-            setLoadedRelationValue(items[index], rel.propertyKey, undefined);
-          } else if (tuple.state === 'null') {
-            setLoadedRelationValue(items[index], rel.propertyKey, null);
+          if (tuple.state === 'null') {
+            (items[index] as any)[rel.propertyKey] = null;
+            setLoadedRelationValue(items[index], rel.propertyKey, null, Target);
+          } else {
+            clearLoadedRelationValue(items[index], rel.propertyKey);
           }
         }
       }
@@ -753,12 +757,23 @@ export class YdbEntityRelations<T extends YdbBaseEntity> {
       }
       if (rel.shadow === true) {
         if (tuple.state === 'absent') {
-          setLoadedRelationValue(item, rel.propertyKey, undefined);
-        } else if (tuple.state === 'null') {
-          setLoadedRelationValue(item, rel.propertyKey, null);
-        } else {
-          setLoadedRelationValue(item, rel.propertyKey, value);
+          clearLoadedRelationValue(item, rel.propertyKey);
+          continue;
         }
+        if (tuple.state === 'null') {
+          (item as any)[rel.propertyKey] = null;
+          setLoadedRelationValue(item, rel.propertyKey, null, Target);
+          continue;
+        }
+        if (value === null) {
+          // Dangling implicit reference: leave the navigation unset and keep
+          // the stored tuple; a later unrelated save must not clear it.
+          clearLoadedRelationValue(item, rel.propertyKey);
+          delete (item as any)[rel.propertyKey];
+          continue;
+        }
+        (item as any)[rel.propertyKey] = value;
+        setLoadedRelationValue(item, rel.propertyKey, value, Target);
       } else {
         (item as any)[rel.propertyKey] = value;
       }
