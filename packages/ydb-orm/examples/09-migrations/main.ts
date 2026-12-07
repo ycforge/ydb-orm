@@ -13,6 +13,10 @@
  *  - revert() откатывает последнюю применённую;
  *  - статус: pending/applied/interrupted/modified (после применения файлы
  *    менять нельзя — содержимое фиксируется хешем, #101/#212).
+ *
+ * `migration:generate` выводит аддитивный DDL (ADD COLUMN) для новых
+ * shadow-колонок связей; изменение участия таких колонок в PK — расхождение,
+ * которое требует ручной миграции (YDB не умеет alter'ить PRIMARY KEY).
  */
 import { fileURLToPath } from 'node:url';
 import {

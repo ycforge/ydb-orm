@@ -503,6 +503,12 @@ await UserEntity.findAll({
 | many-to-one / one-to-one | `root.fk IN (SELECT target.pk FROM target WHERE pred)`                                               |
 | many-to-many             | `root.pk IN (SELECT jt.owner FROM jt WHERE jt.inverse IN (SELECT target.pk FROM target WHERE pred))` |
 
+Для **составных** shadow-связей (`REL-13.2`/`REL-13.3`) форма зависит от предиката:
+
+- если предикат задаёт **полный PK цели**, предикат транслируется напрямую в равенства по FK-колонкам (`fk1 = $w AND fk2 = $w`) — один запрос, без выборки цели;
+- если нужен не-PK столбец цели, сначала читаются идентичности цели (`SELECT pk1, pk2 FROM target WHERE ...`), затем к корню применяется bounded grouped predicate `(fk1 = $w AND fk2 = $w) OR (...)`. Слишком большой набор идентичностей отвергается `RELATION_COMPOSITE_UNSUPPORTED` (не раздуваем запрос и не ломаем `limit`/`offset`);
+- одиночные (одноколоночные) связи сохраняют прежнюю форму `IN (SELECT ...)` и число запросов.
+
 Пустой предикат `{ tags: {} }` означает «есть хотя бы одна связанная строка». Связи можно вкладывать (`{ linkedUser: { roles: { role: 'admin' } } }`). В bulk-операциях (`updateBy`/`deleteBy`) такой пустой предикат не считается значимым условием WHERE: если он единственный, операция отвергается как потенциально full-table.
 
 Ограничения и гарантии:
@@ -513,6 +519,63 @@ await UserEntity.findAll({
 - Работает во всех методах с общим конвейером WHERE: `find`/`findOneBy`, `findAll`/`findBy`, `count`, `updateBy`, `deleteBy` и в QueryBuilder (`where`/`andWhere`/`orWhere`); `{ trx }`/ambient-транзакции и лимиты сохраняются.
 
 ## Декораторы
+
+### Связи без скалярного FK (relation-owned shadow foreign keys)
+
+`@ManyToOne` может владеть физическими FK-колонками сам — без объявленного
+скалярного свойства. Это работает для односоставного и составного PK цели:
+
+```ts
+@YdbEntity('organizations')
+class Organization extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid') id: string;
+  @YdbPrimaryColumn('Utf8') region_id: string;
+}
+
+@YdbEntity('orders')
+class Order extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid') id: string;
+
+  // Физические колонки: organizationId, organizationRegionId
+  @ManyToOne(() => Organization)
+  organization: Organization;
+}
+```
+
+Правила:
+
+- **Именование** — `camelCase(`${relationProperty}_${referencedProperty}`)`
+  (`organization` + `id` → `organizationId`, `organization` + `region_id` →
+  `organizationRegionId`). Имя генерирует единственная функция
+  `relationJoinColumnName()`.
+- **Запись** — через полный или частичный объект цели; частичный обязан
+  содержать **весь** PK-кортеж (`{ id, region_id }`). `null` очищает все
+  компоненты, `undefined` (свойство не задано) оставляет FK без изменений.
+- **Конфликт** — если объявленное скалярное поле и объект связи дают разные
+  идентичности, запись отвергается `RELATION_VALUE_CONFLICT` до SQL.
+- **Скрытость** — shadow-значения не становятся enumerable-свойствами: их нет
+  в `Object.keys()`/`toJSON()`, но они участвуют в `loadRelations()`/eager.
+- **Владение PK** — `@ManyToOne(() => Target, { primary: true })` включает все
+  сгенерированные компоненты в PK владельца. Объявленные PK-колонки всегда
+  идут первыми, shadow-компоненты — в порядке объявления связей и PK цели.
+  Изменение участия в PK существующей таблицы — ручная миграция.
+- **Adoption** — если колонка сгенерированного имени уже объявлена и её тип
+  совпадает с типом PK цели, используется она (остаётся видимой); duplicate
+  shadow-колонки не создаётся. Несовпадение типа — `RELATION_SHADOW_COLUMN_TYPE_MISMATCH`.
+- **Обратная связь** — `@OneToMany(() => Order, { inverse: (order) => order.organization })`.
+  Для составного PK родителя форма `{ inverse }` обязательна; колонки берутся
+  из дочернего `@ManyToOne`, второй список FK не создаётся.
+- **Ошибки** — `RELATION_JOIN_OPTIONS_CONFLICT`, `RELATION_INVERSE_MISMATCH`,
+  `RELATION_SHADOW_COLUMN_COLLISION`, `RELATION_VALUE_INCOMPLETE`,
+  `RELATION_VALUE_REQUIRED`, `RELATION_STORED_VALUE_INCOMPLETE`,
+  `RELATION_COMPOSITE_UNSUPPORTED` (класс `YdbRelationError`, `code`).
+- **Схема и dump** — shadow-колонки входят в schema sync, `migration:generate`,
+  `metadata:dump` (формат **version 2**, только декларативные метаданные) и
+  ER-диаграммы. Индексы по физическим shadow-именам разрешены.
+
+Прежняя явная форма (`@YdbColumn('Uuid') organizationId` +
+`@ManyToOne(() => Organization, 'organizationId')`) не меняется: SQL-формы,
+схемы и сообщения об ошибках прежние.
 
 - `@YdbEntity('table')` — имя таблицы; класс попадает в глобальный реестр сущностей (используется schema sync).
 - `@YdbColumn('Uuid' | 'Utf8' | 'Bytes' | 'Int32' | 'Int64' | 'Bool' | 'Double' | 'Float' | 'Date' | 'Datetime' | 'Timestamp' | 'Json' | 'JsonDocument')` — колонка. Дата-типы принимают `Date`, число (мс от эпохи) или ISO-строку; **точность `Timestamp` ограничена миллисекундами**: JS `Date` хранит только мс, поэтому субмиллисекундные значения (микро-/наносекунды) не сохраняются — при чтении младшие разряды YDB-микросекунд теряются.

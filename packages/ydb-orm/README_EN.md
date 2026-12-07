@@ -496,6 +496,12 @@ Supported relation forms and the generated YQL (a semi-join `IN` with a non-corr
 | many-to-one / one-to-one | `root.fk IN (SELECT target.pk FROM target WHERE pred)`                                               |
 | many-to-many             | `root.pk IN (SELECT jt.owner FROM jt WHERE jt.inverse IN (SELECT target.pk FROM target WHERE pred))` |
 
+For **composite** shadow relations (`REL-13.2`/`REL-13.3`) the shape depends on the predicate:
+
+- a predicate containing the **complete target PK** is translated directly into equality predicates on the FK columns (`fk1 = $w AND fk2 = $w`) — one query, no target fetch;
+- a predicate over non-PK target columns first fetches target identities (`SELECT pk1, pk2 FROM target WHERE ...`) and then applies a bounded grouped predicate to the root query `(fk1 = $w AND fk2 = $w) OR (...)`. An identity set too large for one bounded predicate is rejected with `RELATION_COMPOSITE_UNSUPPORTED` (no unbounded generated query, `limit`/`offset` unchanged);
+- single-column relations keep the legacy `IN (SELECT ...)` shape and query count.
+
 An empty predicate `{ tags: {} }` means «there is at least one related row». Relations can be nested (`{ linkedUser: { roles: { role: 'admin' } } }`).
 
 Constraints and guarantees:
@@ -506,6 +512,73 @@ Constraints and guarantees:
 - Works in all the methods sharing the WHERE pipeline: `find`/`findOneBy`, `findAll`/`findBy`, `count`, `updateBy`, `deleteBy`, and in the QueryBuilder (`where`/`andWhere`/`orWhere`); `{ trx }`/ambient transactions and limits are preserved.
 
 ## Decorators
+
+### Relations without a scalar FK (relation-owned shadow foreign keys)
+
+`@ManyToOne` can own the physical FK columns itself — no declared scalar property
+is required. This works for single and composite target PKs:
+
+```ts
+@YdbEntity('organizations')
+class Organization extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid') id: string;
+  @YdbPrimaryColumn('Utf8') region_id: string;
+}
+
+@YdbEntity('orders')
+class Order extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid') id: string;
+
+  // Physical columns: organizationId, organizationRegionId
+  @ManyToOne(() => Organization)
+  organization: Organization;
+}
+```
+
+Rules:
+
+- **Naming** — `camelCase(`${relationProperty}_${referencedProperty}`)`
+  (`organization` + `id` → `organizationId`, `organization` + `region_id` →
+  `organizationRegionId`). `relationJoinColumnName()` is the only generator.
+- **Writes** — a full or partial target object is accepted; a partial object must
+  contain the **whole** PK tuple (`{ id, region_id }`). `null` clears every
+  component; an unset (`undefined`) property leaves the FK unchanged.
+- **Conflicts** — a declared scalar and a navigation object disagreeing on the
+  identity fail with `RELATION_VALUE_CONFLICT` before any SQL.
+- **Hidden values** — shadow values never become enumerable properties: they are
+  absent from `Object.keys()`/`toJSON()` but drive `loadRelations()`/eager loading.
+- **PK ownership** — `@ManyToOne(() => Target, { primary: true })` includes every
+  generated component in the owning PK. Declared PK columns come first, shadow
+  components follow relation declaration order and target PK order. Changing PK
+  participation of an existing table requires a manual migration.
+- **Adoption** — a declared column with the generated name and the exact referenced
+  PK type is reused (and stays visible); no duplicate shadow column is created.
+  A type mismatch fails with `RELATION_SHADOW_COLUMN_TYPE_MISMATCH`.
+- **Inverse side** — `@OneToMany(() => Order, { inverse: (order) => order.organization })`.
+  `{ inverse }` is mandatory for a composite parent; columns come from the child
+  `@ManyToOne`, no second FK list exists.
+- **Errors** — `RELATION_JOIN_OPTIONS_CONFLICT`, `RELATION_INVERSE_MISMATCH`,
+  `RELATION_SHADOW_COLUMN_COLLISION`, `RELATION_VALUE_INCOMPLETE`,
+  `RELATION_VALUE_REQUIRED`, `RELATION_STORED_VALUE_INCOMPLETE`,
+  `RELATION_COMPOSITE_UNSUPPORTED` (`YdbRelationError`, `code`).
+- **Schema and dump** — shadow columns are part of schema sync,
+  `migration:generate`, `metadata:dump` (**version 2**, declarative data only) and
+  ER diagrams. Indexes over physical shadow names are allowed.
+
+The explicit form (`@YdbColumn('Uuid') organizationId` +
+`@ManyToOne(() => Organization, 'organizationId')`) is unchanged: SQL shapes,
+schemas and error messages stay as before.
+
+#### Upgrading
+
+- `metadata:dump` format version is now `2`. Only shadow columns gain the new
+  optional keys; declared entities keep their payload.
+- `RELATION_COMPOSITE_UNSUPPORTED` is raised for one-to-one and many-to-many
+  composite targets that were previously modelled incorrectly.
+- Adding/removing `{ primary: true }` on an existing table is reported as a PK
+  divergence and requires a manual migration.
+- Explicit FK declarations, single-PK SQL shapes and related-filter query counts
+  are unchanged.
 
 - `@YdbEntity('table')` — the table name; the class goes into the global entity registry (used by schema sync).
 - `@YdbColumn('Uuid' | 'Utf8' | 'Bytes' | 'Int32' | 'Int64' | 'Bool' | 'Double' | 'Float' | 'Date' | 'Datetime' | 'Timestamp' | 'Json' | 'JsonDocument')` — a column. Date types accept `Date`, a number (ms since the epoch), or an ISO string; **`Timestamp` precision is limited to milliseconds**: a JS `Date` stores only ms, so sub-millisecond values (micro-/nanoseconds) are not persisted — on read, the low-order YDB microseconds are lost.
