@@ -141,6 +141,34 @@ class CtrBytesOwner extends YdbBaseEntity {
   target?: CtrBytesTarget;
 }
 
+@YdbEntity('ctr_bytes_adopted')
+class CtrBytesAdopted extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  id!: string;
+
+  @YdbColumn('Bytes')
+  targetId?: Uint8Array;
+
+  @YdbColumn('Utf8')
+  note?: string;
+
+  @ManyToOne(() => CtrBytesTarget)
+  target?: CtrBytesTarget;
+}
+
+@YdbEntity('ctr_aad_pk_owners')
+class CtrAadPk extends YdbBaseEntity {
+  @YdbSecurityAAD()
+  @YdbPrimaryColumn('Uuid')
+  accountId!: string;
+
+  @YdbEncrypted({ blindIndex: false })
+  secret?: string;
+
+  @ManyToOne(() => CtrTarget)
+  account?: CtrTarget;
+}
+
 @YdbEntity('ctr_date_pks')
 class CtrDatePk extends YdbBaseEntity {
   @YdbPrimaryColumn('Timestamp')
@@ -172,6 +200,9 @@ class CtrCompOwner extends YdbBaseEntity {
 class CtrBatchRow extends YdbBaseEntity {
   @YdbPrimaryColumn('Uuid')
   id!: string;
+
+  @YdbColumn('Timestamp')
+  at?: Date;
 
   @YdbColumn('Utf8')
   note?: string;
@@ -208,6 +239,8 @@ const entities = [
   CtrLine,
   CtrBytesTarget,
   CtrBytesOwner,
+  CtrBytesAdopted,
+  CtrAadPk,
   CtrDatePk,
   CtrCompTarget,
   CtrCompOwner,
@@ -859,5 +892,242 @@ describe('relation write contract: snapshot, rekey and cache symmetry', () => {
     const first = JSON.stringify(buildMetadataDump([CtrExplicit, CtrTarget]));
     const second = JSON.stringify(buildMetadataDump([CtrExplicit, CtrTarget]));
     expect(second).toBe(first);
+  });
+});
+
+describe('relation write contract: prepared snapshots and single-bind order', () => {
+  it('I1: a 101-row batch binds the pre-statement Date snapshot', async () => {
+    const rows: CtrBatchRow[] = [];
+    for (let index = 0; index < 101; index += 1) {
+      const row = new CtrBatchRow();
+      row.id = `${String(index).padStart(8, '0')}-1111-4111-8111-111111111111`;
+      row.at = new Date(100);
+      row.note = 'original';
+      rows.push(row);
+    }
+    const db = createScriptedExecutor();
+    db.expect(/UPSERT INTO `ctr_batch_rows`/).returns([[]]);
+    db.expect(/UPSERT INTO `ctr_batch_rows`/).returns([[]]);
+    const base = db.executor;
+    let executed = 0;
+    const wrapper: any = (strings: TemplateStringsArray) => {
+      const query: any = base(strings);
+      const then = query.then.bind(query);
+      query.then = (onFulfilled: any, onRejected: any) => {
+        if (strings[0].startsWith('UPSERT')) {
+          executed += 1;
+          if (executed === 1) rows[100].at!.setTime(3000);
+        }
+        return then(onFulfilled, onRejected);
+      };
+      return query;
+    };
+    configureEntities([CtrBatchRow], { executor: wrapper });
+
+    await CtrBatchRow.insertMany(rows);
+
+    const bound = db.calls[1].params.at_0 as any;
+    expect(bound.value).toBe(100000n);
+    db.assertComplete();
+  });
+
+  it('I5: stored capture uses the cloned FK map, not the live plan value', async () => {
+    const bytes = new Uint8Array([1]);
+    const db = createScriptedExecutor();
+    db.expect(/UPSERT INTO `ctr_bytes_adopted`/).returns([[]]);
+    db.expect(/UPDATE `ctr_bytes_adopted`/).returnsRows({
+      id: ID,
+      note: 'b',
+    });
+    const base = db.executor;
+    const wrapper: any = (strings: TemplateStringsArray) => {
+      const query: any = base(strings);
+      const then = query.then.bind(query);
+      query.then = (onFulfilled: any, onRejected: any) => {
+        if (strings[0].startsWith('UPSERT')) bytes[0] = 9;
+        return then(onFulfilled, onRejected);
+      };
+      return query;
+    };
+    configureEntities([CtrBytesAdopted], { executor: wrapper });
+
+    const owner = new CtrBytesAdopted();
+    owner.id = ID;
+    owner.target = { id: bytes } as CtrBytesTarget;
+    owner.note = 'a';
+    await CtrBytesAdopted.insertMany([owner]);
+
+    owner.target = { id: new Uint8Array([1]) } as CtrBytesTarget;
+    owner.note = 'b';
+    await CtrBytesAdopted.save(owner);
+
+    const sql = db.calls[1].sql;
+    expect(sql).toContain('`note`');
+    expect(sql).not.toContain('`targetId`');
+    db.assertComplete();
+  });
+
+  it('I2: a plain declared-PK change on an attached save is rejected', async () => {
+    const db = createScriptedExecutor();
+    db.expect(/SELECT .* FROM `ctr_plain_owners`/).returnsRows({
+      id: ID,
+      targetId: T,
+      note: 'a',
+    });
+    CtrPlain.setExecutor(db.executor);
+
+    const [row] = await CtrPlain.findAll({});
+    row.id = T2;
+    row.note = 'b';
+    await expect(CtrPlain.save(row)).rejects.toThrow(
+      /primary key columns cannot be changed/,
+    );
+    expect(db.calls).toHaveLength(1);
+    db.assertComplete();
+  });
+
+  it('I3: undefined adopted FK components are omitted from updateBy SET', async () => {
+    const db = createScriptedExecutor();
+    db.expect(/UPDATE `ctr_plain_owners`/).returns([[]]);
+    CtrPlain.setExecutor(db.executor);
+
+    await CtrPlain.updateBy({ id: ID }, {
+      target: undefined,
+      targetId: undefined,
+      note: 'changed',
+    } as any);
+
+    const sql = db.calls[0].sql;
+    expect(sql).toContain('`note`');
+    expect(sql).not.toContain('`targetId`');
+    db.assertComplete();
+  });
+
+  it('I4: update keeps captured AAD inputs supplied only by navigation', async () => {
+    const db = createScriptedExecutor();
+    db.expect(/UPSERT INTO `ctr_aad_pk_owners`/).returns([[]]);
+    db.expect(/UPDATE `ctr_aad_pk_owners`/).returnsRows({
+      accountId: T,
+      secret: new Uint8Array([2]),
+    });
+    const aads: string[] = [];
+    configureEntities([CtrAadPk], {
+      executor: db.executor as any,
+      encryptionProvider: {
+        encrypt: (_plain: string, aad: string) => {
+          aads.push(aad);
+          return Promise.resolve(new Uint8Array([aads.length]));
+        },
+        decrypt: () => Promise.resolve('s'),
+      },
+    });
+
+    const entity = new CtrAadPk();
+    entity.account = { id: T } as CtrTarget;
+    entity.secret = 's';
+    await CtrAadPk.insertMany([entity]);
+    entity.secret = 's2';
+    await CtrAadPk.save(entity);
+
+    expect(aads).toHaveLength(2);
+    expect(aads[0]).toContain(T);
+    expect(aads[1]).toContain(T);
+    db.assertComplete();
+  });
+
+  it('I1/I4: updateBy derives SQL and eviction from the WHERE snapshot', async () => {
+    const db = createScriptedExecutor();
+    const cache = recordingCache();
+    db.expect(/SELECT .* FROM `ctr_aad_pk_owners`/).returnsRows({
+      accountId: T,
+      secret: new Uint8Array([1]),
+    });
+    db.expect(/UPDATE `ctr_aad_pk_owners`/).returns([[]]);
+    const where: any = { accountId: T };
+    configureEntities([CtrAadPk], {
+      executor: db.executor as any,
+      cache: { provider: cache.provider },
+      encryptionProvider: {
+        encrypt: () => {
+          where.accountId = T2;
+          return Promise.resolve(new Uint8Array([1]));
+        },
+        decrypt: () => Promise.resolve('s'),
+      },
+    });
+
+    await CtrAadPk.find({ accountId: T }, { cache: { ttlMs: 60_000 } });
+    const readTag = pkTagOf(cache.readTags[0], 'CtrAadPk');
+    expect(readTag).toBeDefined();
+
+    await CtrAadPk.updateBy(where, { secret: 's' });
+
+    const expected = mapToYdb('Uuid', T) as any;
+    const bound = db.calls[1].params.w0 as any;
+    expect(bound.low128).toBe(expected.low128);
+    expect(cache.evicted()).toContain(readTag);
+    db.assertComplete();
+  });
+
+  it('I1/I7: deleteBy evicts the prepared predicate, not a mutated caller object', async () => {
+    const db = createScriptedExecutor();
+    const cache = recordingCache();
+    db.expect(/SELECT .* FROM `ctr_plain_owners`/).returnsRows({
+      id: ID,
+      targetId: T,
+      note: 'a',
+    });
+    db.expect(/DELETE FROM `ctr_plain_owners`/).returnsRows({ id: ID });
+    configureEntities([CtrPlain], {
+      executor: db.executor as any,
+      cache: { provider: cache.provider },
+    });
+
+    await CtrPlain.find({ id: ID }, { cache: { ttlMs: 60_000 } });
+    const readTag = pkTagOf(cache.readTags[0], 'CtrPlain');
+    expect(readTag).toBeDefined();
+
+    const where: any = { id: ID };
+    const base = db.executor;
+    const wrapper: any = (strings: TemplateStringsArray) => {
+      const query: any = base(strings);
+      const then = query.then.bind(query);
+      query.then = (onFulfilled: any, onRejected: any) => {
+        if (strings[0].startsWith('DELETE')) where.id = T2;
+        return then(onFulfilled, onRejected);
+      };
+      return query;
+    };
+    CtrPlain.setExecutor(wrapper);
+
+    await CtrPlain.deleteBy(where);
+
+    expect(cache.evicted()).toContain(readTag);
+    db.assertComplete();
+  });
+
+  it('I5: a Date mutated after hydration still binds the captured key', async () => {
+    const originalMs = Date.parse('2026-12-07T00:00:00.000Z');
+    const original = new Date(originalMs);
+    const db = createScriptedExecutor();
+    db.expect(/SELECT .* FROM `ctr_date_pks`/).returnsRows({
+      id: original,
+      name: 'a',
+    });
+    db.expect(/UPDATE `ctr_date_pks`/).returnsRows({
+      id: original,
+      name: 'b',
+    });
+    CtrDatePk.setExecutor(db.executor);
+
+    const [row] = await CtrDatePk.findAll({});
+    row.id.setTime(originalMs + 5_000);
+    row.name = 'b';
+    await CtrDatePk.save(row);
+
+    const expected = mapToYdb('Timestamp', new Date(originalMs)) as any;
+    const bound = db.calls[1].params.id as any;
+    expect(bound.value).toBe(expected.value);
+    db.assertComplete();
   });
 });
