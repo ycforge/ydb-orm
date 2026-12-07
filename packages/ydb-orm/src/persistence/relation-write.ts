@@ -34,8 +34,6 @@ export interface RelationWritePlan {
   join: ResolvedRelationJoin;
   /** Only columns the operation supplies. Empty means "leave unchanged". */
   values: RelationWriteValue[];
-  /** All components explicitly NULL. */
-  nullRelation: boolean;
 }
 
 function where(
@@ -272,7 +270,7 @@ export function buildRelationWritePlan(
           canonicalOrNull(column.type, navStored[index])
         );
       });
-      if (sameAsStored) {
+      if (sameAsStored && scope !== 'insert') {
         // The navigation equals the stored tuple: unchanged.
         continue;
       }
@@ -300,7 +298,6 @@ export function buildRelationWritePlan(
           column,
           value: navStored[index],
         })),
-        nullRelation: false,
       });
       continue;
     }
@@ -308,10 +305,9 @@ export function buildRelationWritePlan(
     if (navOwn && nav === null) {
       if (primaryRelation) {
         if (scope === 'patch') {
-          throw new Error(
-            `Cannot update primary relation "${relation.propertyKey}" of ${owner.name}: ` +
-              `primary key columns cannot be changed by updateBy(). ` +
-              `Delete and re-insert the row instead.`,
+          throw new YdbRelationError(
+            'RELATION_VALUE_REQUIRED',
+            `${where(owner, relation)}: a primary relation cannot be null`,
           );
         }
         if (storedNonEmpty && scope !== 'insert') {
@@ -325,7 +321,7 @@ export function buildRelationWritePlan(
           `${where(owner, relation)}: a primary relation cannot be null`,
         );
       }
-      if (storedNonEmpty || scope === 'insert') {
+      if (storedNonEmpty || scope === 'insert' || scope === 'patch') {
         plans.push(nullPlan(owner, relation, join));
       }
       continue;
@@ -373,7 +369,6 @@ export function buildRelationWritePlan(
           column,
           value: storedComponents[index].stored,
         })),
-        nullRelation: false,
       });
     }
   }
@@ -396,6 +391,5 @@ function nullPlan(
     relation,
     join,
     values: join.columns.map((column) => ({ column, value: null })),
-    nullRelation: true,
   };
 }

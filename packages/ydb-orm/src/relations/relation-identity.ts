@@ -72,8 +72,9 @@ export function convertEnumToStorage(
 }
 
 /**
- * Reads the relation FK tuple of an instance/patch from, in priority order,
- * the navigation object, a declared (or adopted) column, and the shadow store.
+ * Reads the relation FK tuple of an instance/patch. Per component the source
+ * priority is declared (adopted) column → navigation object → shadow store;
+ * an own navigation `null` short-circuits to a null relation.
  */
 export function readOwnedTuple(
   owner: typeof YdbBaseEntity,

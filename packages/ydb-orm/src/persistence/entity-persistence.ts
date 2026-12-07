@@ -102,6 +102,7 @@ import {
   getStoredPhysicalKey,
   mergeStoredPhysicalKey,
   mergeStoredRelationTuple,
+  replaceStoredState,
 } from './relation-stored-state.js';
 import { canonicalStoredValue } from '../core/canonical-value.js';
 import {
@@ -529,7 +530,23 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
   pkValueForContext(
     meta: YdbEntityMetadata,
     source: Record<string, any>,
+    override?: Record<string, unknown>,
   ): string | undefined {
+    const dbSchema = getEntityDbSchema(meta);
+    if (override !== undefined) {
+      const fields = this.getPkFields(meta);
+      if (fields.some((field) => override[field] === undefined)) {
+        return undefined;
+      }
+      return JSON.stringify([
+        'pk:v1',
+        fields.map((field) => [
+          field,
+          dbSchema[field],
+          this.canonicalKeyValue(field, override[field]),
+        ]),
+      ]);
+    }
     const components = readPhysicalKeyComponents(
       meta.target as typeof YdbBaseEntity,
       source,
@@ -660,8 +677,9 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
   private requireEncryptionPk(
     meta: YdbEntityMetadata,
     source: Record<string, any>,
+    override?: Record<string, unknown>,
   ): string {
-    const value = this.pkValueForContext(meta, source);
+    const value = this.pkValueForContext(meta, source, override);
     if (value === undefined)
       throw new Error(
         `Encryption on ${meta.tableName} requires the complete primary key.`,
@@ -673,8 +691,9 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     meta: YdbEntityMetadata,
     entity: Record<string, any>,
     field: EncryptedFieldMeta,
+    physicalKey?: Record<string, unknown>,
   ): string {
-    const pk = this.pkValueForContext(meta, entity);
+    const pk = this.pkValueForContext(meta, entity, physicalKey);
     if (pk === undefined)
       throw new Error(
         `Encrypted field "${field.propertyKey}" requires the complete primary key.`,
@@ -764,6 +783,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
   async encryptEntity(
     entity: Record<string, any>,
     source?: object,
+    physicalKey?: Record<string, unknown>,
   ): Promise<Record<string, any>> {
     const meta = this.getMeta();
     if (!meta.encryptedFields.length) return entity;
@@ -774,7 +794,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       entityName: this.entityClass.name,
       tableName: meta.tableName,
       fieldName: '',
-      primaryKeyValue: this.requireEncryptionPk(meta, entity),
+      primaryKeyValue: this.requireEncryptionPk(meta, entity, physicalKey),
       aadFields: {},
     };
 
@@ -2210,6 +2230,34 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     if (values.size) mergeShadowValues(instance, values);
   }
 
+  /** Refreshes the input instance from a RETURNING row after a write. */
+  private refreshAfterWrite(entity: object, row: Record<string, any>): void {
+    const shadow = new Map<string, unknown>();
+    for (const column of getShadowJoinColumns(this.entityClass)) {
+      if (Object.hasOwn(row, column.databaseName)) {
+        shadow.set(column.databaseName, row[column.databaseName]);
+      }
+    }
+    setShadowValues(entity, shadow);
+    replaceStoredState(entity, row, this.entityClass);
+  }
+
+  /** Makes the bound/recorded insert PK equal to the prepared relation tuple. */
+  private applyPlanPrimaryKey(
+    pkFilter: Record<string, any>,
+    plans: readonly RelationWritePlan[],
+  ): Record<string, any> {
+    const merged = { ...pkFilter };
+    for (const plan of plans) {
+      for (const value of plan.values) {
+        if (value.column.primary) {
+          merged[value.column.databaseName] = value.value;
+        }
+      }
+    }
+    return merged;
+  }
+
   /** Updates the stored physical/relation tuple after a successful write. */
   private applyStoredPlan(
     instance: object,
@@ -2954,15 +3002,15 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
 
     await this.runValidation(entity as Record<string, any>);
 
-    const pkFilter = this.requirePkValues(
-      meta,
-      entity as Record<string, any>,
-      'insert',
+    const pkFilter = this.applyPlanPrimaryKey(
+      this.requirePkValues(meta, entity as Record<string, any>, 'insert'),
+      relationPlans,
     );
 
     const data = await this.encryptEntity(
       { ...(entity as Record<string, any>) },
       entity,
+      pkFilter,
     );
     const relationValues = this.collectPlanValues(relationPlans);
     const keys = [
@@ -3049,6 +3097,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     const data = await this.encryptEntity(
       { ...(entity as Record<string, any>) },
       entity,
+      pkFilter,
     );
     const keys = [
       ...Object.keys(data).filter(
@@ -3100,8 +3149,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       );
     }
     await this.decryptResult(raw);
-    this.applyShadowPlan(entity, relationPlans);
-    this.applyStoredPlan(entity, relationPlans, pkFilter);
+    this.refreshAfterWrite(entity, raw);
     await this.evictAfterWrite(this.pickPk(meta, pkFilter), options);
     return this.instantiate(raw);
   }
@@ -3162,8 +3210,11 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       this.collectPlanValues(plans),
     );
 
-    const pkFilters = entities.map((e) =>
-      this.requirePkValues(meta, e as Record<string, any>, 'insert'),
+    const pkFilters = entities.map((e, index) =>
+      this.applyPlanPrimaryKey(
+        this.requirePkValues(meta, e as Record<string, any>, 'insert'),
+        relationPlans[index],
+      ),
     );
 
     const provider = this.getValidationProvider();
@@ -3187,7 +3238,12 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       const dataList = await mapWithConcurrency(
         batchEntities,
         INSERT_MANY_ENCRYPTION_CONCURRENCY,
-        (e) => this.encryptEntity({ ...(e as Record<string, any>) }, e),
+        (e, index) =>
+          this.encryptEntity(
+            { ...(e as Record<string, any>) },
+            e,
+            pkFilters[start + index],
+          ),
       );
       const groups = new Map<
         string,

@@ -20,6 +20,14 @@ export interface StoredRelationState {
 
 const states = new WeakMap<object, StoredRelationState>();
 
+/** Deep-copies mutable YDB value components so later mutation cannot alias. */
+function cloneStoredValue(value: unknown): unknown {
+  if (value instanceof Uint8Array) return new Uint8Array(value);
+  if (value instanceof Date) return new Date(value.getTime());
+  if (Array.isArray(value)) return value.map(cloneStoredValue);
+  return value;
+}
+
 function stateOf(instance: object): StoredRelationState {
   let state = states.get(instance);
   if (!state) {
@@ -38,7 +46,8 @@ export function captureStoredState(
   const state = stateOf(instance);
   const model = getEntityJoinModel(entityClass);
   for (const field of model.physicalPrimaryKeys) {
-    if (Object.hasOwn(row, field)) state.physicalKey.set(field, row[field]);
+    if (Object.hasOwn(row, field))
+      state.physicalKey.set(field, cloneStoredValue(row[field]));
   }
   for (const relation of getYdbRelationsMetadata(entityClass)) {
     if (relation.shadow !== true) continue;
@@ -46,11 +55,24 @@ export function captureStoredState(
     const tuple = new Map<string, unknown>();
     for (const column of join.columns) {
       if (Object.hasOwn(row, column.databaseName)) {
-        tuple.set(column.databaseName, row[column.databaseName]);
+        tuple.set(
+          column.databaseName,
+          cloneStoredValue(row[column.databaseName]),
+        );
       }
     }
     state.relations.set(relation.propertyKey, tuple);
   }
+}
+
+/** Replaces stored state from a returned row after a successful write. */
+export function replaceStoredState(
+  instance: object,
+  row: Record<string, any>,
+  entityClass: typeof YdbBaseEntity,
+): void {
+  states.delete(instance);
+  captureStoredState(instance, row, entityClass);
 }
 
 /** Stored physical key values, when the instance came from a read/write. */
@@ -82,7 +104,7 @@ export function mergeStoredRelationTuple(
     tuple = new Map();
     state.relations.set(property, tuple);
   }
-  for (const [key, value] of values) tuple.set(key, value);
+  for (const [key, value] of values) tuple.set(key, cloneStoredValue(value));
 }
 
 /** Replaces stored physical-key components after a write. */
@@ -92,6 +114,6 @@ export function mergeStoredPhysicalKey(
 ): void {
   const state = stateOf(instance);
   for (const [field, value] of Object.entries(values)) {
-    state.physicalKey.set(field, value);
+    state.physicalKey.set(field, cloneStoredValue(value));
   }
 }
