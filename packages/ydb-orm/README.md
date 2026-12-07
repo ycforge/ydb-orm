@@ -551,14 +551,14 @@ class Order extends YdbBaseEntity {
 - **Запись** — через полный или частичный объект цели; частичный обязан
   содержать **весь** PK-кортеж (`{ id, region_id }`). `undefined` (свойство не
   задано) оставляет FK без изменений. У **non-primary** связи `null` очищает все
-  компоненты у attached instance (`save`/`update`), если сохранённый tuple
-  не-null; у новой keyed сущности без stored snapshot явный `null` в update не
-  порождает очистку (FK не попадает в SET); stateless
-  `updateBy(where, { relation: null })` компилирует типизированный `NULL`. У
-  **primary** связи `null` (и эквивалентный ему all-null объект) отвергается
-  `RELATION_VALUE_REQUIRED` до SQL, а изменённый не-null tuple — rekey-ошибкой.
-  Явная очистка attached instance работает и тогда, когда FK-колонки не были
-  выбраны проекцией: attached определяется по сохранённому physical key.
+  компоненты у attached instance (`save`/`update`); у новой keyed сущности без
+  stored snapshot явный `null` в update не порождает очистку (FK не попадает в
+  SET); stateless `updateBy(where, { relation: null })` компилирует типизированный
+  `NULL`. У **primary** связи `null` (и эквивалентный ему all-null объект)
+  отвергается `RELATION_VALUE_REQUIRED` до SQL, а изменённый не-null tuple —
+  rekey-ошибкой. Явная очистка attached instance работает и тогда, когда
+  FK-колонки не были выбраны проекцией: attached определяется по сохранённому
+  physical key.
 - **Висячая ссылка** — если shadow-FK указывает на отсутствующую строку,
   свойство связи остаётся незаданным (`undefined`, ключа нет в `Object.keys()`),
   чтобы последующий `save()` не стёр сохранённую связь. Явный `null`,
@@ -576,14 +576,16 @@ class Order extends YdbBaseEntity {
   объекта конфликтует с новым скаляром. Сохранённый tuple неизменяем: `WHERE`,
   encryption/AAD, eviction и `delete()` используют один нормализованный tuple,
   а изменяемые компоненты (`Bytes`, массивы) снимаются копией при захвате.
-  Изменение PK-компонента у загруженной primary-связи — это rekey: `save()`
-  отвергается, `delete()` использует сохранённый tuple. У новой (fresh/detached)
+  Изменение PK-компонента (объявленного или primary-связи) у загруженного
+  instance — это rekey: `save()` отвергается, `delete()` использует сохранённый
+  tuple. У новой (fresh/detached)
   сущности с полным ключом `save()` по-прежнему адресует эту строку (legacy
   семантика «обновить, если ключ полный»). Bulk `updateBy` может менять обычный
   объявленный PK-компонент (legacy), но не компонент primary-связи (shadow или
   adopted) — такой патч отвергается до SQL. Если у сущности есть
   `@YdbEncrypted`-поля, смена PK через `updateBy` запрещена: ciphertext и AAD
-  привязаны к старому ключу, поэтому используйте per-row `save()`. Разрешённый
+  привязаны к старому ключу, поэтому rekey существующей строки не выполняется —
+  удалите строку и вставьте её заново. Разрешённый
   rekey сносит кеш по обеим идентичностям — старой (из prepared `where`) и новой
   (из prepared-патча); если идентичность доказать нельзя, сносится тег таблицы.
 - **Явные связи** — `@ManyToOne`/`@OneToOne` с объявленной join-колонкой

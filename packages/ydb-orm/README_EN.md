@@ -543,9 +543,9 @@ Rules:
 - **Writes** — a full or partial target object is accepted; a partial object must
   contain the **whole** PK tuple (`{ id, region_id }`). An unset (`undefined`)
   property leaves the FK unchanged. For a **non-primary** relation, `null` clears
-  every component on an attached instance (`save`/`update`) when the stored tuple
-  is non-null; a fresh keyed instance without a stored snapshot does not derive a
-  clear from `null` on update (the FK is omitted from SET); a stateless
+  every component on an attached instance (`save`/`update`); a fresh keyed
+  instance without a stored snapshot does not derive a clear from `null` on
+  update (the FK is omitted from SET); a stateless
   `updateBy(where, { relation: null })` compiles a typed `NULL`. For a **primary**
   relation, `null` (and the equivalent all-null object) rejects with
   `RELATION_VALUE_REQUIRED` before SQL, while a changed non-null tuple is a rekey
@@ -568,14 +568,16 @@ Rules:
   conflicts with the new scalar. The stored tuple is immutable: `WHERE`,
   encryption/AAD, eviction and `delete()` use one normalized tuple, and mutable
   components (`Bytes`, arrays) are captured as copies. Mutating a PK component
-  of a loaded primary relation is a rekey: `save()` rejects it and `delete()`
-  uses the stored tuple. For a fresh/detached instance with a complete key,
+  (declared or primary relation) of a loaded instance is a rekey: `save()`
+  rejects it and `delete()` uses the stored tuple. For a fresh/detached instance
+  with a complete key,
   `save()` still addresses that row (the legacy "update when the key is
   complete" semantics). Bulk `updateBy` may change a plain declared PK component
   (legacy), but not a primary-relation component (shadow or adopted) — such a
   patch is rejected before SQL. When the entity has `@YdbEncrypted` fields, a
   PK-changing `updateBy` is rejected: ciphertext and AAD are bound to the old
-  key, so use per-row `save()`. An allowed rekey evicts the cache for both
+  key, and rekeying an existing row is not performed — delete and re-insert it.
+  An allowed rekey evicts the cache for both
   identities — the old one prepared from `where` and the new one from the
   prepared patch; when the identity cannot be proven, the table tag is evicted.
 - **Explicit relations** — `@ManyToOne`/`@OneToOne` with a declared join column
