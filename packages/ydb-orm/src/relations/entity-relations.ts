@@ -40,6 +40,7 @@ import {
   readOwnedTuple,
   readPhysicalKeyComponents,
   targetTupleKey,
+  tupleKey,
 } from './relation-identity.js';
 import { YdbRelationError } from '../core/relation-error.js';
 
@@ -660,7 +661,14 @@ export class YdbEntityRelations<T extends YdbBaseEntity> {
     const complete = tuples.filter(
       (tuple) => tuple.state === 'complete' && tuple.key !== undefined,
     );
-    if (!complete.length && !strict) return [];
+    if (!complete.length && !strict) {
+      if (rel.shadow === true) {
+        for (const item of items) {
+          (item as any)[rel.propertyKey] = null;
+        }
+      }
+      return [];
+    }
 
     const storedTuples = complete.map((tuple) => tuple.stored);
     const parents =
@@ -684,9 +692,23 @@ export class YdbEntityRelations<T extends YdbBaseEntity> {
           );
 
     const byPk = new Map<string, YdbBaseEntity>();
-    for (const parent of parents) {
-      const key = targetTupleKey(Target, parent as Record<string, any>);
-      if (key !== undefined) byPk.set(key, parent);
+    if (join.relation.joinColumn !== undefined && join.columns.length === 1) {
+      // Legacy explicit many-to-one references only the first target PK
+      // component; fetch and lookup must use that same component (A1).
+      const referenced = join.columns[0].referencedProperty;
+      const referencedType =
+        getYdbEntityMetadata(Target)?.schema[referenced] ??
+        join.columns[0].type;
+      for (const parent of parents) {
+        const value = (parent as Record<string, any>)[referenced];
+        if (value === undefined || value === null) continue;
+        byPk.set(tupleKey([{ type: referencedType }], [value]), parent);
+      }
+    } else {
+      for (const parent of parents) {
+        const key = targetTupleKey(Target, parent as Record<string, any>);
+        if (key !== undefined) byPk.set(key, parent);
+      }
     }
 
     for (let index = 0; index < items.length; index += 1) {

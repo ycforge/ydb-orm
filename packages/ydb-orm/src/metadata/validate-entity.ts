@@ -251,8 +251,10 @@ export function validateEntityMetadataIssues(
   for (const relation of relations) {
     if (relation.type === 'many-to-many') continue;
     try {
-      for (const column of resolveRelationJoin(entity, relation).columns) {
-        allowedColumns.add(column.databaseName);
+      const resolved = resolveRelationJoin(entity, relation);
+      if (resolved.direction !== 'owned') continue;
+      for (const column of resolved.columns) {
+        if (column.shadow) allowedColumns.add(column.databaseName);
       }
     } catch {
       // Reported by validateRelation with the same code/message.
@@ -453,14 +455,11 @@ function validateManyToMany(
         ownJoin ? rel : inverseRel!,
       );
     } catch (err) {
-      issues.push(
-        relationIssue(
-          entity,
-          'M2M_JOIN_TABLE_INVALID',
-          (err as Error).message,
-          rel.propertyKey,
-        ),
-      );
+      const message = (err as Error).message;
+      const code = /composite primary keys/i.test(message)
+        ? 'RELATION_COMPOSITE_UNSUPPORTED'
+        : 'M2M_JOIN_TABLE_INVALID';
+      issues.push(relationIssue(entity, code, message, rel.propertyKey));
     }
   }
 

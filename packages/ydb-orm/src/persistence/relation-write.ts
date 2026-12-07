@@ -150,7 +150,9 @@ export function buildRelationWritePlan(
   const plans: RelationWritePlan[] = [];
 
   for (const relation of getYdbRelationsMetadata(owner)) {
-    if (relation.type !== 'many-to-one' && relation.type !== 'one-to-one') {
+    if (relation.type !== 'many-to-one') {
+      // OneToOne keeps its legacy write behavior: assigning only the navigation
+      // property never wrote the declared FK (§18).
       continue;
     }
     const join = resolveRelationJoin(owner, relation);
@@ -247,10 +249,59 @@ export function buildRelationWritePlan(
     const declared = join.columns.map((column) =>
       declaredComponent(owner, column, source),
     );
-    const hasDeclared = declared.some((component) => component.present);
+    const presentDeclared = declared.filter((component) => component.present);
+    const hasDeclared = presentDeclared.length > 0;
+
+    if (
+      scope === 'patch' &&
+      hasDeclared &&
+      join.columns.some((column) => column.primary)
+    ) {
+      throw new Error(
+        `Cannot update primary relation "${relation.propertyKey}" of ${owner.name}: ` +
+          `primary key columns cannot be changed by updateBy(). ` +
+          `Delete and re-insert the row instead.`,
+      );
+    }
+
+    if (hasDeclared) {
+      if (presentDeclared.length !== join.columns.length) {
+        throw new YdbRelationError(
+          'RELATION_VALUE_INCOMPLETE',
+          `${where(owner, relation)}: a composite foreign key must be supplied completely; ` +
+            `missing component(s) ` +
+            `${join.columns
+              .filter((_, index) => !declared[index].present)
+              .map((column) => `"${column.databaseName}"`)
+              .join(', ')}`,
+        );
+      }
+      const nullCount = declared.filter(
+        (component) => component.stored === null,
+      ).length;
+      if (nullCount > 0 && nullCount < declared.length) {
+        throw new YdbRelationError(
+          'RELATION_VALUE_INCOMPLETE',
+          `${where(owner, relation)}: declared foreign key components mix null and non-null values`,
+        );
+      }
+      if (nullCount === declared.length) {
+        plans.push(nullPlan(owner, relation, join));
+        continue;
+      }
+      plans.push({
+        relation,
+        join,
+        values: join.columns.map((column, index) => ({
+          column,
+          value: declared[index].stored,
+        })),
+        nullRelation: false,
+      });
+      continue;
+    }
 
     if (scope === 'insert') {
-      if (hasDeclared) continue;
       if (join.columns.some((column) => column.primary)) {
         const missing = join.columns
           .filter((column) => column.primary)

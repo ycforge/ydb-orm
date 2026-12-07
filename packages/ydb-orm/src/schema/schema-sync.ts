@@ -39,7 +39,7 @@ import {
   YdbTtlMetadata,
   YdbTtlUnit,
 } from '../decorators/ttl.decorator.js';
-import { getEntityJoinModel } from '../relations/relation-join-columns.js';
+import { getStrictEntityJoinModel } from '../relations/relation-join-columns.js';
 import type { YdbBaseEntity } from '../entity/base-entity.js';
 
 /** Expected secondary index of the table. */
@@ -82,6 +82,10 @@ export interface ExpectedTableSchema {
   ttl?: YdbTtlMetadata;
   /** Relation-owned shadow columns (physical names, declaration order). */
   shadowColumns?: string[];
+  /** Previous metadata's shadow names, when the caller knows them. */
+  previousShadowColumns?: string[];
+  /** The entity currently declares relation-owned shadow columns. */
+  hasGeneratedColumns?: boolean;
 }
 
 /** Normalized description of an existing table from DescribeTable. */
@@ -259,7 +263,9 @@ export function buildExpectedTableSchema(
   for (const ef of meta.encryptedFields) {
     if (ef.blindIndex) columns[blindIndexColumnName(ef.propertyKey)] = 'Utf8';
   }
-  const joinModel = getEntityJoinModel(meta.target as typeof YdbBaseEntity);
+  const joinModel = getStrictEntityJoinModel(
+    meta.target as typeof YdbBaseEntity,
+  );
   for (const column of joinModel.shadowColumns) {
     columns[column.databaseName] = column.type;
   }
@@ -316,6 +322,7 @@ export function buildExpectedTableSchema(
           shadowColumns: joinModel.shadowColumns.map(
             (column) => column.databaseName,
           ),
+          hasGeneratedColumns: true,
         }
       : {}),
   };
@@ -563,9 +570,16 @@ function detectLikelyRenames(
 
   // Relation-owned shadow columns are never rename candidates: their names
   // are derived metadata, so a change is a relation change, not a rename.
+  // The heuristic is ambiguous for tables with generated columns (a removed
+  // shadow source is absent from the current list), so it is suppressed when
+  // the caller supplies previous shadow names or the entity has generated
+  // columns at all.
   if (
+    expected.hasGeneratedColumns === true ||
     expected.shadowColumns?.includes(from) ||
-    expected.shadowColumns?.includes(to)
+    expected.shadowColumns?.includes(to) ||
+    expected.previousShadowColumns?.includes(from) ||
+    expected.previousShadowColumns?.includes(to)
   ) {
     return [];
   }

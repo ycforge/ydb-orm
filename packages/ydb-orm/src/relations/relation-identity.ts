@@ -252,7 +252,13 @@ export interface PhysicalKeyComponent {
 function shadowColumnRelation(
   owner: typeof YdbBaseEntity,
   databaseName: string,
-): { column: YdbRelationJoinColumn; relationProperty: string } | undefined {
+):
+  | {
+      column: YdbRelationJoinColumn;
+      relationProperty: string;
+      target: typeof YdbBaseEntity;
+    }
+  | undefined {
   const model = getEntityJoinModel(owner);
   for (const relation of model.byProperty.values()) {
     if (relation.direction !== 'owned') continue;
@@ -260,7 +266,11 @@ function shadowColumnRelation(
       (candidate) => candidate.databaseName === databaseName,
     );
     if (column) {
-      return { column, relationProperty: relation.relation.propertyKey };
+      return {
+        column,
+        relationProperty: relation.relation.propertyKey,
+        target: relation.target,
+      };
     }
   }
   return undefined;
@@ -291,9 +301,7 @@ export function readPhysicalKeyComponents(
     if (Object.hasOwn(source, field)) {
       value = source[field];
       known = value !== undefined;
-      enumMeta = relationEntry
-        ? enumFor(owner, relationEntry.column.referencedProperty)
-        : enumFor(owner, field);
+      enumMeta = declaredType ? enumFor(owner, field) : undefined;
     }
     if (!known && relationEntry) {
       const nav = source[relationEntry.relationProperty];
@@ -306,7 +314,10 @@ export function readPhysicalKeyComponents(
           relationEntry.column.referencedProperty
         ];
         known = value !== undefined;
-        enumMeta = enumFor(owner, relationEntry.column.referencedProperty);
+        enumMeta = enumFor(
+          relationEntry.target,
+          relationEntry.column.referencedProperty,
+        );
       }
     }
     if (!known && relationEntry && hasShadowValue(source, field)) {

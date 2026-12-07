@@ -407,7 +407,10 @@ export class YdbQueryBuilder<T extends YdbBaseEntity> {
   async getCount(): Promise<number> {
     const meta = this.getMeta();
     const { whereClause, values, keys, dbSchema, fields } =
-      await this.entity._buildWhereClause(this.materialize() ?? {});
+      await this.entity._buildWhereClause(
+        this.materialize() ?? {},
+        this.effectiveOptions(),
+      );
     const sql =
       `SELECT COUNT(*) AS cnt FROM ${quoteIdentifier(meta.tableName)}` +
       `${whereClause ? ` ${whereClause}` : ''}`;
@@ -447,7 +450,10 @@ export class YdbQueryBuilder<T extends YdbBaseEntity> {
   private async build(): Promise<CompiledQuery> {
     const meta = this.getMeta();
     const { whereClause, values, keys, dbSchema, fields } =
-      await this.entity._buildWhereClause(this.materialize() ?? {});
+      await this.entity._buildWhereClause(
+        this.materialize() ?? {},
+        this.effectiveOptions(),
+      );
     this.validateOrderFields(dbSchema);
     this.validateSelectFields(dbSchema);
 

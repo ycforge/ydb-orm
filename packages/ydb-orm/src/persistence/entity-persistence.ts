@@ -1292,6 +1292,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     node: Record<string, any>,
     ctx: WhereBuildContext,
     env: WhereBuildEnv,
+    options?: QueryOptions,
   ): Promise<string | undefined> {
     const parts: string[] = [];
     const dbSchema = getEntityDbSchema(this.getMeta());
@@ -1318,6 +1319,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
             sub as Record<string, any>,
             ctx,
             env,
+            options,
           );
           if (subSql) subs.push(subSql);
         }
@@ -1337,7 +1339,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         // conditions: an empty inner predicate (or one consisting only of empty
         // related filters) produces no increment even though the SQL wrapper is
         // non-empty (#237).
-        const sql = await this.buildRelatedCondition(key, value, ctx);
+        const sql = await this.buildRelatedCondition(key, value, ctx, options);
         parts.push(sql);
       } else {
         const sql = await this.buildFieldCondition(key, value, ctx, env);
@@ -1357,7 +1359,10 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
    * support for comparison operators, $in, $like, $between, JSON operators,
    * and the logical groups $and/$or.
    */
-  async buildWhere(where: Record<string, any>): Promise<{
+  async buildWhere(
+    where: Record<string, any>,
+    options?: QueryOptions,
+  ): Promise<{
     whereClause: string;
     values: Record<string, any>;
     keys: string[];
@@ -1375,9 +1380,12 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       effectiveConditions: 0,
     };
 
-    const sql = await this.buildWhereNode(where, ctx, {
-      forbidEncrypted: false,
-    });
+    const sql = await this.buildWhereNode(
+      where,
+      ctx,
+      { forbidEncrypted: false },
+      options,
+    );
 
     return {
       whereClause: sql ? `WHERE ${sql}` : '',
@@ -1407,8 +1415,9 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
   async buildRelatedPredicate(
     node: Record<string, any>,
     ctx: WhereBuildContext,
+    options?: QueryOptions,
   ): Promise<string | undefined> {
-    return this.buildWhereNode(node, ctx, { forbidEncrypted: true });
+    return this.buildWhereNode(node, ctx, { forbidEncrypted: true }, options);
   }
 
   /**
@@ -1439,18 +1448,13 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     relationPropertyKey: string,
     predicate: unknown,
     ctx: WhereBuildContext,
+    options?: QueryOptions,
   ): Promise<string> {
     if (
-      predicate === null ||
-      typeof predicate !== 'object' ||
-      Array.isArray(predicate)
+      predicate !== null &&
+      (typeof predicate !== 'object' || Array.isArray(predicate))
     ) {
-      const got =
-        predicate === null
-          ? 'null'
-          : Array.isArray(predicate)
-            ? 'array'
-            : typeof predicate;
+      const got = Array.isArray(predicate) ? 'array' : typeof predicate;
       throw new Error(
         `Invalid filter on relation "${relationPropertyKey}" of ${this.entityClass.name}: ` +
           `expected an object with conditions on the related entity columns, got ${got}.`,
@@ -1486,6 +1490,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         innerWhere = await targetPersistence.buildRelatedPredicate(
           predicate as Record<string, any>,
           ctx,
+          options,
         );
         innerBuilt = true;
       }
@@ -1500,6 +1505,12 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     };
 
     if (relation.type === 'many-to-many') {
+      if (predicate === null) {
+        throw new Error(
+          `Invalid filter on relation "${relationPropertyKey}" of ${this.entityClass.name}: ` +
+            `expected an object with conditions on the related entity columns, got null.`,
+        );
+      }
       const joinTable = resolveManyToManyJoinTable(this.entityClass, relation);
       if (!joinTable) {
         throw new Error(
@@ -1522,6 +1533,29 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     }
 
     const join = resolveRelationJoin(this.entityClass, relation);
+    const directKeys = join.columns.map((column) => column.referencedProperty);
+
+    if (
+      this.isAllNullIdentityPredicate(predicate, directKeys, join.direction)
+    ) {
+      return this.buildNullRelationCondition(join, ctx, relationPropertyKey);
+    }
+    if (
+      join.direction === 'owned' &&
+      this.isIncompleteIdentityPredicate(predicate, directKeys)
+    ) {
+      throw new YdbRelationError(
+        'RELATION_VALUE_INCOMPLETE',
+        `related filter "${relation.propertyKey}" on ${this.entityClass.name}: ` +
+          `target primary key component(s) ` +
+          `${directKeys
+            .filter((key) => !Object.hasOwn(predicate as object, key))
+            .map((key) => `"${key}"`)
+            .join(
+              ', ',
+            )} are missing (expected tuple: ${directKeys.join(', ')})`,
+      );
+    }
 
     // Existing explicit declaration: preserve the legacy SQL shape and error
     // messages byte-for-byte (REL-13.1 / §18).
@@ -1593,8 +1627,8 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       }
     }
 
-    const directKeys = join.columns.map((column) => column.referencedProperty);
     if (
+      join.direction === 'owned' &&
       join.columns.length > 1 &&
       this.isDirectIdentityPredicate(predicate, directKeys)
     ) {
@@ -1615,7 +1649,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       return `${quoteIdentifier(sourceColumn)} IN (${inner})`;
     }
 
-    return this.buildEvaluatedCompositeCondition(join, predicate, ctx);
+    return this.buildEvaluatedCompositeCondition(join, predicate, ctx, options);
   }
 
   /** A predicate value usable in a direct identity translation. */
@@ -1627,6 +1661,67 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       return keys.length === 1 && keys[0] === '$eq';
     }
     return true;
+  }
+
+  private isAllNullIdentityPredicate(
+    predicate: unknown,
+    keys: readonly string[],
+    direction: 'owned' | 'inverse',
+  ): boolean {
+    if (predicate === null) return true;
+    if (direction !== 'owned') return false;
+    if (typeof predicate !== 'object' || Array.isArray(predicate)) {
+      return false;
+    }
+    const record = predicate as Record<string, unknown>;
+    const ownKeys = Object.keys(record);
+    if (ownKeys.length !== keys.length) return false;
+    if (ownKeys.some((key) => !keys.includes(key))) return false;
+    return ownKeys.every((key) => {
+      const value = record[key];
+      if (value === null) return true;
+      if (this.isOperatorObject(value)) {
+        const operatorKeys = Object.keys(value);
+        return operatorKeys.length === 1 && (value as any).$eq === null;
+      }
+      return false;
+    });
+  }
+
+  private isIncompleteIdentityPredicate(
+    predicate: unknown,
+    keys: readonly string[],
+  ): boolean {
+    if (
+      predicate === null ||
+      typeof predicate !== 'object' ||
+      Array.isArray(predicate)
+    ) {
+      return false;
+    }
+    const ownKeys = Object.keys(predicate);
+    if (ownKeys.length === 0 || ownKeys.length >= keys.length) return false;
+    return ownKeys.every((key) => keys.includes(key));
+  }
+
+  private buildNullRelationCondition(
+    join: ResolvedRelationJoin,
+    ctx: WhereBuildContext,
+    relationPropertyKey: string,
+  ): string {
+    if (
+      join.direction === 'inverse' ||
+      join.columns.some((column) => column.primary)
+    ) {
+      throw new YdbRelationError(
+        'RELATION_VALUE_REQUIRED',
+        `related filter "${relationPropertyKey}" on ${this.entityClass.name}: a primary relation cannot be null`,
+      );
+    }
+    ctx.effectiveConditions += 1;
+    return join.columns
+      .map((column) => `${quoteIdentifier(column.databaseName)} IS NULL`)
+      .join(' AND ');
   }
 
   private isDirectIdentityPredicate(
@@ -1685,7 +1780,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
           `related filter "${join.relation.propertyKey}" on ${this.entityClass.name}: a primary relation cannot be null`,
         );
       }
-      ctx.effectiveConditions += join.columns.length;
+      ctx.effectiveConditions += 1;
       return join.columns
         .map((column) => `${quoteIdentifier(column.databaseName)} IS NULL`)
         .join(' AND ');
@@ -1707,7 +1802,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
           : column.databaseName;
       return `${quoteIdentifier(sourceColumn)} = $${paramName}`;
     });
-    ctx.effectiveConditions += join.columns.length;
+    ctx.effectiveConditions += 1;
     return components.join(' AND ');
   }
 
@@ -1734,6 +1829,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     join: ResolvedRelationJoin,
     predicate: unknown,
     ctx: WhereBuildContext,
+    options?: QueryOptions,
   ): Promise<string> {
     const Target = join.target;
     const targetMeta = getYdbEntityMetadata(Target);
@@ -1761,11 +1857,28 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       join.direction === 'inverse'
         ? join.columns.map((column) => column.databaseName)
         : join.columns.map((column) => column.referencedProperty);
+
+    const columnCount = join.columns.length;
+    const parameterBudget = Math.floor(MAX_IN_CLAUSE_VALUES / columnCount);
+    const remainingParameters = MAX_IN_CLAUSE_VALUES - innerCtx.keys.length;
+    const totalBudget = Math.floor(remainingParameters / columnCount);
+    const sqlBudget = Math.floor(6000 / (columnCount * 32));
+    const maxIdentities = Math.min(parameterBudget, totalBudget, sqlBudget);
+    if (maxIdentities < 1) {
+      throw new YdbRelationError(
+        'RELATION_COMPOSITE_UNSUPPORTED',
+        `related filter "${join.relation.propertyKey}" on ${this.entityClass.name}: the inner predicate ` +
+          `plus a composite identity does not fit the bounded predicate budget; narrow the filter`,
+      );
+    }
+    const effective = innerCtx.effectiveConditions > 0;
+
     const sql =
-      `SELECT ${projection.map(quoteIdentifier).join(', ')} ` +
+      `SELECT DISTINCT ${projection.map(quoteIdentifier).join(', ')} ` +
       `FROM ${quoteIdentifier(targetMeta.tableName)}` +
-      `${innerWhere ? ` WHERE ${innerWhere}` : ''}`;
-    const exec = this.getExecutor();
+      `${innerWhere ? ` WHERE ${innerWhere}` : ''} ` +
+      `LIMIT ${maxIdentities + 1}`;
+    const exec = this.getExecutor(options?.trx);
     const query = exec([sql] as unknown as TemplateStringsArray);
     this.bindNormalizedParams(
       query,
@@ -1774,7 +1887,10 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       innerCtx.dbSchema,
       innerCtx.fields,
     );
-    const rows = await this.executeQuery<Record<string, any>[][]>(query);
+    const rows = await this.executeQuery<Record<string, any>[][]>(
+      query,
+      options,
+    );
 
     const identities: unknown[][] = [];
     const seen = new Set<string>();
@@ -1786,22 +1902,17 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       identities.push(tuple);
     }
 
-    if (!identities.length) {
-      ctx.effectiveConditions += 1;
-      return '1 = 0';
-    }
-
-    const maxIdentities = Math.max(
-      1,
-      Math.floor(MAX_IN_CLAUSE_VALUES / join.columns.length),
-    );
     if (identities.length > maxIdentities) {
       throw new YdbRelationError(
         'RELATION_COMPOSITE_UNSUPPORTED',
         `related filter "${join.relation.propertyKey}" on ${this.entityClass.name} matched ` +
-          `${identities.length} identities, more than one bounded predicate can carry (${maxIdentities}); ` +
-          `narrow the filter`,
+          `more than one bounded predicate can carry (${maxIdentities}); narrow the filter`,
       );
+    }
+
+    if (effective) ctx.effectiveConditions += 1;
+    if (!identities.length) {
+      return '1 = 0';
     }
 
     const groups = identities.map((tuple) =>
@@ -1824,7 +1935,6 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         })
         .join(' AND '),
     );
-    ctx.effectiveConditions += identities.length;
 
     return identities.length === 1
       ? groups[0]
@@ -2317,7 +2427,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     const effectiveSelect = resolveReadProjection(meta, options?.select);
 
     const { whereClause, values, keys, dbSchema, fields } =
-      await this.buildWhere(where);
+      await this.buildWhere(where, options);
     if (!whereClause) {
       throw new Error(
         `find() on ${this.entityClass.name} requires at least one condition. ` +
@@ -2369,7 +2479,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     const effectiveSelect = resolveReadProjection(meta, options?.select);
 
     const { whereClause, values, keys, dbSchema, fields } =
-      await this.buildWhere(where);
+      await this.buildWhere(where, options);
     const selectClause = effectiveSelect?.length
       ? effectiveSelect.map(quoteIdentifier).join(', ')
       : this.buildDefaultSelect(meta);
@@ -2444,7 +2554,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       ? projection.map(quoteIdentifier).join(', ')
       : this.buildDefaultSelect(meta);
     const { whereClause, values, keys, dbSchema, fields } =
-      await this.buildWhere(where);
+      await this.buildWhere(where, options);
     const order = meta.primaryKeys.map(quoteIdentifier).join(', ');
     while (result.length < maximum) {
       options?.signal?.throwIfAborted();
@@ -2478,7 +2588,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     const meta = this.getMeta();
 
     const { whereClause, values, keys, dbSchema, fields } =
-      await this.buildWhere(where);
+      await this.buildWhere(where, options);
     const sql = `SELECT COUNT(*) AS cnt FROM ${quoteIdentifier(meta.tableName)} ${whereClause}`;
 
     return this.readThrough<number>(
@@ -3008,6 +3118,11 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     for (const plan of relationPlans) {
       delete data[plan.relation.propertyKey];
     }
+    for (const relation of getYdbRelationsMetadata(this.entityClass)) {
+      if (data[relation.propertyKey] === undefined) {
+        delete data[relation.propertyKey];
+      }
+    }
     if (updateDateCol && data[updateDateCol] === undefined) {
       data[updateDateCol] = new Date();
     }
@@ -3146,7 +3261,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       dbSchema: whereDbSchema,
       fields: whereFields,
       effectiveConditions,
-    } = await this.buildWhere(where);
+    } = await this.buildWhere(where, options);
     // Require at least one meaningful leaf predicate (#237): an empty related
     // filter produces non-empty SQL with neither parameters nor conditions.
     if (!effectiveConditions) {
@@ -3276,7 +3391,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     const meta = this.getMeta();
 
     const { whereClause, values, keys, dbSchema, fields, effectiveConditions } =
-      await this.buildWhere(where);
+      await this.buildWhere(where, options);
     // Require at least one meaningful leaf predicate (#237): an empty related
     // filter produces non-empty SQL with neither parameters nor conditions.
     if (!effectiveConditions) {

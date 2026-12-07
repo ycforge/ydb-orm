@@ -2,6 +2,7 @@ import 'reflect-metadata';
 import { YdbPrimitive } from '../core/types.js';
 import type { YdbBaseEntity } from '../entity/base-entity.js';
 import { YdbRelationError } from '../core/relation-error.js';
+import { relationJoinColumnName } from '../core/relation-naming.js';
 import { getYdbEntityMetadata } from '../metadata/entity-metadata.js';
 import { getRegisteredYdbEntities } from '../metadata/entity-registry.js';
 
@@ -511,6 +512,79 @@ export function getYdbJoinTableMetadata(target: any): JoinTableMetadata[] {
 }
 
 /**
+ * One component of an entity's physical primary key. Shadow components are
+ * relation-owned FK columns that participate in the PK.
+ */
+export interface YdbPhysicalKeyComponent {
+  property: string;
+  type: YdbPrimitive;
+  shadow: boolean;
+}
+
+/**
+ * Resolves the complete physical primary key: declared components first, then
+ * shadow components of `{ primary: true }` many-to-one relations (in relation
+ * declaration order and target PK order).
+ *
+ * Recurses into targets so a parent whose PK contains a shadow component still
+ * yields the full tuple. Cyclic physical PK definitions are rejected.
+ */
+export function resolvePhysicalPrimaryKey(
+  entity: typeof YdbBaseEntity,
+  seen: ReadonlySet<typeof YdbBaseEntity> = new Set(),
+): YdbPhysicalKeyComponent[] {
+  if (seen.has(entity)) {
+    throw new YdbRelationError(
+      'RELATION_COMPOSITE_UNSUPPORTED',
+      `cyclic physical primary key involving ${entity.name}: a primary relation chain returns to the same entity`,
+    );
+  }
+  const meta = getYdbEntityMetadata(entity);
+  if (!meta) {
+    throw new YdbRelationError(
+      'RELATION_JOIN_COLUMN_NOT_ON_SOURCE',
+      `${entity.name} is not decorated with @YdbEntity`,
+    );
+  }
+
+  const components: YdbPhysicalKeyComponent[] = [];
+  const add = (component: YdbPhysicalKeyComponent): void => {
+    if (components.some((item) => item.property === component.property)) {
+      return;
+    }
+    components.push(component);
+  };
+
+  for (const property of meta.primaryKeys) {
+    add({
+      property,
+      type: meta.schema[property],
+      shadow: false,
+    });
+  }
+
+  const nextSeen = new Set(seen);
+  nextSeen.add(entity);
+  for (const relation of getYdbRelationsMetadata(entity)) {
+    if (relation.type !== 'many-to-one') continue;
+    if (relation.shadow !== true || relation.primary !== true) continue;
+    const targetKey = resolvePhysicalPrimaryKey(relation.target(), nextSeen);
+    for (const component of targetKey) {
+      add({
+        property: relationJoinColumnName(
+          relation.propertyKey,
+          component.property,
+        ),
+        type: component.type,
+        shadow: true,
+      });
+    }
+  }
+
+  return components;
+}
+
+/**
  * Resolves a SINGLE join-table declaration: owner + the specific m2m relation
  * with @JoinTable. Validates the PKs of both sides, derives default column
  * names from the actual PKs and their YDB types (#90).
@@ -553,14 +627,19 @@ export function resolveRelationJoinTableDefinition(
     `${Entity.name}.${relation.propertyKey} -> ${InverseEntity.name} ` +
     `(join table "${joinTable.tableName}")`;
 
-  if (meta.primaryKeys.length === 0) {
+  const ownerPhysical = resolvePhysicalPrimaryKey(
+    Entity as typeof YdbBaseEntity,
+  );
+  const inversePhysical = resolvePhysicalPrimaryKey(InverseEntity);
+
+  if (ownerPhysical.length === 0) {
     throw new Error(
       `Cannot build many-to-many join table for relation "${relationDesc}": ` +
         `owner entity ${Entity.name} declares no primary key. ` +
         `Mark at least one column with @YdbPrimaryColumn.`,
     );
   }
-  if (inverseMeta.primaryKeys.length === 0) {
+  if (inversePhysical.length === 0) {
     throw new Error(
       `Cannot build many-to-many join table for relation "${relationDesc}": ` +
         `inverse entity ${InverseEntity.name} declares no primary key. ` +
@@ -574,25 +653,25 @@ export function resolveRelationJoinTableDefinition(
   // refusal is deterministic: the same resolver is used by schema generation,
   // metadata validation, eager loading, loadRelations and the join-table
   // runtime — there is no path with partial support.
-  if (meta.primaryKeys.length > 1) {
+  if (ownerPhysical.length > 1) {
     throw new Error(
       `Cannot build many-to-many join table for relation "${relationDesc}": ` +
         `owner entity ${Entity.name} has composite primary keys ` +
-        `(${meta.primaryKeys.join(', ')}) that are not supported in ` +
+        `(${ownerPhysical.map((component) => component.property).join(', ')}) that are not supported in ` +
         `many-to-many relations. Declare a single-column @YdbPrimaryColumn.`,
     );
   }
-  if (inverseMeta.primaryKeys.length > 1) {
+  if (inversePhysical.length > 1) {
     throw new Error(
       `Cannot build many-to-many join table for relation "${relationDesc}": ` +
         `inverse entity ${InverseEntity.name} has composite primary keys ` +
-        `(${inverseMeta.primaryKeys.join(', ')}) that are not supported in ` +
+        `(${inversePhysical.map((component) => component.property).join(', ')}) that are not supported in ` +
         `many-to-many relations. Declare a single-column @YdbPrimaryColumn.`,
     );
   }
 
-  const ownerPk = meta.primaryKeys[0];
-  const inversePk = inverseMeta.primaryKeys[0];
+  const ownerPk = ownerPhysical[0].property;
+  const inversePk = inversePhysical[0].property;
 
   // Default names are derived from the actual PK columns (#90):
   // for a "uuid" PK this is the previous `{table}_uuid`, for others — `{table}_{pk}`.
@@ -605,7 +684,7 @@ export function resolveRelationJoinTableDefinition(
   // Join-column type = the entity's exact PK column type (#90/#87).
   // If the type cannot be derived — a configuration error; there is no silent
   // fallback to Uuid: it would produce a schema incompatible with the data.
-  const ownerPkType = meta.schema[ownerPk];
+  const ownerPkType = ownerPhysical[0].type;
   if (!ownerPkType) {
     throw new Error(
       `Cannot derive type of join column "${resolvedJoinColumn}" ` +
@@ -615,7 +694,7 @@ export function resolveRelationJoinTableDefinition(
         `there is no implicit fallback.`,
     );
   }
-  const inversePkType = inverseMeta.schema[inversePk];
+  const inversePkType = inversePhysical[0].type;
   if (!inversePkType) {
     throw new Error(
       `Cannot derive type of inverse join column "${resolvedInverseJoinColumn}" ` +

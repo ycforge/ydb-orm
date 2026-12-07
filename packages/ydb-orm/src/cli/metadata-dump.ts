@@ -52,7 +52,7 @@ import { requireEntityMeta } from './migration-verify.js';
 import { compareStrings } from './sort.js';
 import type { YdbBaseEntity } from '../entity/base-entity.js';
 import {
-  getEntityJoinModel,
+  getStrictEntityJoinModel,
   resolveRelationJoin,
   type YdbRelationJoinColumn,
 } from '../relations/relation-join-columns.js';
@@ -283,7 +283,7 @@ function dumpEntity(
   // physical columns (including synthetic `{field}_bi`), indexes
   // with resolved names, and TTL.
   const expected = expectedByTable.get(meta.tableName)!;
-  const joinModel = getEntityJoinModel(Entity as typeof YdbBaseEntity);
+  const joinModel = getStrictEntityJoinModel(Entity as typeof YdbBaseEntity);
   const shadowInfo = new Map<
     string,
     { origin: RelationType; relation: string; referencedProperty: string }
