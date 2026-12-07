@@ -4,6 +4,11 @@ import { Order } from './fixtures/relation_shadow/order.entity.js';
 import { Organization } from './fixtures/relation_shadow/organization.entity.js';
 import { MembershipEntity } from './fixtures/membership/membership.entity.js';
 import { UserEntity } from './fixtures/user/user.entity.js';
+import { OrderLine } from './fixtures/relation_shadow/order-line.entity.js';
+import {
+  InverseOrganization,
+  InverseOrder,
+} from './fixtures/relation_shadow/org-inverse.entity.js';
 import { createScriptedExecutor } from './helpers/ydb-mock.js';
 
 const ORG_A = '22222222-2222-4222-8222-222222222222';
@@ -15,6 +20,9 @@ describe('composite related filters', () => {
     Organization.setExecutor(undefined);
     MembershipEntity.setExecutor(undefined);
     UserEntity.setExecutor(undefined);
+    OrderLine.setExecutor(undefined);
+    InverseOrganization.setExecutor(undefined);
+    InverseOrder.setExecutor(undefined);
   });
 
   it('full composite identity becomes direct equality predicates: one source query', async () => {
@@ -35,7 +43,7 @@ describe('composite related filters', () => {
   it('non-PK target predicate fetches identities, then applies a bounded grouped predicate', async () => {
     const db = createScriptedExecutor();
     db.expect(
-      /SELECT `id`, `region_id` FROM `shadow_organizations`/,
+      /SELECT DISTINCT `id`, `region_id` FROM `shadow_organizations`/,
     ).returnsRows({ id: ORG_A, region_id: 'eu' });
     db.expect(/SELECT .* FROM `shadow_orders`/).returns([[]]);
     Order.setExecutor(db.executor);
@@ -52,9 +60,9 @@ describe('composite related filters', () => {
 
   it('no matching target identities yields a constant false predicate', async () => {
     const db = createScriptedExecutor();
-    db.expect(/SELECT `id`, `region_id` FROM `shadow_organizations`/).returns([
-      [],
-    ]);
+    db.expect(
+      /SELECT DISTINCT `id`, `region_id` FROM `shadow_organizations`/,
+    ).returns([[]]);
     db.expect(/SELECT .* FROM `shadow_orders`/).returns([[]]);
     Order.setExecutor(db.executor);
     Organization.setExecutor(db.executor);
@@ -88,7 +96,7 @@ describe('composite related filters', () => {
       region_id: 'eu',
     }));
     db.expect(
-      /SELECT `id`, `region_id` FROM `shadow_organizations`/,
+      /SELECT DISTINCT `id`, `region_id` FROM `shadow_organizations`/,
     ).returnsRows(...rows);
     Order.setExecutor(db.executor);
     Organization.setExecutor(db.executor);
@@ -98,5 +106,135 @@ describe('composite related filters', () => {
     ).rejects.toThrow(
       /RELATION_COMPOSITE_UNSUPPORTED: .*more than one bounded predicate/,
     );
+  });
+
+  it('null on a non-primary composite relation becomes IS NULL predicates', async () => {
+    const db = createScriptedExecutor();
+    db.expect(/SELECT .* FROM `shadow_orders`/).returns([[]]);
+    Order.setExecutor(db.executor);
+
+    await Order.findAll({ organization: null as any });
+
+    expect(db.calls).toHaveLength(1);
+    expect(db.calls[0].sql).toContain(
+      '`organizationId` IS NULL AND `organizationRegionId` IS NULL',
+    );
+    db.assertComplete();
+  });
+
+  it('null on a primary relation is rejected as required', async () => {
+    const db = createScriptedExecutor();
+    OrderLine.setExecutor(db.executor);
+
+    await expect(
+      OrderLine.findAll({ organization: null as any }),
+    ).rejects.toThrow(/RELATION_VALUE_REQUIRED: related filter "organization"/);
+    expect(db.calls).toHaveLength(0);
+  });
+
+  it('rejects an incomplete direct identity before evaluating the target', async () => {
+    const db = createScriptedExecutor();
+    Order.setExecutor(db.executor);
+
+    await expect(
+      Order.findAll({ organization: { id: ORG_A } as any }),
+    ).rejects.toThrow(
+      /RELATION_VALUE_INCOMPLETE: related filter "organization"/,
+    );
+    expect(db.calls).toHaveLength(0);
+  });
+
+  it('rejects a mixed null/non-null composite identity', async () => {
+    const db = createScriptedExecutor();
+    Order.setExecutor(db.executor);
+
+    await expect(
+      Order.findAll({
+        organization: { id: ORG_A, region_id: null } as any,
+      }),
+    ).rejects.toThrow(/RELATION_VALUE_INCOMPLETE/);
+    expect(db.calls).toHaveLength(0);
+  });
+
+  it('evaluated identity lookup and source query share the explicit transaction', async () => {
+    const db = createScriptedExecutor();
+    db.expect(/SELECT DISTINCT .* FROM `shadow_organizations`/)
+      .inTransaction()
+      .returnsRows({ id: ORG_A, region_id: 'eu' });
+    db.expect(/SELECT .* FROM `shadow_orders`/)
+      .inTransaction()
+      .returns([[]]);
+    Order.setExecutor(db.executor);
+    Organization.setExecutor(db.executor);
+
+    await db.transaction().execute(async (trx) => {
+      await Order.findAll({ organization: { name: 'Acme' } }, { trx });
+    });
+
+    expect(db.calls).toHaveLength(2);
+    expect(db.calls[0].scope).toBe(db.calls[1].scope);
+    expect(db.calls[0].scope).not.toBe('base');
+    db.assertComplete();
+  });
+
+  it('an empty inner predicate stays ineffective for bulk operations (B8)', async () => {
+    const db = createScriptedExecutor();
+    db.expect(/SELECT DISTINCT .* FROM `shadow_organizations`/).returnsRows({
+      id: ORG_A,
+      region_id: 'eu',
+    });
+    Order.setExecutor(db.executor);
+    Organization.setExecutor(db.executor);
+
+    await expect(Order.deleteBy({ organization: {} })).rejects.toThrow(
+      /has no effective WHERE condition/,
+    );
+    // The identity probe may run, but no DELETE statement is emitted.
+    expect(db.calls.some((call) => call.sql.startsWith('DELETE'))).toBe(false);
+    db.assertComplete();
+  });
+
+  it('inverse filters evaluate child predicates instead of matching parent PK names (B7)', async () => {
+    const db = createScriptedExecutor();
+    db.expect(/SELECT DISTINCT .* FROM `shadow_inverse_orders`/).returnsRows({
+      organizationId: ORG_A,
+      organizationRegionId: 'eu',
+    });
+    db.expect(/SELECT .* FROM `shadow_inverse_organizations`/).returns([[]]);
+    InverseOrganization.setExecutor(db.executor);
+    InverseOrder.setExecutor(db.executor);
+
+    await InverseOrganization.findAll({
+      orders: { id: 'aaaaaaaa-1111-4111-8111-111111111111' },
+    });
+
+    expect(db.calls).toHaveLength(2);
+    expect(db.calls[0].sql).toContain('FROM `shadow_inverse_orders`');
+    expect(db.calls[0].sql).toContain('`id` = $r0');
+    expect(db.calls[1].sql).toContain('FROM `shadow_inverse_organizations`');
+    db.assertComplete();
+  });
+
+  it('query builder threads its options into composite filter evaluation', async () => {
+    const db = createScriptedExecutor();
+    db.expect(/SELECT DISTINCT .* FROM `shadow_organizations`/)
+      .inTransaction()
+      .returnsRows({ id: ORG_A, region_id: 'eu' });
+    db.expect(/SELECT .* FROM `shadow_orders`/)
+      .inTransaction()
+      .returns([[]]);
+    Order.setExecutor(db.executor);
+    Organization.setExecutor(db.executor);
+
+    await db.transaction().execute(async (trx) => {
+      await Order.query()
+        .where({ organization: { name: 'Acme' } })
+        .options({ trx })
+        .getMany();
+    });
+
+    expect(db.calls).toHaveLength(2);
+    expect(db.calls[0].scope).toBe(db.calls[1].scope);
+    db.assertComplete();
   });
 });

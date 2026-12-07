@@ -30,6 +30,37 @@ class EagerOrder extends YdbBaseEntity {
   organization?: Organization;
 }
 
+@YdbEntity('shadow_legacy_targets')
+class LegacyCompositeTarget extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  id!: string;
+
+  @YdbPrimaryColumn('Utf8')
+  region_id!: string;
+}
+
+@YdbEntity('shadow_legacy_owners')
+class LegacyCompositeOwner extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  id!: string;
+
+  @YdbColumn('Uuid')
+  targetId!: string;
+
+  @ManyToOne(() => LegacyCompositeTarget, 'targetId')
+  target?: LegacyCompositeTarget;
+}
+
+@YdbEntity('shadow_nested_roots')
+@EagerLoad(['organization.orders'])
+class NestedEagerRoot extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  id!: string;
+
+  @ManyToOne(() => InverseOrganization)
+  organization?: InverseOrganization;
+}
+
 const ORG_A = '22222222-2222-4222-8222-222222222222';
 const ORG_B = '33333333-3333-4333-8333-333333333333';
 
@@ -40,6 +71,9 @@ describe('composite relation loading', () => {
       Order,
       InverseOrganization,
       InverseOrder,
+      LegacyCompositeOwner,
+      LegacyCompositeTarget,
+      NestedEagerRoot,
     ]) {
       entity.setExecutor(undefined);
     }
@@ -194,6 +228,118 @@ describe('composite relation loading', () => {
         ['orders'],
       ),
     ).rejects.toThrow(/RELATION_STORED_VALUE_INCOMPLETE/);
+    db.assertComplete();
+  });
+
+  it('assigns null for an eager batch where every shadow tuple is null', async () => {
+    const db = createScriptedExecutor();
+    db.expect(/SELECT .* FROM `shadow_eager_orders`/).returnsRows(
+      { id: '1', title: 'a', organizationId: null, organizationRegionId: null },
+      { id: '2', title: 'b', organizationId: null, organizationRegionId: null },
+    );
+    EagerOrder.setExecutor(db.executor);
+    Organization.setExecutor(db.executor);
+
+    const orders = await EagerOrder.findAll({});
+
+    expect(db.calls).toHaveLength(1);
+    expect(orders[0].organization).toBeNull();
+    expect(orders[1].organization).toBeNull();
+    db.assertComplete();
+  });
+
+  it('legacy explicit many-to-one to a composite target still loads by the first component', async () => {
+    const db = createScriptedExecutor();
+    db.expect(/SELECT .* FROM `shadow_legacy_targets`/).returnsRows({
+      id: ORG_A,
+      region_id: 'eu',
+    });
+    LegacyCompositeOwner.setExecutor(db.executor);
+    LegacyCompositeTarget.setExecutor(db.executor);
+
+    const owner = Object.assign(new LegacyCompositeOwner(), {
+      id: '11111111-1111-4111-8111-111111111111',
+      targetId: ORG_A,
+    });
+    await getOrCreateRepository(LegacyCompositeOwner).relations.loadRelations(
+      [owner],
+      ['target'],
+    );
+
+    expect(owner.target).toBeInstanceOf(LegacyCompositeTarget);
+    expect(owner.target?.id).toBe(ORG_A);
+    db.assertComplete();
+  });
+
+  it('chunks a large composite eager load within the parameter budget', async () => {
+    const rows = Array.from({ length: 250 }, (_, index) => ({
+      id: `11111111-1111-4111-8111-${String(index).padStart(12, '0')}`,
+      title: `order-${index}`,
+      organizationId: `22222222-2222-4222-8222-${String(index).padStart(12, '0')}`,
+      organizationRegionId: `region-${index}`,
+    }));
+    const db = createScriptedExecutor();
+    db.expect(/SELECT .* FROM `shadow_eager_orders`/).returnsRows(...rows);
+    db.expect(/SELECT .* FROM `shadow_organizations`/).returns([[]]);
+    db.expect(/SELECT .* FROM `shadow_organizations`/).returns([[]]);
+    db.expect(/SELECT .* FROM `shadow_organizations`/).returns([[]]);
+    EagerOrder.setExecutor(db.executor);
+    Organization.setExecutor(db.executor);
+
+    await EagerOrder.findAll({});
+
+    expect(db.calls).toHaveLength(4);
+    const targetCalls = db.calls.slice(1);
+    // 2 columns × 93 identities = 186 params per full chunk; the tail is 64.
+    expect(targetCalls.map((call) => Object.keys(call.params).length)).toEqual([
+      186, 186, 128,
+    ]);
+    for (const call of targetCalls) {
+      expect(Object.keys(call.params).length).toBeLessThanOrEqual(500);
+    }
+    db.assertComplete();
+  });
+
+  it('empty identity set performs no target query', async () => {
+    const db = createScriptedExecutor();
+    db.expect(/SELECT .* FROM `shadow_eager_orders`/).returns([[]]);
+    EagerOrder.setExecutor(db.executor);
+    Organization.setExecutor(db.executor);
+
+    await EagerOrder.findAll({});
+
+    // One source query; the eager target batch is skipped entirely.
+    expect(db.calls).toHaveLength(1);
+    db.assertComplete();
+  });
+
+  it('traverses a nested eager path through a composite many-to-one then one-to-many', async () => {
+    const db = createScriptedExecutor();
+    db.expect(/SELECT .* FROM `shadow_nested_roots`/).returnsRows({
+      id: '11111111-1111-4111-8111-111111111111',
+      organizationId: ORG_A,
+      organizationRegionId: 'eu',
+    });
+    db.expect(/SELECT .* FROM `shadow_inverse_organizations`/).returnsRows({
+      id: ORG_A,
+      region_id: 'eu',
+    });
+    db.expect(/SELECT .* FROM `shadow_inverse_orders`/).returnsRows({
+      id: 'aaaaaaaa-1111-4111-8111-111111111111',
+      organizationId: ORG_A,
+      organizationRegionId: 'eu',
+    });
+    NestedEagerRoot.setExecutor(db.executor);
+    InverseOrganization.setExecutor(db.executor);
+    InverseOrder.setExecutor(db.executor);
+
+    const [root] = await NestedEagerRoot.findAll({});
+
+    expect(db.calls).toHaveLength(3);
+    expect(root.organization?.id).toBe(ORG_A);
+    expect(root.organization?.orders?.map((child) => child.id)).toEqual([
+      'aaaaaaaa-1111-4111-8111-111111111111',
+    ]);
     db.assertComplete();
   });
 });

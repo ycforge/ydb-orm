@@ -13,6 +13,7 @@ import {
 import { getManyToManyJoinTables } from '../src/decorators/relation.decorators.js';
 import { buildExpectedSchemas } from '../src/schema/schema-sync.js';
 import { validateEntityMetadata } from '../src/metadata/validate-entity.js';
+import { validateEntityMetadataIssues } from '../src/metadata/validate-entity.js';
 import { YDB_PRIMARY_KEYS_KEY } from '../src/metadata/entity-metadata.js';
 import { createMockExecutor } from './helpers/mock-executor.js';
 
@@ -365,6 +366,18 @@ describe('many-to-many composite PK rejection is deterministic in every path (#8
     const rightIssues = validateEntityMetadata(InvRight, validationCtx);
     expect(rightIssues.some((i) => COMPOSITE_PK_RE.test(i))).toBe(true);
     expect(rightIssues.some((i) => i.includes('InvRight'))).toBe(true);
+  });
+
+  it('carries RELATION_COMPOSITE_UNSUPPORTED in the structured issue (A7)', () => {
+    const issues = validateEntityMetadataIssues(CompOwnerPhoto, validationCtx);
+    const composite = issues.find(
+      (issue) =>
+        issue.code === 'RELATION_COMPOSITE_UNSUPPORTED' &&
+        COMPOSITE_PK_RE.test(issue.message),
+    );
+    expect(composite).toBeDefined();
+    // The legacy human-readable message is preserved verbatim.
+    expect(composite!.message).toContain('composite primary keys');
   });
 });
 

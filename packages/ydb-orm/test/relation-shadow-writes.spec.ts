@@ -236,6 +236,21 @@ describe('shadow relation writes', () => {
     db.assertComplete();
   });
 
+  it('updateBy ignores an explicitly undefined relation property', async () => {
+    const db = createScriptedExecutor();
+    db.expect(/UPDATE `shadow_orders` SET/).returns([[]]);
+    Order.setExecutor(db.executor);
+
+    await Order.updateBy({ id: ORDER_ID }, {
+      title: 'renamed',
+      organization: undefined,
+    } as any);
+
+    expect(db.calls[0].sql).toContain('`title`');
+    expect(db.calls[0].sql).not.toContain('organizationId');
+    db.assertComplete();
+  });
+
   it('updateBy rejects a primary relation in the patch before any SQL', async () => {
     const db = createScriptedExecutor();
     OrderLine.setExecutor(db.executor);

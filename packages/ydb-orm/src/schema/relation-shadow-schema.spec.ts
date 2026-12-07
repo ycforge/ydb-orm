@@ -43,6 +43,18 @@ class RsLine extends YdbBaseEntity {
   organization?: RsOrganization;
 }
 
+@YdbEntity('rs_dup_owners')
+class RsDupOwner extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  id!: string;
+
+  @ManyToOne(() => RsOrganization)
+  acctRecord?: RsOrganization;
+
+  @ManyToOne(() => RsOrganization)
+  acct_record?: RsOrganization;
+}
+
 function description(
   columns: Record<string, Type_PrimitiveTypeId>,
   primaryKey: string[],
@@ -140,5 +152,54 @@ describe('schema sync: relation-owned shadow columns', () => {
     expect(check.missingColumns).toHaveLength(2);
     expect(check.extraColumns).toEqual(['legacy_organization_id']);
     expect(check.likelyRenames).toEqual([]);
+  });
+
+  it('suppresses a like-for-like rename when the table has generated columns', () => {
+    const expected = buildExpectedTableSchema(getYdbEntityMetadata(RsOrder)!);
+    const check = checkTableSchema(
+      expected,
+      description(
+        {
+          id: Type_PrimitiveTypeId.UUID,
+          title: Type_PrimitiveTypeId.UTF8,
+          organizationId: Type_PrimitiveTypeId.UUID,
+          legacy_region: Type_PrimitiveTypeId.UTF8,
+        },
+        ['id'],
+      ),
+    );
+    expect(check.missingColumns).toEqual([['organizationRegionId', 'Utf8']]);
+    expect(check.extraColumns).toEqual(['legacy_region']);
+    expect(check.likelyRenames).toEqual([]);
+  });
+
+  it('suppresses a removed shadow source via previous metadata', () => {
+    const expected = {
+      tableName: 'rs_removed_shadow',
+      columns: { id: 'Uuid', title2: 'Utf8' } as Record<
+        string,
+        'Uuid' | 'Utf8'
+      >,
+      primaryKey: ['id'],
+      indexes: [],
+      previousShadowColumns: ['organizationId'],
+    };
+    const check = checkTableSchema(expected, {
+      columns: new Map([
+        ['id', Type_PrimitiveTypeId.UUID],
+        ['organizationId', Type_PrimitiveTypeId.UTF8],
+      ]),
+      primaryKey: ['id'],
+      indexes: [],
+    });
+    expect(check.missingColumns).toEqual([['title2', 'Utf8']]);
+    expect(check.extraColumns).toEqual(['organizationId']);
+    expect(check.likelyRenames).toEqual([]);
+  });
+
+  it('strict schema construction rejects a malformed shadow relation (B2)', () => {
+    expect(() =>
+      buildExpectedTableSchema(getYdbEntityMetadata(RsDupOwner)!),
+    ).toThrow(/RELATION_SHADOW_COLUMN_COLLISION/);
   });
 });
