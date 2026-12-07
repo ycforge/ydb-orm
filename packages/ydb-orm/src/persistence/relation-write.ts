@@ -57,23 +57,16 @@ function targetComponent(
   column: YdbRelationJoinColumn,
   nav: Record<string, any>,
 ): { present: boolean; value: unknown; stored: unknown } {
-  if (!Object.hasOwn(nav, column.referencedProperty)) {
-    return { present: false, value: undefined, stored: undefined };
-  }
-  const value = nav[column.referencedProperty];
-  if (value === undefined) {
+  const component = readPhysicalKeyComponents(join.target, nav).find(
+    (item) => item.field === column.referencedProperty,
+  );
+  if (!component || !component.present || component.value === undefined) {
     return { present: false, value: undefined, stored: undefined };
   }
   return {
     present: true,
-    value,
-    stored:
-      value === null
-        ? null
-        : convertEnumToStorage(
-            value,
-            enumFor(join.target, column.referencedProperty),
-          ),
+    value: component.value,
+    stored: component.stored,
   };
 }
 
@@ -123,15 +116,16 @@ function assertNoConflict(
 }
 
 function missingComponents(
-  columns: readonly YdbRelationJoinColumn[],
+  join: ResolvedRelationJoin,
   nav: Record<string, any>,
 ): string[] {
-  return columns
+  const components = readPhysicalKeyComponents(join.target, nav);
+  return join.columns
     .filter((column) => {
-      const value = nav[column.referencedProperty];
-      return (
-        !Object.hasOwn(nav, column.referencedProperty) || value === undefined
+      const component = components.find(
+        (item) => item.field === column.referencedProperty,
       );
+      return !component?.present || component.value === undefined;
     })
     .map((column) => column.referencedProperty);
 }
@@ -178,7 +172,7 @@ export function buildRelationWritePlan(
 
     if (navOwn && nav !== undefined) {
       const navObject = nav as Record<string, any>;
-      const missing = missingComponents(join.columns, navObject);
+      const missing = missingComponents(join, navObject);
       if (missing.length) {
         throw new YdbRelationError(
           'RELATION_VALUE_INCOMPLETE',

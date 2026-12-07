@@ -439,6 +439,22 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     source: Record<string, any>,
     action: string,
   ): Record<string, any> {
+    return this.resolveKeyValues(meta, source, action).stored;
+  }
+
+  /**
+   * Resolves and validates the complete physical key. `stored` is used for SQL
+   * binding / eviction; `entity` keeps entity-facing values for public filters
+   * (`find`), where WHERE normalization expects labels, not ordinals.
+   */
+  private resolveKeyValues(
+    meta: YdbEntityMetadata,
+    source: Record<string, any>,
+    action: string,
+  ): {
+    stored: Record<string, any>;
+    entity: Record<string, any>;
+  } {
     const components = readPhysicalKeyComponents(this.entityClass, source);
     const byField = new Map(
       components.map((component) => [component.field, component]),
@@ -477,16 +493,21 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
           .join(', ')} are not supplied`,
       );
     }
-    const filter: Record<string, any> = {};
+
+    const stored: Record<string, any> = {};
+    const entity: Record<string, any> = {};
     for (const field of meta.primaryKeys) {
       const component = byField.get(field);
-      filter[field] =
+      stored[field] = component?.stored ?? source[field];
+      entity[field] =
         source[field] !== undefined ? source[field] : component?.value;
     }
     for (const component of components) {
-      if (component.shadow) filter[component.field] = component.stored;
+      if (!component.shadow) continue;
+      stored[component.field] = component.stored;
+      entity[component.field] = component.stored;
     }
-    return filter;
+    return { stored, entity };
   }
 
   /** Normalize key components to the values actually stored by the SDK. */
@@ -1568,43 +1589,44 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
 
     const join = resolveRelationJoin(this.entityClass, relation);
     const directKeys = join.columns.map((column) => column.referencedProperty);
+    const legacyExplicit =
+      relation.joinColumn !== undefined && relation.inverse === undefined;
 
     if (
-      join.direction === 'owned' &&
-      this.hasUndefinedIdentityComponent(predicate, directKeys)
+      predicate === null &&
+      (legacyExplicit || join.direction === 'inverse')
     ) {
-      throw new YdbRelationError(
-        'RELATION_VALUE_INCOMPLETE',
-        `related filter "${relationPropertyKey}" on ${this.entityClass.name}: ` +
-          `target primary key component(s) contain undefined (expected tuple: ${directKeys.join(', ')})`,
-      );
-    }
-    if (predicate === null && join.direction === 'inverse') {
       throw new Error(
         `Invalid filter on relation "${relationPropertyKey}" of ${this.entityClass.name}: ` +
           `expected an object with conditions on the related entity columns, got null.`,
       );
     }
-    if (
-      this.isAllNullIdentityPredicate(predicate, directKeys, join.direction)
-    ) {
-      return this.buildNullRelationCondition(join, ctx, relationPropertyKey);
-    }
-    if (
-      join.direction === 'owned' &&
-      this.isIncompleteIdentityPredicate(predicate, directKeys)
-    ) {
-      throw new YdbRelationError(
-        'RELATION_VALUE_INCOMPLETE',
-        `related filter "${relation.propertyKey}" on ${this.entityClass.name}: ` +
-          `target primary key component(s) ` +
-          `${directKeys
-            .filter((key) => !Object.hasOwn(predicate as object, key))
-            .map((key) => `"${key}"`)
-            .join(
-              ', ',
-            )} are missing (expected tuple: ${directKeys.join(', ')})`,
-      );
+    if (!legacyExplicit && join.direction === 'owned') {
+      if (this.hasUndefinedIdentityComponent(predicate, directKeys)) {
+        throw new YdbRelationError(
+          'RELATION_VALUE_INCOMPLETE',
+          `related filter "${relationPropertyKey}" on ${this.entityClass.name}: ` +
+            `target primary key component(s) contain undefined (expected tuple: ${directKeys.join(', ')})`,
+        );
+      }
+      if (
+        this.isAllNullIdentityPredicate(predicate, directKeys, join.direction)
+      ) {
+        return this.buildNullRelationCondition(join, ctx, relationPropertyKey);
+      }
+      if (this.isIncompleteIdentityPredicate(predicate, directKeys)) {
+        throw new YdbRelationError(
+          'RELATION_VALUE_INCOMPLETE',
+          `related filter "${relationPropertyKey}" on ${this.entityClass.name}: ` +
+            `target primary key component(s) ` +
+            `${directKeys
+              .filter((key) => !Object.hasOwn(predicate as object, key))
+              .map((key) => `"${key}"`)
+              .join(
+                ', ',
+              )} are missing (expected tuple: ${directKeys.join(', ')})`,
+        );
+      }
     }
 
     // Existing explicit declaration: preserve the legacy SQL shape and error
@@ -1958,8 +1980,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
 
     const columnCount = join.columns.length;
     const parameterBudget = Math.floor(MAX_IN_CLAUSE_VALUES / columnCount);
-    const remainingParameters =
-      MAX_IN_CLAUSE_VALUES - innerCtx.keys.length - ctx.keys.length;
+    const remainingParameters = MAX_IN_CLAUSE_VALUES - innerCtx.keys.length;
     const totalBudget = Math.floor(remainingParameters / columnCount);
     const maxIdentities = Math.min(parameterBudget, totalBudget);
     if (maxIdentities < 1) {
@@ -2981,7 +3002,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       if (pkFields.includes(key)) continue;
       query.parameter(key, mapToYdb(dbSchema[key], value, key));
     }
-    this.bindParams(query, pkFilter, pkFields, dbSchema);
+    this.bindNormalizedParams(query, pkFilter, pkFields, dbSchema);
 
     const rows = await this.executeQuery<Record<string, any>[][]>(
       query,
@@ -3449,16 +3470,17 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         );
       }
     }
-    const filter = this.requirePkValues(
+    const keyValues = this.resolveKeyValues(
       meta,
       typeof pkValue === 'object' && pkValue !== null
         ? pkValue
         : { [pkFields[0]]: pkValue },
       'delete',
     );
+    const filter = keyValues.stored;
 
     if (getLifecycleHooks(this.entityClass).beforeRemove.length) {
-      const entity = await this.find(filter, options);
+      const entity = await this.find(keyValues.entity, options);
       if (!entity) return null;
       await this.callHooks('beforeRemove', entity);
     }

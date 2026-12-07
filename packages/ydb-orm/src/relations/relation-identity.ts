@@ -88,6 +88,9 @@ export function readOwnedTuple(
     nav !== null && typeof nav === 'object'
       ? (nav as Record<string, any>)
       : undefined;
+  const navComponents = navObject
+    ? readPhysicalKeyComponents(join.target, navObject)
+    : undefined;
   const declaredEntity =
     join.direction === 'inverse' ? join.target : join.owner;
 
@@ -100,11 +103,16 @@ export function readOwnedTuple(
     let value: unknown;
     let known = false;
     let fromNav = false;
+    let navStored: unknown;
 
-    if (navObject && Object.hasOwn(navObject, column.referencedProperty)) {
-      value = navObject[column.referencedProperty];
+    const navComponent = navComponents?.find(
+      (component) => component.field === column.referencedProperty,
+    );
+    if (navComponent?.present) {
+      value = navComponent.value;
       known = value !== undefined;
       fromNav = true;
+      navStored = navComponent.stored;
     }
     if (
       !known &&
@@ -134,12 +142,7 @@ export function readOwnedTuple(
     present += 1;
     values.push(value);
     if (fromNav) {
-      stored.push(
-        convertEnumToStorage(
-          value,
-          enumFor(join.target, column.referencedProperty),
-        ),
-      );
+      stored.push(navStored);
     } else if (column.sourceProperty !== undefined) {
       stored.push(
         convertEnumToStorage(
@@ -209,24 +212,12 @@ export function tupleKey(
   );
 }
 
-/** Canonical key of a target entity's complete primary key tuple. */
+/** Canonical key of a target entity's complete physical primary key tuple. */
 export function targetTupleKey(
   target: typeof YdbBaseEntity,
   entity: Record<string, any>,
 ): string | undefined {
-  const meta = getYdbEntityMetadata(target);
-  if (!meta) return undefined;
-  const stored: unknown[] = [];
-  for (const property of meta.primaryKeys) {
-    const value = entity[property];
-    if (value === undefined || value === null) return undefined;
-    stored.push(convertEnumToStorage(value, enumFor(target, property)));
-  }
-  return valueIdentityKey(
-    stored.map((value, index) =>
-      canonicalStoredValue(meta.schema[meta.primaryKeys[index]], value),
-    ),
-  );
+  return physicalTupleKey(target, entity);
 }
 
 export interface PhysicalKeyComponent {
