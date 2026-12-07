@@ -1,0 +1,358 @@
+import type { YdbBaseEntity } from '../entity/base-entity.js';
+import type { YdbPrimitive } from '../core/types.js';
+import { getYdbEntityMetadata } from '../metadata/entity-metadata.js';
+import {
+  getYdbEnumMetadata,
+  type YdbEnumMeta,
+} from '../decorators/enum.decorator.js';
+import { canonicalStoredValue } from '../core/canonical-value.js';
+import { valueIdentityKey } from '../core/value-identity.js';
+import {
+  getEntityJoinModel,
+  getShadowJoinColumns,
+  type ResolvedRelationJoin,
+  type YdbRelationJoinColumn,
+} from './relation-join-columns.js';
+import {
+  getShadowValue,
+  hasShadowValue,
+} from '../persistence/relation-shadow-store.js';
+
+export type OwnedTupleState = 'absent' | 'null' | 'partial' | 'complete';
+
+export interface OwnedTuple {
+  state: OwnedTupleState;
+  /** Entity-facing values (enum string for Int32 enums), one per column. */
+  values: unknown[];
+  /** Storage values after enum conversion, one per column. */
+  stored: unknown[];
+  /** Canonical identity key; only for 'complete'. */
+  key?: string;
+}
+
+function enumFor(
+  target: new (...args: any[]) => any,
+  property: string,
+): YdbEnumMeta | undefined {
+  return getYdbEnumMetadata(target).find(
+    (item) => item.propertyKey === property,
+  );
+}
+
+/**
+ * Converts an entity-facing value to the value actually stored by YDB.
+ * Idempotent for values that already are storage values (`Int32` enum index).
+ */
+export function convertEnumToStorage(
+  value: unknown,
+  enumMeta: YdbEnumMeta | undefined,
+): unknown {
+  if (!enumMeta || value === null || value === undefined) return value;
+  if (enumMeta.storage === 'Int32' && typeof value === 'number') {
+    if (
+      Number.isInteger(value) &&
+      value >= 0 &&
+      value < enumMeta.values.length
+    ) {
+      return value;
+    }
+  }
+  let str: string;
+  if (typeof value === 'string') {
+    str = value;
+  } else if (
+    typeof value === 'number' ||
+    typeof value === 'bigint' ||
+    typeof value === 'boolean'
+  ) {
+    str = String(value);
+  } else {
+    throw new Error(
+      `Invalid enum value for field "${enumMeta.propertyKey}": expected a string or number.`,
+    );
+  }
+  if (!enumMeta.values.includes(str)) {
+    throw new Error(
+      `Invalid enum value "${String(value)}" for field "${enumMeta.propertyKey}". Allowed: ${enumMeta.values.join(', ')}`,
+    );
+  }
+  return enumMeta.storage === 'Int32' ? enumMeta.values.indexOf(str) : str;
+}
+
+/**
+ * Reads the relation FK tuple of an instance/patch from, in priority order,
+ * the navigation object, a declared (or adopted) column, and the shadow store.
+ */
+export function readOwnedTuple(
+  owner: typeof YdbBaseEntity,
+  join: ResolvedRelationJoin,
+  source: Record<string, any>,
+): OwnedTuple {
+  const relation = join.relation;
+  const nav = Object.hasOwn(source, relation.propertyKey)
+    ? source[relation.propertyKey]
+    : undefined;
+  const navObject =
+    nav !== null && typeof nav === 'object'
+      ? (nav as Record<string, any>)
+      : undefined;
+  const declaredEntity =
+    join.direction === 'inverse' ? join.target : join.owner;
+
+  const values: unknown[] = [];
+  const stored: unknown[] = [];
+  let nulls = 0;
+  let present = 0;
+
+  for (const column of join.columns) {
+    let value: unknown;
+    let known = false;
+    let fromNav = false;
+
+    if (navObject && Object.hasOwn(navObject, column.referencedProperty)) {
+      value = navObject[column.referencedProperty];
+      known = value !== undefined;
+      fromNav = true;
+    }
+    if (
+      !known &&
+      column.sourceProperty !== undefined &&
+      Object.hasOwn(source, column.sourceProperty)
+    ) {
+      value = source[column.sourceProperty];
+      known = value !== undefined;
+    }
+    if (!known && hasShadowValue(source, column.databaseName)) {
+      value = getShadowValue(source, column.databaseName);
+      known = true;
+    }
+
+    if (!known) {
+      values.push(undefined);
+      stored.push(undefined);
+      continue;
+    }
+    if (value === null) {
+      nulls += 1;
+      values.push(null);
+      stored.push(null);
+      continue;
+    }
+
+    present += 1;
+    values.push(value);
+    if (fromNav) {
+      stored.push(
+        convertEnumToStorage(
+          value,
+          enumFor(join.target, column.referencedProperty),
+        ),
+      );
+    } else if (column.sourceProperty !== undefined) {
+      stored.push(
+        convertEnumToStorage(
+          value,
+          enumFor(declaredEntity, column.sourceProperty),
+        ),
+      );
+    } else {
+      stored.push(value);
+    }
+  }
+
+  let state: OwnedTupleState;
+  if (present === join.columns.length) {
+    state = 'complete';
+  } else if (present === 0) {
+    state = nulls > 0 ? 'null' : 'absent';
+  } else {
+    state = 'partial';
+  }
+
+  return {
+    state,
+    values,
+    stored,
+    key:
+      state === 'complete'
+        ? valueIdentityKey(
+            stored.map((value, index) =>
+              canonicalStoredValue(
+                relationIdentityType(join, join.columns[index]),
+                value,
+              ),
+            ),
+          )
+        : undefined,
+  };
+}
+
+/**
+ * Type used for relation identity comparison of a component. For declared
+ * explicit columns the referenced target PK type wins: the owner column may
+ * legitimately differ (legacy declarations are unchanged), while the identity
+ * of the target row is defined by its PK type.
+ */
+function relationIdentityType(
+  join: ResolvedRelationJoin,
+  column: YdbRelationJoinColumn,
+): YdbPrimitive {
+  if (column.shadow) return column.type;
+  const referencedEntity =
+    join.direction === 'inverse' ? join.owner : join.target;
+  const referencedType =
+    getYdbEntityMetadata(referencedEntity)?.schema[column.referencedProperty];
+  return referencedType ?? column.type;
+}
+
+/** Canonical key of an arbitrary complete stored tuple for the given columns. */
+export function tupleKey(
+  columns: readonly { type: YdbPrimitive }[],
+  stored: readonly unknown[],
+): string {
+  return valueIdentityKey(
+    stored.map((value, index) =>
+      canonicalStoredValue(columns[index].type, value),
+    ),
+  );
+}
+
+/** Canonical key of a target entity's complete primary key tuple. */
+export function targetTupleKey(
+  target: typeof YdbBaseEntity,
+  entity: Record<string, any>,
+): string | undefined {
+  const meta = getYdbEntityMetadata(target);
+  if (!meta) return undefined;
+  const stored: unknown[] = [];
+  for (const property of meta.primaryKeys) {
+    const value = entity[property];
+    if (value === undefined || value === null) return undefined;
+    stored.push(convertEnumToStorage(value, enumFor(target, property)));
+  }
+  return valueIdentityKey(
+    stored.map((value, index) =>
+      canonicalStoredValue(meta.schema[meta.primaryKeys[index]], value),
+    ),
+  );
+}
+
+export interface PhysicalKeyComponent {
+  field: string;
+  type: YdbPrimitive;
+  shadow: boolean;
+  present: boolean;
+  /** Entity-facing value when present. */
+  value: unknown;
+  /** Storage-normalized value when present. */
+  stored: unknown;
+  relationProperty?: string;
+}
+
+function shadowColumnRelation(
+  owner: typeof YdbBaseEntity,
+  databaseName: string,
+): { column: YdbRelationJoinColumn; relationProperty: string } | undefined {
+  const model = getEntityJoinModel(owner);
+  for (const relation of model.byProperty.values()) {
+    if (relation.direction !== 'owned') continue;
+    const column = relation.columns.find(
+      (candidate) => candidate.databaseName === databaseName,
+    );
+    if (column) {
+      return { column, relationProperty: relation.relation.propertyKey };
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Reads the physical primary key components of an instance/patch: declared
+ * components first, then shadow components resolved from the navigation
+ * object or the shadow store.
+ */
+export function readPhysicalKeyComponents(
+  owner: typeof YdbBaseEntity,
+  source: Record<string, any>,
+): PhysicalKeyComponent[] {
+  const meta = getYdbEntityMetadata(owner);
+  if (!meta) return [];
+  const model = getEntityJoinModel(owner);
+  const result: PhysicalKeyComponent[] = [];
+
+  for (const field of model.physicalPrimaryKeys) {
+    const relationEntry = shadowColumnRelation(owner, field);
+    const declaredType = meta.schema[field];
+    const type = relationEntry?.column.type ?? declaredType;
+    let value: unknown;
+    let known = false;
+    let enumMeta: YdbEnumMeta | undefined;
+
+    if (Object.hasOwn(source, field)) {
+      value = source[field];
+      known = value !== undefined;
+      enumMeta = relationEntry
+        ? enumFor(owner, relationEntry.column.referencedProperty)
+        : enumFor(owner, field);
+    }
+    if (!known && relationEntry) {
+      const nav = source[relationEntry.relationProperty];
+      if (
+        nav !== null &&
+        typeof nav === 'object' &&
+        Object.hasOwn(nav, relationEntry.column.referencedProperty)
+      ) {
+        value = (nav as Record<string, unknown>)[
+          relationEntry.column.referencedProperty
+        ];
+        known = value !== undefined;
+        enumMeta = enumFor(owner, relationEntry.column.referencedProperty);
+      }
+    }
+    if (!known && relationEntry && hasShadowValue(source, field)) {
+      value = getShadowValue(source, field);
+      known = value !== undefined;
+      enumMeta = undefined;
+    }
+
+    result.push({
+      field,
+      type,
+      shadow: !declaredType,
+      present: known,
+      value,
+      stored: known ? convertEnumToStorage(value, enumMeta) : undefined,
+      relationProperty: relationEntry?.relationProperty,
+    });
+  }
+
+  return result;
+}
+
+/** Canonical key of the complete physical primary key, when fully present. */
+export function physicalTupleKey(
+  owner: typeof YdbBaseEntity,
+  source: Record<string, any>,
+): string | undefined {
+  const components = readPhysicalKeyComponents(owner, source);
+  if (
+    components.length === 0 ||
+    components.some((component) => !component.present)
+  ) {
+    return undefined;
+  }
+  return tupleKey(
+    components.map((component) => ({
+      name: component.field,
+      type: component.type,
+    })),
+    components.map((component) => component.stored),
+  );
+}
+
+/** Shadow join columns of an entity (re-exported for persistence callers). */
+export function shadowColumnsOf(
+  target: typeof YdbBaseEntity,
+): readonly YdbRelationJoinColumn[] {
+  return getShadowJoinColumns(target);
+}

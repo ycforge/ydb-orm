@@ -1,0 +1,304 @@
+import type { YdbBaseEntity } from '../entity/base-entity.js';
+import { YdbRelationError } from '../core/relation-error.js';
+import { canonicalStoredValue } from '../core/canonical-value.js';
+import {
+  getYdbRelationsMetadata,
+  type RelationMetadata,
+} from '../decorators/relation.decorators.js';
+import {
+  resolveRelationJoin,
+  type ResolvedRelationJoin,
+  type YdbRelationJoinColumn,
+} from '../relations/relation-join-columns.js';
+import {
+  convertEnumToStorage,
+  readPhysicalKeyComponents,
+} from '../relations/relation-identity.js';
+import {
+  getYdbEnumMetadata,
+  type YdbEnumMeta,
+} from '../decorators/enum.decorator.js';
+
+export type RelationWriteScope = 'insert' | 'update' | 'patch';
+
+export interface RelationWriteValue {
+  column: YdbRelationJoinColumn;
+  /** Already enum-converted / storage-normalized. */
+  value: unknown;
+}
+
+export interface RelationWritePlan {
+  relation: RelationMetadata;
+  join: ResolvedRelationJoin;
+  /** Only columns the operation supplies. Empty means "leave unchanged". */
+  values: RelationWriteValue[];
+  /** All components explicitly NULL. */
+  nullRelation: boolean;
+}
+
+function where(
+  owner: typeof YdbBaseEntity,
+  relation: RelationMetadata,
+): string {
+  return `${relation.type} "${relation.propertyKey}" on ${owner.name}`;
+}
+
+function enumFor(
+  target: new (...args: any[]) => any,
+  property: string,
+): YdbEnumMeta | undefined {
+  return getYdbEnumMetadata(target).find(
+    (item) => item.propertyKey === property,
+  );
+}
+
+function targetComponent(
+  join: ResolvedRelationJoin,
+  column: YdbRelationJoinColumn,
+  nav: Record<string, any>,
+): { present: boolean; value: unknown; stored: unknown } {
+  if (!Object.hasOwn(nav, column.referencedProperty)) {
+    return { present: false, value: undefined, stored: undefined };
+  }
+  const value = nav[column.referencedProperty];
+  if (value === undefined) {
+    return { present: false, value: undefined, stored: undefined };
+  }
+  return {
+    present: true,
+    value,
+    stored:
+      value === null
+        ? null
+        : convertEnumToStorage(
+            value,
+            enumFor(join.target, column.referencedProperty),
+          ),
+  };
+}
+
+function declaredComponent(
+  owner: typeof YdbBaseEntity,
+  column: YdbRelationJoinColumn,
+  source: Record<string, any>,
+): { present: boolean; stored: unknown } {
+  if (
+    column.sourceProperty === undefined ||
+    !Object.hasOwn(source, column.sourceProperty)
+  ) {
+    return { present: false, stored: undefined };
+  }
+  const value = source[column.sourceProperty];
+  if (value === undefined) return { present: false, stored: undefined };
+  return {
+    present: true,
+    stored:
+      value === null
+        ? null
+        : convertEnumToStorage(value, enumFor(owner, column.sourceProperty)),
+  };
+}
+
+function assertNoConflict(
+  owner: typeof YdbBaseEntity,
+  relation: RelationMetadata,
+  columns: readonly YdbRelationJoinColumn[],
+  navStored: readonly unknown[],
+  source: Record<string, any>,
+): void {
+  columns.forEach((column, index) => {
+    const declared = declaredComponent(owner, column, source);
+    if (!declared.present) return;
+    if (
+      canonicalStoredValue(column.type, declared.stored) !==
+      canonicalStoredValue(column.type, navStored[index])
+    ) {
+      throw new YdbRelationError(
+        'RELATION_VALUE_CONFLICT',
+        `${where(owner, relation)}: declared "${column.sourceProperty}" and the navigation object disagree ` +
+          `on the relation identity (component "${column.referencedProperty}")`,
+      );
+    }
+  });
+}
+
+function missingComponents(
+  columns: readonly YdbRelationJoinColumn[],
+  nav: Record<string, any>,
+): string[] {
+  return columns
+    .filter((column) => {
+      const value = nav[column.referencedProperty];
+      return (
+        !Object.hasOwn(nav, column.referencedProperty) || value === undefined
+      );
+    })
+    .map((column) => column.referencedProperty);
+}
+
+/**
+ * Builds the relation write plan for one entity/patch.
+ *
+ * Deterministic and side-effect free (`REL-WRITE-05`): the same inputs always
+ * produce the same plan, so a retry re-executes identical SQL/parameters.
+ */
+export function buildRelationWritePlan(
+  owner: typeof YdbBaseEntity,
+  source: Record<string, any>,
+  scope: RelationWriteScope,
+): readonly RelationWritePlan[] {
+  const plans: RelationWritePlan[] = [];
+
+  for (const relation of getYdbRelationsMetadata(owner)) {
+    if (relation.type !== 'many-to-one' && relation.type !== 'one-to-one') {
+      continue;
+    }
+    const join = resolveRelationJoin(owner, relation);
+    const navOwn = Object.hasOwn(source, relation.propertyKey);
+    const nav = navOwn ? source[relation.propertyKey] : undefined;
+
+    if (
+      navOwn &&
+      nav !== null &&
+      nav !== undefined &&
+      (typeof nav !== 'object' || Array.isArray(nav))
+    ) {
+      throw new YdbRelationError(
+        'RELATION_VALUE_INCOMPLETE',
+        `${where(owner, relation)}: a navigation value must be a target object, got ${Array.isArray(nav) ? 'array' : typeof nav}`,
+      );
+    }
+
+    if (navOwn && nav === null) {
+      plans.push(nullPlan(owner, relation, join));
+      continue;
+    }
+
+    if (navOwn && nav !== undefined) {
+      const navObject = nav as Record<string, any>;
+      const missing = missingComponents(join.columns, navObject);
+      if (missing.length) {
+        throw new YdbRelationError(
+          'RELATION_VALUE_INCOMPLETE',
+          `${where(owner, relation)}: navigation object is missing target primary key component(s) ` +
+            `${missing.map((name) => `"${name}"`).join(', ')} of ${join.target.name} ` +
+            `(expected tuple: ${join.columns.map((column) => column.referencedProperty).join(', ')})`,
+        );
+      }
+      const components = join.columns.map((column) =>
+        targetComponent(join, column, navObject),
+      );
+      const nullCount = components.filter(
+        (component) => component.stored === null,
+      ).length;
+      if (nullCount > 0 && nullCount < components.length) {
+        throw new YdbRelationError(
+          'RELATION_VALUE_INCOMPLETE',
+          `${where(owner, relation)}: navigation object mixes null and non-null target primary key components`,
+        );
+      }
+      if (nullCount === components.length) {
+        plans.push(nullPlan(owner, relation, join));
+        continue;
+      }
+
+      const navStored = components.map((component) => component.stored);
+      assertNoConflict(owner, relation, join.columns, navStored, source);
+
+      if (scope === 'patch' && join.columns.some((column) => column.primary)) {
+        throw new Error(
+          `Cannot update primary relation "${relation.propertyKey}" of ${owner.name}: ` +
+            `primary key columns cannot be changed by updateBy(). ` +
+            `Delete and re-insert the row instead.`,
+        );
+      }
+
+      if (scope === 'update' && join.columns.some((column) => column.primary)) {
+        const physicalKey = readPhysicalKeyComponents(owner, source);
+        const supplied = new Set(
+          join.columns.map((column) => column.databaseName),
+        );
+        for (const component of physicalKey) {
+          if (
+            component.shadow &&
+            !supplied.has(component.field) &&
+            !component.present
+          ) {
+            throw new YdbRelationError(
+              'RELATION_VALUE_REQUIRED',
+              `${where(owner, relation)}: component "${component.field}" is not supplied`,
+            );
+          }
+        }
+      }
+
+      plans.push({
+        relation,
+        join,
+        values: join.columns.map((column, index) => ({
+          column,
+          value: navStored[index],
+        })),
+        nullRelation: false,
+      });
+      continue;
+    }
+
+    const declared = join.columns.map((column) =>
+      declaredComponent(owner, column, source),
+    );
+    const hasDeclared = declared.some((component) => component.present);
+
+    if (scope === 'insert') {
+      if (hasDeclared) continue;
+      if (join.columns.some((column) => column.primary)) {
+        const missing = join.columns
+          .filter((column) => column.primary)
+          .map((column) => column.databaseName);
+        throw new YdbRelationError(
+          'RELATION_VALUE_REQUIRED',
+          `${where(owner, relation)}: primary relation component(s) ${missing
+            .map((name) => `"${name}"`)
+            .join(', ')} are not supplied`,
+        );
+      }
+      continue;
+    }
+
+    if (scope === 'update' && join.columns.some((column) => column.primary)) {
+      const physicalKey = readPhysicalKeyComponents(owner, source);
+      const missing = physicalKey.filter(
+        (component) => component.shadow && !component.present,
+      );
+      if (missing.length) {
+        throw new YdbRelationError(
+          'RELATION_VALUE_REQUIRED',
+          `${where(owner, relation)}: primary relation component(s) ${missing
+            .map((component) => `"${component.field}"`)
+            .join(', ')} are not supplied`,
+        );
+      }
+    }
+  }
+
+  return plans;
+}
+
+function nullPlan(
+  owner: typeof YdbBaseEntity,
+  relation: RelationMetadata,
+  join: ResolvedRelationJoin,
+): RelationWritePlan {
+  if (join.columns.some((column) => column.primary)) {
+    throw new YdbRelationError(
+      'RELATION_VALUE_REQUIRED',
+      `${where(owner, relation)}: a primary relation cannot be null`,
+    );
+  }
+  return {
+    relation,
+    join,
+    values: join.columns.map((column) => ({ column, value: null })),
+    nullRelation: true,
+  };
+}

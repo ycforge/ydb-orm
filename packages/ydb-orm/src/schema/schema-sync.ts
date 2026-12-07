@@ -39,6 +39,8 @@ import {
   YdbTtlMetadata,
   YdbTtlUnit,
 } from '../decorators/ttl.decorator.js';
+import { getEntityJoinModel } from '../relations/relation-join-columns.js';
+import type { YdbBaseEntity } from '../entity/base-entity.js';
 
 /** Expected secondary index of the table. */
 export interface ExpectedIndex {
@@ -78,6 +80,8 @@ export interface ExpectedTableSchema {
   primaryKey: string[];
   indexes: ExpectedIndex[];
   ttl?: YdbTtlMetadata;
+  /** Relation-owned shadow columns (physical names, declaration order). */
+  shadowColumns?: string[];
 }
 
 /** Normalized description of an existing table from DescribeTable. */
@@ -255,6 +259,10 @@ export function buildExpectedTableSchema(
   for (const ef of meta.encryptedFields) {
     if (ef.blindIndex) columns[blindIndexColumnName(ef.propertyKey)] = 'Utf8';
   }
+  const joinModel = getEntityJoinModel(meta.target as typeof YdbBaseEntity);
+  for (const column of joinModel.shadowColumns) {
+    columns[column.databaseName] = column.type;
+  }
 
   if (meta.primaryKeys.length === 0) {
     throw new Error(
@@ -263,7 +271,7 @@ export function buildExpectedTableSchema(
     );
   }
 
-  const primaryKey = [...meta.primaryKeys];
+  const primaryKey = [...joinModel.physicalPrimaryKeys];
 
   for (const pk of primaryKey) {
     if (!columns[pk]) {
@@ -303,6 +311,13 @@ export function buildExpectedTableSchema(
     primaryKey,
     indexes,
     ttl: ttlOptions,
+    ...(joinModel.shadowColumns.length
+      ? {
+          shadowColumns: joinModel.shadowColumns.map(
+            (column) => column.databaseName,
+          ),
+        }
+      : {}),
   };
 }
 
@@ -545,6 +560,15 @@ function detectLikelyRenames(
 
   const from = extraColumns[0];
   const [to, toType] = missingColumns[0];
+
+  // Relation-owned shadow columns are never rename candidates: their names
+  // are derived metadata, so a change is a relation change, not a rename.
+  if (
+    expected.shadowColumns?.includes(from) ||
+    expected.shadowColumns?.includes(to)
+  ) {
+    return [];
+  }
 
   // Type match: the necessary condition for "it is the same column".
   const actualTypeId = existing.columns.get(from);

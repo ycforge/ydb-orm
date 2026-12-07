@@ -8,6 +8,7 @@ import {
 } from '../decorators/relation.decorators.js';
 import type { QueryOptions } from '../core/query-options.js';
 import type { YdbExecutor, YdbQuery } from '../core/interfaces.js';
+import type { YdbPrimitive } from '../core/types.js';
 import type {
   YdbBlindIndexProvider,
   YdbEncryptionProvider,
@@ -33,6 +34,14 @@ import {
   type ResolvedJoinTable,
 } from './resolve-join-table.js';
 import { valueIdentityKey } from '../core/value-identity.js';
+import { resolveRelationJoin } from './relation-join-columns.js';
+import {
+  physicalTupleKey,
+  readOwnedTuple,
+  readPhysicalKeyComponents,
+  targetTupleKey,
+} from './relation-identity.js';
+import { YdbRelationError } from '../core/relation-error.js';
 
 /** Canonical value key for relations (#174): Bytes and Date are compared by
  * value, not by reference (hydration creates independent Uint8Array/Date
@@ -124,6 +133,31 @@ export class YdbEntityRelations<T extends YdbBaseEntity> {
     return targetPersistence.fetchByColumnIn(
       column,
       values,
+      options,
+      hydration,
+    );
+  }
+
+  /**
+   * Batch load by composite FK tuples, delegating to the target persistence.
+   */
+  private async fetchByJoinTuples(
+    Target: typeof YdbBaseEntity,
+    columns: readonly {
+      name: string;
+      type: YdbPrimitive;
+    }[],
+    tuples: readonly (readonly unknown[])[],
+    options?: QueryOptions,
+    hydration?: { afterFind?: boolean },
+  ): Promise<YdbBaseEntity[]> {
+    const targetPersistence = this.createTargetPersistence(
+      Target,
+      options?.trx,
+    );
+    return targetPersistence.fetchByJoinTuples(
+      columns,
+      tuples,
       options,
       hydration,
     );
@@ -386,56 +420,141 @@ export class YdbEntityRelations<T extends YdbBaseEntity> {
     const constructor = items[0].constructor as typeof YdbBaseEntity;
 
     if (rel.type === 'one-to-many') {
-      const joinColumnName = resolveRelationJoinColumn(rel.joinColumn, {
-        entityName: constructor.name,
-        relationPropertyKey: rel.propertyKey,
-      });
-      const pkField = getPrimaryKey(constructor);
+      if (rel.joinColumn !== undefined && rel.inverse === undefined) {
+        const joinColumnName = resolveRelationJoinColumn(rel.joinColumn, {
+          entityName: constructor.name,
+          relationPropertyKey: rel.propertyKey,
+        });
+        const pkField = getPrimaryKey(constructor);
+
+        if (strict) {
+          for (const item of items) {
+            if ((item as any)[pkField] === undefined) {
+              throw new Error(
+                `Cannot load one-to-many relation "${rel.propertyKey}": ` +
+                  `primary key "${pkField}" is undefined on ${constructor.name}`,
+              );
+            }
+          }
+        }
+
+        // null PKs are left out of the IN (...) — their groups are empty ([]) even
+        // without them. In strict mode (public loadRelations) we still assign [],
+        // as before #16; in the eager path an empty key list is simply skipped.
+        const pks = dedupeInValues(
+          items
+            .map((item) => (item as any)[pkField])
+            .filter((v) => v !== undefined && v !== null),
+        );
+        if (!pks.length && !strict) return [];
+
+        const children = await this.fetchByColumnIn(
+          Target,
+          joinColumnName,
+          pks,
+          options,
+          hydration,
+        );
+
+        const byFk = new Map<string, YdbBaseEntity[]>();
+        for (const child of children) {
+          const fk = (child as any)[joinColumnName];
+          const group = byFk.get(relationKey(fk));
+          if (group) {
+            group.push(child);
+          } else {
+            byFk.set(relationKey(fk), [child]);
+          }
+        }
+
+        // A copy of the array per instance: two instances sharing one PK must not
+        // share a single array (each used to have its own findAll).
+        for (const item of items) {
+          const group = byFk.get(relationKey((item as any)[pkField]));
+          (item as any)[rel.propertyKey] = group ? [...group] : [];
+        }
+        return children;
+      }
+
+      const join = resolveRelationJoin(constructor, rel);
+      const parentKeys = items.map((item) =>
+        readPhysicalKeyComponents(constructor, item as Record<string, any>),
+      );
 
       if (strict) {
-        for (const item of items) {
-          if ((item as any)[pkField] === undefined) {
+        for (const components of parentKeys) {
+          const missing = components.find(
+            (component) =>
+              !component.present ||
+              component.value === undefined ||
+              component.value === null,
+          );
+          if (missing) {
             throw new Error(
               `Cannot load one-to-many relation "${rel.propertyKey}": ` +
-                `primary key "${pkField}" is undefined on ${constructor.name}`,
+                `primary key "${missing.field}" is undefined on ${constructor.name}`,
             );
           }
         }
       }
 
-      // null PKs are left out of the IN (...) — their groups are empty ([]) even
-      // without them. In strict mode (public loadRelations) we still assign [],
-      // as before #16; in the eager path an empty key list is simply skipped.
-      const pks = dedupeInValues(
-        items
-          .map((item) => (item as any)[pkField])
-          .filter((v) => v !== undefined && v !== null),
-      );
-      if (!pks.length && !strict) return [];
+      const parentTuples = parentKeys
+        .filter(
+          (components) =>
+            components.length > 0 &&
+            components.every(
+              (component) =>
+                component.present &&
+                component.value !== undefined &&
+                component.value !== null,
+            ),
+        )
+        .map((components) => components.map((component) => component.stored));
+      if (!parentTuples.length && !strict) return [];
 
-      const children = await this.fetchByColumnIn(
+      const children = await this.fetchByJoinTuples(
         Target,
-        joinColumnName,
-        pks,
+        join.columns.map((column) => ({
+          name: column.databaseName,
+          type: column.type,
+        })),
+        parentTuples,
         options,
         hydration,
       );
 
-      const byFk = new Map<string, YdbBaseEntity[]>();
+      const byKey = new Map<string, YdbBaseEntity[]>();
       for (const child of children) {
-        const fk = (child as any)[joinColumnName];
-        const group = byFk.get(relationKey(fk));
+        const tuple = readOwnedTuple(
+          Target,
+          join,
+          child as Record<string, any>,
+        );
+        if (tuple.state === 'partial') {
+          throw new YdbRelationError(
+            'RELATION_STORED_VALUE_INCOMPLETE',
+            `one-to-many "${rel.propertyKey}" on ${Target.name}: stored foreign key is partially null ` +
+              `(${join.columns
+                .map(
+                  (column, index) =>
+                    `${column.databaseName} ${tuple.values[index] === null ? 'NULL' : 'set'}`,
+                )
+                .join(', ')})`,
+          );
+        }
+        if (tuple.state !== 'complete' || tuple.key === undefined) continue;
+        const group = byKey.get(tuple.key);
         if (group) {
           group.push(child);
         } else {
-          byFk.set(relationKey(fk), [child]);
+          byKey.set(tuple.key, [child]);
         }
       }
 
-      // A copy of the array per instance: two instances sharing one PK must not
-      // share a single array (each used to have its own findAll).
-      for (const item of items) {
-        const group = byFk.get(relationKey((item as any)[pkField]));
+      for (let index = 0; index < items.length; index += 1) {
+        const item = items[index];
+        const key = physicalTupleKey(constructor, item as Record<string, any>);
+        const group = key !== undefined ? byKey.get(key) : undefined;
         (item as any)[rel.propertyKey] = group ? [...group] : [];
       }
       return children;
@@ -505,48 +624,75 @@ export class YdbEntityRelations<T extends YdbBaseEntity> {
     }
 
     // many-to-one / one-to-one
-    const joinColumnName = resolveRelationJoinColumn(rel.joinColumn, {
-      entityName: constructor.name,
-      relationPropertyKey: rel.propertyKey,
-    });
-    const targetPk = getPrimaryKey(Target);
+    const join = resolveRelationJoin(constructor, rel);
+    const tuples = items.map((item) =>
+      readOwnedTuple(constructor, join, item as Record<string, any>),
+    );
 
     if (strict) {
-      for (const item of items) {
-        if ((item as any)[joinColumnName] === undefined) {
+      for (const tuple of tuples) {
+        if (tuple.state === 'absent') {
           throw new Error(
             `Cannot load relation "${rel.propertyKey}": ` +
-              `join column "${joinColumnName}" is undefined on ${constructor.name}`,
+              `join column "${join.columns.map((column) => column.databaseName).join(', ')}" is undefined on ${constructor.name}`,
           );
         }
       }
     }
 
-    // null FKs are left out of the IN (...) — they are assigned null, as
-    // find() with a "PK = NULL" condition would return (empty result).
-    const fks = dedupeInValues(
-      items
-        .map((item) => (item as any)[joinColumnName])
-        .filter((v) => v !== undefined && v !== null),
-    );
-    if (!fks.length && !strict) return [];
+    for (const tuple of tuples) {
+      if (tuple.state === 'partial') {
+        throw new YdbRelationError(
+          'RELATION_STORED_VALUE_INCOMPLETE',
+          `${rel.type} "${rel.propertyKey}" on ${constructor.name}: stored foreign key is partially null ` +
+            `(${join.columns
+              .map(
+                (column, index) =>
+                  `${column.databaseName} ${tuple.values[index] === null ? 'NULL' : 'set'}`,
+              )
+              .join(', ')})`,
+        );
+      }
+    }
 
-    const parents = await this.fetchByColumnIn(
-      Target,
-      targetPk,
-      fks,
-      options,
-      hydration,
+    // null/absent relation values are left out of the IN (...) — they are
+    // assigned null, as find() with a "PK = NULL" condition would return.
+    const complete = tuples.filter(
+      (tuple) => tuple.state === 'complete' && tuple.key !== undefined,
     );
+    if (!complete.length && !strict) return [];
+
+    const storedTuples = complete.map((tuple) => tuple.stored);
+    const parents =
+      join.columns.length === 1
+        ? await this.fetchByColumnIn(
+            Target,
+            join.columns[0].referencedProperty,
+            storedTuples.map((values) => values[0]),
+            options,
+            hydration,
+          )
+        : await this.fetchByJoinTuples(
+            Target,
+            join.columns.map((column) => ({
+              name: column.referencedProperty,
+              type: column.type,
+            })),
+            storedTuples,
+            options,
+            hydration,
+          );
 
     const byPk = new Map<string, YdbBaseEntity>();
     for (const parent of parents) {
-      byPk.set(relationKey((parent as any)[targetPk]), parent);
+      const key = targetTupleKey(Target, parent as Record<string, any>);
+      if (key !== undefined) byPk.set(key, parent);
     }
 
-    for (const item of items) {
-      (item as any)[rel.propertyKey] =
-        byPk.get(relationKey((item as any)[joinColumnName])) ?? null;
+    for (let index = 0; index < items.length; index += 1) {
+      const tuple = tuples[index];
+      (items[index] as any)[rel.propertyKey] =
+        tuple.key !== undefined ? (byPk.get(tuple.key) ?? null) : null;
     }
     return parents;
   }

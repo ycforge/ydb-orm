@@ -1,6 +1,7 @@
 import 'reflect-metadata';
 import { YdbPrimitive } from '../core/types.js';
-import { YdbBaseEntity } from '../entity/base-entity.js';
+import type { YdbBaseEntity } from '../entity/base-entity.js';
+import { YdbRelationError } from '../core/relation-error.js';
 import { getYdbEntityMetadata } from '../metadata/entity-metadata.js';
 import { getRegisteredYdbEntities } from '../metadata/entity-registry.js';
 
@@ -20,6 +21,27 @@ export interface RelationMetadata {
   joinColumn?: string | ((target: any) => any);
   /** For many-to-many — a selector of the inverse property (bidirectional relations). */
   inverseSide?: (target: any) => string;
+  /** Many-to-one without a join column: FK columns are generated and hidden. */
+  shadow?: boolean;
+  /** Shadow many-to-one: every generated FK component joins the owning PK. */
+  primary?: boolean;
+  /** One-to-many: selector of the child many-to-one (single and composite). */
+  inverse?: (target: any) => any;
+}
+
+/** Options of the implicit (relation-owned shadow FK) many-to-one form. */
+export interface YdbShadowManyToOneOptions {
+  /**
+   * Include every generated shadow FK component in the owning entity's PK.
+   * Default: false.
+   */
+  primary?: boolean;
+}
+
+/** Options of the inverse one-to-many form. */
+export interface YdbOneToManyInverseOptions {
+  /** Must select a many-to-one navigation property on the target entity. */
+  inverse: (target: any) => any;
 }
 
 export interface JoinTableMetadata {
@@ -208,54 +230,181 @@ function invalidSelectorMessage(what: string, where: string): string {
   );
 }
 
+/**
+ * Appends/replaces one relation entry with copy-on-write semantics: the
+ * inherited array and its metadata objects are never mutated. Re-declaring a
+ * relation on the same property in a subclass replaces the inherited entry in
+ * place (last declaration wins), so an override never produces two FK sets.
+ */
 function defineRelation(prototype: object, metadata: RelationMetadata): void {
   const constructor = (prototype as any).constructor;
   const inherited: RelationMetadata[] =
     Reflect.getMetadata(YDB_RELATIONS_KEY, constructor) || [];
-  const relations: RelationMetadata[] = [...inherited, metadata];
+  const index = inherited.findIndex(
+    (r) => r.propertyKey === metadata.propertyKey,
+  );
+  const relations =
+    index >= 0
+      ? inherited.map((r, i) => (i === index ? metadata : r))
+      : [...inherited, metadata];
   Reflect.defineMetadata(YDB_RELATIONS_KEY, relations, constructor);
+}
+
+/** True for a plain options object (not an array and not a selector function). */
+function isOptionsObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function assertNoExtraOptions(
+  options: Record<string, unknown>,
+  allowed: readonly string[],
+  detail: string,
+): void {
+  for (const key of Object.keys(options)) {
+    if (!allowed.includes(key)) {
+      throw new YdbRelationError('RELATION_JOIN_OPTIONS_CONFLICT', detail);
+    }
+  }
 }
 
 /**
  * Declares a one-to-many relation: each row in the target table references
- * this entity via the FK column (or a property selector resolving to one).
+ * this entity via the FK column (or a property selector resolving to one), or
+ * through the inverse navigation property (`{ inverse }`).
  *
  * @param target - Lazy identity of the related entity class.
- * @param joinColumn - The FK column name or a `(target) => target.property` selector.
+ * @param joinColumn - The FK column name / property selector, or `{ inverse }`.
  * @returns Property decorator function.
  */
 export function OneToMany(
   target: () => typeof YdbBaseEntity,
   joinColumn: string | ((target: any) => any),
+): PropertyDecorator;
+export function OneToMany(
+  target: () => typeof YdbBaseEntity,
+  options: YdbOneToManyInverseOptions,
+): PropertyDecorator;
+export function OneToMany(
+  target: () => typeof YdbBaseEntity,
+  joinColumnOrOptions?:
+    string | ((target: any) => any) | YdbOneToManyInverseOptions,
 ): PropertyDecorator {
+  if (arguments.length > 2) {
+    throw new YdbRelationError(
+      'RELATION_JOIN_OPTIONS_CONFLICT',
+      'OneToMany accepts at most two arguments: OneToMany(target, joinColumn) or OneToMany(target, { inverse }).',
+    );
+  }
   return (prototype, propertyKey) => {
+    const property = propertyKey as string;
+    const where = `OneToMany "${property}"`;
+    if (isOptionsObject(joinColumnOrOptions)) {
+      const options = joinColumnOrOptions;
+      assertNoExtraOptions(
+        options,
+        ['inverse'],
+        `${where}: only { inverse } is supported; a join column and options cannot be combined.`,
+      );
+      if (typeof options.inverse !== 'function') {
+        throw new YdbRelationError(
+          'RELATION_INVERSE_MISMATCH',
+          `${where}: { inverse } must be a function selecting a ManyToOne navigation property on the target entity.`,
+        );
+      }
+      defineRelation(prototype, {
+        propertyKey: property,
+        type: 'one-to-many',
+        target,
+        inverse: options.inverse as (target: any) => any,
+      });
+      return;
+    }
     defineRelation(prototype, {
-      propertyKey: propertyKey as string,
+      propertyKey: property,
       type: 'one-to-many',
       target,
-      joinColumn,
+      joinColumn: joinColumnOrOptions as string | ((target: any) => any),
     });
   };
 }
 
 /**
- * Declares a many-to-one relation: this entity references the target's row
- * via the FK column (or a property selector resolving to one).
+ * Declares a many-to-one relation.
+ *
+ * Three forms are supported:
+ * - `ManyToOne(target)` — implicit shadow FK columns derived from the target PK;
+ * - `ManyToOne(target, { primary })` — same, with the generated components
+ *   participating in the owning primary key;
+ * - `ManyToOne(target, joinColumn)` — explicit declared FK column (unchanged).
  *
  * @param target - Lazy identity of the related entity class.
- * @param joinColumn - The FK column name or a `(target) => target.property` selector.
+ * @param joinColumnOrOptions - Join column declaration or shadow options.
  * @returns Property decorator function.
  */
 export function ManyToOne(
   target: () => typeof YdbBaseEntity,
+): PropertyDecorator;
+export function ManyToOne(
+  target: () => typeof YdbBaseEntity,
+  options: YdbShadowManyToOneOptions,
+): PropertyDecorator;
+export function ManyToOne(
+  target: () => typeof YdbBaseEntity,
   joinColumn: string | ((target: any) => any),
+): PropertyDecorator;
+export function ManyToOne(
+  target: () => typeof YdbBaseEntity,
+  joinColumnOrOptions?:
+    string | ((target: any) => any) | YdbShadowManyToOneOptions,
 ): PropertyDecorator {
+  if (arguments.length > 2) {
+    throw new YdbRelationError(
+      'RELATION_JOIN_OPTIONS_CONFLICT',
+      'ManyToOne accepts at most two arguments: ManyToOne(target), ManyToOne(target, { primary }) or ManyToOne(target, joinColumn).',
+    );
+  }
   return (prototype, propertyKey) => {
+    const property = propertyKey as string;
+    if (isOptionsObject(joinColumnOrOptions)) {
+      const options = joinColumnOrOptions;
+      assertNoExtraOptions(
+        options,
+        ['primary'],
+        `ManyToOne "${property}": options cannot be combined with a join column declaration; use ManyToOne(target) or ManyToOne(target, joinColumn).`,
+      );
+      if (
+        options.primary !== undefined &&
+        typeof options.primary !== 'boolean'
+      ) {
+        throw new YdbRelationError(
+          'RELATION_JOIN_OPTIONS_CONFLICT',
+          `ManyToOne "${property}": { primary } must be a boolean.`,
+        );
+      }
+      defineRelation(prototype, {
+        propertyKey: property,
+        type: 'many-to-one',
+        target,
+        shadow: true,
+        primary: options.primary === true,
+      });
+      return;
+    }
+    if (joinColumnOrOptions === undefined) {
+      defineRelation(prototype, {
+        propertyKey: property,
+        type: 'many-to-one',
+        target,
+        shadow: true,
+        primary: false,
+      });
+      return;
+    }
     defineRelation(prototype, {
-      propertyKey: propertyKey as string,
+      propertyKey: property,
       type: 'many-to-one',
       target,
-      joinColumn,
+      joinColumn: joinColumnOrOptions as string | ((target: any) => any),
     });
   };
 }
@@ -325,14 +474,18 @@ export function JoinTable(
     const constructor = (prototype as any).constructor;
     const inherited: JoinTableMetadata[] =
       Reflect.getMetadata(YDB_JOIN_TABLES_KEY, constructor) || [];
-    const joinTables: JoinTableMetadata[] = [
-      ...inherited,
-      {
-        propertyKey: propertyKey as string,
-        tableName,
-        ...options,
-      },
-    ];
+    const metadata: JoinTableMetadata = {
+      propertyKey: propertyKey as string,
+      tableName,
+      ...options,
+    };
+    const index = inherited.findIndex(
+      (jt) => jt.propertyKey === metadata.propertyKey,
+    );
+    const joinTables: JoinTableMetadata[] =
+      index >= 0
+        ? inherited.map((jt, i) => (i === index ? metadata : jt))
+        : [...inherited, metadata];
     Reflect.defineMetadata(YDB_JOIN_TABLES_KEY, joinTables, constructor);
   };
 }

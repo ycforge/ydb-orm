@@ -50,17 +50,42 @@ import { getEagerRelations } from '../decorators/eager.decorator.js';
 import { getYdbCacheOptions } from '../decorators/cache.decorator.js';
 import { requireEntityMeta } from './migration-verify.js';
 import { compareStrings } from './sort.js';
+import type { YdbBaseEntity } from '../entity/base-entity.js';
+import {
+  getEntityJoinModel,
+  resolveRelationJoin,
+  type YdbRelationJoinColumn,
+} from '../relations/relation-join-columns.js';
 
 /** Dump format identifier (top-level `format` field). */
 export const METADATA_DUMP_FORMAT = 'ydb-orm/metadata-dump';
 
 /** Dump format version: incremented on incompatible JSON schema changes. */
-export const METADATA_DUMP_VERSION = 1;
+export const METADATA_DUMP_VERSION = 2;
 
 export interface DumpedColumn {
   name: string;
   type: YdbPrimitive;
   /** Part of the primary key. */
+  primary: boolean;
+  /** Relation-owned physical column without a declared entity property. */
+  shadow?: true;
+  /** Relation type that generated the shadow column. */
+  origin?: RelationType;
+  /** Relation property that generated the shadow column. */
+  relation?: string;
+  /** Referenced target primary key property. */
+  referencedProperty?: string;
+}
+
+/** One component of a relation foreign key. */
+export interface DumpedJoinColumn {
+  name: string;
+  /** Declared/adopted owning property; null for shadow columns. */
+  property: string | null;
+  referencedProperty: string;
+  type: YdbPrimitive;
+  shadow: boolean;
   primary: boolean;
 }
 
@@ -129,6 +154,8 @@ export interface DumpedRelation {
    * for one-to-many — the target entity's column. Absent for many-to-many.
    */
   joinColumn?: string;
+  /** All FK components for composite or shadow relations. */
+  joinColumns?: DumpedJoinColumn[];
   /** Inverse relation property on the target entity; null if not declared. */
   inverseProperty: string | null;
   /** Only for many-to-many; details in the top-level joinTables list. */
@@ -256,13 +283,40 @@ function dumpEntity(
   // physical columns (including synthetic `{field}_bi`), indexes
   // with resolved names, and TTL.
   const expected = expectedByTable.get(meta.tableName)!;
+  const joinModel = getEntityJoinModel(Entity as typeof YdbBaseEntity);
+  const shadowInfo = new Map<
+    string,
+    { origin: RelationType; relation: string; referencedProperty: string }
+  >();
+  for (const resolved of joinModel.byProperty.values()) {
+    if (resolved.direction !== 'owned') continue;
+    for (const column of resolved.columns) {
+      if (column.shadow) {
+        shadowInfo.set(column.databaseName, {
+          origin: resolved.relation.type,
+          relation: resolved.relation.propertyKey,
+          referencedProperty: column.referencedProperty,
+        });
+      }
+    }
+  }
 
   const columns: DumpedColumn[] = Object.entries(expected.columns)
-    .map(([name, type]) => ({
-      name,
-      type,
-      primary: expected.primaryKey.includes(name),
-    }))
+    .map(([name, type]) => {
+      const info = shadowInfo.get(name);
+      const column: DumpedColumn = {
+        name,
+        type,
+        primary: expected.primaryKey.includes(name),
+      };
+      if (info) {
+        column.shadow = true;
+        column.origin = info.origin;
+        column.relation = info.relation;
+        column.referencedProperty = info.referencedProperty;
+      }
+      return column;
+    })
     .sort((a, b) => compareStrings(a.name, b.name));
 
   const relations = getYdbRelationsMetadata(Entity)
@@ -357,17 +411,27 @@ function dumpRelation(
   };
 
   if (relation.type !== 'many-to-many') {
-    // Same strict resolution as in runtime relations (#87):
-    // invalid selector/missing join column — error, not a guessed string.
-    dumped.joinColumn = resolveRelationJoinColumn(relation.joinColumn, {
-      entityName: Entity.name,
-      relationPropertyKey: relation.propertyKey,
-    });
+    const join = resolveRelationJoin(Entity as typeof YdbBaseEntity, relation);
+    dumped.joinColumn = join.columns[0]?.databaseName;
+    if (join.composite || join.hasShadow) {
+      dumped.joinColumns = join.columns.map(toDumpedJoinColumn);
+    }
   } else {
     dumped.joinTable = resolveJoinTableRef(Entity, relation, joinTableDefs);
   }
 
   return dumped;
+}
+
+function toDumpedJoinColumn(column: YdbRelationJoinColumn): DumpedJoinColumn {
+  return {
+    name: column.databaseName,
+    property: column.sourceProperty ?? null,
+    referencedProperty: column.referencedProperty,
+    type: column.type,
+    shadow: column.shadow,
+    primary: column.primary,
+  };
 }
 
 function dumpJoinTable(def: ManyToManyJoinTable): DumpedJoinTable {
@@ -463,6 +527,47 @@ function findInverseProperty(
     return relation.inverseSide
       ? resolveInverseSideProperty(Entity, relation)
       : null;
+  }
+
+  // Inverse one-to-many: the selector names the child many-to-one directly.
+  if (relation.type === 'one-to-many' && relation.inverse) {
+    try {
+      return resolvePropertySelector(
+        relation.inverse,
+        'inverse selector',
+        `relation "${relation.propertyKey}" on ${Entity.name}`,
+      );
+    } catch {
+      return null;
+    }
+  }
+
+  // Implicit many-to-one: the inverse one-to-many may declare `{ inverse }`
+  // selecting this property instead of repeating a physical join column.
+  if (relation.joinColumn === undefined) {
+    const candidates = getYdbRelationsMetadata(relation.target()).filter(
+      (candidate) => {
+        if (
+          candidate.type !== 'one-to-many' ||
+          candidate.target() !== Entity ||
+          !candidate.inverse
+        ) {
+          return false;
+        }
+        try {
+          return (
+            resolvePropertySelector(
+              candidate.inverse,
+              'inverse selector',
+              `relation "${candidate.propertyKey}" on ${candidate.target().name}`,
+            ) === relation.propertyKey
+          );
+        } catch {
+          return false;
+        }
+      },
+    );
+    return candidates.length === 1 ? candidates[0].propertyKey : null;
   }
 
   const TargetCtor = relation.target();

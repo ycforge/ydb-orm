@@ -6,7 +6,8 @@ import type { QueryOptions } from '../core/query-options.js';
 import { assertValidCacheTtl } from '../core/query-cache.js';
 import type { QueryCacheOption } from '../core/query-cache.js';
 import type { YdbPrimitive } from '../core/types.js';
-import { resolveEncryptedProjection } from '../encryption/encrypted-projection.js';
+import { resolveReadProjection } from '../persistence/read-projection.js';
+import { getShadowJoinColumns } from '../relations/relation-join-columns.js';
 import {
   resolveRetrieveLimit,
   resolveRetrieveOffset,
@@ -450,10 +451,7 @@ export class YdbQueryBuilder<T extends YdbBaseEntity> {
     this.validateOrderFields(dbSchema);
     this.validateSelectFields(dbSchema);
 
-    const effectiveSelect = resolveEncryptedProjection(
-      meta,
-      this.selectColumns,
-    );
+    const effectiveSelect = resolveReadProjection(meta, this.selectColumns);
 
     const orderClause = this.orderClauses.length
       ? ' ORDER BY ' +
@@ -464,9 +462,16 @@ export class YdbQueryBuilder<T extends YdbBaseEntity> {
 
     const selectClause = effectiveSelect?.length
       ? effectiveSelect.map(quoteIdentifier).join(', ')
-      : // Default projection — only declared columns (#164):
-        // SELECT * would also pull columns removed from the metadata.
-        Object.keys(meta.schema).map(quoteIdentifier).join(', ');
+      : // Default projection — only declared columns (#164) plus shadow FK
+        // columns; SELECT * would also pull columns removed from the metadata.
+        [
+          ...Object.keys(meta.schema),
+          ...getShadowJoinColumns(this.entity).map(
+            (column) => column.databaseName,
+          ),
+        ]
+          .map(quoteIdentifier)
+          .join(', ');
 
     const sql =
       `SELECT ${selectClause} FROM ${quoteIdentifier(meta.tableName)}` +

@@ -1,5 +1,3 @@
-import { toJs } from '@ydbjs/value';
-import type { Value } from '@ydbjs/value';
 import { serializeJson } from '../core/json-value.js';
 import type { AadFormat } from '../encryption/aad.js';
 import {
@@ -47,7 +45,6 @@ import {
   YdbEncryptionProvider,
   YdbBlindIndexProvider,
 } from '../encryption/ydb-encryption-provider.interface.js';
-import { resolveEncryptedProjection } from '../encryption/encrypted-projection.js';
 import {
   YDB_CREATE_DATE_KEY,
   YDB_UPDATE_DATE_KEY,
@@ -58,7 +55,9 @@ import { getEntityRuntime } from '../entity/entity-runtime.js';
 import {
   chunkInValues,
   dedupeInValues,
+  MAX_IN_CLAUSE_VALUES,
   MAX_RETRIEVE_LIMIT,
+  RELATION_COMPOSITE_FETCH_CHUNK,
   resolveRetrieveLimit,
   resolveRetrieveOffset,
   UNBOUNDED_RETRIEVE_LIMIT,
@@ -84,6 +83,26 @@ import {
   type RelationMetadata,
 } from '../decorators/relation.decorators.js';
 import { resolveManyToManyJoinTable } from '../relations/resolve-join-table.js';
+import {
+  getPhysicalPrimaryKeys,
+  getShadowJoinColumns,
+  resolveRelationJoin,
+  type ResolvedRelationJoin,
+  type YdbRelationJoinColumn,
+} from '../relations/relation-join-columns.js';
+import {
+  buildRelationWritePlan,
+  type RelationWritePlan,
+} from './relation-write.js';
+import { mergeShadowValues, setShadowValues } from './relation-shadow-store.js';
+import { resolveReadProjection } from './read-projection.js';
+import { canonicalStoredValue } from '../core/canonical-value.js';
+import {
+  physicalTupleKey,
+  readPhysicalKeyComponents,
+  convertEnumToStorage,
+} from '../relations/relation-identity.js';
+import { YdbRelationError } from '../core/relation-error.js';
 
 /**
  * Entity constructor type compatible with YdbBaseEntity.
@@ -179,6 +198,11 @@ export function getEntityDbSchema(
   const schema: Record<string, YdbPrimitive> = { ...meta.schema };
   for (const ef of meta.encryptedFields) {
     if (ef.blindIndex) schema[blindIndexColumnName(ef.propertyKey)] = 'Utf8';
+  }
+  for (const column of getShadowJoinColumns(
+    meta.target as typeof YdbBaseEntity,
+  )) {
+    schema[column.databaseName] = column.type;
   }
   return schema;
 }
@@ -367,7 +391,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
   }
 
   private knownFields(meta: YdbEntityMetadata): string {
-    return Object.keys(meta.schema).join(', ');
+    return Object.keys(getEntityDbSchema(meta)).join(', ');
   }
 
   private validateSelectFields(
@@ -375,8 +399,9 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     meta: YdbEntityMetadata,
   ): void {
     if (!select?.length) return;
+    const dbSchema = getEntityDbSchema(meta);
     for (const field of select) {
-      if (!Object.hasOwn(meta.schema, field)) {
+      if (!Object.hasOwn(dbSchema, field)) {
         throw new Error(
           `Unknown field in select: "${field}" on entity ${this.entityClass.name}. ` +
             `Known fields: ${this.knownFields(meta)}. ` +
@@ -387,8 +412,9 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
   }
 
   /**
-   * Returns the entity's PK fields from metadata (composite primary keys are
-   * supported). Throws if no primary key is declared via @YdbPrimaryColumn.
+   * Returns the entity's physical PK fields: declared components first, then
+   * relation-owned shadow components. Throws if no primary key is declared
+   * via @YdbPrimaryColumn.
    */
   getPkFields(meta: YdbEntityMetadata): string[] {
     if (meta.primaryKeys.length === 0) {
@@ -396,38 +422,60 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         `Entity ${this.entityClass.name} must declare at least one primary key via @YdbPrimaryColumn`,
       );
     }
-    return meta.primaryKeys;
+    return [...getPhysicalPrimaryKeys(meta)];
   }
 
   /**
-   * Verifies that every PK component is set on the given object and returns a
-   * { pkField: value } filter. Throws a clear error if any component is
-   * missing (undefined/null).
+   * Verifies that every declared PK component is set and returns a physical
+   * key filter. Declared components keep the legacy error text; missing
+   * shadow PK components raise RELATION_VALUE_REQUIRED with the relation name.
    */
   requirePkValues(
     meta: YdbEntityMetadata,
     source: Record<string, any>,
     action: string,
   ): Record<string, any> {
-    const pkFields = this.getPkFields(meta);
-    const missing = pkFields.filter(
-      (f) => source[f] === undefined || source[f] === null,
+    const declaredMissing = meta.primaryKeys.filter(
+      (field) => source[field] === undefined || source[field] === null,
     );
-    if (missing.length) {
+    if (declaredMissing.length) {
       throw new Error(
-        `Cannot ${action} ${this.entityClass.name}: primary key field(s) ${missing
-          .map((f) => `"${f}"`)
+        `Cannot ${action} ${this.entityClass.name}: primary key field(s) ${declaredMissing
+          .map((field) => `"${field}"`)
           .join(', ')} must be set`,
       );
     }
+    const components = readPhysicalKeyComponents(this.entityClass, source);
+    const shadowMissing = components.filter(
+      (component) =>
+        component.shadow &&
+        (!component.present ||
+          component.value === undefined ||
+          component.value === null),
+    );
+    if (shadowMissing.length) {
+      throw new YdbRelationError(
+        'RELATION_VALUE_REQUIRED',
+        `${this.entityClass.name}: primary relation component(s) ${shadowMissing
+          .map(
+            (component) =>
+              `"${component.field}"${component.relationProperty ? ` of "${component.relationProperty}"` : ''}`,
+          )
+          .join(', ')} are not supplied`,
+      );
+    }
     const filter: Record<string, any> = {};
-    for (const f of pkFields) filter[f] = source[f];
+    for (const field of meta.primaryKeys) filter[field] = source[field];
+    for (const component of components) {
+      if (component.shadow) filter[component.field] = component.stored;
+    }
     return filter;
   }
 
   /** Normalize key components to the values actually stored by the SDK. */
   private canonicalKeyValue(field: string, value: unknown): string {
     const meta = this.getMeta();
+    const dbSchema = getEntityDbSchema(meta);
     const enumeration = getYdbEnumMetadata(this.entityClass).find(
       (item) => item.propertyKey === field,
     );
@@ -435,29 +483,38 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       enumeration?.storage === 'Int32' && typeof value === 'number'
         ? value
         : this.convertEnumOut(value, enumeration);
-    return toAadString(
-      toJs(mapToYdb(meta.schema[field], stored, field) as Value),
-    );
+    return canonicalStoredValue(dbSchema[field], stored);
   }
 
-  /** Canonical complete PK tuple. Missing components never yield a partial identity. */
+  /**
+   * Canonical complete physical PK tuple: declared and shadow components, in
+   * physical order. Missing components never yield a partial identity.
+   */
   pkValueForContext(
     meta: YdbEntityMetadata,
     source: Record<string, any>,
   ): string | undefined {
-    const fields = this.getPkFields(meta);
+    const components = readPhysicalKeyComponents(
+      meta.target as typeof YdbBaseEntity,
+      source,
+    );
     if (
-      fields.some(
-        (field) => source[field] === undefined || source[field] === null,
+      components.length === 0 ||
+      components.some(
+        (component) =>
+          !component.present ||
+          component.value === undefined ||
+          component.value === null,
       )
-    )
+    ) {
       return undefined;
+    }
     return JSON.stringify([
       'pk:v1',
-      fields.map((field) => [
-        field,
-        meta.schema[field],
-        this.canonicalKeyValue(field, source[field]),
+      components.map((component) => [
+        component.field,
+        component.type,
+        canonicalStoredValue(component.type, component.stored),
       ]),
     ]);
   }
@@ -1421,106 +1478,357 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
 
     // The predicate over the target's columns is built by the TARGET's
     // persistence instance into the parent's shared parameter context: name
-    // uniqueness is guaranteed by the shared counter, and enum/JSON conversion
-    // by the target's metadata.
     const targetPersistence = new YdbEntityPersistence(Target, undefined, {});
+    let innerWhere: string | undefined;
+    let innerBuilt = false;
+    const buildInner = async (): Promise<string | undefined> => {
+      if (!innerBuilt) {
+        innerWhere = await targetPersistence.buildRelatedPredicate(
+          predicate as Record<string, any>,
+          ctx,
+        );
+        innerBuilt = true;
+      }
+      return innerWhere;
+    };
+    const innerSubquery = async (selectColumn: string): Promise<string> => {
+      const where = await buildInner();
+      return (
+        `SELECT ${quoteIdentifier(selectColumn)} FROM ${quoteIdentifier(targetMeta.tableName)}` +
+        `${where ? ` WHERE ${where}` : ''}`
+      );
+    };
+
+    if (relation.type === 'many-to-many') {
+      const joinTable = resolveManyToManyJoinTable(this.entityClass, relation);
+      if (!joinTable) {
+        throw new Error(
+          `Cannot filter by many-to-many relation "${relationPropertyKey}" of ${this.entityClass.name}: ` +
+            `no @JoinTable is declared for it. Filtering through many-to-many relations ` +
+            `is supported from the owning side that declares the join table.`,
+        );
+      }
+      // resolveManyToManyJoinTable guarantees single PKs on both sides: a
+      // composite PK would have raised a configuration error earlier in the
+      // resolution.
+      const rootPk = rootMeta.primaryKeys[0];
+      const targetPk = targetMeta.primaryKeys[0];
+      const inner = await innerSubquery(targetPk);
+      return (
+        `${quoteIdentifier(rootPk)} IN (` +
+        `SELECT ${quoteIdentifier(joinTable.ownerColumn)} FROM ${quoteIdentifier(joinTable.tableName)} ` +
+        `WHERE ${quoteIdentifier(joinTable.inverseColumn)} IN (${inner}))`
+      );
+    }
+
+    const join = resolveRelationJoin(this.entityClass, relation);
+
+    // Existing explicit declaration: preserve the legacy SQL shape and error
+    // messages byte-for-byte (REL-13.1 / §18).
+    if (relation.joinColumn !== undefined && relation.inverse === undefined) {
+      switch (relation.type) {
+        case 'one-to-many': {
+          if (rootMeta.primaryKeys.length !== 1) {
+            throw new Error(
+              `Cannot filter by one-to-many relation "${relationPropertyKey}" of ${this.entityClass.name}: ` +
+                `the entity has a composite primary key (${rootMeta.primaryKeys.join(', ')}). ` +
+                `The current relation model joins children by a single primary key column.`,
+            );
+          }
+          const rootPk = rootMeta.primaryKeys[0];
+          const fkColumn = resolveRelationJoinColumn(relation.joinColumn, {
+            entityName: this.entityClass.name,
+            relationPropertyKey,
+          });
+          const fkType = targetMeta.schema[fkColumn];
+          if (!fkType) {
+            throw new Error(
+              `Invalid one-to-many relation "${relationPropertyKey}" of ${this.entityClass.name}: ` +
+                `join column "${fkColumn}" is not declared on target entity ${Target.name}.`,
+            );
+          }
+          this.assertCompatibleJoinTypes(
+            relationDesc,
+            `${this.entityClass.name}.${rootPk}`,
+            rootMeta.schema[rootPk],
+            `${Target.name}.${fkColumn}`,
+            fkType,
+          );
+          const inner = await innerSubquery(fkColumn);
+          return `${quoteIdentifier(rootPk)} IN (${inner})`;
+        }
+        case 'many-to-one':
+        case 'one-to-one': {
+          const fkColumn = resolveRelationJoinColumn(relation.joinColumn, {
+            entityName: this.entityClass.name,
+            relationPropertyKey,
+          });
+          const fkType = rootMeta.schema[fkColumn];
+          if (!fkType) {
+            throw new Error(
+              `Invalid ${relation.type} relation "${relationPropertyKey}" of ${this.entityClass.name}: ` +
+                `join column "${fkColumn}" is not declared on the entity.`,
+            );
+          }
+          if (targetMeta.primaryKeys.length !== 1) {
+            throw new Error(
+              `Cannot filter by ${relation.type} relation "${relationPropertyKey}" of ${this.entityClass.name}: ` +
+                `target entity ${Target.name} has a composite primary key (${targetMeta.primaryKeys.join(', ')}). ` +
+                `The current relation model joins parents by a single primary key column.`,
+            );
+          }
+          const targetPk = targetMeta.primaryKeys[0];
+          this.assertCompatibleJoinTypes(
+            relationDesc,
+            `${this.entityClass.name}.${fkColumn}`,
+            fkType,
+            `${Target.name}.${targetPk}`,
+            targetMeta.schema[targetPk],
+          );
+          const inner = await innerSubquery(targetPk);
+          return `${quoteIdentifier(fkColumn)} IN (${inner})`;
+        }
+        default:
+          break;
+      }
+    }
+
+    const directKeys = join.columns.map((column) => column.referencedProperty);
+    if (
+      join.columns.length > 1 &&
+      this.isDirectIdentityPredicate(predicate, directKeys)
+    ) {
+      return this.buildDirectCompositeCondition(join, predicate, ctx);
+    }
+
+    if (join.columns.length === 1) {
+      const column = join.columns[0];
+      const projection =
+        join.direction === 'inverse'
+          ? column.databaseName
+          : column.referencedProperty;
+      const sourceColumn =
+        join.direction === 'inverse'
+          ? column.referencedProperty
+          : column.databaseName;
+      const inner = await innerSubquery(projection);
+      return `${quoteIdentifier(sourceColumn)} IN (${inner})`;
+    }
+
+    return this.buildEvaluatedCompositeCondition(join, predicate, ctx);
+  }
+
+  /** A predicate value usable in a direct identity translation. */
+  private isDirectIdentityValue(value: unknown): boolean {
+    if (value === undefined) return false;
+    if (value === null) return true;
+    if (this.isOperatorObject(value)) {
+      const keys = Object.keys(value);
+      return keys.length === 1 && keys[0] === '$eq';
+    }
+    return true;
+  }
+
+  private isDirectIdentityPredicate(
+    predicate: unknown,
+    keys: readonly string[],
+  ): predicate is Record<string, unknown> {
+    if (
+      predicate === null ||
+      typeof predicate !== 'object' ||
+      Array.isArray(predicate)
+    ) {
+      return false;
+    }
+    const record = predicate as Record<string, unknown>;
+    const ownKeys = Object.keys(record);
+    if (
+      ownKeys.length !== keys.length ||
+      ownKeys.some((key) => !keys.includes(key))
+    ) {
+      return false;
+    }
+    return keys.every((key) => this.isDirectIdentityValue(record[key]));
+  }
+
+  /**
+   * Direct composite full-PK filter: parameterized equality predicates on the
+   * owning FK columns without fetching the target (REL-13.2).
+   */
+  private buildDirectCompositeCondition(
+    join: ResolvedRelationJoin,
+    predicate: Record<string, unknown>,
+    ctx: WhereBuildContext,
+  ): string {
+    const values = join.columns.map((column) => {
+      const raw = predicate[column.referencedProperty];
+      if (this.isOperatorObject(raw)) {
+        return (raw as Record<string, unknown>).$eq;
+      }
+      return raw;
+    });
+    const nullCount = values.filter((value) => value === null).length;
+    if (nullCount > 0 && nullCount < values.length) {
+      throw new YdbRelationError(
+        'RELATION_VALUE_INCOMPLETE',
+        `related filter "${join.relation.propertyKey}" on ${this.entityClass.name}: ` +
+          `target primary key components mix null and non-null values`,
+      );
+    }
+    if (nullCount === values.length) {
+      if (
+        join.direction === 'inverse' ||
+        join.columns.some((column) => column.primary)
+      ) {
+        throw new YdbRelationError(
+          'RELATION_VALUE_REQUIRED',
+          `related filter "${join.relation.propertyKey}" on ${this.entityClass.name}: a primary relation cannot be null`,
+        );
+      }
+      ctx.effectiveConditions += join.columns.length;
+      return join.columns
+        .map((column) => `${quoteIdentifier(column.databaseName)} IS NULL`)
+        .join(' AND ');
+    }
+
+    const components = join.columns.map((column, index) => {
+      const paramName = ctx.nextParam();
+      ctx.values[paramName] = this.relationComponentStorage(
+        join,
+        column,
+        values[index],
+      );
+      ctx.keys.push(paramName);
+      ctx.dbSchema[paramName] = column.type;
+      ctx.fields[paramName] = column.databaseName;
+      const sourceColumn =
+        join.direction === 'inverse'
+          ? column.referencedProperty
+          : column.databaseName;
+      return `${quoteIdentifier(sourceColumn)} = $${paramName}`;
+    });
+    ctx.effectiveConditions += join.columns.length;
+    return components.join(' AND ');
+  }
+
+  /** Converts an entity-facing component value to its stored representation. */
+  private relationComponentStorage(
+    join: ResolvedRelationJoin,
+    column: YdbRelationJoinColumn,
+    value: unknown,
+  ): unknown {
+    const sourceEntity =
+      join.direction === 'inverse' ? join.owner : join.target;
+    const enumMeta = getYdbEnumMetadata(sourceEntity).find(
+      (item) => item.propertyKey === column.referencedProperty,
+    );
+    return convertEnumToStorage(value, enumMeta);
+  }
+
+  /**
+   * Composite related filter requiring target evaluation: fetch distinct
+   * matching target identities, then apply a bounded grouped predicate to the
+   * source query (REL-13.3).
+   */
+  private async buildEvaluatedCompositeCondition(
+    join: ResolvedRelationJoin,
+    predicate: unknown,
+    ctx: WhereBuildContext,
+  ): Promise<string> {
+    const Target = join.target;
+    const targetMeta = getYdbEntityMetadata(Target);
+    if (!targetMeta) {
+      throw new Error(
+        `Cannot filter by relation "${join.relation.propertyKey}" of ${this.entityClass.name}: ` +
+          `target entity ${Target.name} is not decorated with @YdbEntity.`,
+      );
+    }
+    const targetPersistence = new YdbEntityPersistence(Target, undefined, {});
+    const innerCtx: WhereBuildContext = {
+      values: {},
+      keys: [],
+      dbSchema: { ...getEntityDbSchema(targetMeta) },
+      fields: {},
+      nextParam: createParamAllocator('r'),
+      effectiveConditions: 0,
+    };
     const innerWhere = await targetPersistence.buildRelatedPredicate(
       predicate as Record<string, any>,
-      ctx,
+      innerCtx,
     );
-    const innerSubquery = (selectColumn: string): string =>
-      `SELECT ${quoteIdentifier(selectColumn)} FROM ${quoteIdentifier(targetMeta.tableName)}` +
-      `${innerWhere ? ` WHERE ${innerWhere}` : ''}`;
 
-    switch (relation.type) {
-      case 'one-to-many': {
-        if (rootMeta.primaryKeys.length !== 1) {
-          throw new Error(
-            `Cannot filter by one-to-many relation "${relationPropertyKey}" of ${this.entityClass.name}: ` +
-              `the entity has a composite primary key (${rootMeta.primaryKeys.join(', ')}). ` +
-              `The current relation model joins children by a single primary key column.`,
-          );
-        }
-        const rootPk = rootMeta.primaryKeys[0];
-        const fkColumn = resolveRelationJoinColumn(relation.joinColumn, {
-          entityName: this.entityClass.name,
-          relationPropertyKey,
-        });
-        const fkType = targetMeta.schema[fkColumn];
-        if (!fkType) {
-          throw new Error(
-            `Invalid one-to-many relation "${relationPropertyKey}" of ${this.entityClass.name}: ` +
-              `join column "${fkColumn}" is not declared on target entity ${Target.name}.`,
-          );
-        }
-        this.assertCompatibleJoinTypes(
-          relationDesc,
-          `${this.entityClass.name}.${rootPk}`,
-          rootMeta.schema[rootPk],
-          `${Target.name}.${fkColumn}`,
-          fkType,
-        );
-        return `${quoteIdentifier(rootPk)} IN (${innerSubquery(fkColumn)})`;
-      }
-      case 'many-to-one':
-      case 'one-to-one': {
-        const fkColumn = resolveRelationJoinColumn(relation.joinColumn, {
-          entityName: this.entityClass.name,
-          relationPropertyKey,
-        });
-        const fkType = rootMeta.schema[fkColumn];
-        if (!fkType) {
-          throw new Error(
-            `Invalid ${relation.type} relation "${relationPropertyKey}" of ${this.entityClass.name}: ` +
-              `join column "${fkColumn}" is not declared on the entity.`,
-          );
-        }
-        if (targetMeta.primaryKeys.length !== 1) {
-          throw new Error(
-            `Cannot filter by ${relation.type} relation "${relationPropertyKey}" of ${this.entityClass.name}: ` +
-              `target entity ${Target.name} has a composite primary key (${targetMeta.primaryKeys.join(', ')}). ` +
-              `The current relation model joins parents by a single primary key column.`,
-          );
-        }
-        const targetPk = targetMeta.primaryKeys[0];
-        this.assertCompatibleJoinTypes(
-          relationDesc,
-          `${this.entityClass.name}.${fkColumn}`,
-          fkType,
-          `${Target.name}.${targetPk}`,
-          targetMeta.schema[targetPk],
-        );
-        return `${quoteIdentifier(fkColumn)} IN (${innerSubquery(targetPk)})`;
-      }
-      case 'many-to-many': {
-        const joinTable = resolveManyToManyJoinTable(
-          this.entityClass,
-          relation,
-        );
-        if (!joinTable) {
-          throw new Error(
-            `Cannot filter by many-to-many relation "${relationPropertyKey}" of ${this.entityClass.name}: ` +
-              `no @JoinTable is declared for it. Filtering through many-to-many relations ` +
-              `is supported from the owning side that declares the join table.`,
-          );
-        }
-        // resolveManyToManyJoinTable guarantees single PKs on both sides: a
-        // composite PK would have raised a configuration error earlier in the
-        // resolution.
-        const rootPk = rootMeta.primaryKeys[0];
-        const targetPk = targetMeta.primaryKeys[0];
-        return (
-          `${quoteIdentifier(rootPk)} IN (` +
-          `SELECT ${quoteIdentifier(joinTable.ownerColumn)} FROM ${quoteIdentifier(joinTable.tableName)} ` +
-          `WHERE ${quoteIdentifier(joinTable.inverseColumn)} IN (${innerSubquery(targetPk)}))`
-        );
-      }
-      default:
-        throw new Error(
-          `Cannot filter by relation "${relationPropertyKey}" of ${this.entityClass.name}: ` +
-            `unsupported relation type "${String(relation.type)}".`,
-        );
+    const projection =
+      join.direction === 'inverse'
+        ? join.columns.map((column) => column.databaseName)
+        : join.columns.map((column) => column.referencedProperty);
+    const sql =
+      `SELECT ${projection.map(quoteIdentifier).join(', ')} ` +
+      `FROM ${quoteIdentifier(targetMeta.tableName)}` +
+      `${innerWhere ? ` WHERE ${innerWhere}` : ''}`;
+    const exec = this.getExecutor();
+    const query = exec([sql] as unknown as TemplateStringsArray);
+    this.bindNormalizedParams(
+      query,
+      innerCtx.values,
+      innerCtx.keys,
+      innerCtx.dbSchema,
+      innerCtx.fields,
+    );
+    const rows = await this.executeQuery<Record<string, any>[][]>(query);
+
+    const identities: unknown[][] = [];
+    const seen = new Set<string>();
+    for (const row of rows[0] ?? []) {
+      const tuple = projection.map((column) => row[column]);
+      const key = valueIdentityKey(tuple);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      identities.push(tuple);
     }
+
+    if (!identities.length) {
+      ctx.effectiveConditions += 1;
+      return '1 = 0';
+    }
+
+    const maxIdentities = Math.max(
+      1,
+      Math.floor(MAX_IN_CLAUSE_VALUES / join.columns.length),
+    );
+    if (identities.length > maxIdentities) {
+      throw new YdbRelationError(
+        'RELATION_COMPOSITE_UNSUPPORTED',
+        `related filter "${join.relation.propertyKey}" on ${this.entityClass.name} matched ` +
+          `${identities.length} identities, more than one bounded predicate can carry (${maxIdentities}); ` +
+          `narrow the filter`,
+      );
+    }
+
+    const groups = identities.map((tuple) =>
+      join.columns
+        .map((column, component) => {
+          const paramName = ctx.nextParam();
+          ctx.values[paramName] = this.relationComponentStorage(
+            join,
+            column,
+            tuple[component],
+          );
+          ctx.keys.push(paramName);
+          ctx.dbSchema[paramName] = column.type;
+          ctx.fields[paramName] = column.databaseName;
+          const sourceColumn =
+            join.direction === 'inverse'
+              ? column.referencedProperty
+              : column.databaseName;
+          return `${quoteIdentifier(sourceColumn)} = $${paramName}`;
+        })
+        .join(' AND '),
+    );
+    ctx.effectiveConditions += identities.length;
+
+    return identities.length === 1
+      ? groups[0]
+      : `(${groups.map((group) => `(${group})`).join(' OR ')})`;
   }
 
   /**
@@ -1630,8 +1938,32 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     source: Record<string, any>,
   ): Record<string, any> {
     const out: Record<string, any> = {};
-    for (const field of this.getPkFields(meta)) out[field] = source[field];
+    for (const field of this.getPkFields(meta)) {
+      if (Object.hasOwn(source, field)) out[field] = source[field];
+    }
     return out;
+  }
+
+  /** Flattened storage values of relation write plans, keyed by physical column. */
+  private collectPlanValues(
+    plans: readonly RelationWritePlan[],
+  ): Map<string, unknown> {
+    const values = new Map<string, unknown>();
+    for (const plan of plans) {
+      for (const value of plan.values) {
+        values.set(value.column.databaseName, value.value);
+      }
+    }
+    return values;
+  }
+
+  /** Records candidate relation values on the instance's shadow store. */
+  private applyShadowPlan(
+    instance: object,
+    plans: readonly RelationWritePlan[],
+  ): void {
+    const values = this.collectPlanValues(plans);
+    if (values.size) mergeShadowValues(instance, values);
   }
 
   private resolveReadCache(
@@ -1848,6 +2180,14 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       (instance as any)[key] = converted;
     }
 
+    const shadow = new Map<string, unknown>();
+    for (const column of getShadowJoinColumns(this.entityClass)) {
+      if (Object.hasOwn(row, column.databaseName)) {
+        shadow.set(column.databaseName, row[column.databaseName]);
+      }
+    }
+    if (shadow.size) setShadowValues(instance, shadow);
+
     const lazyFields = meta.encryptedFields.filter((ef) => ef.lazy);
     if (lazyFields.length) {
       const pending = new Map<string, any>();
@@ -1949,7 +2289,14 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
    * (e.g. a legacy recovery_token) — they must not reach instances or JSON.
    */
   private buildDefaultSelect(meta: YdbEntityMetadata): string {
-    return Object.keys(meta.schema).map(quoteIdentifier).join(', ');
+    return [
+      ...Object.keys(meta.schema),
+      ...getShadowJoinColumns(meta.target as typeof YdbBaseEntity).map(
+        (column) => column.databaseName,
+      ),
+    ]
+      .map(quoteIdentifier)
+      .join(', ');
   }
 
   /**
@@ -1967,7 +2314,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     const exec = this.getExecutor(options?.trx);
     const meta = this.getMeta();
     this.validateSelectFields(options?.select, meta);
-    const effectiveSelect = resolveEncryptedProjection(meta, options?.select);
+    const effectiveSelect = resolveReadProjection(meta, options?.select);
 
     const { whereClause, values, keys, dbSchema, fields } =
       await this.buildWhere(where);
@@ -2019,7 +2366,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     const exec = this.getExecutor(options?.trx);
     const meta = this.getMeta();
     this.validateSelectFields(options?.select, meta);
-    const effectiveSelect = resolveEncryptedProjection(meta, options?.select);
+    const effectiveSelect = resolveReadProjection(meta, options?.select);
 
     const { whereClause, values, keys, dbSchema, fields } =
       await this.buildWhere(where);
@@ -2092,7 +2439,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     let offset = resolveRetrieveOffset(options?.offset);
     const exec = this.getExecutor(options?.trx);
     this.validateSelectFields(options?.select, meta);
-    const projection = resolveEncryptedProjection(meta, options?.select);
+    const projection = resolveReadProjection(meta, options?.select);
     const select = projection?.length
       ? projection.map(quoteIdentifier).join(', ')
       : this.buildDefaultSelect(meta);
@@ -2242,13 +2589,18 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
    * @returns the persisted entity.
    */
   async save(entity: T, options?: QueryOptions): Promise<T> {
-    const meta = this.getMeta();
-    const pkFields = this.getPkFields(meta);
-    const hasPk = pkFields.every(
-      (f) =>
-        (entity as Record<string, any>)[f] !== undefined &&
-        (entity as Record<string, any>)[f] !== null,
+    const components = readPhysicalKeyComponents(
+      this.entityClass,
+      entity as Record<string, any>,
     );
+    const hasPk =
+      components.length > 0 &&
+      components.every(
+        (component) =>
+          component.present &&
+          component.value !== undefined &&
+          component.value !== null,
+      );
     if (hasPk) {
       return this.update(entity, options);
     }
@@ -2276,32 +2628,55 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
 
     await this.callHooks('beforeInsert', entity);
 
+    const relationPlans = buildRelationWritePlan(
+      this.entityClass,
+      entity as Record<string, any>,
+      'insert',
+    );
+
     await this.runValidation(entity as Record<string, any>);
 
-    this.requirePkValues(meta, entity as Record<string, any>, 'insert');
+    const pkFilter = this.requirePkValues(
+      meta,
+      entity as Record<string, any>,
+      'insert',
+    );
 
     const data = await this.encryptEntity(
       { ...(entity as Record<string, any>) },
       entity,
     );
-    const keys = Object.keys(data).filter(
-      (k) => data[k] !== undefined && Object.hasOwn(dbSchema, k),
-    );
+    const relationValues = this.collectPlanValues(relationPlans);
+    const keys = [
+      ...Object.keys(data).filter(
+        (k) =>
+          data[k] !== undefined &&
+          Object.hasOwn(dbSchema, k) &&
+          !relationValues.has(k),
+      ),
+      ...relationValues.keys(),
+    ];
     const columns = keys.map(quoteIdentifier).join(', ');
     const values = keys.map((k) => `$${k}`).join(', ');
 
     const sql = `UPSERT INTO ${quoteIdentifier(tableName)} (${columns}) VALUES (${values})`;
 
     const query = exec([sql] as unknown as TemplateStringsArray);
-    this.bindParams(query, data, keys, dbSchema);
+    this.bindParams(
+      query,
+      data,
+      keys.filter((k) => !relationValues.has(k)),
+      dbSchema,
+    );
+    for (const [key, value] of relationValues) {
+      query.parameter(key, mapToYdb(dbSchema[key], value, key));
+    }
 
     await this.executeQuery(query, options);
 
+    this.applyShadowPlan(entity, relationPlans);
     await this.callHooks('afterInsert', entity);
-    await this.evictAfterWrite(
-      this.pickPk(meta, entity as Record<string, any>),
-      options,
-    );
+    await this.evictAfterWrite(this.pickPk(meta, pkFilter), options);
 
     return entity;
   }
@@ -2320,14 +2695,24 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
 
     await this.callHooks('beforeUpdate', entity);
 
+    const relationPlans = buildRelationWritePlan(
+      this.entityClass,
+      entity as Record<string, any>,
+      'update',
+    );
+
     await this.runValidation(entity as Record<string, any>);
 
-    const rawKeys = Object.keys(entity).filter(
-      (k) =>
-        !pkFields.includes(k) &&
-        (entity as Record<string, any>)[k] !== undefined &&
-        Object.hasOwn(dbSchema, k),
-    );
+    const relationValues = this.collectPlanValues(relationPlans);
+    const rawKeys = [
+      ...Object.keys(entity).filter(
+        (k) =>
+          !pkFields.includes(k) &&
+          (entity as Record<string, any>)[k] !== undefined &&
+          Object.hasOwn(dbSchema, k),
+      ),
+      ...[...relationValues.keys()].filter((k) => !pkFields.includes(k)),
+    ];
     if (!rawKeys.length) {
       throw new Error(
         `Cannot update ${this.entityClass.name}: no fields to update — ` +
@@ -2335,17 +2720,26 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       );
     }
 
+    const pkFilter = this.requirePkValues(
+      meta,
+      entity as Record<string, any>,
+      'update',
+    );
+
     const data = await this.encryptEntity(
       { ...(entity as Record<string, any>) },
       entity,
     );
-    const keys = Object.keys(data).filter(
-      (k) =>
-        !pkFields.includes(k) &&
-        data[k] !== undefined &&
-        Object.hasOwn(dbSchema, k),
-    );
-    const pkFilter = this.requirePkValues(meta, data, 'update');
+    const keys = [
+      ...Object.keys(data).filter(
+        (k) =>
+          !pkFields.includes(k) &&
+          data[k] !== undefined &&
+          Object.hasOwn(dbSchema, k) &&
+          !relationValues.has(k),
+      ),
+      ...[...relationValues.keys()].filter((k) => !pkFields.includes(k)),
+    ];
     const setClause = keys
       .map((k) => `${quoteIdentifier(k)} = $${k}`)
       .join(', ');
@@ -2360,7 +2754,17 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       RETURNING *
     `;
     const query = exec([sql] as unknown as TemplateStringsArray);
-    this.bindParams(query, data, [...keys, ...pkFields], dbSchema);
+    this.bindParams(
+      query,
+      data,
+      keys.filter((k) => !relationValues.has(k)),
+      dbSchema,
+    );
+    for (const [key, value] of relationValues) {
+      if (pkFields.includes(key)) continue;
+      query.parameter(key, mapToYdb(dbSchema[key], value, key));
+    }
+    this.bindParams(query, pkFilter, pkFields, dbSchema);
 
     const rows = await this.executeQuery<Record<string, any>[][]>(
       query,
@@ -2376,7 +2780,8 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       );
     }
     await this.decryptResult(raw);
-    await this.evictAfterWrite(this.pickPk(meta, data), options);
+    this.applyShadowPlan(entity, relationPlans);
+    await this.evictAfterWrite(this.pickPk(meta, pkFilter), options);
     return this.instantiate(raw);
   }
 
@@ -2423,6 +2828,19 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       await this.callHooks('beforeInsert', e);
     }
 
+    // Relation plans are built for the whole batch BEFORE any SQL: a conflict
+    // or incomplete tuple must fail the batch without a partial write.
+    const relationPlans = entities.map((entity) =>
+      buildRelationWritePlan(
+        this.entityClass,
+        entity as Record<string, any>,
+        'insert',
+      ),
+    );
+    const planValues = relationPlans.map((plans) =>
+      this.collectPlanValues(plans),
+    );
+
     for (const e of entities) {
       this.requirePkValues(meta, e as Record<string, any>, 'insert');
     }
@@ -2452,21 +2870,37 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       );
       const groups = new Map<
         string,
-        { keys: string[]; rows: Record<string, any>[] }
+        {
+          keys: string[];
+          rows: Array<{
+            data: Record<string, any>;
+            relationValues: Map<string, unknown>;
+          }>;
+        }
       >();
 
-      for (const data of dataList) {
-        const keys = Object.keys(data)
-          .filter((k) => data[k] !== undefined && Object.hasOwn(dbSchema, k))
-          .sort();
+      dataList.forEach((data, index) => {
+        const relationValues = planValues[start + index];
+        const keys = [
+          ...Object.keys(data).filter(
+            (k) =>
+              data[k] !== undefined &&
+              Object.hasOwn(dbSchema, k) &&
+              !relationValues.has(k),
+          ),
+          ...relationValues.keys(),
+        ].sort();
         const signature = keys.join(' ');
         const group = groups.get(signature);
         if (group) {
-          group.rows.push(data);
+          group.rows.push({ data, relationValues });
         } else {
-          groups.set(signature, { keys, rows: [data] });
+          groups.set(signature, {
+            keys,
+            rows: [{ data, relationValues }],
+          });
         }
-      }
+      });
 
       for (const { keys, rows } of groups.values()) {
         const columns = keys.map(quoteIdentifier).join(', ');
@@ -2480,8 +2914,15 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
 
         rows.forEach((row, i) => {
           for (const k of keys) {
+            if (row.relationValues.has(k)) {
+              query.parameter(
+                `${k}_${i}`,
+                mapToYdb(dbSchema[k], row.relationValues.get(k), k),
+              );
+              continue;
+            }
             const enumMeta = enums.find((e) => e.propertyKey === k);
-            let value = this.convertEnumOut(row[k], enumMeta);
+            let value = this.convertEnumOut(row.data[k], enumMeta);
             value = this.convertJsonOut(k, value);
             query.parameter(`${k}_${i}`, mapToYdb(dbSchema[k], value, k));
           }
@@ -2490,6 +2931,10 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         await this.executeQuery(query, options);
       }
     }
+
+    entities.forEach((entity, index) => {
+      this.applyShadowPlan(entity, relationPlans[index]);
+    });
 
     // afterInsert: only after all write batches have completed successfully.
     for (const e of entities) {
@@ -2553,7 +2998,16 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     }
 
     const updateDateCol = this.getUpdateDateColumn();
+    const relationPlans = buildRelationWritePlan(
+      this.entityClass,
+      patch as Record<string, any>,
+      'patch',
+    );
+    const relationValues = this.collectPlanValues(relationPlans);
     const data = { ...patch };
+    for (const plan of relationPlans) {
+      delete data[plan.relation.propertyKey];
+    }
     if (updateDateCol && data[updateDateCol] === undefined) {
       data[updateDateCol] = new Date();
     }
@@ -2664,7 +3118,12 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       }
     }
 
-    const setKeys = Object.keys(data).filter((k) => Object.hasOwn(dbSchema, k));
+    const setKeys = [
+      ...new Set([
+        ...Object.keys(data).filter((k) => Object.hasOwn(dbSchema, k)),
+        ...relationValues.keys(),
+      ]),
+    ];
     for (const k of Object.keys(data)) {
       if (!Object.hasOwn(dbSchema, k)) {
         throw new Error(
@@ -2706,7 +3165,9 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     for (const k of setKeys) {
       const paramName = nextSetParam();
       setFragments.push(`${quoteIdentifier(k)} = $${paramName}`);
-      allValues[paramName] = this.normalizeWhereValue(k, data[k]);
+      allValues[paramName] = relationValues.has(k)
+        ? relationValues.get(k)
+        : this.normalizeWhereValue(k, data[k]);
       allKeys.push(paramName);
       allDbSchema[paramName] = dbSchema[k];
       allFields[paramName] = k;
@@ -2964,7 +3425,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
   ): Promise<T[]> {
     const exec = this.getExecutor(options?.trx);
     const meta = this.getMeta();
-    const columnType = meta.schema[column];
+    const columnType = getEntityDbSchema(meta)[column];
     if (!columnType) {
       throw new Error(
         `No schema for join column "${column}" on entity ${this.entityClass.name}`,
@@ -3019,10 +3480,106 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
   }
 
   /**
-   * Loads eager relations for a list of entities.
-   * Called from find/findAll/executeSelect. The hydration context is forwarded
-   * to related entities (identity guard for afterFind).
+   * Batch load by a composite (or single-column) tuple list. Used by the
+   * relations runtime and composite related filters.
+   *
+   * Empty input yields no SQL. Tuples are deduplicated by canonical value and
+   * split into bounded chunks (`components × identities` stays within the
+   * parameter/SQL budgets), so a large identity set never produces one query.
    */
+  async fetchByJoinTuples(
+    columns: readonly { name: string; type: YdbPrimitive }[],
+    tuples: readonly (readonly unknown[])[],
+    options?: QueryOptions,
+    hydration?: { afterFind?: boolean },
+  ): Promise<T[]> {
+    if (!columns.length || !tuples.length) return [];
+    if (columns.length === 1) {
+      return this.fetchByColumnIn(
+        columns[0].name,
+        tuples.map((tuple) => tuple[0]),
+        options,
+        hydration,
+      );
+    }
+
+    const deduped: Array<readonly unknown[]> = [];
+    const seenTuples = new Set<string>();
+    for (const tuple of tuples) {
+      if (tuple.length !== columns.length) {
+        throw new Error(
+          `Composite relation tuple for ${this.entityClass.name} has ${tuple.length} component(s), expected ${columns.length}`,
+        );
+      }
+      const key = valueIdentityKey(tuple);
+      if (!seenTuples.has(key)) {
+        seenTuples.add(key);
+        deduped.push(tuple);
+      }
+    }
+
+    const paramBudget = Math.max(
+      1,
+      Math.floor(MAX_IN_CLAUSE_VALUES / columns.length),
+    );
+    const sqlBudget = Math.max(1, Math.floor(6000 / (columns.length * 32)));
+    const chunkSize = Math.min(
+      RELATION_COMPOSITE_FETCH_CHUNK,
+      paramBudget,
+      sqlBudget,
+    );
+
+    const result: T[] = [];
+    const seen = new Set<string>();
+
+    for (const chunk of chunkInValues(deduped, chunkSize)) {
+      const predicates = chunk.map(
+        (_, row) =>
+          `(${columns
+            .map(
+              (column, component) =>
+                `${quoteIdentifier(column.name)} = $p${row}_${component}`,
+            )
+            .join(' AND ')})`,
+      );
+      const sql =
+        `SELECT ${this.buildDefaultSelect(this.getMeta())} FROM ${quoteIdentifier(this.getMeta().tableName)} ` +
+        `WHERE ${predicates.join(' OR ')}`;
+      const query = this.getExecutor(options?.trx)([
+        sql,
+      ] as unknown as TemplateStringsArray);
+      chunk.forEach((tuple, row) => {
+        tuple.forEach((value, component) => {
+          const column = columns[component];
+          query.parameter(
+            `p${row}_${component}`,
+            mapToYdb(column.type, value, column.name),
+          );
+        });
+      });
+
+      const rows = await this.executeQuery<Record<string, any>[][]>(
+        query,
+        options,
+      );
+      const hydrated = await this.hydrate(rows[0] ?? [], options, {
+        eager: false,
+        afterFind: hydration?.afterFind ?? true,
+      });
+      for (const entity of hydrated) {
+        const key = physicalTupleKey(
+          this.entityClass,
+          entity as Record<string, any>,
+        );
+        if (key !== undefined && seen.has(key)) continue;
+        if (key !== undefined) seen.add(key);
+        result.push(entity);
+      }
+    }
+
+    return result;
+  }
+
   private async loadEagerRelations(
     items: T[],
     options?: QueryOptions,
