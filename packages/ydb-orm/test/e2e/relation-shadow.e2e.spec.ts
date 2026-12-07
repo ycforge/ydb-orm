@@ -10,12 +10,19 @@ import {
 } from './setup.js';
 import type { YdbExecutor } from '../../src/index.js';
 import {
+  buildExpectedTableSchema,
+  getYdbEntityMetadata,
+  planMigration,
+  YdbSchemaSyncer,
+} from '../../src/index.js';
+import {
   E2eShadowAccount,
   E2eShadowOrganization,
   E2eShadowOrder,
   E2eShadowEagerOrder,
   E2eShadowInverseOrganization,
   E2eShadowInverseOrder,
+  E2eShadowMigrateOrder,
 } from './relation-shadow-entities.js';
 
 let ctx: E2eContext | null = null;
@@ -27,6 +34,7 @@ const ENTITIES = [
   E2eShadowEagerOrder,
   E2eShadowInverseOrganization,
   E2eShadowInverseOrder,
+  E2eShadowMigrateOrder,
 ];
 
 beforeAll(async () => {
@@ -180,6 +188,40 @@ describeE2e()('relation-owned shadow foreign keys e2e', () => {
     expect(found.orders?.map((child) => child.id).sort()).toEqual(
       [child1.id, child2.id].sort(),
     );
+  });
+
+  it('generates and applies additive DDL for a missing shadow column, then reports no changes', async () => {
+    if (!ctx) return;
+    const syncer = new YdbSchemaSyncer(ctx.driver, ctx.executor);
+    await ctx.executor([
+      'ALTER TABLE `e2e_shadow_migrate_orders` DROP COLUMN `organizationRegionId`',
+    ] as unknown as TemplateStringsArray);
+
+    const expected = buildExpectedTableSchema(
+      getYdbEntityMetadata(E2eShadowMigrateOrder)!,
+    );
+    const existing = (await syncer.describeTable('e2e_shadow_migrate_orders'))!;
+    const plan = planMigration([expected], [existing]);
+    expect(plan.warnings).toEqual([]);
+    expect(plan.up.join('\n')).toContain(
+      'ADD COLUMN `organizationRegionId` Utf8',
+    );
+    for (const statement of plan.up) {
+      await ctx.executor([statement] as unknown as TemplateStringsArray);
+    }
+    expect(await syncer.verify([E2eShadowMigrateOrder])).toEqual([]);
+
+    // Changing PK participation is a divergence: warning only, no PK DDL.
+    const divergent = {
+      ...expected,
+      primaryKey: [...expected.primaryKey, ...(expected.shadowColumns ?? [])],
+    };
+    const pkPlan = planMigration(
+      [divergent],
+      [(await syncer.describeTable('e2e_shadow_migrate_orders'))!],
+    );
+    expect(pkPlan.warnings.join(' ')).toMatch(/primary key/);
+    expect(pkPlan.up.join('\n')).not.toContain('PRIMARY KEY');
   });
 
   it('rolls back the row together with prepared relation values', async () => {

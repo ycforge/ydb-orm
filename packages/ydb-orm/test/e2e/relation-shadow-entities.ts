@@ -79,3 +79,12 @@ export class E2eShadowInverseOrder extends YdbBaseEntity {
   @ManyToOne(() => E2eShadowInverseOrganization)
   organization?: E2eShadowInverseOrganization;
 }
+
+@YdbEntity('e2e_shadow_migrate_orders')
+export class E2eShadowMigrateOrder extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  id!: string;
+
+  @ManyToOne(() => E2eShadowOrganization)
+  organization?: E2eShadowOrganization;
+}
