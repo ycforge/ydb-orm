@@ -46,10 +46,6 @@ import {
 } from './relation-identity.js';
 import { getYdbEnumMetadata } from '../decorators/enum.decorator.js';
 import { YdbRelationError } from '../core/relation-error.js';
-import {
-  markLoaderAssignedRelation,
-  clearLoaderAssignedRelation,
-} from '../persistence/relation-load-state.js';
 
 /** Canonical value key for relations (#174): Bytes and Date are compared by
  * value, not by reference (hydration creates independent Uint8Array/Date
@@ -687,7 +683,6 @@ export class YdbEntityRelations<T extends YdbBaseEntity> {
       if (rel.shadow === true) {
         for (const item of items) {
           (item as any)[rel.propertyKey] = null;
-          markLoaderAssignedRelation(item, rel.propertyKey);
         }
       }
       return [];
@@ -744,15 +739,22 @@ export class YdbEntityRelations<T extends YdbBaseEntity> {
     }
 
     for (let index = 0; index < items.length; index += 1) {
+      const item = items[index];
       const tuple = tuples[index];
-      const value =
-        tuple.key !== undefined ? (byPk.get(tuple.key) ?? null) : null;
-      (items[index] as any)[rel.propertyKey] = value;
-      if (value === null) {
-        markLoaderAssignedRelation(items[index], rel.propertyKey);
-      } else {
-        clearLoaderAssignedRelation(items[index], rel.propertyKey);
+      if (tuple.key !== undefined) {
+        const parent = byPk.get(tuple.key);
+        if (parent !== undefined) {
+          (item as any)[rel.propertyKey] = parent;
+          continue;
+        }
+        if (rel.shadow === true) {
+          // Dangling implicit FK: do not materialize null, otherwise a later
+          // save would clear a still-stored relation.
+          delete (item as any)[rel.propertyKey];
+          continue;
+        }
       }
+      (item as any)[rel.propertyKey] = null;
     }
     return parents;
   }

@@ -18,7 +18,7 @@ import {
   getYdbEnumMetadata,
   type YdbEnumMeta,
 } from '../decorators/enum.decorator.js';
-import { isLoaderAssignedRelation } from './relation-load-state.js';
+import { getShadowValue, hasShadowValue } from './relation-shadow-store.js';
 
 export type RelationWriteScope = 'insert' | 'update' | 'patch';
 
@@ -130,9 +130,10 @@ export function buildRelationWritePlan(
   const plans: RelationWritePlan[] = [];
 
   for (const relation of getYdbRelationsMetadata(owner)) {
-    if (relation.type !== 'many-to-one') {
-      // OneToOne keeps its legacy write behavior: assigning only the navigation
-      // property never wrote the declared FK (§18).
+    if (relation.type !== 'many-to-one' || relation.joinColumn !== undefined) {
+      // Explicit relations (ManyToOne/OneToOne with a declared join column)
+      // are scalar-driven: navigation values never write, override or clear the
+      // declared FK. OneToOne has no shadow form.
       continue;
     }
     const join = resolveRelationJoin(owner, relation);
@@ -152,20 +153,6 @@ export function buildRelationWritePlan(
     }
 
     if (navOwn && nav === null) {
-      if (isLoaderAssignedRelation(source, relation.propertyKey)) {
-        // A loader-produced null (missing target) must not clear a stored FK.
-        continue;
-      }
-      if (relation.joinColumn !== undefined) {
-        const declared = join.columns.map((column) =>
-          declaredComponent(owner, column, source),
-        );
-        if (declared.some((component) => component.present)) {
-          // Explicit relations stay scalar-driven: a navigation null never
-          // overrides a declared FK value.
-          continue;
-        }
-      }
       plans.push(nullPlan(owner, relation, join));
       continue;
     }
@@ -265,7 +252,23 @@ export function buildRelationWritePlan(
     const declared = join.columns.map((column) =>
       declaredComponent(owner, column, source),
     );
-    const presentDeclared = declared.filter((component) => component.present);
+    // INSERT may persist an already-known stored shadow tuple (e.g. a row
+    // loaded with a dangling FK). UPDATE/patch never rewrites stored values
+    // unless the caller supplies them.
+    const components =
+      scope === 'insert'
+        ? join.columns.map((column, index) => {
+            if (declared[index].present) return declared[index];
+            if (hasShadowValue(source, column.databaseName)) {
+              return {
+                present: true,
+                stored: getShadowValue(source, column.databaseName),
+              };
+            }
+            return { present: false, stored: undefined };
+          })
+        : declared;
+    const presentDeclared = components.filter((component) => component.present);
     const hasDeclared = presentDeclared.length > 0;
 
     if (
@@ -282,7 +285,7 @@ export function buildRelationWritePlan(
 
     if (hasDeclared) {
       const missingColumns = join.columns.filter(
-        (_, index) => !declared[index].present,
+        (_, index) => !components[index].present,
       );
       if (missingColumns.length) {
         const primaryMissing = missingColumns.filter(
@@ -305,9 +308,9 @@ export function buildRelationWritePlan(
         );
       }
       const nullColumns = join.columns.filter(
-        (_, index) => declared[index].stored === null,
+        (_, index) => components[index].stored === null,
       );
-      if (nullColumns.length > 0 && nullColumns.length < declared.length) {
+      if (nullColumns.length > 0 && nullColumns.length < components.length) {
         const primaryNull = nullColumns.filter((column) => column.primary);
         if (primaryNull.length) {
           throw new YdbRelationError(
@@ -322,7 +325,7 @@ export function buildRelationWritePlan(
           `${where(owner, relation)}: declared foreign key components mix null and non-null values`,
         );
       }
-      if (nullColumns.length === declared.length) {
+      if (nullColumns.length === components.length) {
         plans.push(nullPlan(owner, relation, join));
         continue;
       }
@@ -331,7 +334,7 @@ export function buildRelationWritePlan(
         join,
         values: join.columns.map((column, index) => ({
           column,
-          value: declared[index].stored,
+          value: components[index].stored,
         })),
         nullRelation: false,
       });
