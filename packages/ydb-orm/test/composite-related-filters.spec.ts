@@ -20,6 +20,7 @@ import {
 import { createScriptedExecutor } from './helpers/ydb-mock.js';
 
 const ORG_A = '22222222-2222-4222-8222-222222222222';
+const ORG_B = '33333333-3333-4333-8333-333333333333';
 const USER = '5ad91505-d4f6-4a81-ab65-9dbc68cf4ed5';
 
 @YdbEntity('wide_filter_entities')
@@ -151,6 +152,26 @@ describe('composite related filters', () => {
       OrderLine.findAll({ organization: null as any }),
     ).rejects.toThrow(/RELATION_VALUE_REQUIRED: related filter "organization"/);
     expect(db.calls).toHaveLength(0);
+  });
+
+  it('treats operator predicates on PK names as target predicates (R5-M3)', async () => {
+    const db = createScriptedExecutor();
+    db.expect(/SELECT DISTINCT .* FROM `shadow_organizations`/).returnsRows({
+      id: ORG_A,
+      region_id: 'eu',
+    });
+    db.expect(/SELECT .* FROM `shadow_orders`/).returns([[]]);
+    Order.setExecutor(db.executor);
+    Organization.setExecutor(db.executor);
+
+    await Order.findAll({
+      organization: { id: { $in: [ORG_A, ORG_B] } } as any,
+    });
+
+    expect(db.calls).toHaveLength(2);
+    expect(db.calls[0].sql).toContain('`id` IN ($r0, $r1)');
+    expect(db.calls[1].sql).toContain('`organizationId` = $w');
+    db.assertComplete();
   });
 
   it('rejects an incomplete direct identity before evaluating the target', async () => {
@@ -388,6 +409,23 @@ describe('composite related filters', () => {
     expect(
       db.calls.some((call) => call.sql.includes('FROM `shadow_orders`')),
     ).toBe(false);
+    db.assertComplete();
+  });
+
+  it('probe capacity is independent of its own predicate parameters (R5-M2)', async () => {
+    const db = createScriptedExecutor();
+    db.expect(/SELECT DISTINCT .* FROM `shadow_organizations`/).returns([[]]);
+    db.expect(/SELECT .* FROM `shadow_orders`/).returns([[]]);
+    Order.setExecutor(db.executor);
+    Organization.setExecutor(db.executor);
+
+    const names = Array.from({ length: 499 }, (_, index) => `name-${index}`);
+    await Order.findAll({ organization: { name: { $in: names } } });
+
+    expect(db.calls).toHaveLength(2);
+    expect(Object.keys(db.calls[0].params)).toHaveLength(499);
+    expect(db.calls[1].sql).toContain('1 = 0');
+    expect(Object.keys(db.calls[1].params)).toHaveLength(0);
     db.assertComplete();
   });
 

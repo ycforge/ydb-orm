@@ -11,6 +11,7 @@ import {
   ManyToMany,
   JoinTable,
   OneToOne,
+  BeforeRemove,
   withRetryPolicy,
   mapToYdb,
   configureEntities,
@@ -210,6 +211,8 @@ class M2mShadowOwner extends YdbBaseEntity {
 
 @YdbEntity('rs_adopted_enum_owners')
 class AdoptedEnumOwner extends YdbBaseEntity {
+  static lastHookValue: unknown;
+
   @YdbPrimaryColumn('Int32')
   accountId!: number;
 
@@ -218,6 +221,31 @@ class AdoptedEnumOwner extends YdbBaseEntity {
 
   @ManyToOne(() => NumericEnumTarget, { primary: true })
   account?: NumericEnumTarget;
+
+  @BeforeRemove
+  onBeforeRemove(): void {
+    AdoptedEnumOwner.lastHookValue = this.accountId;
+  }
+}
+
+@YdbEntity('rs_adopted_enum_opposite_owners')
+class AdoptedEnumOppositeOwner extends YdbBaseEntity {
+  static lastHookValue: unknown;
+
+  @YdbPrimaryColumn('Int32')
+  @YdbEnum({ values: ['0', '1'], storage: 'Int32' })
+  accountId!: number;
+
+  @YdbColumn('Utf8')
+  name!: string;
+
+  @ManyToOne(() => NumericEnumTarget, { primary: true })
+  account?: NumericEnumTarget;
+
+  @BeforeRemove
+  onBeforeRemove(): void {
+    AdoptedEnumOppositeOwner.lastHookValue = this.accountId;
+  }
 }
 
 @YdbEntity('rs_leaf_keys')
@@ -242,6 +270,24 @@ class LeafEntity extends YdbBaseEntity {
 
   @ManyToOne(() => LeafMid)
   mid?: LeafMid;
+}
+
+@YdbEntity('rs_nested_keys')
+class NestedKey extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  id!: string;
+}
+
+@YdbEntity('rs_nested_mids')
+class NestedMid extends YdbBaseEntity {
+  @ManyToOne(() => NestedKey, { primary: true })
+  key?: NestedKey;
+}
+
+@YdbEntity('rs_nested_leaves')
+class NestedLeaf extends YdbBaseEntity {
+  @ManyToOne(() => NestedMid, { primary: true })
+  mid?: NestedMid;
 }
 
 const OWNER = '11111111-1111-4111-8111-111111111111';
@@ -271,9 +317,13 @@ describe('typed shadow relation writes and cache fidelity', () => {
       M2mTarget,
       M2mShadowOwner,
       AdoptedEnumOwner,
+      AdoptedEnumOppositeOwner,
       LeafKey,
       LeafMid,
       LeafEntity,
+      NestedKey,
+      NestedMid,
+      NestedLeaf,
       Order,
       Organization,
     ]) {
@@ -369,6 +419,32 @@ describe('typed shadow relation writes and cache fidelity', () => {
       /RELATION_VALUE_INCOMPLETE: many-to-one "organization" on MixedOwner/,
     );
     expect(db.calls).toHaveLength(0);
+  });
+
+  it('loads explicit relations from the declared scalar, not a stale navigation (R5-B2)', async () => {
+    const scalarId = '11111111-1111-4111-8111-111111111111';
+    const navId = '22222222-2222-4222-8222-222222222222';
+    const db = createScriptedExecutor();
+    db.expect(/SELECT .* FROM `rs_legacy_oo_targets`/).returnsRows({
+      id: scalarId,
+    });
+    LegacyOneToOneOwner.setExecutor(db.executor);
+    LegacyOneToOneTarget.setExecutor(db.executor);
+
+    const owner = Object.assign(new LegacyOneToOneOwner(), {
+      id: OWNER,
+      profileId: scalarId,
+      profile: { id: navId } as LegacyOneToOneTarget,
+    });
+    await owner.loadRelations(['profile']);
+
+    const targetCall = db.calls[0];
+    const uuidParam = Object.values(targetCall.params)[0] as any;
+    const expected = mapToYdb('Uuid', scalarId) as any;
+    expect(uuidParam.low128).toBe(expected.low128);
+    expect(uuidParam.high128).toBe(expected.high128);
+    expect(owner.profile?.id).toBe(scalarId);
+    db.assertComplete();
   });
 
   it('keeps the legacy one-to-one write behavior: navigation does not write the FK', async () => {
@@ -604,10 +680,53 @@ describe('typed shadow relation writes and cache fidelity', () => {
     db.assertComplete();
   });
 
+  it('uses the stored physical key for beforeRemove lookups (R5-B1)', async () => {
+    const db = createScriptedExecutor();
+    db.expect(/SELECT .* FROM `rs_adopted_enum_owners`/).returnsRows({
+      accountId: 0,
+      name: 'row',
+    });
+    db.expect(/DELETE FROM `rs_adopted_enum_owners`/).returnsRows({
+      accountId: 0,
+      name: 'row',
+    });
+    db.expect(/SELECT .* FROM `rs_adopted_enum_opposite_owners`/).returnsRows({
+      accountId: 0,
+      name: 'row',
+    });
+    db.expect(/DELETE FROM `rs_adopted_enum_opposite_owners`/).returnsRows({
+      accountId: 0,
+      name: 'row',
+    });
+    AdoptedEnumOwner.setExecutor(db.executor);
+    AdoptedEnumOppositeOwner.setExecutor(db.executor);
+    AdoptedEnumOwner.lastHookValue = undefined;
+    AdoptedEnumOppositeOwner.lastHookValue = undefined;
+
+    await AdoptedEnumOwner.delete({
+      account: { id: 1 } as NumericEnumTarget,
+    });
+    expect((db.calls[0].params.pk0 as any).value).toBe(0);
+    expect((db.calls[1].params.pk as any).value).toBe(0);
+    expect(AdoptedEnumOwner.lastHookValue).toBe(0);
+
+    await AdoptedEnumOppositeOwner.delete({
+      account: { id: 1 } as NumericEnumTarget,
+    });
+    expect((db.calls[2].params.pk0 as any).value).toBe(0);
+    expect((db.calls[3].params.pk as any).value).toBe(0);
+    expect(AdoptedEnumOppositeOwner.lastHookValue).toBe('0');
+    db.assertComplete();
+  });
+
   it('binds a navigation-supplied adopted enum PK as the stored ordinal (R4-B2)', async () => {
     const db = createScriptedExecutor();
     db.expect(/UPSERT INTO `rs_adopted_enum_owners`/).returns([[]]);
     db.expect(/UPDATE `rs_adopted_enum_owners`/).returnsRows({
+      accountId: 0,
+      name: 'updated',
+    });
+    db.expect(/SELECT .* FROM `rs_adopted_enum_owners`/).returnsRows({
       accountId: 0,
       name: 'updated',
     });
@@ -632,7 +751,7 @@ describe('typed shadow relation writes and cache fidelity', () => {
     await AdoptedEnumOwner.delete({
       account: { id: 1 } as NumericEnumTarget,
     });
-    expect((db.calls[2].params.pk as any).value).toBe(0);
+    expect((db.calls[3].params.pk as any).value).toBe(0);
     db.assertComplete();
   });
 
@@ -662,10 +781,43 @@ describe('typed shadow relation writes and cache fidelity', () => {
     await LeafEntity.insertMany([next]);
 
     expect(db.calls[2].sql).toContain('`midKeyId`');
-    const bound = Object.values(db.calls[2].params).find(
-      (value) => (value as any)?.type?.constructor?.name === 'UuidType',
+    const expectedKey = mapToYdb('Uuid', keyId) as any;
+    expect((db.calls[2].params.midKeyId_0 as any).low128).toBe(
+      expectedKey.low128,
     );
-    expect(bound).toBeDefined();
+    expect((db.calls[2].params.midKeyId_0 as any).high128).toBe(
+      expectedKey.high128,
+    );
+    db.assertComplete();
+  });
+
+  it('resolves fresh and hydrated multi-hop primary chains (R5-M1)', async () => {
+    const keyId = '22222222-2222-4222-8222-222222222222';
+    const db = createScriptedExecutor();
+    db.expect(/UPSERT INTO `rs_nested_leaves`/).returns([[]]);
+    db.expect(/SELECT .* FROM `rs_nested_mids`/).returnsRows({ keyId });
+    db.expect(/UPSERT INTO `rs_nested_leaves`/).returns([[]]);
+    NestedKey.setExecutor(db.executor);
+    NestedMid.setExecutor(db.executor);
+    NestedLeaf.setExecutor(db.executor);
+
+    const fresh = new NestedLeaf();
+    fresh.mid = { key: { id: keyId } } as NestedMid;
+    await NestedLeaf.insertMany([fresh]);
+    const expected = mapToYdb('Uuid', keyId) as any;
+    expect((db.calls[0].params.midKeyId_0 as any).low128).toBe(expected.low128);
+    expect((db.calls[0].params.midKeyId_0 as any).high128).toBe(
+      expected.high128,
+    );
+
+    const [hydratedMid] = await NestedMid.findAll({});
+    const hydrated = new NestedLeaf();
+    hydrated.mid = hydratedMid;
+    await NestedLeaf.insertMany([hydrated]);
+    expect((db.calls[2].params.midKeyId_0 as any).low128).toBe(expected.low128);
+    expect((db.calls[2].params.midKeyId_0 as any).high128).toBe(
+      expected.high128,
+    );
     db.assertComplete();
   });
 });
