@@ -1,6 +1,7 @@
 import {
   YdbEntity,
   YdbPrimaryColumn,
+  YdbColumn,
   YdbBaseEntity,
   OneToMany,
   ManyToOne,
@@ -17,6 +18,9 @@ export class InverseOrganization extends YdbBaseEntity {
 
   @YdbPrimaryColumn('Utf8')
   region_id!: string;
+
+  @YdbColumn('Utf8')
+  name?: string;
 
   @OneToMany(() => InverseOrder, { inverse: (order) => order.organization })
   orders?: InverseOrder[];

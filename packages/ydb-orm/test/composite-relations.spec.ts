@@ -6,6 +6,7 @@ import {
   YdbPrimaryColumn,
   YdbBaseEntity,
   ManyToOne,
+  OneToMany,
   EagerLoad,
   getOrCreateRepository,
 } from '../src/index.js';
@@ -61,6 +62,24 @@ class NestedEagerRoot extends YdbBaseEntity {
   organization?: InverseOrganization;
 }
 
+@YdbEntity('shadow_b2_parents')
+class B2Parent extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  id!: string;
+
+  @OneToMany(() => B2Child, { inverse: (child) => child.parent })
+  children?: B2Child[];
+}
+
+@YdbEntity('shadow_b2_children')
+class B2Child extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  id!: string;
+
+  @ManyToOne(() => B2Parent, { primary: true })
+  parent?: B2Parent;
+}
+
 const ORG_A = '22222222-2222-4222-8222-222222222222';
 const ORG_B = '33333333-3333-4333-8333-333333333333';
 
@@ -74,6 +93,8 @@ describe('composite relation loading', () => {
       LegacyCompositeOwner,
       LegacyCompositeTarget,
       NestedEagerRoot,
+      B2Parent,
+      B2Child,
     ]) {
       entity.setExecutor(undefined);
     }
@@ -340,6 +361,34 @@ describe('composite relation loading', () => {
     expect(root.organization?.orders?.map((child) => child.id)).toEqual([
       'aaaaaaaa-1111-4111-8111-111111111111',
     ]);
+    db.assertComplete();
+  });
+
+  it('deduplicates fetched rows by the complete physical PK (S-B2)', async () => {
+    const sharedId = 'aaaaaaaa-1111-4111-8111-111111111111';
+    const db = createScriptedExecutor();
+    db.expect(/SELECT .* FROM `shadow_b2_children`/).returnsRows(
+      { id: sharedId, parentId: ORG_A },
+      { id: sharedId, parentId: ORG_B },
+    );
+    B2Child.setExecutor(db.executor);
+
+    const rows = await getOrCreateRepository(
+      B2Child,
+    ).persistence.fetchByColumnIn('id', [sharedId]);
+
+    expect(rows).toHaveLength(2);
+    db.assertComplete();
+  });
+
+  it('pages and orders by every physical PK component (S-B2)', async () => {
+    const db = createScriptedExecutor();
+    db.expect(/SELECT .* FROM `shadow_b2_children`/).returns([[]]);
+    B2Child.setExecutor(db.executor);
+
+    await B2Child.findAllPaged({}, { pageSize: 10, limit: 10 });
+
+    expect(db.calls[0].sql).toContain('ORDER BY `id`, `parentId`');
     db.assertComplete();
   });
 });

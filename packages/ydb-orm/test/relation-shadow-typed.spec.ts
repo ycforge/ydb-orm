@@ -9,10 +9,14 @@ import {
   InMemoryQueryCache,
   ManyToOne,
   OneToOne,
-  runWithRetry,
+  withRetryPolicy,
+  mapToYdb,
   configureEntities,
   createOrmScope,
   releaseOrmScope,
+  buildExpectedTableSchema,
+  getYdbEntityMetadata,
+  validateEntityMetadataIssues,
 } from '../src/index.js';
 import { Organization } from './fixtures/relation_shadow/organization.entity.js';
 import { Order } from './fixtures/relation_shadow/order.entity.js';
@@ -103,6 +107,46 @@ class ScopeShadowOwner extends YdbBaseEntity {
   organization?: ScopeShadowOrg;
 }
 
+@YdbEntity('rs_shadow_only_targets')
+class ShadowOnlyTarget extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  id!: string;
+}
+
+@YdbEntity('rs_shadow_only_owners')
+class ShadowOnlyOwner extends YdbBaseEntity {
+  @ManyToOne(() => ShadowOnlyTarget, { primary: true })
+  organization?: ShadowOnlyTarget;
+}
+
+@YdbEntity('rs_numeric_enum_targets')
+class NumericEnumTarget extends YdbBaseEntity {
+  @YdbPrimaryColumn('Int32')
+  @YdbEnum({ values: ['1', '0'], storage: 'Int32' })
+  id!: number;
+}
+
+@YdbEntity('rs_numeric_enum_owners')
+class NumericEnumOwner extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  uuid!: string;
+
+  @ManyToOne(() => NumericEnumTarget)
+  target?: NumericEnumTarget;
+}
+
+@YdbEntity('rs_numeric_enum_explicit')
+class NumericEnumExplicitOwner extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  uuid!: string;
+
+  @YdbColumn('Int32')
+  targetId!: number;
+
+  @ManyToOne(() => NumericEnumTarget, 'targetId')
+  target?: NumericEnumTarget;
+}
+
 const OWNER = '11111111-1111-4111-8111-111111111111';
 const STATE = '22222222-2222-4222-8222-222222222222';
 
@@ -118,6 +162,11 @@ describe('typed shadow relation writes and cache fidelity', () => {
       LegacyOneToOneOwner,
       ScopeShadowOrg,
       ScopeShadowOwner,
+      ShadowOnlyTarget,
+      ShadowOnlyOwner,
+      NumericEnumTarget,
+      NumericEnumOwner,
+      NumericEnumExplicitOwner,
       Order,
       Organization,
     ]) {
@@ -242,21 +291,36 @@ describe('typed shadow relation writes and cache fidelity', () => {
     const db = createScriptedExecutor();
     db.expect(/UPSERT INTO `shadow_orders`/).throws(unavailableError());
     db.expect(/UPSERT INTO `shadow_orders`/).returns([[]]);
-    Order.setExecutor(db.executor);
+    Order.setExecutor(
+      withRetryPolicy(db.executor, {
+        maxAttempts: 2,
+        sleep: () => Promise.resolve(),
+      }),
+    );
 
-    await runWithRetry(() => Order.insertMany([order]), {
-      maxAttempts: 2,
-      sleep: () => Promise.resolve(),
-    });
+    await Order.insertMany([order], { idempotent: true });
 
     expect(db.calls).toHaveLength(2);
     expect(db.calls[0].sql).toBe(db.calls[1].sql);
     expect(Object.keys(db.calls[0].params).sort()).toEqual(
       Object.keys(db.calls[1].params).sort(),
     );
-    expect(String((db.calls[0].params.organizationId_0 as any).value)).toBe(
-      String((db.calls[1].params.organizationId_0 as any).value),
+    for (const key of ['organizationId_0', 'organizationRegionId_0']) {
+      expect(String((db.calls[0].params[key] as any).value)).toBe(
+        String((db.calls[1].params[key] as any).value),
+      );
+    }
+    const expectedUuid = mapToYdb('Uuid', STATE) as any;
+    expect((db.calls[0].params.organizationId_0 as any).low128).toBe(
+      expectedUuid.low128,
     );
+    expect((db.calls[0].params.organizationId_0 as any).high128).toBe(
+      expectedUuid.high128,
+    );
+    expect(
+      String((db.calls[0].params.organizationRegionId_0 as any).value),
+    ).toBe('eu');
+    expect(db.calls[1].idempotent).toBe(true);
     db.assertComplete();
   });
 
@@ -283,6 +347,70 @@ describe('typed shadow relation writes and cache fidelity', () => {
     expect(Object.keys(found)).not.toContain('organizationId');
 
     releaseOrmScope(scope);
+    db.assertComplete();
+  });
+
+  it('supports an entity whose entire PK is a primary shadow relation (S-B7)', async () => {
+    const meta = getYdbEntityMetadata(ShadowOnlyOwner)!;
+    const expected = buildExpectedTableSchema(meta);
+    expect(expected.primaryKey).toEqual(['organizationId']);
+    expect(
+      validateEntityMetadataIssues(ShadowOnlyOwner, {
+        encryptionProviderConfigured: true,
+        blindIndexProviderConfigured: true,
+      }).some((issue) => issue.code === 'MISSING_PRIMARY_KEY'),
+    ).toBe(false);
+
+    const db = createScriptedExecutor();
+    db.expect(/UPSERT INTO `rs_shadow_only_owners`/).returns([[]]);
+    db.expect(/DELETE FROM `rs_shadow_only_owners`/).returns([[]]);
+    ShadowOnlyTarget.setExecutor(db.executor);
+    ShadowOnlyOwner.setExecutor(db.executor);
+
+    const owner = new ShadowOnlyOwner();
+    owner.organization = { id: STATE } as ShadowOnlyTarget;
+    await ShadowOnlyOwner.insertMany([owner]);
+
+    expect(db.calls[0].sql).toContain('`organizationId`');
+    await ShadowOnlyOwner.delete({
+      organization: { id: STATE } as ShadowOnlyTarget,
+    });
+
+    expect(db.calls[1].sql).toContain('WHERE `organizationId` = $pk');
+    db.assertComplete();
+  });
+
+  it('distinguishes numeric entity enum values from stored ordinals (S-B4)', async () => {
+    const db = createScriptedExecutor();
+    db.expect(/UPSERT INTO `rs_numeric_enum_owners`/).returns([[]]);
+    NumericEnumOwner.setExecutor(db.executor);
+
+    const owner = new NumericEnumOwner();
+    owner.uuid = OWNER;
+    owner.target = { id: 1 } as NumericEnumTarget;
+    await NumericEnumOwner.insertMany([owner]);
+
+    // Entity value 1 maps to label "1" → ordinal 0, not to the ordinal 1.
+    expect((db.calls[0].params.targetId_0 as any).value).toBe(0);
+    db.assertComplete();
+  });
+
+  it('explicit enum loads canonicalize hydrated labels on both sides (S-B4)', async () => {
+    const db = createScriptedExecutor();
+    db.expect(/SELECT .* FROM `rs_numeric_enum_targets`/).returnsRows({
+      id: 0,
+    });
+    NumericEnumExplicitOwner.setExecutor(db.executor);
+    NumericEnumTarget.setExecutor(db.executor);
+
+    const owner = Object.assign(new NumericEnumExplicitOwner(), {
+      uuid: OWNER,
+      targetId: 0,
+    });
+    await owner.loadRelations(['target']);
+
+    expect(owner.target).toBeInstanceOf(NumericEnumTarget);
+    expect(owner.target?.id).toBe('1');
     db.assertComplete();
   });
 });

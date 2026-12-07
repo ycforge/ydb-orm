@@ -55,6 +55,24 @@ class RsDupOwner extends YdbBaseEntity {
   acct_record?: RsOrganization;
 }
 
+@YdbEntity('rs_bad_carrier')
+class RsBadCarrier extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  id!: string;
+
+  @ManyToOne(() => RsOrganization, 'missing_carrier')
+  organization?: RsOrganization;
+}
+
+@YdbEntity('rs_plain')
+class RsPlain extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  id!: string;
+
+  @YdbColumn('Utf8')
+  title!: string;
+}
+
 function description(
   columns: Record<string, Type_PrimitiveTypeId>,
   primaryKey: string[],
@@ -201,5 +219,28 @@ describe('schema sync: relation-owned shadow columns', () => {
     expect(() =>
       buildExpectedTableSchema(getYdbEntityMetadata(RsDupOwner)!),
     ).toThrow(/RELATION_SHADOW_COLUMN_COLLISION/);
+  });
+
+  it('strict schema rejects a missing explicit source carrier (S-B6)', () => {
+    expect(() =>
+      buildExpectedTableSchema(getYdbEntityMetadata(RsBadCarrier)!),
+    ).toThrow(/RELATION_JOIN_COLUMN_NOT_ON_SOURCE/);
+  });
+
+  it('suppresses rename hints for metadata-built tables (S-M2)', () => {
+    const expected = buildExpectedTableSchema(getYdbEntityMetadata(RsPlain)!);
+    const check = checkTableSchema(
+      expected,
+      description(
+        {
+          id: Type_PrimitiveTypeId.UUID,
+          legacy_title: Type_PrimitiveTypeId.UTF8,
+        },
+        ['id'],
+      ),
+    );
+    expect(check.missingColumns).toEqual([['title', 'Utf8']]);
+    expect(check.extraColumns).toEqual(['legacy_title']);
+    expect(check.likelyRenames).toEqual([]);
   });
 });

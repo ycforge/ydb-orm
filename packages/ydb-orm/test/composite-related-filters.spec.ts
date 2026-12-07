@@ -9,6 +9,7 @@ import {
   InverseOrganization,
   InverseOrder,
 } from './fixtures/relation_shadow/org-inverse.entity.js';
+import { YdbTransactionManager } from '../src/index.js';
 import { createScriptedExecutor } from './helpers/ydb-mock.js';
 
 const ORG_A = '22222222-2222-4222-8222-222222222222';
@@ -144,6 +145,20 @@ describe('composite related filters', () => {
     expect(db.calls).toHaveLength(0);
   });
 
+  it('rejects an undefined direct identity component before the probe (S-B5)', async () => {
+    const db = createScriptedExecutor();
+    Order.setExecutor(db.executor);
+
+    await expect(
+      Order.findAll({
+        organization: { id: ORG_A, region_id: undefined } as any,
+      }),
+    ).rejects.toThrow(
+      /RELATION_VALUE_INCOMPLETE: related filter "organization"/,
+    );
+    expect(db.calls).toHaveLength(0);
+  });
+
   it('rejects a mixed null/non-null composite identity', async () => {
     const db = createScriptedExecutor();
     Order.setExecutor(db.executor);
@@ -212,6 +227,86 @@ describe('composite related filters', () => {
     expect(db.calls[0].sql).toContain('FROM `shadow_inverse_orders`');
     expect(db.calls[0].sql).toContain('`id` = $r0');
     expect(db.calls[1].sql).toContain('FROM `shadow_inverse_organizations`');
+    db.assertComplete();
+  });
+
+  it('nested evaluated predicates inherit the explicit transaction (S-B3)', async () => {
+    const db = createScriptedExecutor();
+    db.expect(/SELECT DISTINCT .* FROM `shadow_inverse_organizations`/)
+      .inTransaction()
+      .returnsRows({ id: ORG_A, region_id: 'eu' });
+    db.expect(/SELECT DISTINCT .* FROM `shadow_inverse_orders`/)
+      .inTransaction()
+      .returnsRows({ organizationId: ORG_A, organizationRegionId: 'eu' });
+    db.expect(/SELECT .* FROM `shadow_inverse_organizations`/)
+      .inTransaction()
+      .returns([[]]);
+    InverseOrganization.setExecutor(db.executor);
+    InverseOrder.setExecutor(db.executor);
+
+    await db.transaction().execute(async (trx) => {
+      await InverseOrganization.findAll(
+        { orders: { organization: { name: 'Acme' } } },
+        { trx },
+      );
+    });
+
+    expect(db.calls).toHaveLength(3);
+    expect(new Set(db.calls.map((call) => call.scope)).size).toBe(1);
+    expect(db.calls[0].scope).not.toBe('base');
+    db.assertComplete();
+  });
+
+  it('nested evaluated predicates work in an ambient transaction (S-B3)', async () => {
+    const db = createScriptedExecutor();
+    db.expect(/SELECT DISTINCT .* FROM `shadow_inverse_organizations`/)
+      .inTransaction()
+      .returnsRows({ id: ORG_A, region_id: 'eu' });
+    db.expect(/SELECT DISTINCT .* FROM `shadow_inverse_orders`/)
+      .inTransaction()
+      .returnsRows({ organizationId: ORG_A, organizationRegionId: 'eu' });
+    db.expect(/SELECT .* FROM `shadow_inverse_organizations`/)
+      .inTransaction()
+      .returns([[]]);
+    InverseOrganization.setExecutor(db.executor);
+    InverseOrder.setExecutor(db.executor);
+
+    await new YdbTransactionManager(db.executor, {
+      ambient: true,
+    }).runInTransaction(
+      async () => {
+        await InverseOrganization.findAll({
+          orders: { organization: { name: 'Acme' } },
+        });
+      },
+      { ambient: true },
+    );
+
+    expect(db.calls).toHaveLength(3);
+    expect(new Set(db.calls.map((call) => call.scope)).size).toBe(1);
+    db.assertComplete();
+  });
+
+  it('rejects a rendered predicate larger than the SQL budget (S-M1)', async () => {
+    const db = createScriptedExecutor();
+    const rows = Array.from({ length: 200 }, (_, index) => ({
+      id: `22222222-2222-4222-8222-${String(index).padStart(12, '0')}`,
+      region_id: 'eu',
+    }));
+    db.expect(/SELECT DISTINCT .* FROM `shadow_organizations`/).returnsRows(
+      ...rows,
+    );
+    Order.setExecutor(db.executor);
+    Organization.setExecutor(db.executor);
+
+    await expect(
+      Order.findAll({ organization: { name: 'wide' } }),
+    ).rejects.toThrow(
+      /predicate characters, more than the bounded SQL budget \(6000\)/,
+    );
+    expect(
+      db.calls.some((call) => call.sql.includes('FROM `shadow_orders`')),
+    ).toBe(false);
     db.assertComplete();
   });
 

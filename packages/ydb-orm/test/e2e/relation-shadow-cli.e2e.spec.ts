@@ -4,7 +4,6 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { exec } from 'node:child_process';
 import { promisify } from 'node:util';
-import { pathToFileURL } from 'node:url';
 import { fileURLToPath } from 'node:url';
 import {
   createE2eContext,
@@ -13,6 +12,38 @@ import {
   writeCliConfig,
   type E2eContext,
 } from './setup.js';
+import {
+  YdbEntity,
+  YdbColumn,
+  YdbPrimaryColumn,
+  YdbBaseEntity,
+  ManyToOne,
+  configureEntities,
+} from '../../src/index.js';
+
+@YdbEntity('cli_shadow_orgs')
+class CliShadowOrgEntity extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  id!: string;
+
+  @YdbPrimaryColumn('Utf8')
+  region_id!: string;
+
+  @YdbColumn('Utf8')
+  name!: string;
+}
+
+@YdbEntity('cli_shadow_orders')
+class CliShadowOrderEntity extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  id!: string;
+
+  @YdbColumn('Utf8')
+  title!: string;
+
+  @ManyToOne(() => CliShadowOrgEntity)
+  organization?: CliShadowOrgEntity;
+}
 
 const execAsync = promisify(exec);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -124,33 +155,26 @@ describeE2e()('relation shadow FK: CLI migration flow', () => {
       env: { ...process.env, YDB_ENDPOINT: process.env.YDB_ENDPOINT ?? '' },
     });
 
-    const entities = (await import(
-      pathToFileURL(path.join(tmpDir, 'cli-entities.mjs')).href
-    )) as {
-      CliShadowOrg: typeof import('@ycforge/ydb-orm').YdbBaseEntity;
-      CliShadowOrder: typeof import('@ycforge/ydb-orm').YdbBaseEntity;
-    };
-    const Org = entities.CliShadowOrg as any;
-    const Order = entities.CliShadowOrder as any;
-    Org.setExecutor(ctx.executor);
-    Order.setExecutor(ctx.executor);
+    configureEntities([CliShadowOrgEntity, CliShadowOrderEntity], {
+      executor: ctx.executor,
+    });
 
-    const org = new Org();
+    const org = new CliShadowOrgEntity();
     org.id = crypto.randomUUID();
     org.region_id = 'eu';
     org.name = 'CLI Org';
-    await Org.insertMany([org]);
+    await CliShadowOrgEntity.insertMany([org]);
 
-    const order = new Order();
+    const order = new CliShadowOrderEntity();
     order.id = crypto.randomUUID();
     order.title = 'CLI order';
-    order.organization = { id: org.id, region_id: 'eu' };
-    await Order.insertMany([order]);
+    order.organization = { id: org.id, region_id: 'eu' } as CliShadowOrgEntity;
+    await CliShadowOrderEntity.insertMany([order]);
 
-    const found = await Order.find({ id: order.id });
+    const found = await CliShadowOrderEntity.find({ id: order.id });
     expect(found).not.toBeNull();
-    await found.loadRelations(['organization']);
-    expect(found.organization?.name).toBe('CLI Org');
+    await found!.loadRelations(['organization']);
+    expect(found!.organization?.name).toBe('CLI Org');
 
     const again = await execAsync(
       `node ${cliBin} migration:generate Second --dir ${migrationsDir}`,

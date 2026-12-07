@@ -17,6 +17,7 @@ import {
   getYdbEntityMetadata,
   getYdbRelationsMetadata,
   YdbRelationError,
+  resolvePhysicalPrimaryKey,
 } from '../src/index.js';
 import { tupleKey } from '../src/relations/relation-identity.js';
 import { getStrictEntityJoinModel } from '../src/relations/relation-join-columns.js';
@@ -184,6 +185,30 @@ class IndexInverseChild extends YdbBaseEntity {
   parent?: IndexInverseParent;
 }
 
+@YdbEntity('rjc_adopted_pk_physical')
+class AdoptedPkPhysical extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  id!: string;
+
+  @YdbColumn('Uuid')
+  aId!: string;
+
+  @YdbColumn('Utf8')
+  aRegionId!: string;
+
+  @ManyToOne(() => Organization, { primary: true })
+  a?: Organization;
+}
+
+@YdbEntity('rjc_adopted_pk_child')
+class AdoptedPkChild extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  id!: string;
+
+  @ManyToOne(() => AdoptedPkPhysical)
+  parent?: AdoptedPkPhysical;
+}
+
 describe('relation join column naming (REL-NAME)', () => {
   it.each([
     ['organization', 'id', 'organizationId'],
@@ -300,7 +325,7 @@ describe('relation join resolution (REL-META)', () => {
     expect(() => getEntityJoinModel(CollisionOrder)).not.toThrow();
     expect(() => getEntityJoinModel(OneToOneOwner)).not.toThrow();
     // ...and the partial model is never cached as a successful one.
-    expect(() => getStrictEntityJoinModel(CollisionOrder)).toThrow(
+    expect(() => getStrictEntityJoinModel(DupGeneratedOwner)).toThrow(
       /RELATION_SHADOW_COLUMN_COLLISION/,
     );
   });
@@ -361,6 +386,23 @@ describe('relation join resolution (REL-META)', () => {
           issue.message.includes('parentId'),
       ),
     ).toBe(true);
+  });
+
+  it('adopted non-PK columns are not promoted into the physical PK (S-B1)', () => {
+    expect(
+      resolvePhysicalPrimaryKey(AdoptedPkPhysical).map(
+        (component) => component.property,
+      ),
+    ).toEqual(['id']);
+
+    const relation = getYdbRelationsMetadata(AdoptedPkChild).find(
+      (item) => item.propertyKey === 'parent',
+    )!;
+    expect(
+      resolveRelationJoin(AdoptedPkChild, relation).columns.map(
+        (column) => column.databaseName,
+      ),
+    ).toEqual(['parentId']);
   });
 
   it('resolves target and inverse keys against the complete physical PK', () => {

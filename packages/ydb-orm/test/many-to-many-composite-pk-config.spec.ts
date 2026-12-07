@@ -339,23 +339,29 @@ describe('many-to-many composite PK rejection is deterministic in every path (#8
       setup([[[{ tenant_id: 't1', photo_uuid: 'u1', title: 'p1' }]]]).executor,
     );
     let eagerMessage = '';
+    let eagerCode: string | undefined;
     try {
       await CompOwnerPhoto.findAll();
     } catch (err) {
       eagerMessage = (err as Error).message;
+      eagerCode = (err as { code?: string }).code;
     }
 
     CompOwnerPhoto.setExecutor(setup([[[]]]).executor);
     let loadMessage = '';
+    let loadCode: string | undefined;
     try {
       await photo.loadRelations(['tags']);
     } catch (err) {
       loadMessage = (err as Error).message;
+      loadCode = (err as { code?: string }).code;
     }
 
     // Один и тот же резолвер → одно и то же сообщение об ошибке.
     expect(eagerMessage).toMatch(COMPOSITE_PK_RE);
     expect(loadMessage).toBe(eagerMessage);
+    expect(eagerCode).toBe('RELATION_COMPOSITE_UNSUPPORTED');
+    expect(loadCode).toBe('RELATION_COMPOSITE_UNSUPPORTED');
   });
 
   it('composite-PK rejection surfaces as a validation issue at module init', () => {
