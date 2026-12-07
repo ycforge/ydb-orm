@@ -46,10 +46,6 @@ import {
 } from './relation-identity.js';
 import { getYdbEnumMetadata } from '../decorators/enum.decorator.js';
 import { YdbRelationError } from '../core/relation-error.js';
-import {
-  setLoadedRelationValue,
-  clearLoadedRelationValue,
-} from '../persistence/relation-load-state.js';
 
 /** Canonical value key for relations (#174): Bytes and Date are compared by
  * value, not by reference (hydration creates independent Uint8Array/Date
@@ -687,12 +683,11 @@ export class YdbEntityRelations<T extends YdbBaseEntity> {
       if (rel.shadow === true) {
         for (let index = 0; index < items.length; index += 1) {
           const tuple = tuples[index];
-          if (tuple.state === 'null') {
-            (items[index] as any)[rel.propertyKey] = null;
-            setLoadedRelationValue(items[index], rel.propertyKey, null, Target);
-          } else {
-            clearLoadedRelationValue(items[index], rel.propertyKey);
-          }
+          if (tuple.state !== 'null') continue;
+          const item = items[index] as Record<string, any>;
+          const navOwn = Object.hasOwn(item, rel.propertyKey);
+          if (navOwn && item[rel.propertyKey] === null) continue;
+          item[rel.propertyKey] = null;
         }
       }
       return [];
@@ -749,34 +744,30 @@ export class YdbEntityRelations<T extends YdbBaseEntity> {
     }
 
     for (let index = 0; index < items.length; index += 1) {
-      const item = items[index];
+      const item = items[index] as Record<string, any>;
       const tuple = tuples[index];
-      let value: YdbBaseEntity | null = null;
-      if (tuple.key !== undefined) {
-        value = byPk.get(tuple.key) ?? null;
-      }
       if (rel.shadow === true) {
-        if (tuple.state === 'absent') {
-          clearLoadedRelationValue(item, rel.propertyKey);
-          continue;
-        }
+        if (tuple.state === 'absent') continue;
         if (tuple.state === 'null') {
-          (item as any)[rel.propertyKey] = null;
-          setLoadedRelationValue(item, rel.propertyKey, null, Target);
+          const navOwn = Object.hasOwn(item, rel.propertyKey);
+          if (!(navOwn && item[rel.propertyKey] === null)) {
+            item[rel.propertyKey] = null;
+          }
           continue;
         }
-        if (value === null) {
-          // Dangling implicit reference: leave the navigation unset and keep
-          // the stored tuple; a later unrelated save must not clear it.
-          clearLoadedRelationValue(item, rel.propertyKey);
-          delete (item as any)[rel.propertyKey];
-          continue;
+        const parent =
+          tuple.key !== undefined ? byPk.get(tuple.key) : undefined;
+        if (parent !== undefined) {
+          // A successful reload intentionally refreshes the navigation.
+          item[rel.propertyKey] = parent;
         }
-        (item as any)[rel.propertyKey] = value;
-        setLoadedRelationValue(item, rel.propertyKey, value, Target);
-      } else {
-        (item as any)[rel.propertyKey] = value;
+        // A miss leaves the current value untouched (pending clear or app
+        // assignment survives a failed reload).
+        continue;
       }
+      const value: YdbBaseEntity | null =
+        tuple.key !== undefined ? (byPk.get(tuple.key) ?? null) : null;
+      item[rel.propertyKey] = value;
     }
     return parents;
   }

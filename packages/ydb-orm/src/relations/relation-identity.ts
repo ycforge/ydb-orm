@@ -81,15 +81,21 @@ export function readOwnedTuple(
   source: Record<string, any>,
 ): OwnedTuple {
   const relation = join.relation;
-  const nav = Object.hasOwn(source, relation.propertyKey)
-    ? source[relation.propertyKey]
-    : undefined;
+  const navOwn = Object.hasOwn(source, relation.propertyKey);
+  const nav = navOwn ? source[relation.propertyKey] : undefined;
   const navObject =
     nav !== null && typeof nav === 'object'
       ? (nav as Record<string, any>)
       : undefined;
   const mainIsExplicit =
     join.direction === 'owned' && join.relation.joinColumn !== undefined;
+  if (!mainIsExplicit && navOwn && nav === null) {
+    return {
+      state: 'null',
+      values: join.columns.map(() => null),
+      stored: join.columns.map(() => null),
+    };
+  }
   const navComponents =
     navObject && !mainIsExplicit
       ? readPhysicalKeyComponents(join.target, navObject)
@@ -108,22 +114,23 @@ export function readOwnedTuple(
     let fromNav = false;
     let navStored: unknown;
 
-    const navComponent = navComponents?.find(
-      (component) => component.field === column.referencedProperty,
-    );
-    if (navComponent?.present) {
-      value = navComponent.value;
-      known = value !== undefined;
-      fromNav = true;
-      navStored = navComponent.stored;
-    }
     if (
-      !known &&
       column.sourceProperty !== undefined &&
       Object.hasOwn(source, column.sourceProperty)
     ) {
       value = source[column.sourceProperty];
       known = value !== undefined;
+    }
+    if (!known) {
+      const navComponent = navComponents?.find(
+        (component) => component.field === column.referencedProperty,
+      );
+      if (navComponent?.present) {
+        value = navComponent.value;
+        known = value !== undefined;
+        fromNav = true;
+        navStored = navComponent.stored;
+      }
     }
     if (!known && hasShadowValue(source, column.databaseName)) {
       value = getShadowValue(source, column.databaseName);
@@ -301,6 +308,13 @@ function readPhysicalKeyComponentsInner(
       known = value !== undefined;
       enumMeta = declaredType ? enumFor(owner, field) : undefined;
     }
+    if (!known && relationEntry && hasShadowValue(source, field)) {
+      // Stored physical identity wins over a later mutation of a loaded
+      // target object: update/delete must address the row that was read.
+      value = getShadowValue(source, field);
+      known = value !== undefined;
+      enumMeta = undefined;
+    }
     if (!known && relationEntry) {
       const nav = source[relationEntry.relationProperty];
       if (nav !== null && typeof nav === 'object') {
@@ -318,11 +332,6 @@ function readPhysicalKeyComponentsInner(
           navStored = component.stored;
         }
       }
-    }
-    if (!known && relationEntry && hasShadowValue(source, field)) {
-      value = getShadowValue(source, field);
-      known = value !== undefined;
-      enumMeta = undefined;
     }
 
     result.push({

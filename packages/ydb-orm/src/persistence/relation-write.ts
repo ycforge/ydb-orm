@@ -19,10 +19,7 @@ import {
   type YdbEnumMeta,
 } from '../decorators/enum.decorator.js';
 import { getShadowValue, hasShadowValue } from './relation-shadow-store.js';
-import {
-  isUntouchedLoadedRelation,
-  loadedRelationSnapshot,
-} from './relation-load-state.js';
+import { getStoredRelationTuple } from './relation-stored-state.js';
 
 export type RelationWriteScope = 'insert' | 'update' | 'patch';
 
@@ -120,6 +117,13 @@ function assertNoConflict(
   });
 }
 
+function canonicalOrNull(
+  type: ResolvedRelationJoin['columns'][number]['type'],
+  value: unknown,
+): string {
+  return value === null ? '\u0000null' : canonicalStoredValue(type, value);
+}
+
 function assertDeclaredTupleComplete(
   owner: typeof YdbBaseEntity,
   relation: RelationMetadata,
@@ -165,73 +169,43 @@ export function buildRelationWritePlan(
 
   for (const relation of getYdbRelationsMetadata(owner)) {
     if (relation.type !== 'many-to-one' || relation.joinColumn !== undefined) {
-      // Explicit relations (ManyToOne/OneToOne with a declared join column)
-      // are scalar-driven: navigation values never write, override or clear the
-      // declared FK. OneToOne has no shadow form.
+      // Explicit relations are scalar-driven: navigation values never write,
+      // override or clear the declared FK.
       continue;
     }
     const join = resolveRelationJoin(owner, relation);
     const primaryRelation = join.columns.some((column) => column.primary);
-    const declared = join.columns.map((column) =>
-      declaredComponent(owner, column, source),
-    );
-    let untouchedLoaded = isUntouchedLoadedRelation(
-      source,
-      relation.propertyKey,
-      join.target,
-    );
-    if (untouchedLoaded) {
-      const snapshot = loadedRelationSnapshot(source, relation.propertyKey);
-      if (snapshot) {
-        join.columns.forEach((column, index) => {
-          if (!column.shadow) return;
-          if (!hasShadowValue(source, column.databaseName)) return;
-          if (
-            canonicalStoredValue(
-              column.type,
-              getShadowValue(source, column.databaseName),
-            ) !== snapshot[index]
-          ) {
-            // loadRelations() refreshed a pending assignment: the property now
-            // holds a different identity than the stored tuple.
-            untouchedLoaded = false;
-          }
-        });
+    const storedTuple = getStoredRelationTuple(source, relation.propertyKey);
+    const storedComponent = (
+      column: YdbRelationJoinColumn,
+    ): { present: boolean; stored: unknown } => {
+      if (storedTuple?.has(column.databaseName)) {
+        return { present: true, stored: storedTuple.get(column.databaseName) };
       }
-    }
-    if (untouchedLoaded) {
-      // The loader value is untouched, but a partially supplied declared
-      // scalar tuple is still invalid before SQL.
-      assertDeclaredTupleComplete(owner, relation, join, declared);
-      if (!(scope === 'insert' && primaryRelation)) {
-        // Loader-produced values never derive, clear or conflict on writes.
-        // A primary INSERT may still fall back to the stored physical tuple.
-        continue;
+      const declared = declaredComponent(owner, column, source);
+      if (declared.present) return declared;
+      if (column.shadow && hasShadowValue(source, column.databaseName)) {
+        return {
+          present: true,
+          stored: getShadowValue(source, column.databaseName),
+        };
       }
-    }
-    const navOwn = untouchedLoaded
-      ? false
-      : Object.hasOwn(source, relation.propertyKey);
+      return { present: false, stored: undefined };
+    };
+    const storedComponents = join.columns.map(storedComponent);
+    const storedNonEmpty = storedComponents.some(
+      (component) => component.present && component.stored !== null,
+    );
+    const navOwn = Object.hasOwn(source, relation.propertyKey);
     const nav = navOwn ? source[relation.propertyKey] : undefined;
 
-    if (
-      navOwn &&
-      nav !== null &&
-      nav !== undefined &&
-      (typeof nav !== 'object' || Array.isArray(nav))
-    ) {
-      throw new YdbRelationError(
-        'RELATION_VALUE_INCOMPLETE',
-        `${where(owner, relation)}: a navigation value must be a target object, got ${Array.isArray(nav) ? 'array' : typeof nav}`,
-      );
-    }
-
-    if (navOwn && nav === null) {
-      plans.push(nullPlan(owner, relation, join));
-      continue;
-    }
-
-    if (navOwn && nav !== undefined) {
+    if (navOwn && nav !== null && nav !== undefined) {
+      if (typeof nav !== 'object' || Array.isArray(nav)) {
+        throw new YdbRelationError(
+          'RELATION_VALUE_INCOMPLETE',
+          `${where(owner, relation)}: a navigation value must be a target object, got ${Array.isArray(nav) ? 'array' : typeof nav}`,
+        );
+      }
       const navObject = nav as Record<string, any>;
       const components = join.columns.map((column) =>
         targetComponent(join, column, navObject),
@@ -254,7 +228,9 @@ export function buildRelationWritePlan(
         throw new YdbRelationError(
           'RELATION_VALUE_INCOMPLETE',
           `${where(owner, relation)}: navigation object is missing target primary key component(s) ` +
-            `${missingColumns.map((column) => `"${column.referencedProperty}"`).join(', ')} of ${join.target.name} ` +
+            `${missingColumns
+              .map((column) => `"${column.referencedProperty}"`)
+              .join(', ')} of ${join.target.name} ` +
             `(expected tuple: ${join.columns.map((column) => column.referencedProperty).join(', ')})`,
         );
       }
@@ -281,35 +257,41 @@ export function buildRelationWritePlan(
         continue;
       }
 
+      assertDeclaredTupleComplete(
+        owner,
+        relation,
+        join,
+        join.columns.map((column) => declaredComponent(owner, column, source)),
+      );
       const navStored = components.map((component) => component.stored);
-      assertNoConflict(owner, relation, join.columns, navStored, source);
+      const sameAsStored = join.columns.every((column, index) => {
+        const stored = storedComponents[index];
+        if (!stored.present) return false;
+        return (
+          canonicalOrNull(column.type, stored.stored) ===
+          canonicalOrNull(column.type, navStored[index])
+        );
+      });
+      if (sameAsStored) {
+        // The navigation equals the stored tuple: unchanged.
+        continue;
+      }
 
-      if (scope === 'patch' && join.columns.some((column) => column.primary)) {
+      if (primaryRelation && scope === 'patch') {
         throw new Error(
           `Cannot update primary relation "${relation.propertyKey}" of ${owner.name}: ` +
             `primary key columns cannot be changed by updateBy(). ` +
             `Delete and re-insert the row instead.`,
         );
       }
-
-      if (scope === 'update' && join.columns.some((column) => column.primary)) {
-        const physicalKey = readPhysicalKeyComponents(owner, source);
-        const supplied = new Set(
-          join.columns.map((column) => column.databaseName),
+      if (primaryRelation && scope !== 'insert' && storedNonEmpty) {
+        throw new Error(
+          `Cannot update primary relation "${relation.propertyKey}" of ${owner.name}: ` +
+            `primary key columns cannot be changed. Delete and re-insert the row instead.`,
         );
-        for (const component of physicalKey) {
-          if (
-            component.shadow &&
-            !supplied.has(component.field) &&
-            !component.present
-          ) {
-            throw new YdbRelationError(
-              'RELATION_VALUE_REQUIRED',
-              `${where(owner, relation)}: component "${component.field}" is not supplied`,
-            );
-          }
-        }
       }
+
+      assertNoConflict(owner, relation, join.columns, navStored, source);
 
       plans.push({
         relation,
@@ -323,123 +305,76 @@ export function buildRelationWritePlan(
       continue;
     }
 
-    // INSERT may persist an already-known stored shadow tuple (e.g. a row
-    // loaded with a dangling FK). UPDATE/patch never rewrites stored values
-    // unless the caller supplies them.
-    const components =
-      scope === 'insert' && primaryRelation
-        ? join.columns.map((column, index) => {
-            if (declared[index].present) return declared[index];
-            if (hasShadowValue(source, column.databaseName)) {
-              return {
-                present: true,
-                stored: getShadowValue(source, column.databaseName),
-              };
-            }
-            return { present: false, stored: undefined };
-          })
-        : declared;
-    const presentDeclared = components.filter((component) => component.present);
-    const hasDeclared = presentDeclared.length > 0;
-
-    if (
-      scope === 'patch' &&
-      hasDeclared &&
-      join.columns.some((column) => column.primary)
-    ) {
-      throw new Error(
-        `Cannot update primary relation "${relation.propertyKey}" of ${owner.name}: ` +
-          `primary key columns cannot be changed by updateBy(). ` +
-          `Delete and re-insert the row instead.`,
-      );
+    if (navOwn && nav === null) {
+      if (primaryRelation) {
+        if (scope === 'patch') {
+          throw new Error(
+            `Cannot update primary relation "${relation.propertyKey}" of ${owner.name}: ` +
+              `primary key columns cannot be changed by updateBy(). ` +
+              `Delete and re-insert the row instead.`,
+          );
+        }
+        if (storedNonEmpty && scope !== 'insert') {
+          throw new Error(
+            `Cannot clear primary relation "${relation.propertyKey}" of ${owner.name}: ` +
+              `primary key columns cannot be changed. Delete and re-insert the row instead.`,
+          );
+        }
+        throw new YdbRelationError(
+          'RELATION_VALUE_REQUIRED',
+          `${where(owner, relation)}: a primary relation cannot be null`,
+        );
+      }
+      if (storedNonEmpty || scope === 'insert') {
+        plans.push(nullPlan(owner, relation, join));
+      }
+      continue;
     }
 
-    if (hasDeclared) {
-      const missingColumns = join.columns.filter(
-        (_, index) => !components[index].present,
-      );
-      if (missingColumns.length) {
-        const primaryMissing = missingColumns.filter(
-          (column) => column.primary,
+    // nav is undefined / not supplied.
+    const declared = join.columns.map((column) =>
+      declaredComponent(owner, column, source),
+    );
+    if (declared.some((component) => component.present)) {
+      assertDeclaredTupleComplete(owner, relation, join, declared);
+      if (primaryRelation && scope === 'patch') {
+        throw new Error(
+          `Cannot update primary relation "${relation.propertyKey}" of ${owner.name}: ` +
+            `primary key columns cannot be changed by updateBy(). ` +
+            `Delete and re-insert the row instead.`,
         );
-        if (primaryMissing.length) {
-          throw new YdbRelationError(
-            'RELATION_VALUE_REQUIRED',
-            `${where(owner, relation)}: primary relation component(s) ${primaryMissing
+      }
+      // Complete declared tuples are written by the normal scalar data path.
+      continue;
+    }
+
+    if (scope === 'insert') {
+      if (!primaryRelation) continue;
+      if (!storedComponents.every((component) => component.present)) {
+        throw new YdbRelationError(
+          'RELATION_VALUE_REQUIRED',
+          `${where(owner, relation)}: primary relation component(s) ` +
+            `${join.columns
+              .filter((_, index) => !storedComponents[index].present)
               .map((column) => `"${column.databaseName}"`)
               .join(', ')} are not supplied`,
-          );
-        }
-        throw new YdbRelationError(
-          'RELATION_VALUE_INCOMPLETE',
-          `${where(owner, relation)}: a composite foreign key must be supplied completely; ` +
-            `missing component(s) ${missingColumns
-              .map((column) => `"${column.databaseName}"`)
-              .join(', ')}`,
         );
       }
-      const nullColumns = join.columns.filter(
-        (_, index) => components[index].stored === null,
-      );
-      if (nullColumns.length > 0 && nullColumns.length < components.length) {
-        const primaryNull = nullColumns.filter((column) => column.primary);
-        if (primaryNull.length) {
-          throw new YdbRelationError(
-            'RELATION_VALUE_REQUIRED',
-            `${where(owner, relation)}: primary relation component(s) ${primaryNull
-              .map((column) => `"${column.databaseName}"`)
-              .join(', ')} cannot be null`,
-          );
-        }
+      if (storedComponents.some((component) => component.stored === null)) {
         throw new YdbRelationError(
-          'RELATION_VALUE_INCOMPLETE',
-          `${where(owner, relation)}: declared foreign key components mix null and non-null values`,
+          'RELATION_VALUE_REQUIRED',
+          `${where(owner, relation)}: a primary relation cannot be null`,
         );
-      }
-      if (nullColumns.length === components.length) {
-        plans.push(nullPlan(owner, relation, join));
-        continue;
       }
       plans.push({
         relation,
         join,
         values: join.columns.map((column, index) => ({
           column,
-          value: components[index].stored,
+          value: storedComponents[index].stored,
         })),
         nullRelation: false,
       });
-      continue;
-    }
-
-    if (scope === 'insert') {
-      if (join.columns.some((column) => column.primary)) {
-        const missing = join.columns
-          .filter((column) => column.primary)
-          .map((column) => column.databaseName);
-        throw new YdbRelationError(
-          'RELATION_VALUE_REQUIRED',
-          `${where(owner, relation)}: primary relation component(s) ${missing
-            .map((name) => `"${name}"`)
-            .join(', ')} are not supplied`,
-        );
-      }
-      continue;
-    }
-
-    if (scope === 'update' && join.columns.some((column) => column.primary)) {
-      const physicalKey = readPhysicalKeyComponents(owner, source);
-      const missing = physicalKey.filter(
-        (component) => component.shadow && !component.present,
-      );
-      if (missing.length) {
-        throw new YdbRelationError(
-          'RELATION_VALUE_REQUIRED',
-          `${where(owner, relation)}: primary relation component(s) ${missing
-            .map((component) => `"${component.field}"`)
-            .join(', ')} are not supplied`,
-        );
-      }
     }
   }
 

@@ -97,6 +97,12 @@ import {
 } from './relation-write.js';
 import { mergeShadowValues, setShadowValues } from './relation-shadow-store.js';
 import { resolveReadProjection } from './read-projection.js';
+import {
+  captureStoredState,
+  getStoredPhysicalKey,
+  mergeStoredPhysicalKey,
+  mergeStoredRelationTuple,
+} from './relation-stored-state.js';
 import { canonicalStoredValue } from '../core/canonical-value.js';
 import {
   physicalTupleKey,
@@ -2204,6 +2210,22 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     if (values.size) mergeShadowValues(instance, values);
   }
 
+  /** Updates the stored physical/relation tuple after a successful write. */
+  private applyStoredPlan(
+    instance: object,
+    plans: readonly RelationWritePlan[],
+    pkFilter: Record<string, any>,
+  ): void {
+    for (const plan of plans) {
+      const tuple = new Map<string, unknown>();
+      for (const value of plan.values) {
+        tuple.set(value.column.databaseName, value.value);
+      }
+      mergeStoredRelationTuple(instance, plan.relation.propertyKey, tuple);
+    }
+    mergeStoredPhysicalKey(instance, pkFilter);
+  }
+
   private resolveReadCache(
     op: 'find' | 'findAll' | 'count' | 'query' | 'query-count',
     sql: string,
@@ -2425,6 +2447,22 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       }
     }
     if (shadow.size) setShadowValues(instance, shadow);
+    for (const relation of getYdbRelationsMetadata(this.entityClass)) {
+      if (relation.shadow !== true) continue;
+      const descriptor = Object.getOwnPropertyDescriptor(
+        instance,
+        relation.propertyKey,
+      );
+      if (
+        descriptor &&
+        'value' in descriptor &&
+        descriptor.value === undefined &&
+        descriptor.configurable
+      ) {
+        delete (instance as any)[relation.propertyKey];
+      }
+    }
+    captureStoredState(instance, row, this.entityClass);
 
     const lazyFields = meta.encryptedFields.filter((ef) => ef.lazy);
     if (lazyFields.length) {
@@ -2828,18 +2866,24 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
    * @returns the persisted entity.
    */
   async save(entity: T, options?: QueryOptions): Promise<T> {
+    const meta = this.getMeta();
+    const storedKey = getStoredPhysicalKey(entity);
     const components = readPhysicalKeyComponents(
       this.entityClass,
       entity as Record<string, any>,
     );
     const hasPk =
-      components.length > 0 &&
-      components.every(
-        (component) =>
-          component.present &&
-          component.value !== undefined &&
-          component.value !== null,
-      );
+      (storedKey !== undefined &&
+        this.getPkFields(meta).every(
+          (field) => storedKey[field] !== undefined,
+        )) ||
+      (components.length > 0 &&
+        components.every(
+          (component) =>
+            component.present &&
+            component.value !== undefined &&
+            component.value !== null,
+        ));
     if (hasPk) {
       return this.update(entity, options);
     }
@@ -2949,6 +2993,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     await this.executeQuery(query, options);
 
     this.applyShadowPlan(entity, relationPlans);
+    this.applyStoredPlan(entity, relationPlans, pkFilter);
     await this.callHooks('afterInsert', entity);
     await this.evictAfterWrite(this.pickPk(meta, pkFilter), options);
 
@@ -2994,11 +3039,12 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       );
     }
 
-    const pkFilter = this.requirePkValues(
-      meta,
-      entity as Record<string, any>,
-      'update',
-    );
+    const storedKey = getStoredPhysicalKey(entity);
+    const pkFilter =
+      storedKey !== undefined &&
+      pkFields.every((field) => storedKey[field] !== undefined)
+        ? storedKey
+        : this.requirePkValues(meta, entity as Record<string, any>, 'update');
 
     const data = await this.encryptEntity(
       { ...(entity as Record<string, any>) },
@@ -3055,6 +3101,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     }
     await this.decryptResult(raw);
     this.applyShadowPlan(entity, relationPlans);
+    this.applyStoredPlan(entity, relationPlans, pkFilter);
     await this.evictAfterWrite(this.pickPk(meta, pkFilter), options);
     return this.instantiate(raw);
   }
@@ -3115,9 +3162,9 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       this.collectPlanValues(plans),
     );
 
-    for (const e of entities) {
-      this.requirePkValues(meta, e as Record<string, any>, 'insert');
-    }
+    const pkFilters = entities.map((e) =>
+      this.requirePkValues(meta, e as Record<string, any>, 'insert'),
+    );
 
     const provider = this.getValidationProvider();
     if (provider) {
@@ -3208,6 +3255,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
 
     entities.forEach((entity, index) => {
       this.applyShadowPlan(entity, relationPlans[index]);
+      this.applyStoredPlan(entity, relationPlans[index], pkFilters[index]);
     });
 
     // afterInsert: only after all write batches have completed successfully.
@@ -3506,13 +3554,21 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         );
       }
     }
-    const filter = this.resolveKeyValues(
-      meta,
+    const storedKey =
       typeof pkValue === 'object' && pkValue !== null
-        ? pkValue
-        : { [pkFields[0]]: pkValue },
-      'delete',
-    );
+        ? getStoredPhysicalKey(pkValue)
+        : undefined;
+    const filter =
+      storedKey !== undefined &&
+      pkFields.every((field) => storedKey[field] !== undefined)
+        ? storedKey
+        : this.resolveKeyValues(
+            meta,
+            typeof pkValue === 'object' && pkValue !== null
+              ? pkValue
+              : { [pkFields[0]]: pkValue },
+            'delete',
+          );
 
     if (getLifecycleHooks(this.entityClass).beforeRemove.length) {
       const entity = await this.findByPhysicalKey(filter, options);
