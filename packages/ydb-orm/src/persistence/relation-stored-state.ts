@@ -15,6 +15,12 @@ import {
  */
 export interface StoredRelationState {
   physicalKey: Map<string, unknown>;
+  /**
+   * Original object reference of each physical-key component as hydrated.
+   * Used to distinguish an in-place mutation of a mutable captured component
+   * (Date/Bytes — `I5`) from replacing it with a different value (a rekey).
+   */
+  physicalKeyRefs: Map<string, unknown>;
   relations: Map<string, Map<string, unknown>>;
 }
 
@@ -51,7 +57,11 @@ export function cloneStoredValue(value: unknown): unknown {
 function stateOf(instance: object): StoredRelationState {
   let state = states.get(instance);
   if (!state) {
-    state = { physicalKey: new Map(), relations: new Map() };
+    state = {
+      physicalKey: new Map(),
+      physicalKeyRefs: new Map(),
+      relations: new Map(),
+    };
     states.set(instance, state);
   }
   return state;
@@ -66,8 +76,12 @@ export function captureStoredState(
   const state = stateOf(instance);
   const model = getEntityJoinModel(entityClass);
   for (const field of model.physicalPrimaryKeys) {
-    if (Object.hasOwn(row, field))
+    if (Object.hasOwn(row, field)) {
       state.physicalKey.set(field, cloneStoredValue(row[field]));
+      // Keep the original reference: the hydrated instance owns this same
+      // object until the application replaces it.
+      state.physicalKeyRefs.set(field, row[field]);
+    }
   }
   for (const relation of getYdbRelationsMetadata(entityClass)) {
     if (relation.shadow !== true) continue;
@@ -104,6 +118,35 @@ export function getStoredPhysicalKey(
   return Object.fromEntries(state.physicalKey);
 }
 
+/**
+ * Original object references of the captured physical-key components (as
+ * hydrated). A same-reference mutable component means an in-place mutation.
+ */
+export function getStoredPhysicalKeyRefs(
+  instance: object,
+): Record<string, unknown> | undefined {
+  const state = states.get(instance);
+  if (!state?.physicalKeyRefs.size) return undefined;
+  return Object.fromEntries(state.physicalKeyRefs);
+}
+
+/**
+ * Re-binds captured-key references to the instance's current own fields after
+ * a write: the application keeps mutating the instance, not the returned row.
+ */
+export function syncStoredPhysicalKeyRefs(instance: object): void {
+  const state = states.get(instance);
+  if (!state) return;
+  for (const field of state.physicalKey.keys()) {
+    if (Object.hasOwn(instance, field)) {
+      state.physicalKeyRefs.set(
+        field,
+        (instance as Record<string, unknown>)[field],
+      );
+    }
+  }
+}
+
 /** Stored FK tuple of an implicit relation (raw database values). */
 export function getStoredRelationTuple(
   instance: object,
@@ -135,5 +178,13 @@ export function mergeStoredPhysicalKey(
   const state = stateOf(instance);
   for (const [field, value] of Object.entries(values)) {
     state.physicalKey.set(field, cloneStoredValue(value));
+    if (Object.hasOwn(instance, field)) {
+      state.physicalKeyRefs.set(
+        field,
+        (instance as Record<string, unknown>)[field],
+      );
+    } else {
+      state.physicalKeyRefs.delete(field);
+    }
   }
 }

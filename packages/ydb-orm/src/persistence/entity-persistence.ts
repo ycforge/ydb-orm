@@ -100,10 +100,12 @@ import { resolveReadProjection } from './read-projection.js';
 import {
   captureStoredState,
   getStoredPhysicalKey,
+  getStoredPhysicalKeyRefs,
   getStoredRelationTuple,
   mergeStoredPhysicalKey,
   mergeStoredRelationTuple,
   replaceStoredState,
+  syncStoredPhysicalKeyRefs,
   cloneStoredValue,
 } from './relation-stored-state.js';
 import { canonicalStoredValue } from '../core/canonical-value.js';
@@ -806,6 +808,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     source?: object,
     physicalKey?: Record<string, unknown>,
     aadSource?: Record<string, any>,
+    lazyFields?: ReadonlySet<string>,
   ): Promise<Record<string, any>> {
     const meta = this.getMeta();
     if (!meta.encryptedFields.length) return entity;
@@ -839,7 +842,11 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       // result entirely (write paths filter by `!== undefined`). Omission, not clearing.
       if (value === undefined) continue;
 
-      if (ef.lazy && pendingLazy?.get(ef.propertyKey) === value) {
+      const lazyPassThrough =
+        lazyFields !== undefined
+          ? lazyFields.has(ef.propertyKey)
+          : pendingLazy?.get(ef.propertyKey) === value;
+      if (ef.lazy && lazyPassThrough) {
         const original = source
           ? lazyOriginalBindings.get(source)?.get(ef.propertyKey)
           : undefined;
@@ -2303,22 +2310,20 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
 
   /**
    * One prepared entity copy per write: every persisted value is deep-cloned
-   * (Date/Bytes/arrays/plain objects), planned FK columns are applied in the
-   * entity-facing representation used by AAD/encryption, and suppressed columns
-   * (detached `null` clear) are dropped. Pending lazy ciphertext keeps its
-   * identity so the lazy pass-through check still recognises it.
+   * (Date/Bytes/arrays/plain objects, including lazy ciphertext), planned FK
+   * columns are applied in the entity-facing representation used by
+   * AAD/encryption, and suppressed columns (detached `null` clear) are dropped.
+   * Lazy pass-through is tracked by column name, not by object identity.
    */
   private preparedEntity(
     source: Record<string, any>,
     values: ReadonlyMap<string, unknown>,
     suppressed?: ReadonlySet<string>,
   ): Record<string, any> {
-    const pendingLazy = lazyPendingCiphertext.get(source);
     const copy: Record<string, any> = {};
     for (const [key, value] of Object.entries(source)) {
       Object.defineProperty(copy, key, {
-        value:
-          pendingLazy?.get(key) === value ? value : cloneStoredValue(value),
+        value: cloneStoredValue(value),
         enumerable: true,
         configurable: true,
         writable: true,
@@ -2336,6 +2341,23 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       );
     }
     return copy;
+  }
+
+  /**
+   * Lazy columns whose current value is still the pending ciphertext at
+   * preparation time. The prepared snapshot holds a clone of the bytes; this
+   * set preserves the pass-through decision independently of identity.
+   */
+  private lazyPendingFields(source: object): Set<string> {
+    const pending = lazyPendingCiphertext.get(source);
+    const fields = new Set<string>();
+    if (!pending) return fields;
+    for (const [field, ciphertext] of pending) {
+      if ((source as Record<string, any>)[field] === ciphertext) {
+        fields.add(field);
+      }
+    }
+    return fields;
   }
 
   /** Deep-clones an input record (WHERE/patch snapshots) before any await. */
@@ -2360,15 +2382,29 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
   private preparedAadValues(
     source: Record<string, any>,
     entityValues: Record<string, any>,
+    physicalKey?: Record<string, unknown>,
   ): Record<string, any> {
     const meta = this.getMeta();
     if (!meta.aadFields.length) return entityValues;
     const stored = getStoredPhysicalKey(source);
-    if (!stored) return entityValues;
     const values = { ...entityValues };
     const enums = getYdbEnumMetadata(this.entityClass);
+    const pkFields = this.getPkFields(meta);
     for (const field of meta.aadFields) {
+      const enumMeta = enums.find((item) => item.propertyKey === field);
+      // AAD of a physical PK component must match the prepared key bound in
+      // WHERE, never the live (possibly mutated) entity field.
+      if (pkFields.includes(field)) {
+        const prepared = physicalKey?.[field];
+        if (prepared !== undefined) {
+          values[field] = cloneStoredValue(
+            enumMeta ? this.convertEnumIn(prepared, enumMeta) : prepared,
+          );
+        }
+        continue;
+      }
       if (values[field] !== undefined) continue;
+      if (!stored) continue;
       let storedValue: unknown;
       if (Object.hasOwn(stored, field)) {
         storedValue = stored[field];
@@ -2392,7 +2428,6 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         }
       }
       if (storedValue === undefined) continue;
-      const enumMeta = enums.find((item) => item.propertyKey === field);
       values[field] = cloneStoredValue(
         enumMeta ? this.convertEnumIn(storedValue, enumMeta) : storedValue,
       );
@@ -2453,6 +2488,9 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     }
     setShadowValues(entity, shadow);
     replaceStoredState(entity, row, this.entityClass);
+    // The application keeps mutating its instance, not the returned row:
+    // re-bind captured-key references to the instance's current own fields.
+    syncStoredPhysicalKeyRefs(entity);
   }
 
   /** Makes the bound/recorded insert PK equal to the prepared relation tuple. */
@@ -2472,47 +2510,99 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
   }
 
   /**
-   * I2: rejects a changed/null declared physical key component on an attached
-   * update before SQL. The captured tuple is the row identity; silently
-   * updating by it while the caller supplied another key would target the
-   * wrong row. Shadow/navigation components are handled by the relation plan.
+   * Synchronous lazy-binding validation at preparation time (before the rekey
+   * guard, the empty-SET check and any await). An in-place mutation of a
+   * captured mutable PK component keeps the original binding (I5); replacing
+   * the key or AAD keeps the established "decrypt first" error.
    */
-  private assertAttachedPhysicalKeyUnchanged(
-    entity: object,
+  private assertPreparedLazyBindings(
+    entity: Record<string, any>,
     storedState: Record<string, unknown> | undefined,
+    storedRefs: Record<string, unknown> | undefined,
   ): void {
-    if (!storedState) return;
-    const components = readPhysicalKeyComponents(
-      this.entityClass,
-      entity as Record<string, any>,
+    const pending = lazyPendingCiphertext.get(entity);
+    if (!pending?.size) return;
+    const meta = this.getMeta();
+    for (const [field, ciphertext] of pending) {
+      if (entity[field] !== ciphertext) continue;
+      const ef = meta.encryptedFields.find(
+        (item) => item.propertyKey === field && item.lazy,
+      );
+      if (!ef) continue;
+      const source: Record<string, any> = { ...entity };
+      if (storedState) {
+        for (const pkField of this.getPkFields(meta)) {
+          const captured = storedState[pkField];
+          const ref = storedRefs?.[pkField];
+          if (
+            captured !== undefined &&
+            ref !== undefined &&
+            source[pkField] === ref
+          ) {
+            source[pkField] = captured;
+          }
+        }
+      }
+      const original = lazyOriginalBindings.get(entity)?.get(field);
+      if (original !== this.lazyBinding(meta, source, ef)) {
+        throw new Error(
+          `Cannot save lazy encrypted field "${field}" after changing its primary key or AAD. Decrypt it before changing the binding.`,
+        );
+      }
+    }
+  }
+
+  /**
+   * I2: prepares the attached-update key synchronously, before the empty-SET
+   * check and before encryption. Supplied declared physical components are
+   * compared with the captured tuple:
+   * - primitive: unequal canonical value → rekey error;
+   * - mutable (Date/Bytes): same reference as the captured object → in-place
+   *   mutation, bind the captured value (I5); a different reference with a
+   *   different canonical value → rekey; an equal canonical value is a no-op;
+   * - null/missing supplied component → `RELATION_VALUE_REQUIRED`.
+   * The returned key is the prepared physical key used by WHERE/AAD/eviction.
+   */
+  private prepareAttachedPhysicalKey(
+    entity: Record<string, any>,
+    meta: YdbEntityMetadata,
+    storedState: Record<string, unknown>,
+    storedRefs: Record<string, unknown> | undefined,
+  ): Record<string, any> {
+    const components = readPhysicalKeyComponents(this.entityClass, entity);
+    const byField = new Map(
+      components.map((component) => [component.field, component]),
     );
-    for (const component of components) {
-      if (!Object.hasOwn(entity, component.field)) continue;
-      const raw = (entity as Record<string, any>)[component.field];
+    const dbSchema = getEntityDbSchema(meta);
+    for (const field of this.getPkFields(meta)) {
+      const captured = storedState[field];
+      if (captured === undefined) continue;
+      if (!Object.hasOwn(entity, field)) continue;
+      const raw = entity[field];
       if (raw === undefined) continue;
       if (raw === null) {
         throw new YdbRelationError(
           'RELATION_VALUE_REQUIRED',
-          `${this.entityClass.name}: primary key component "${component.field}" cannot be null`,
+          `${this.entityClass.name}: primary key component "${field}" cannot be null`,
         );
       }
-      // Mutable PK components (Date, Bytes/typed-array views) are snapshotted
-      // by contract I5: an in-place mutation must still bind the captured key,
-      // not be treated as a rekey (which is indistinguishable from assigning a
-      // different mutable value).
-      if (raw instanceof Date || ArrayBuffer.isView(raw)) continue;
-      const captured = storedState[component.field];
-      if (captured === undefined) continue;
+      const ref = storedRefs?.[field];
+      const mutable = raw instanceof Date || ArrayBuffer.isView(raw);
+      if (mutable && ref !== undefined && raw === ref) continue;
+      const component = byField.get(field);
+      const type = component?.type ?? dbSchema[field];
+      const supplied = component?.stored ?? raw;
       if (
-        canonicalStoredValue(component.type, component.stored) !==
-        canonicalStoredValue(component.type, captured)
+        canonicalStoredValue(type, supplied) !==
+        canonicalStoredValue(type, captured)
       ) {
         throw new Error(
           `Cannot update ${this.entityClass.name}: primary key columns cannot be changed ` +
-            `("${component.field}" differs from the stored key). Delete and re-insert the row instead.`,
+            `("${field}" differs from the stored key). Delete and re-insert the row instead.`,
         );
       }
     }
+    return this.clonePhysicalKey(storedState);
   }
 
   /** Updates the stored physical/relation tuple after a successful write. */
@@ -3315,12 +3405,14 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     const aadValues = this.preparedAadValues(
       entity as Record<string, any>,
       entityValues,
+      pkFilter,
     );
     const data = await this.encryptEntity(
       entityValues,
       entity,
       pkFilter,
       aadValues,
+      this.lazyPendingFields(entity),
     );
     const keys = this.orderColumns([
       ...Object.keys(data).filter(
@@ -3366,15 +3458,32 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     // Pipeline order (contract §3): validate before preparing the write.
     await this.runValidation(entity as Record<string, any>);
 
+    const entityRecord = entity as Record<string, any>;
     const storedState = getStoredPhysicalKey(entity);
-    const storedKey =
-      storedState !== undefined
-        ? this.clonePhysicalKey(storedState)
-        : undefined;
+    const storedRefs = getStoredPhysicalKeyRefs(entity);
+    const lazyFields = this.lazyPendingFields(entity);
+
+    // Preparation is synchronous: lazy-binding validation, key validation and
+    // the prepared physical key all happen before the empty-SET check and
+    // before any await/encryption callback can touch the live entity.
+    this.assertPreparedLazyBindings(entityRecord, storedState, storedRefs);
+    const storedKeyComplete =
+      storedState !== undefined &&
+      pkFields.every((field) => storedState[field] !== undefined);
+    const pkFilter = storedKeyComplete
+      ? this.prepareAttachedPhysicalKey(
+          entityRecord,
+          meta,
+          storedState,
+          storedRefs,
+        )
+      : this.clonePhysicalKey(
+          this.requirePkValues(meta, entityRecord, 'update'),
+        );
 
     const relationPlans = buildRelationWritePlan(
       this.entityClass,
-      entity as Record<string, any>,
+      entityRecord,
       'update',
     );
     const relationValues = this.collectPlanValues(relationPlans);
@@ -3383,7 +3492,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     // One prepared snapshot per row: SQL, AAD, stored capture and cache
     // eviction all read these values (I1).
     const entityValues = this.preparedEntity(
-      entity as Record<string, any>,
+      entityRecord,
       relationValues,
       suppressed,
     );
@@ -3403,23 +3512,13 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       );
     }
 
-    const pkFilter = this.clonePhysicalKey(
-      storedKey !== undefined &&
-        pkFields.every((field) => storedKey[field] !== undefined)
-        ? storedKey
-        : this.requirePkValues(meta, entity as Record<string, any>, 'update'),
-    );
-
     const data = await this.encryptEntity(
       entityValues,
       entity,
       pkFilter,
-      this.preparedAadValues(entity as Record<string, any>, entityValues),
+      this.preparedAadValues(entityRecord, entityValues, pkFilter),
+      lazyFields,
     );
-    // I2: any supplied declared physical component must equal the captured key
-    // before SQL; otherwise the update would silently address the old row. The
-    // lazy-binding check above keeps its established precedence.
-    this.assertAttachedPhysicalKeyUnchanged(entity, storedState);
     const keys = this.orderColumns([
       ...Object.keys(data).filter(
         (k) =>
@@ -3538,15 +3637,23 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         entity as Record<string, any>,
         relationValues,
       );
-      const aadValues = this.preparedAadValues(
-        entity as Record<string, any>,
-        entityValues,
-      );
       const pkFilter = this.applyPlanPrimaryKey(
         this.requirePkValues(meta, entity as Record<string, any>, 'insert'),
         plans,
       );
-      return { plans, relationValues, entityValues, aadValues, pkFilter };
+      const aadValues = this.preparedAadValues(
+        entity as Record<string, any>,
+        entityValues,
+        pkFilter,
+      );
+      return {
+        plans,
+        relationValues,
+        entityValues,
+        aadValues,
+        pkFilter,
+        lazyFields: this.lazyPendingFields(entity),
+      };
     });
     const planValues = prepared.map((row) => row.relationValues);
     const pkFilters = prepared.map((row) => row.pkFilter);
@@ -3569,6 +3676,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
             e,
             pkFilters[start + index],
             prepared[start + index].aadValues,
+            prepared[start + index].lazyFields,
           ),
       );
       const groups = new Map<
