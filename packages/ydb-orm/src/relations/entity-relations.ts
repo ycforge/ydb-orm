@@ -41,7 +41,9 @@ import {
   readPhysicalKeyComponents,
   targetTupleKey,
   tupleKey,
+  convertEnumToStorage,
 } from './relation-identity.js';
+import { getYdbEnumMetadata } from '../decorators/enum.decorator.js';
 import { YdbRelationError } from '../core/relation-error.js';
 
 /** Canonical value key for relations (#174): Bytes and Date are compared by
@@ -699,10 +701,19 @@ export class YdbEntityRelations<T extends YdbBaseEntity> {
       const referencedType =
         getYdbEntityMetadata(Target)?.schema[referenced] ??
         join.columns[0].type;
+      const targetEnum = getYdbEnumMetadata(Target).find(
+        (item) => item.propertyKey === referenced,
+      );
       for (const parent of parents) {
         const value = (parent as Record<string, any>)[referenced];
         if (value === undefined || value === null) continue;
-        byPk.set(tupleKey([{ type: referencedType }], [value]), parent);
+        byPk.set(
+          tupleKey(
+            [{ type: referencedType }],
+            [convertEnumToStorage(value, targetEnum)],
+          ),
+          parent,
+        );
       }
     } else {
       for (const parent of parents) {

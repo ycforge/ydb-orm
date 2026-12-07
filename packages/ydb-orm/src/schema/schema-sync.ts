@@ -86,6 +86,8 @@ export interface ExpectedTableSchema {
   previousShadowColumns?: string[];
   /** The entity currently declares relation-owned shadow columns. */
   hasGeneratedColumns?: boolean;
+  /** Whether ambiguous rename hints are safe for this table. */
+  allowRenameHints?: boolean;
 }
 
 /** Normalized description of an existing table from DescribeTable. */
@@ -270,14 +272,14 @@ export function buildExpectedTableSchema(
     columns[column.databaseName] = column.type;
   }
 
-  if (meta.primaryKeys.length === 0) {
+  const primaryKey = [...joinModel.physicalPrimaryKeys];
+  if (primaryKey.length === 0) {
     throw new Error(
       `Cannot build schema for entity ${meta.target.name}: ` +
-        `no primary key is declared. Mark at least one column with @YdbPrimaryColumn.`,
+        `no primary key is declared. Mark at least one column with @YdbPrimaryColumn ` +
+        `or a primary relation.`,
     );
   }
-
-  const primaryKey = [...joinModel.physicalPrimaryKeys];
 
   for (const pk of primaryKey) {
     if (!columns[pk]) {
@@ -311,7 +313,7 @@ export function buildExpectedTableSchema(
     }
   }
 
-  return {
+  const schema: ExpectedTableSchema = {
     tableName: meta.tableName,
     columns,
     primaryKey,
@@ -326,6 +328,14 @@ export function buildExpectedTableSchema(
         }
       : {}),
   };
+  // Non-enumerable so existing schema literals/JSON stay unchanged, while the
+  // rename heuristic can suppress ambiguous hints for metadata-built tables
+  // (previous shadow provenance is unavailable).
+  Object.defineProperty(schema, 'allowRenameHints', {
+    value: false,
+    enumerable: false,
+  });
+  return schema;
 }
 
 /**
@@ -575,6 +585,7 @@ function detectLikelyRenames(
   // the caller supplies previous shadow names or the entity has generated
   // columns at all.
   if (
+    expected.allowRenameHints === false ||
     expected.hasGeneratedColumns === true ||
     expected.shadowColumns?.includes(from) ||
     expected.shadowColumns?.includes(to) ||

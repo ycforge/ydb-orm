@@ -570,11 +570,16 @@ export function resolvePhysicalPrimaryKey(
     if (relation.shadow !== true || relation.primary !== true) continue;
     const targetKey = resolvePhysicalPrimaryKey(relation.target(), nextSeen);
     for (const component of targetKey) {
+      const generated = relationJoinColumnName(
+        relation.propertyKey,
+        component.property,
+      );
+      // Adoption: a declared column with the generated name keeps its own PK
+      // participation. Non-PK declared columns are not added as shadow PK
+      // components; declared PK components are already in `meta.primaryKeys`.
+      if (Object.hasOwn(meta.schema, generated)) continue;
       add({
-        property: relationJoinColumnName(
-          relation.propertyKey,
-          component.property,
-        ),
+        property: generated,
         type: component.type,
         shadow: true,
       });
@@ -654,7 +659,8 @@ export function resolveRelationJoinTableDefinition(
   // metadata validation, eager loading, loadRelations and the join-table
   // runtime — there is no path with partial support.
   if (ownerPhysical.length > 1) {
-    throw new Error(
+    throw new YdbRelationError(
+      'RELATION_COMPOSITE_UNSUPPORTED',
       `Cannot build many-to-many join table for relation "${relationDesc}": ` +
         `owner entity ${Entity.name} has composite primary keys ` +
         `(${ownerPhysical.map((component) => component.property).join(', ')}) that are not supported in ` +
@@ -662,7 +668,8 @@ export function resolveRelationJoinTableDefinition(
     );
   }
   if (inversePhysical.length > 1) {
-    throw new Error(
+    throw new YdbRelationError(
+      'RELATION_COMPOSITE_UNSUPPORTED',
       `Cannot build many-to-many join table for relation "${relationDesc}": ` +
         `inverse entity ${InverseEntity.name} has composite primary keys ` +
         `(${inversePhysical.map((component) => component.property).join(', ')}) that are not supported in ` +

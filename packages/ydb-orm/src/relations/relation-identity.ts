@@ -48,15 +48,6 @@ export function convertEnumToStorage(
   enumMeta: YdbEnumMeta | undefined,
 ): unknown {
   if (!enumMeta || value === null || value === undefined) return value;
-  if (enumMeta.storage === 'Int32' && typeof value === 'number') {
-    if (
-      Number.isInteger(value) &&
-      value >= 0 &&
-      value < enumMeta.values.length
-    ) {
-      return value;
-    }
-  }
   let str: string;
   if (typeof value === 'string') {
     str = value;

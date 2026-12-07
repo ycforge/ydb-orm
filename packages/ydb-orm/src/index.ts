@@ -50,6 +50,7 @@ export {
   getYdbJoinTableMetadata,
   getManyToManyJoinTables,
   resolveRelationJoinColumn,
+  resolvePhysicalPrimaryKey,
 } from './decorators/relation.decorators.js';
 export type {
   RelationMetadata,

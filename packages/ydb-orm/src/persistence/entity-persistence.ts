@@ -413,16 +413,17 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
 
   /**
    * Returns the entity's physical PK fields: declared components first, then
-   * relation-owned shadow components. Throws if no primary key is declared
-   * via @YdbPrimaryColumn.
+   * relation-owned shadow components. Throws if the resolved physical PK is
+   * empty (neither a declared key nor a `{ primary: true }` relation).
    */
   getPkFields(meta: YdbEntityMetadata): string[] {
-    if (meta.primaryKeys.length === 0) {
+    const physical = [...getPhysicalPrimaryKeys(meta)];
+    if (physical.length === 0) {
       throw new Error(
-        `Entity ${this.entityClass.name} must declare at least one primary key via @YdbPrimaryColumn`,
+        `Entity ${this.entityClass.name} must declare at least one primary key via @YdbPrimaryColumn or a primary relation`,
       );
     }
-    return [...getPhysicalPrimaryKeys(meta)];
+    return physical;
   }
 
   /**
@@ -1482,7 +1483,11 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
 
     // The predicate over the target's columns is built by the TARGET's
     // persistence instance into the parent's shared parameter context: name
-    const targetPersistence = new YdbEntityPersistence(Target, undefined, {});
+    const targetPersistence = new YdbEntityPersistence(
+      Target,
+      this.getExecutor(options?.trx),
+      {},
+    );
     let innerWhere: string | undefined;
     let innerBuilt = false;
     const buildInner = async (): Promise<string | undefined> => {
@@ -1535,6 +1540,16 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     const join = resolveRelationJoin(this.entityClass, relation);
     const directKeys = join.columns.map((column) => column.referencedProperty);
 
+    if (
+      join.direction === 'owned' &&
+      this.hasUndefinedIdentityComponent(predicate, directKeys)
+    ) {
+      throw new YdbRelationError(
+        'RELATION_VALUE_INCOMPLETE',
+        `related filter "${relationPropertyKey}" on ${this.entityClass.name}: ` +
+          `target primary key component(s) contain undefined (expected tuple: ${directKeys.join(', ')})`,
+      );
+    }
     if (
       this.isAllNullIdentityPredicate(predicate, directKeys, join.direction)
     ) {
@@ -1663,6 +1678,31 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     return true;
   }
 
+  private hasUndefinedIdentityComponent(
+    predicate: unknown,
+    keys: readonly string[],
+  ): boolean {
+    if (
+      predicate === null ||
+      typeof predicate !== 'object' ||
+      Array.isArray(predicate)
+    ) {
+      return false;
+    }
+    const record = predicate as Record<string, unknown>;
+    const ownKeys = Object.keys(record);
+    if (ownKeys.length === 0) return false;
+    if (ownKeys.some((key) => !keys.includes(key))) return false;
+    return ownKeys.some((key) => {
+      const value = record[key];
+      if (value === undefined) return true;
+      if (this.isOperatorObject(value)) {
+        return (value as Record<string, unknown>).$eq === undefined;
+      }
+      return false;
+    });
+  }
+
   private isAllNullIdentityPredicate(
     predicate: unknown,
     keys: readonly string[],
@@ -1670,6 +1710,9 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
   ): boolean {
     if (predicate === null) return true;
     if (direction !== 'owned') return false;
+    // The object shorthand applies to composite identities; a legacy single-PK
+    // `{ pk: null }` predicate keeps its original `IN (SELECT ...)` shape.
+    if (keys.length < 2) return false;
     if (typeof predicate !== 'object' || Array.isArray(predicate)) {
       return false;
     }
@@ -1839,7 +1882,11 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
           `target entity ${Target.name} is not decorated with @YdbEntity.`,
       );
     }
-    const targetPersistence = new YdbEntityPersistence(Target, undefined, {});
+    const targetPersistence = new YdbEntityPersistence(
+      Target,
+      this.getExecutor(options?.trx),
+      {},
+    );
     const innerCtx: WhereBuildContext = {
       values: {},
       keys: [],
@@ -1851,19 +1898,26 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     const innerWhere = await targetPersistence.buildRelatedPredicate(
       predicate as Record<string, any>,
       innerCtx,
+      options,
     );
 
     const projection =
       join.direction === 'inverse'
         ? join.columns.map((column) => column.databaseName)
         : join.columns.map((column) => column.referencedProperty);
+    const notNull = projection.map(
+      (column) => `${quoteIdentifier(column)} IS NOT NULL`,
+    );
+    const joinableWhere = [innerWhere, ...notNull]
+      .filter((part): part is string => Boolean(part))
+      .join(' AND ');
 
     const columnCount = join.columns.length;
     const parameterBudget = Math.floor(MAX_IN_CLAUSE_VALUES / columnCount);
-    const remainingParameters = MAX_IN_CLAUSE_VALUES - innerCtx.keys.length;
+    const remainingParameters =
+      MAX_IN_CLAUSE_VALUES - innerCtx.keys.length - ctx.keys.length;
     const totalBudget = Math.floor(remainingParameters / columnCount);
-    const sqlBudget = Math.floor(6000 / (columnCount * 32));
-    const maxIdentities = Math.min(parameterBudget, totalBudget, sqlBudget);
+    const maxIdentities = Math.min(parameterBudget, totalBudget);
     if (maxIdentities < 1) {
       throw new YdbRelationError(
         'RELATION_COMPOSITE_UNSUPPORTED',
@@ -1875,8 +1929,8 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
 
     const sql =
       `SELECT DISTINCT ${projection.map(quoteIdentifier).join(', ')} ` +
-      `FROM ${quoteIdentifier(targetMeta.tableName)}` +
-      `${innerWhere ? ` WHERE ${innerWhere}` : ''} ` +
+      `FROM ${quoteIdentifier(targetMeta.tableName)} ` +
+      `WHERE ${joinableWhere} ` +
       `LIMIT ${maxIdentities + 1}`;
     const exec = this.getExecutor(options?.trx);
     const query = exec([sql] as unknown as TemplateStringsArray);
@@ -1936,9 +1990,18 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         .join(' AND '),
     );
 
-    return identities.length === 1
-      ? groups[0]
-      : `(${groups.map((group) => `(${group})`).join(' OR ')})`;
+    const rendered =
+      identities.length === 1
+        ? groups[0]
+        : `(${groups.map((group) => `(${group})`).join(' OR ')})`;
+    if (rendered.length > 6000) {
+      throw new YdbRelationError(
+        'RELATION_COMPOSITE_UNSUPPORTED',
+        `related filter "${join.relation.propertyKey}" on ${this.entityClass.name} would generate ` +
+          `${rendered.length} predicate characters, more than the bounded SQL budget (6000); narrow the filter`,
+      );
+    }
+    return rendered;
   }
 
   /**
@@ -2540,9 +2603,10 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       throw new Error('Invalid LIMIT: expected a non-negative safe integer.');
     }
     const meta = this.getMeta();
-    if (!meta.primaryKeys.length)
+    const physicalPk = this.getPkFields(meta);
+    if (!physicalPk.length)
       throw new Error(
-        'findAllPaged() requires a declared primary key for stable ordering.',
+        'findAllPaged() requires a primary key for stable ordering.',
       );
     const result: T[] = [];
     const maximum = options?.limit ?? Infinity;
@@ -2555,7 +2619,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       : this.buildDefaultSelect(meta);
     const { whereClause, values, keys, dbSchema, fields } =
       await this.buildWhere(where, options);
-    const order = meta.primaryKeys.map(quoteIdentifier).join(', ');
+    const order = physicalPk.map(quoteIdentifier).join(', ');
     while (result.length < maximum) {
       options?.signal?.throwIfAborted();
       const limit = Math.min(pageSize, maximum - result.length);
@@ -3582,9 +3646,17 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       });
 
       for (const entity of hydrated) {
-        // Injective PK identity key (#86): without delimiter concatenation —
-        // 'a|b'+'c' and 'a'+'b|c' must not collide.
-        const key = valueIdentityKey(pkFields.map((f) => (entity as any)[f]));
+        // Complete physical PK identity: raw stored components are injective
+        // and include relation-owned shadow PK columns (absent from public
+        // properties). No type conversion is needed for deduplication.
+        const components = readPhysicalKeyComponents(
+          this.entityClass,
+          entity as Record<string, any>,
+        );
+        const key =
+          components.length > 0
+            ? valueIdentityKey(components.map((component) => component.stored))
+            : valueIdentityKey(pkFields.map((f) => (entity as any)[f]));
         if (seenPks.has(key)) continue;
         seenPks.add(key);
         result.push(entity);

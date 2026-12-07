@@ -3,6 +3,7 @@ import {
   getYdbRelationsMetadata,
   resolveRelationJoinColumn,
   resolveRelationJoinTableDefinition,
+  resolvePhysicalPrimaryKey,
   RelationMetadata,
 } from '../decorators/relation.decorators.js';
 import { getYdbIndexesMetadata } from '../decorators/index.decorator.js';
@@ -139,7 +140,13 @@ export function validateEntityMetadataIssues(
 
   const entityName = meta.target.name;
 
-  if (meta.primaryKeys.length === 0) {
+  let physicalPkLength = 0;
+  try {
+    physicalPkLength = resolvePhysicalPrimaryKey(entity).length;
+  } catch {
+    // A broken primary relation is reported by its own validation issue.
+  }
+  if (physicalPkLength === 0) {
     issues.push(
       entityIssue(
         entity,
@@ -456,9 +463,12 @@ function validateManyToMany(
       );
     } catch (err) {
       const message = (err as Error).message;
-      const code = /composite primary keys/i.test(message)
-        ? 'RELATION_COMPOSITE_UNSUPPORTED'
-        : 'M2M_JOIN_TABLE_INVALID';
+      const code =
+        err instanceof YdbRelationError
+          ? err.code
+          : /composite primary keys/i.test(message)
+            ? 'RELATION_COMPOSITE_UNSUPPORTED'
+            : 'M2M_JOIN_TABLE_INVALID';
       issues.push(relationIssue(entity, code, message, rel.propertyKey));
     }
   }

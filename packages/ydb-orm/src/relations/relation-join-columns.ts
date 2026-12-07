@@ -512,6 +512,22 @@ function buildJoinModel(
       continue;
     }
     byProperty.set(relation.propertyKey, resolved);
+    if (
+      strict &&
+      resolved.direction === 'owned' &&
+      relation.joinColumn !== undefined
+    ) {
+      const sourceProperty = resolved.columns[0]?.sourceProperty;
+      if (
+        sourceProperty === undefined ||
+        !Object.hasOwn(meta.schema, sourceProperty)
+      ) {
+        throw new YdbRelationError(
+          'RELATION_JOIN_COLUMN_NOT_ON_SOURCE',
+          `${relation.type} "${relation.propertyKey}": join column "${sourceProperty ?? '?'}" is not a column of ${target.name}`,
+        );
+      }
+    }
     if (resolved.direction !== 'owned') continue;
     for (const column of resolved.columns) {
       if (!column.shadow) continue;
