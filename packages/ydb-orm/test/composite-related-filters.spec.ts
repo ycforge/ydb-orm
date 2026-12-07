@@ -412,6 +412,27 @@ describe('composite related filters', () => {
     db.assertComplete();
   });
 
+  it('validates the probe statement parameter budget independently (R6-M2)', async () => {
+    const db = createScriptedExecutor();
+    Order.setExecutor(db.executor);
+    Organization.setExecutor(db.executor);
+
+    const names = Array.from({ length: 500 }, (_, index) => `name-${index}`);
+    await expect(
+      Order.findAll({
+        organization: {
+          name: { $in: names },
+          id: { $ne: ORG_A },
+          region_id: { $ne: 'zz' },
+        } as any,
+      }),
+    ).rejects.toThrow(
+      /target probe predicate uses 502 parameters.*bounded probe budget \(500\)/,
+    );
+    expect(db.calls).toHaveLength(0);
+    db.assertComplete();
+  });
+
   it('probe capacity is independent of its own predicate parameters (R5-M2)', async () => {
     const db = createScriptedExecutor();
     db.expect(/SELECT DISTINCT .* FROM `shadow_organizations`/).returns([[]]);

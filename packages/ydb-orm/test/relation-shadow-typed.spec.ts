@@ -91,6 +91,9 @@ class LegacyOneToOneOwner extends YdbBaseEntity {
   @YdbColumn('Uuid')
   profileId?: string;
 
+  @YdbColumn('Bool')
+  flag?: boolean;
+
   @OneToOne(() => LegacyOneToOneTarget, 'profileId')
   profile?: LegacyOneToOneTarget;
 }
@@ -444,6 +447,38 @@ describe('typed shadow relation writes and cache fidelity', () => {
     expect(uuidParam.low128).toBe(expected.low128);
     expect(uuidParam.high128).toBe(expected.high128);
     expect(owner.profile?.id).toBe(scalarId);
+    db.assertComplete();
+  });
+
+  it('does not clear an explicit FK when a loaded target is missing (R6-B1)', async () => {
+    const scalarId = '11111111-1111-4111-8111-111111111111';
+    const db = createScriptedExecutor();
+    db.expect(/SELECT .* FROM `rs_legacy_oo_targets`/).returns([[]]);
+    db.expect(/UPDATE `rs_legacy_oo_owners`/).returnsRows({
+      id: OWNER,
+      profileId: scalarId,
+      flag: true,
+    });
+    LegacyOneToOneOwner.setExecutor(db.executor);
+    LegacyOneToOneTarget.setExecutor(db.executor);
+
+    const owner = Object.assign(new LegacyOneToOneOwner(), {
+      id: OWNER,
+      profileId: scalarId,
+      flag: false,
+    });
+    await owner.loadRelations(['profile']);
+    expect(owner.profile).toBeNull();
+
+    owner.flag = true;
+    await LegacyOneToOneOwner.save(owner);
+
+    const update = db.calls[1];
+    expect(update.sql).toContain('`profileId` = $profileId');
+    const bound = update.params.profileId as any;
+    const expected = mapToYdb('Uuid', scalarId) as any;
+    expect(bound.low128).toBe(expected.low128);
+    expect(bound.high128).toBe(expected.high128);
     db.assertComplete();
   });
 

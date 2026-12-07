@@ -103,6 +103,30 @@ describe('shadow relation writes', () => {
     expect(db.calls).toHaveLength(0);
   });
 
+  it('classifies partial/mixed-null primary tuples as required (R6-M1)', async () => {
+    const db = createScriptedExecutor();
+    OrderLine.setExecutor(db.executor);
+    const partial = new OrderLine();
+    partial.line_id = ORDER_ID;
+    partial.quantity = 1;
+    partial.organization = { id: ORG_ID } as Organization;
+    await expect(OrderLine.insertMany([partial])).rejects.toThrow(
+      /RELATION_VALUE_REQUIRED: many-to-one "organization" on OrderLine/,
+    );
+
+    const mixed = new OrderLine();
+    mixed.line_id = ORDER_ID;
+    mixed.quantity = 1;
+    mixed.organization = {
+      id: ORG_ID,
+      region_id: null,
+    } as unknown as Organization;
+    await expect(OrderLine.insertMany([mixed])).rejects.toThrow(
+      /RELATION_VALUE_REQUIRED: many-to-one "organization" on OrderLine/,
+    );
+    expect(db.calls).toHaveLength(0);
+  });
+
   it('rejects a conflicting declared scalar and navigation value before SQL', async () => {
     const db = createScriptedExecutor();
     Order.setExecutor(db.executor);
