@@ -8,6 +8,7 @@ import {
   YdbEnum,
   InMemoryQueryCache,
   ManyToOne,
+  EagerLoad,
   ManyToMany,
   JoinTable,
   OneToOne,
@@ -112,6 +113,22 @@ class ScopeShadowOwner extends YdbBaseEntity {
 
   @ManyToOne(() => ScopeShadowOrg)
   organization?: ScopeShadowOrg;
+}
+
+@YdbEntity('rs_projected_adopted_orders')
+@EagerLoad(['target'])
+class ProjectedAdoptedOrder extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  id!: string;
+
+  @YdbColumn('Utf8')
+  note!: string;
+
+  @YdbColumn('Uuid')
+  targetId!: string;
+
+  @ManyToOne(() => ScopeShadowOrg)
+  target?: ScopeShadowOrg;
 }
 
 @YdbEntity('rs_shadow_only_targets')
@@ -310,6 +327,7 @@ describe('typed shadow relation writes and cache fidelity', () => {
       LegacyOneToOneOwner,
       ScopeShadowOrg,
       ScopeShadowOwner,
+      ProjectedAdoptedOrder,
       OrderLine,
       ShadowOnlyTarget,
       ShadowOnlyOwner,
@@ -537,12 +555,20 @@ describe('typed shadow relation writes and cache fidelity', () => {
       organizationId: STATE,
       organizationRegionId: 'eu',
     });
+    db.expect(/SELECT .* FROM `shadow_organizations`/).returnsRows({
+      id: STATE,
+      region_id: 'eu',
+      name: 'Recovered',
+    });
     Order.setExecutor(db.executor);
     Organization.setExecutor(db.executor);
 
     const order = (await Order.findAll({}))[0];
     await order.loadRelations(['organization']);
-    expect(order.organization).toBeUndefined();
+    expect(order.organization).toBeNull();
+    expect('organization' in order).toBe(true);
+    expect(Object.keys(order)).toContain('organization');
+    expect(JSON.parse(JSON.stringify(order)).organization).toBeNull();
 
     order.title = 'new';
     await Order.save(order);
@@ -551,6 +577,9 @@ describe('typed shadow relation writes and cache fidelity', () => {
     expect(update.sql).toContain('`title` = $title');
     expect(update.sql).not.toContain('organizationId =');
     expect(update.sql).not.toContain('organizationRegionId =');
+
+    await order.loadRelations(['organization']);
+    expect(order.organization?.name).toBe('Recovered');
     db.assertComplete();
   });
 
@@ -575,7 +604,7 @@ describe('typed shadow relation writes and cache fidelity', () => {
 
     const order = (await Order.findAll({}))[0];
     await order.loadRelations(['organization']);
-    expect(order.organization).toBeUndefined();
+    expect(order.organization).toBeNull();
 
     order.organization = null as any;
     await Order.save(order);
@@ -656,7 +685,7 @@ describe('typed shadow relation writes and cache fidelity', () => {
 
     const line = (await OrderLine.findAll({}))[0];
     await line.loadRelations(['organization']);
-    expect(line.organization).toBeUndefined();
+    expect(line.organization).toBeNull();
 
     await OrderLine.insertMany([line]);
 
@@ -667,6 +696,61 @@ describe('typed shadow relation writes and cache fidelity', () => {
     const expected = mapToYdb('Uuid', STATE) as any;
     expect(uuid.low128).toBe(expected.low128);
     expect((insert.params.organizationRegionId_0 as any).value).toBe('eu');
+    db.assertComplete();
+  });
+
+  it('does not synthesize a null adopted FK on a projected eager read (R8-B1)', async () => {
+    const orderId = '11111111-1111-4111-8111-111111111111';
+    const db = createScriptedExecutor();
+    db.expect(/SELECT .* FROM `rs_projected_adopted_orders`/).returnsRows({
+      id: orderId,
+      note: 'old',
+    });
+    db.expect(/UPDATE `rs_projected_adopted_orders`/).returnsRows({
+      id: orderId,
+      note: 'new',
+    });
+    ProjectedAdoptedOrder.setExecutor(db.executor);
+    ScopeShadowOrg.setExecutor(db.executor);
+
+    const entity = (
+      await ProjectedAdoptedOrder.findAll({}, { select: ['id', 'note'] })
+    )[0];
+    expect(entity.target).toBeUndefined();
+
+    entity.note = 'new';
+    await ProjectedAdoptedOrder.save(entity);
+
+    const update = db.calls[1];
+    expect(update.sql).toContain('`note` = $note');
+    expect(update.sql).not.toContain('targetId');
+    expect(update.params.targetId).toBeUndefined();
+    db.assertComplete();
+  });
+
+  it('omits non-primary FK columns on insertMany from a hydrated row (R8-B3)', async () => {
+    const orderId = '11111111-1111-4111-8111-111111111111';
+    const db = createScriptedExecutor();
+    db.expect(/SELECT .* FROM `shadow_orders`/).returnsRows({
+      id: orderId,
+      title: 'old',
+      organizationId: STATE,
+      organizationRegionId: 'eu',
+    });
+    db.expect(/SELECT .* FROM `shadow_organizations`/).returns([[]]);
+    db.expect(/UPSERT INTO `shadow_orders`/).returns([[]]);
+    Order.setExecutor(db.executor);
+    Organization.setExecutor(db.executor);
+
+    const order = (await Order.findAll({}))[0];
+    await order.loadRelations(['organization']);
+    expect(order.organization).toBeNull();
+
+    await Order.insertMany([order]);
+
+    const insert = db.calls[2];
+    expect(insert.sql).not.toContain('organizationId');
+    expect(insert.sql).not.toContain('organizationRegionId');
     db.assertComplete();
   });
 
