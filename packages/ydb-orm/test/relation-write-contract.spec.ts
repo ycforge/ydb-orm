@@ -218,6 +218,30 @@ class CtrInterleaved extends YdbBaseEntity {
   target?: CtrTarget;
 }
 
+@YdbEntity('ctr_lazy_dates')
+class CtrLazyDate extends YdbBaseEntity {
+  @YdbPrimaryColumn('Timestamp')
+  id!: Date;
+
+  @YdbEncrypted({ lazy: true, blindIndex: false })
+  secret?: Uint8Array;
+
+  @YdbColumn('Utf8')
+  note?: string;
+}
+
+@YdbEntity('ctr_enc_dates')
+class CtrEncDate extends YdbBaseEntity {
+  @YdbPrimaryColumn('Timestamp')
+  id!: Date;
+
+  @YdbEncrypted({ blindIndex: false })
+  secret?: string;
+
+  @YdbColumn('Utf8')
+  note?: string;
+}
+
 @YdbEntity('ctr_comp_targets')
 class CtrCompTarget extends YdbBaseEntity {
   @YdbPrimaryColumn('Uuid')
@@ -285,6 +309,8 @@ const entities = [
   CtrAadDate,
   CtrLazy,
   CtrInterleaved,
+  CtrLazyDate,
+  CtrEncDate,
   CtrCompTarget,
   CtrCompOwner,
   CtrBatchRow,
@@ -1367,5 +1393,80 @@ describe('relation write contract: prepared snapshots and single-bind order', ()
       'SET `a` = $a, `targetId` = $targetId, `b` = $b',
     );
     updateDb.assertComplete();
+  });
+
+  it('I4/I5: lazy ciphertext with an in-place Timestamp PK mutation keeps the binding', async () => {
+    const db = createScriptedExecutor();
+    db.expect(/SELECT .* FROM `ctr_lazy_dates`/).returnsRows({
+      id: new Date(1000),
+      secret: new Uint8Array([1]),
+      note: 'a',
+    });
+    db.expect(/UPDATE `ctr_lazy_dates`/).returnsRows({
+      id: new Date(1000),
+      secret: new Uint8Array([1]),
+      note: 'b',
+    });
+    let encryptCalls = 0;
+    configureEntities([CtrLazyDate], {
+      executor: db.executor as any,
+      encryptionProvider: {
+        encrypt: () => {
+          encryptCalls += 1;
+          return Promise.resolve(new Uint8Array([9]));
+        },
+        decrypt: () => Promise.resolve('s'),
+      },
+    });
+
+    const [row] = await CtrLazyDate.findAll({});
+    row.id.setTime(2000);
+    row.note = 'b';
+    await CtrLazyDate.save(row);
+
+    expect(encryptCalls).toBe(0);
+    const expected = mapToYdb('Timestamp', new Date(1000)) as any;
+    const bound = db.calls[1].params.id as any;
+    expect(bound.value).toBe(expected.value);
+    const secret = db.calls[1].params.secret as any;
+    expect(Array.from((secret?.value ?? secret) as Uint8Array)).toEqual([1]);
+    db.assertComplete();
+  });
+
+  it('I2/I5: a PK replacement after preparation is rejected on the next save', async () => {
+    const db = createScriptedExecutor();
+    db.expect(/SELECT .* FROM `ctr_enc_dates`/).returnsRows({
+      id: new Date(1000),
+      secret: new Uint8Array([1]),
+      note: 'a',
+    });
+    db.expect(/UPDATE `ctr_enc_dates`/).returnsRows({
+      id: new Date(1000),
+      secret: new Uint8Array([2]),
+      note: 'b',
+    });
+    configureEntities([CtrEncDate], {
+      executor: db.executor as any,
+      encryptionProvider: {
+        encrypt: () => {
+          entity.id = new Date(2000);
+          return Promise.resolve(new Uint8Array([2]));
+        },
+        decrypt: () => Promise.resolve('s'),
+      },
+    });
+
+    const [entity] = await CtrEncDate.findAll({});
+    entity.note = 'b';
+    await CtrEncDate.save(entity);
+    expect(db.calls).toHaveLength(2);
+    expect(entity.id.getTime()).toBe(2000);
+
+    entity.note = 'c';
+    await expect(CtrEncDate.save(entity)).rejects.toThrow(
+      /primary key columns cannot be changed/,
+    );
+    expect(db.calls).toHaveLength(2);
+    db.assertComplete();
   });
 });
