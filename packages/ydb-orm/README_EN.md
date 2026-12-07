@@ -543,6 +543,14 @@ Rules:
 - **Writes** — a full or partial target object is accepted; a partial object must
   contain the **whole** PK tuple (`{ id, region_id }`). `null` clears every
   component; an unset (`undefined`) property leaves the FK unchanged.
+- **Dangling reference** — when a shadow FK points to a missing row, the loader
+  does not materialize `null` for a non-null tuple: the relation property stays
+  unset so a later `save()` cannot clear the stored relation. An explicit `null`
+  assigned by the application still clears every component; an all-NULL DB tuple
+  loads as `null`.
+- **Explicit relations** — `@ManyToOne`/`@OneToOne` with a declared join column
+  remain scalar-driven: a navigation object never writes, clears or conflicts
+  with the declared scalar FK.
 - **Conflicts** — a declared scalar and a navigation object disagreeing on the
   identity fail with `RELATION_VALUE_CONFLICT` before any SQL.
 - **Hidden values** — shadow values never become enumerable properties: they are

@@ -6,6 +6,7 @@ import {
   getYdbEntityMetadata,
   getYdbRelationsMetadata,
   resolveRelationJoin,
+  mapToYdb,
 } from '../src/index.js';
 import {
   DeclaredOnlyOrder,
@@ -124,17 +125,22 @@ describe('explicit-FK compatibility matrix', () => {
     db.assertComplete();
   });
 
-  it('declared scalar plus conflicting navigation fails before SQL', async () => {
+  it('declared scalar wins over a conflicting explicit navigation value', async () => {
     const db = createScriptedExecutor();
+    db.expect(/UPSERT INTO `compat_orders_conflicting`/).returns([[]]);
     ConflictingOrder.setExecutor(db.executor);
     const entity = new ConflictingOrder();
     entity.id = ORDER;
     entity.orgId = ORG;
     entity.org = Object.assign(new CompatOrg(), { id: OTHER });
 
-    await expect(ConflictingOrder.insertMany([entity])).rejects.toThrow(
-      /RELATION_VALUE_CONFLICT/,
-    );
-    expect(db.calls).toHaveLength(0);
+    await ConflictingOrder.insertMany([entity]);
+
+    expect(db.calls).toHaveLength(1);
+    const bound = db.calls[0].params.orgId_0 as any;
+    const expected = mapToYdb('Uuid', ORG) as any;
+    expect(bound.low128).toBe(expected.low128);
+    expect(bound.high128).toBe(expected.high128);
+    db.assertComplete();
   });
 });
