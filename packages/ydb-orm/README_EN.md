@@ -545,9 +545,9 @@ Rules:
   property leaves the FK unchanged. `null` clears every component on an attached
   instance (`save`/`update`) when the stored tuple is non-null; a fresh keyed
   instance without a stored snapshot does not derive a clear from `null` on
-  update (the FK is omitted from SET); a stateless `updateBy({ relation: null })`
-  compiles a typed `NULL`, while a primary relation rejects with
-  `RELATION_VALUE_REQUIRED`.
+  update (the FK is omitted from SET); a stateless
+  `updateBy(where, { relation: null })` compiles a typed `NULL`, while a primary
+  relation rejects with `RELATION_VALUE_REQUIRED`.
 - **Dangling reference** — when a shadow FK points to a missing row, the relation
   property stays unset (`undefined`, absent from `Object.keys()`) so a later
   `save()` cannot clear the stored FK. An explicit `null` assigned on an attached

@@ -553,7 +553,7 @@ class Order extends YdbBaseEntity {
   задано) оставляет FK без изменений. `null` очищает все компоненты у
   attached instance (`save`/`update`), если сохранённый tuple не-null; у новой
   keyed сущности без stored snapshot явный `null` в update не порождает
-  очистку (FK не попадает в SET); stateless `updateBy({ relation: null })`
+  очистку (FK не попадает в SET); stateless `updateBy(where, { relation: null })`
   компилирует типизированный `NULL`, а для primary-связи отвергается
   `RELATION_VALUE_REQUIRED`.
 - **Висячая ссылка** — если shadow-FK указывает на отсутствующую строку,
@@ -573,7 +573,10 @@ class Order extends YdbBaseEntity {
   encryption/AAD, eviction и `delete()` используют один нормализованный tuple,
   а изменяемые компоненты (`Bytes`, массивы) снимаются копией при захвате.
   Изменение PK-компонента у загруженной primary-связи — это rekey: `save()`
-  отвергается, `delete()` использует сохранённый tuple.
+  отвергается, `delete()` использует сохранённый tuple. У новой (fresh/detached)
+  сущности с полным ключом `save()` по-прежнему адресует эту строку. Bulk
+  `updateBy` может менять обычный объявленный PK-компонент (legacy), но не
+  компонент primary-связи (shadow или adopted) — такой патч отвергается до SQL.
 - **Явные связи** — `@ManyToOne`/`@OneToOne` с объявленной join-колонкой
   остаются scalar-driven: объект связи не пишется, не очищает и не конфликтует
   с объявленным скалярным FK.
