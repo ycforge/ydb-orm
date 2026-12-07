@@ -542,18 +542,22 @@ Rules:
   `organizationRegionId`). `relationJoinColumnName()` is the only generator.
 - **Writes** — a full or partial target object is accepted; a partial object must
   contain the **whole** PK tuple (`{ id, region_id }`). An unset (`undefined`)
-  property leaves the FK unchanged. `null` clears every component on an attached
-  instance (`save`/`update`) when the stored tuple is non-null; a fresh keyed
-  instance without a stored snapshot does not derive a clear from `null` on
-  update (the FK is omitted from SET); a stateless
-  `updateBy(where, { relation: null })` compiles a typed `NULL`, while a primary
-  relation rejects with `RELATION_VALUE_REQUIRED`.
+  property leaves the FK unchanged. For a **non-primary** relation, `null` clears
+  every component on an attached instance (`save`/`update`) when the stored tuple
+  is non-null; a fresh keyed instance without a stored snapshot does not derive a
+  clear from `null` on update (the FK is omitted from SET); a stateless
+  `updateBy(where, { relation: null })` compiles a typed `NULL`. For a **primary**
+  relation, `null` (and the equivalent all-null object) rejects with
+  `RELATION_VALUE_REQUIRED` before SQL, while a changed non-null tuple is a rekey
+  error. An explicit clear on an attached instance also works when the FK columns
+  were not selected: attachment is defined by the captured physical key.
 - **Dangling reference** — when a shadow FK points to a missing row, the relation
   property stays unset (`undefined`, absent from `Object.keys()`) so a later
   `save()` cannot clear the stored FK. An explicit `null` assigned on an attached
   instance clears every component; an all-NULL stored tuple loads as `null`. A
-  projection without FK columns likewise leaves the relation unset and never
-  writes NULL.
+  projection without FK columns leaves the relation unset: an ordinary `save()`
+  writes no FK columns, while an explicit `null` on an attached instance clears
+  them with a typed `NULL` even without a selected tuple.
 - **Reloads and equality** — a successful `loadRelations()`/eager reload
   refreshes the property; a miss leaves the current value (a pending `null` or
   object survives), and an own `null` skips the query. Only on an attached
@@ -565,7 +569,15 @@ Rules:
   encryption/AAD, eviction and `delete()` use one normalized tuple, and mutable
   components (`Bytes`, arrays) are captured as copies. Mutating a PK component
   of a loaded primary relation is a rekey: `save()` rejects it and `delete()`
-  uses the stored tuple.
+  uses the stored tuple. For a fresh/detached instance with a complete key,
+  `save()` still addresses that row (the legacy "update when the key is
+  complete" semantics). Bulk `updateBy` may change a plain declared PK component
+  (legacy), but not a primary-relation component (shadow or adopted) — such a
+  patch is rejected before SQL. When the entity has `@YdbEncrypted` fields, a
+  PK-changing `updateBy` is rejected: ciphertext and AAD are bound to the old
+  key, so use per-row `save()`. An allowed rekey evicts the cache for both
+  identities — the old one prepared from `where` and the new one from the
+  prepared patch; when the identity cannot be proven, the table tag is evicted.
 - **Explicit relations** — `@ManyToOne`/`@OneToOne` with a declared join column
   remain scalar-driven: a navigation object never writes, clears or conflicts
   with the declared scalar FK.
