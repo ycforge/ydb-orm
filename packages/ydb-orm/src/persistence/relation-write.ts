@@ -34,6 +34,12 @@ export interface RelationWritePlan {
   join: ResolvedRelationJoin;
   /** Only columns the operation supplies. Empty means "leave unchanged". */
   values: RelationWriteValue[];
+  /**
+   * Columns to exclude from the effective SET. Used by a detached update with
+   * `nav === null`: there is no stored tuple to prove a clear, so the FK
+   * columns (including an adopted scalar) are omitted from the write.
+   */
+  suppress?: readonly string[];
 }
 
 function where(
@@ -173,15 +179,13 @@ export function buildRelationWritePlan(
     }
     const join = resolveRelationJoin(owner, relation);
     const primaryRelation = join.columns.some((column) => column.primary);
+    // Stored state only: a captured FK tuple or a captured shadow value.
+    // Declared scalars are input, never stored state (detached updates).
     const storedTuple = getStoredRelationTuple(source, relation.propertyKey);
-    const storedComponent = (
-      column: YdbRelationJoinColumn,
-    ): { present: boolean; stored: unknown } => {
+    const storedComponents = join.columns.map((column) => {
       if (storedTuple?.has(column.databaseName)) {
         return { present: true, stored: storedTuple.get(column.databaseName) };
       }
-      const declared = declaredComponent(owner, column, source);
-      if (declared.present) return declared;
       if (column.shadow && hasShadowValue(source, column.databaseName)) {
         return {
           present: true,
@@ -189,10 +193,12 @@ export function buildRelationWritePlan(
         };
       }
       return { present: false, stored: undefined };
-    };
-    const storedComponents = join.columns.map(storedComponent);
-    const storedNonEmpty = storedComponents.some(
-      (component) => component.present && component.stored !== null,
+    });
+    const hasStoredTuple = storedComponents.every(
+      (component) => component.present,
+    );
+    const declaredComponents = join.columns.map((column) =>
+      declaredComponent(owner, column, source),
     );
     const navOwn = Object.hasOwn(source, relation.propertyKey);
     const nav = navOwn ? source[relation.propertyKey] : undefined;
@@ -255,23 +261,18 @@ export function buildRelationWritePlan(
         continue;
       }
 
-      assertDeclaredTupleComplete(
-        owner,
-        relation,
-        join,
-        join.columns.map((column) => declaredComponent(owner, column, source)),
-      );
+      assertDeclaredTupleComplete(owner, relation, join, declaredComponents);
       const navStored = components.map((component) => component.stored);
-      const sameAsStored = join.columns.every((column, index) => {
-        const stored = storedComponents[index];
-        if (!stored.present) return false;
-        return (
-          canonicalOrNull(column.type, stored.stored) ===
-          canonicalOrNull(column.type, navStored[index])
+      const canonicalEqual =
+        hasStoredTuple &&
+        join.columns.every(
+          (column, index) =>
+            canonicalOrNull(column.type, storedComponents[index].stored) ===
+            canonicalOrNull(column.type, navStored[index]),
         );
-      });
-      if (sameAsStored && scope !== 'insert') {
-        // The navigation equals the stored tuple: unchanged.
+      // The no-op shortcut applies ONLY to an attached update with a captured
+      // tuple. Insert and stateless patch always emit the supplied values.
+      if (canonicalEqual && scope === 'update') {
         continue;
       }
 
@@ -282,7 +283,8 @@ export function buildRelationWritePlan(
             `Delete and re-insert the row instead.`,
         );
       }
-      if (primaryRelation && scope !== 'insert' && storedNonEmpty) {
+      if (primaryRelation && scope === 'update' && hasStoredTuple) {
+        // Attached instance: a different tuple redefines the row identity.
         throw new Error(
           `Cannot update primary relation "${relation.propertyKey}" of ${owner.name}: ` +
             `primary key columns cannot be changed. Delete and re-insert the row instead.`,
@@ -304,35 +306,34 @@ export function buildRelationWritePlan(
 
     if (navOwn && nav === null) {
       if (primaryRelation) {
-        if (scope === 'patch') {
-          throw new YdbRelationError(
-            'RELATION_VALUE_REQUIRED',
-            `${where(owner, relation)}: a primary relation cannot be null`,
-          );
-        }
-        if (storedNonEmpty && scope !== 'insert') {
-          throw new Error(
-            `Cannot clear primary relation "${relation.propertyKey}" of ${owner.name}: ` +
-              `primary key columns cannot be changed. Delete and re-insert the row instead.`,
-          );
-        }
         throw new YdbRelationError(
           'RELATION_VALUE_REQUIRED',
           `${where(owner, relation)}: a primary relation cannot be null`,
         );
       }
-      if (storedNonEmpty || scope === 'insert' || scope === 'patch') {
+      if (scope === 'insert' || scope === 'patch') {
         plans.push(nullPlan(owner, relation, join));
+        continue;
       }
+      // Attached update: a stored tuple proves the previous identity.
+      if (hasStoredTuple) {
+        plans.push(nullPlan(owner, relation, join));
+        continue;
+      }
+      // Fresh/detached update: no stored tuple, so neither a clear nor the
+      // supplied scalar can be proven. Omit the FK columns entirely.
+      plans.push({
+        relation,
+        join,
+        values: [],
+        suppress: join.columns.map((column) => column.databaseName),
+      });
       continue;
     }
 
     // nav is undefined / not supplied.
-    const declared = join.columns.map((column) =>
-      declaredComponent(owner, column, source),
-    );
-    if (declared.some((component) => component.present)) {
-      assertDeclaredTupleComplete(owner, relation, join, declared);
+    if (declaredComponents.some((component) => component.present)) {
+      assertDeclaredTupleComplete(owner, relation, join, declaredComponents);
       if (primaryRelation && scope === 'patch') {
         throw new Error(
           `Cannot update primary relation "${relation.propertyKey}" of ${owner.name}: ` +
@@ -340,23 +341,45 @@ export function buildRelationWritePlan(
             `Delete and re-insert the row instead.`,
         );
       }
+      if (primaryRelation && scope === 'update' && hasStoredTuple) {
+        // An unchanged attached tuple is a no-op; anything else redefines the
+        // primary key of an existing row. Fresh/detached inputs address the row
+        // by their supplied key (legacy save() semantics).
+        const changed = join.columns.some(
+          (column, index) =>
+            declaredComponents[index].present &&
+            canonicalOrNull(column.type, declaredComponents[index].stored) !==
+              canonicalOrNull(column.type, storedComponents[index].stored),
+        );
+        if (changed) {
+          throw new Error(
+            `Cannot update primary relation "${relation.propertyKey}" of ${owner.name}: ` +
+              `primary key columns cannot be changed. Delete and re-insert the row instead.`,
+          );
+        }
+      }
       // Complete declared tuples are written by the normal scalar data path.
       continue;
     }
 
     if (scope === 'insert') {
       if (!primaryRelation) continue;
-      if (!storedComponents.every((component) => component.present)) {
+      const effective = join.columns.map((column, index) =>
+        storedComponents[index].present
+          ? storedComponents[index]
+          : declaredComponents[index],
+      );
+      if (!effective.every((component) => component.present)) {
         throw new YdbRelationError(
           'RELATION_VALUE_REQUIRED',
           `${where(owner, relation)}: primary relation component(s) ` +
             `${join.columns
-              .filter((_, index) => !storedComponents[index].present)
+              .filter((_, index) => !effective[index].present)
               .map((column) => `"${column.databaseName}"`)
               .join(', ')} are not supplied`,
         );
       }
-      if (storedComponents.some((component) => component.stored === null)) {
+      if (effective.some((component) => component.stored === null)) {
         throw new YdbRelationError(
           'RELATION_VALUE_REQUIRED',
           `${where(owner, relation)}: a primary relation cannot be null`,
@@ -367,7 +390,7 @@ export function buildRelationWritePlan(
         join,
         values: join.columns.map((column, index) => ({
           column,
-          value: storedComponents[index].stored,
+          value: effective[index].stored,
         })),
       });
     }

@@ -103,6 +103,7 @@ import {
   mergeStoredPhysicalKey,
   mergeStoredRelationTuple,
   replaceStoredState,
+  cloneStoredValue,
 } from './relation-stored-state.js';
 import { canonicalStoredValue } from '../core/canonical-value.js';
 import {
@@ -509,18 +510,30 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     return stored;
   }
 
-  /** Normalize key components to the values actually stored by the SDK. */
+  /**
+   * Canonical identity of an ENTITY-FACING value (WHERE input, AAD field on
+   * the entity). Numeric enum input is a label, never an already-stored
+   * ordinal: it is converted to storage before canonicalization.
+   */
   private canonicalKeyValue(field: string, value: unknown): string {
     const meta = this.getMeta();
     const dbSchema = getEntityDbSchema(meta);
     const enumeration = getYdbEnumMetadata(this.entityClass).find(
       (item) => item.propertyKey === field,
     );
-    const stored =
-      enumeration?.storage === 'Int32' && typeof value === 'number'
-        ? value
-        : this.convertEnumOut(value, enumeration);
-    return canonicalStoredValue(dbSchema[field], stored);
+    return canonicalStoredValue(
+      dbSchema[field],
+      this.convertEnumOut(value, enumeration),
+    );
+  }
+
+  /**
+   * Canonical identity of an already-STORED value (prepared physical key,
+   * hydrated row). No enum label interpretation is applied.
+   */
+  private canonicalStorageKeyValue(field: string, value: unknown): string {
+    const dbSchema = getEntityDbSchema(this.getMeta());
+    return canonicalStoredValue(dbSchema[field], value);
   }
 
   /**
@@ -543,7 +556,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         fields.map((field) => [
           field,
           dbSchema[field],
-          this.canonicalKeyValue(field, override[field]),
+          this.canonicalStorageKeyValue(field, override[field]),
         ]),
       ]);
     }
@@ -742,13 +755,16 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     names: readonly string[],
     valueOf: (name: string) => unknown,
     context: YdbEncryptionContext,
+    storageValues = false,
   ): Promise<string> {
     const format = this.options.aadFormat ?? DEFAULT_AAD_FORMAT;
     const normalized = (name: string) => {
       const value = valueOf(name);
       return value === undefined || value === null
         ? value
-        : this.canonicalKeyValue(name, value);
+        : storageValues
+          ? this.canonicalStorageKeyValue(name, value)
+          : this.canonicalKeyValue(name, value);
     };
     const primary = aadOverride ?? buildAad(names, normalized, format);
     try {
@@ -883,7 +899,14 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       for (const aadName of meta.aadFields) {
         const av = row[aadName];
         if (av !== undefined && av !== null)
-          aadFields[aadName] = this.canonicalKeyValue(aadName, av);
+          aadFields[aadName] = this.canonicalStorageKeyValue(aadName, av);
+      }
+
+      // Row values are storage representations: build the PK override from the
+      // physical fields so no entity-label conversion is applied.
+      const physicalKey: Record<string, unknown> = {};
+      for (const field of this.getPkFields(meta)) {
+        if (Object.hasOwn(row, field)) physicalKey[field] = row[field];
       }
 
       for (const ef of meta.encryptedFields) {
@@ -901,9 +924,10 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
             entityName: this.entityClass.name,
             tableName: meta.tableName,
             fieldName: ef.propertyKey,
-            primaryKeyValue: this.requireEncryptionPk(meta, row),
+            primaryKeyValue: this.requireEncryptionPk(meta, row, physicalKey),
             aadFields,
           },
+          true,
         );
       }
     }
@@ -2196,16 +2220,63 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       : `${this.entityClass.name}:${fingerprint}`;
   }
 
-  /** Keeps only PK components — eviction fingerprints a row, not its payload. */
-  private pickPk(
-    meta: YdbEntityMetadata,
-    source: Record<string, any>,
-  ): Record<string, any> {
+  /**
+   * Physical key columns owned by a primary relation: shadow components and
+   * adopted declared columns. Plain declared PK components are not included —
+   * bulk updates of join-table keys keep their legacy behavior.
+   */
+  private relationPrimaryColumns(): string[] {
+    const columns = new Set<string>();
+    for (const column of getShadowJoinColumns(this.entityClass)) {
+      if (column.primary) columns.add(column.databaseName);
+    }
+    for (const relation of getYdbRelationsMetadata(this.entityClass)) {
+      if (relation.shadow !== true) continue;
+      const join = resolveRelationJoin(this.entityClass, relation);
+      for (const column of join.columns) {
+        if (column.primary && column.sourceProperty !== undefined) {
+          columns.add(column.databaseName);
+        }
+      }
+    }
+    return [...columns];
+  }
+
+  /**
+   * Deep-copies a prepared physical key so mutable components cannot alias the
+   * live entity or a captured row.
+   */
+  private clonePhysicalKey(source: Record<string, any>): Record<string, any> {
     const out: Record<string, any> = {};
-    for (const field of this.getPkFields(meta)) {
-      if (Object.hasOwn(source, field)) out[field] = source[field];
+    for (const [field, value] of Object.entries(source)) {
+      out[field] = cloneStoredValue(value);
     }
     return out;
+  }
+
+  /**
+   * One prepared entity copy per write: planned FK columns are applied in the
+   * entity-facing representation used by AAD/encryption, and suppressed
+   * columns (detached `null` clear) are dropped.
+   */
+  private preparedEntity(
+    source: Record<string, any>,
+    values: ReadonlyMap<string, unknown>,
+    suppressed?: ReadonlySet<string>,
+  ): Record<string, any> {
+    const copy = { ...source };
+    if (suppressed) {
+      for (const column of suppressed) delete copy[column];
+    }
+    const enums = getYdbEnumMetadata(this.entityClass);
+    for (const [column, value] of values) {
+      if (suppressed?.has(column)) continue;
+      const enumMeta = enums.find((item) => item.propertyKey === column);
+      copy[column] = cloneStoredValue(
+        enumMeta ? this.convertEnumIn(value, enumMeta) : value,
+      );
+    }
+    return copy;
   }
 
   /** Flattened storage values of relation write plans, keyed by physical column. */
@@ -2215,18 +2286,26 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     const values = new Map<string, unknown>();
     for (const plan of plans) {
       for (const value of plan.values) {
-        values.set(value.column.databaseName, value.value);
+        values.set(value.column.databaseName, cloneStoredValue(value.value));
       }
     }
     return values;
   }
 
-  /** Records candidate relation values on the instance's shadow store. */
+  /** Suppressed FK columns of a detached `null` clear. */
+  private collectSuppressed(plans: readonly RelationWritePlan[]): Set<string> {
+    const suppressed = new Set<string>();
+    for (const plan of plans) {
+      for (const column of plan.suppress ?? []) suppressed.add(column);
+    }
+    return suppressed;
+  }
+
+  /** Records the prepared relation values on the instance's shadow store. */
   private applyShadowPlan(
     instance: object,
-    plans: readonly RelationWritePlan[],
+    values: ReadonlyMap<string, unknown>,
   ): void {
-    const values = this.collectPlanValues(plans);
     if (values.size) mergeShadowValues(instance, values);
   }
 
@@ -2247,11 +2326,11 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     pkFilter: Record<string, any>,
     plans: readonly RelationWritePlan[],
   ): Record<string, any> {
-    const merged = { ...pkFilter };
+    const merged = this.clonePhysicalKey(pkFilter);
     for (const plan of plans) {
       for (const value of plan.values) {
         if (value.column.primary) {
-          merged[value.column.databaseName] = value.value;
+          merged[value.column.databaseName] = cloneStoredValue(value.value);
         }
       }
     }
@@ -2399,18 +2478,40 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     return result;
   }
 
+  /**
+   * Eviction tag from a PREPARED physical key (storage values, I7). Values are
+   * canonicalized as storage; enum labels are never reinterpreted here.
+   */
+  private storageFingerprint(
+    meta: YdbEntityMetadata,
+    key: Record<string, unknown>,
+  ): string | undefined {
+    const parts: string[] = [];
+    for (const field of this.getPkFields(meta)) {
+      const value = key[field];
+      if (value === undefined) return undefined;
+      parts.push(`${field}=${this.canonicalStorageKeyValue(field, value)}`);
+    }
+    return parts.join('&');
+  }
+
   private async evictAfterWrite(
     where?: Record<string, any>,
     options?: QueryOptions,
+    physicalKey?: Record<string, unknown>,
   ): Promise<void> {
     const provider = this.getCacheProvider();
     if (!provider) return;
+    const meta = this.getMeta();
     const tableTag = this.tableTag();
     let tags: string[];
-    if (!where || !Object.keys(where).length) {
+    if (physicalKey !== undefined) {
+      const fingerprint = this.storageFingerprint(meta, physicalKey);
+      tags = fingerprint ? [this.pkTag(fingerprint)] : [tableTag];
+    } else if (!where || !Object.keys(where).length) {
       tags = [tableTag];
     } else {
-      const { full, fingerprint } = this.isFullPkWhere(this.getMeta(), where);
+      const { full, fingerprint } = this.isFullPkWhere(meta, where);
       // Full-PK writes evict ONLY the PK tag: sibling rows stay cached.
       tags = full && fingerprint ? [this.pkTag(fingerprint)] : [tableTag];
     }
@@ -2994,13 +3095,16 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
 
     await this.callHooks('beforeInsert', entity);
 
+    // Pipeline order (contract §3): validation may mutate the entity, so it
+    // runs before plans/keys are prepared.
+    await this.runValidation(entity as Record<string, any>);
+
     const relationPlans = buildRelationWritePlan(
       this.entityClass,
       entity as Record<string, any>,
       'insert',
     );
-
-    await this.runValidation(entity as Record<string, any>);
+    const relationValues = this.collectPlanValues(relationPlans);
 
     const pkFilter = this.applyPlanPrimaryKey(
       this.requirePkValues(meta, entity as Record<string, any>, 'insert'),
@@ -3008,11 +3112,10 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     );
 
     const data = await this.encryptEntity(
-      { ...(entity as Record<string, any>) },
+      this.preparedEntity(entity as Record<string, any>, relationValues),
       entity,
       pkFilter,
     );
-    const relationValues = this.collectPlanValues(relationPlans);
     const keys = [
       ...Object.keys(data).filter(
         (k) =>
@@ -3040,10 +3143,10 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
 
     await this.executeQuery(query, options);
 
-    this.applyShadowPlan(entity, relationPlans);
+    this.applyShadowPlan(entity, relationValues);
     this.applyStoredPlan(entity, relationPlans, pkFilter);
     await this.callHooks('afterInsert', entity);
-    await this.evictAfterWrite(this.pickPk(meta, pkFilter), options);
+    await this.evictAfterWrite(undefined, options, pkFilter);
 
     return entity;
   }
@@ -3062,19 +3165,21 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
 
     await this.callHooks('beforeUpdate', entity);
 
+    // Pipeline order (contract §3): validate before preparing the write.
+    await this.runValidation(entity as Record<string, any>);
+
     const relationPlans = buildRelationWritePlan(
       this.entityClass,
       entity as Record<string, any>,
       'update',
     );
-
-    await this.runValidation(entity as Record<string, any>);
-
     const relationValues = this.collectPlanValues(relationPlans);
+    const suppressed = this.collectSuppressed(relationPlans);
     const rawKeys = [
       ...Object.keys(entity).filter(
         (k) =>
           !pkFields.includes(k) &&
+          !suppressed.has(k) &&
           (entity as Record<string, any>)[k] !== undefined &&
           Object.hasOwn(dbSchema, k),
       ),
@@ -3088,14 +3193,19 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     }
 
     const storedKey = getStoredPhysicalKey(entity);
-    const pkFilter =
+    const pkFilter = this.clonePhysicalKey(
       storedKey !== undefined &&
-      pkFields.every((field) => storedKey[field] !== undefined)
+        pkFields.every((field) => storedKey[field] !== undefined)
         ? storedKey
-        : this.requirePkValues(meta, entity as Record<string, any>, 'update');
+        : this.requirePkValues(meta, entity as Record<string, any>, 'update'),
+    );
 
     const data = await this.encryptEntity(
-      { ...(entity as Record<string, any>) },
+      this.preparedEntity(
+        entity as Record<string, any>,
+        relationValues,
+        suppressed,
+      ),
       entity,
       pkFilter,
     );
@@ -3103,6 +3213,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       ...Object.keys(data).filter(
         (k) =>
           !pkFields.includes(k) &&
+          !suppressed.has(k) &&
           data[k] !== undefined &&
           Object.hasOwn(dbSchema, k) &&
           !relationValues.has(k),
@@ -3150,7 +3261,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     }
     await this.decryptResult(raw);
     this.refreshAfterWrite(entity, raw);
-    await this.evictAfterWrite(this.pickPk(meta, pkFilter), options);
+    await this.evictAfterWrite(undefined, options, pkFilter);
     return this.instantiate(raw);
   }
 
@@ -3197,6 +3308,18 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       await this.callHooks('beforeInsert', e);
     }
 
+    // Validation may mutate the entity: run it before any key/plan is
+    // prepared so SQL, encryption and stored state share one key (I1).
+    const provider = this.getValidationProvider();
+    if (provider) {
+      for (const e of entities) {
+        const errors = await provider.validate(e);
+        if (errors.length) {
+          throw new YdbEntityValidationError(this.entityClass.name, errors);
+        }
+      }
+    }
+
     // Relation plans are built for the whole batch BEFORE any SQL: a conflict
     // or incomplete tuple must fail the batch without a partial write.
     const relationPlans = entities.map((entity) =>
@@ -3217,16 +3340,6 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       ),
     );
 
-    const provider = this.getValidationProvider();
-    if (provider) {
-      for (const e of entities) {
-        const errors = await provider.validate(e);
-        if (errors.length) {
-          throw new YdbEntityValidationError(this.entityClass.name, errors);
-        }
-      }
-    }
-
     const BATCH_SIZE = 100;
     const enums = getYdbEnumMetadata(this.entityClass);
 
@@ -3240,7 +3353,10 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         INSERT_MANY_ENCRYPTION_CONCURRENCY,
         (e, index) =>
           this.encryptEntity(
-            { ...(e as Record<string, any>) },
+            this.preparedEntity(
+              e as Record<string, any>,
+              planValues[start + index],
+            ),
             e,
             pkFilters[start + index],
           ),
@@ -3310,7 +3426,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     }
 
     entities.forEach((entity, index) => {
-      this.applyShadowPlan(entity, relationPlans[index]);
+      this.applyShadowPlan(entity, planValues[index]);
       this.applyStoredPlan(entity, relationPlans[index], pkFilters[index]);
     });
 
@@ -3353,27 +3469,6 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     const meta = this.getMeta();
     const { tableName } = meta;
     const dbSchema = getEntityDbSchema(meta);
-
-    // AAD (including PK components) is authenticated into every encrypted
-    // value. updateBy() cannot re-encrypt existing values, so changing an AAD
-    // field would leave all ciphertexts of the affected rows bound to the old
-    // value and undecryptable. save() re-encrypts the entity and is safe.
-    if (meta.encryptedFields.length > 0) {
-      const aadFieldsInPatch = meta.aadFields.filter(
-        (field) =>
-          Object.prototype.hasOwnProperty.call(patch, field) &&
-          patch[field] !== undefined,
-      );
-      if (aadFieldsInPatch.length > 0) {
-        throw new Error(
-          `updateBy() on ${this.entityClass.name} cannot change @YdbSecurityAAD ` +
-            `field(s) ${aadFieldsInPatch.map((f) => `"${f}"`).join(', ')}: ` +
-            `existing encrypted values are authenticated with the current AAD ` +
-            `and would become undecryptable. Use save() to re-encrypt the entity ` +
-            `or update non-AAD fields only.`,
-        );
-      }
-    }
 
     const updateDateCol = this.getUpdateDateColumn();
     const relationPlans = buildRelationWritePlan(
@@ -3522,6 +3617,36 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       );
     }
 
+    // The effective SET list decides what actually changes — including adopted
+    // FK columns supplied through a navigation object (I4).
+    if (meta.encryptedFields.length > 0) {
+      const aadFieldsInSet = meta.aadFields.filter((field) =>
+        setKeys.includes(field),
+      );
+      if (aadFieldsInSet.length > 0) {
+        throw new Error(
+          `updateBy() on ${this.entityClass.name} cannot change @YdbSecurityAAD ` +
+            `field(s) ${aadFieldsInSet.map((f) => `"${f}"`).join(', ')}: ` +
+            `existing encrypted values are authenticated with the current AAD ` +
+            `and would become undecryptable. Use save() to re-encrypt the entity ` +
+            `or update non-AAD fields only.`,
+        );
+      }
+    }
+
+    // I2/§5: no primary-relation component may be written by bulk update,
+    // whether supplied directly as a column or through a relation plan.
+    const relationPk = this.relationPrimaryColumns();
+    const pkInSet = setKeys.filter((key) => relationPk.includes(key));
+    if (pkInSet.length > 0) {
+      throw new Error(
+        `Cannot update primary relation of ${this.entityClass.name}: ` +
+          `primary key columns cannot be changed by updateBy() ` +
+          `(${pkInSet.map((key) => `"${key}"`).join(', ')}). ` +
+          `Delete and re-insert the row instead.`,
+      );
+    }
+
     const {
       whereClause,
       values: whereValues,
@@ -3614,9 +3739,9 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       typeof pkValue === 'object' && pkValue !== null
         ? getStoredPhysicalKey(pkValue)
         : undefined;
-    const filter =
+    const filter = this.clonePhysicalKey(
       storedKey !== undefined &&
-      pkFields.every((field) => storedKey[field] !== undefined)
+        pkFields.every((field) => storedKey[field] !== undefined)
         ? storedKey
         : this.resolveKeyValues(
             meta,
@@ -3624,7 +3749,8 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
               ? pkValue
               : { [pkFields[0]]: pkValue },
             'delete',
-          );
+          ),
+    );
 
     if (getLifecycleHooks(this.entityClass).beforeRemove.length) {
       const entity = await this.findByPhysicalKey(filter, options);
@@ -3650,7 +3776,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     if (!raw) return null;
 
     await this.decryptResult(raw);
-    await this.evictAfterWrite(filter, options);
+    await this.evictAfterWrite(undefined, options, filter);
     return this.instantiate(raw);
   }
 

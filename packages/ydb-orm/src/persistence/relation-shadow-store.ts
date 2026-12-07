@@ -1,3 +1,5 @@
+import { cloneStoredValue } from './relation-stored-state.js';
+
 /** Raw stored shadow FK values of one hydrated instance. */
 export type ShadowValues = ReadonlyMap<string, unknown>;
 
@@ -14,7 +16,9 @@ export function setShadowValues(
   values: ReadonlyMap<string, unknown>,
 ): void {
   if (values.size) {
-    stores.set(instance, new Map(values));
+    const copy = new Map<string, unknown>();
+    for (const [key, value] of values) copy.set(key, cloneStoredValue(value));
+    stores.set(instance, copy);
   } else {
     stores.delete(instance);
   }
@@ -28,12 +32,10 @@ export function mergeShadowValues(
   if (!values.size) return;
   const existing = stores.get(instance);
   const merged = new Map(existing ?? []);
-  for (const [key, value] of values) merged.set(key, value);
+  for (const [key, value] of values) {
+    merged.set(key, cloneStoredValue(value));
+  }
   stores.set(instance, merged);
-}
-
-export function getShadowValues(instance: object): ShadowValues | undefined {
-  return stores.get(instance);
 }
 
 /** Raw stored value for a shadow column, or undefined when not captured. */
@@ -41,7 +43,7 @@ export function getShadowValue(
   instance: object,
   databaseName: string,
 ): unknown {
-  return stores.get(instance)?.get(databaseName);
+  return cloneStoredValue(stores.get(instance)?.get(databaseName));
 }
 
 /** Whether the store contains the column (a captured `null` is present). */
@@ -50,9 +52,4 @@ export function hasShadowValue(
   databaseName: string,
 ): boolean {
   return stores.get(instance)?.has(databaseName) ?? false;
-}
-
-/** Drops the instance's shadow value store. */
-export function clearShadowValues(instance: object): void {
-  stores.delete(instance);
 }

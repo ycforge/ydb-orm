@@ -21,7 +21,7 @@ export interface StoredRelationState {
 const states = new WeakMap<object, StoredRelationState>();
 
 /** Deep-copies mutable YDB value components so later mutation cannot alias. */
-function cloneStoredValue(value: unknown): unknown {
+export function cloneStoredValue(value: unknown): unknown {
   if (value instanceof Uint8Array) return new Uint8Array(value);
   if (value instanceof Date) return new Date(value.getTime());
   if (Array.isArray(value)) return value.map(cloneStoredValue);
