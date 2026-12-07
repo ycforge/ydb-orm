@@ -139,27 +139,6 @@ export function getStoredPhysicalKeyRefs(
   return Object.fromEntries(state.physicalKeyRefs);
 }
 
-/**
- * Re-binds captured-key references to the instance's current own fields after
- * a write: the application keeps mutating the instance, not the returned row.
- *
- * Deprecated in favour of passing the references captured at preparation time;
- * reading the live instance after async work can misclassify a replacement as
- * an in-place mutation.
- */
-export function syncStoredPhysicalKeyRefs(instance: object): void {
-  const state = states.get(instance);
-  if (!state) return;
-  for (const field of state.physicalKey.keys()) {
-    if (Object.hasOwn(instance, field)) {
-      state.physicalKeyRefs.set(
-        field,
-        (instance as Record<string, unknown>)[field],
-      );
-    }
-  }
-}
-
 /** Stored FK tuple of an implicit relation (raw database values). */
 export function getStoredRelationTuple(
   instance: object,
