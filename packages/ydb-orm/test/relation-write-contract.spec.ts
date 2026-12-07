@@ -9,13 +9,22 @@ import {
   YdbEncrypted,
   YdbSecurityAAD,
   YdbCache,
+  YdbIndex,
   InMemoryQueryCache,
   ManyToOne,
   configureEntities,
   mapToYdb,
   canonicalStoredValue,
+  buildExpectedTableSchema,
+  buildMetadataDump,
+  getShadowJoinColumns,
+  getYdbEntityMetadata,
 } from '../src/index.js';
 import { createScriptedExecutor } from './helpers/ydb-mock.js';
+import { readOwnedTuple } from '../src/relations/relation-identity.js';
+import { setShadowValues } from '../src/persistence/relation-shadow-store.js';
+import { resolveRelationJoin } from '../src/relations/relation-join-columns.js';
+import { getYdbRelationsMetadata } from '../src/decorators/relation.decorators.js';
 
 @YdbEntity('ctr_targets')
 class CtrTarget extends YdbBaseEntity {
@@ -132,6 +141,58 @@ class CtrBytesOwner extends YdbBaseEntity {
   target?: CtrBytesTarget;
 }
 
+@YdbEntity('ctr_date_pks')
+class CtrDatePk extends YdbBaseEntity {
+  @YdbPrimaryColumn('Timestamp')
+  id!: Date;
+
+  @YdbColumn('Utf8')
+  name?: string;
+}
+
+@YdbEntity('ctr_comp_targets')
+class CtrCompTarget extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  id!: string;
+
+  @YdbPrimaryColumn('Utf8')
+  regionId!: string;
+}
+
+@YdbEntity('ctr_comp_owners')
+class CtrCompOwner extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  id!: string;
+
+  @ManyToOne(() => CtrCompTarget)
+  target?: CtrCompTarget;
+}
+
+@YdbEntity('ctr_batch_rows')
+class CtrBatchRow extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  id!: string;
+
+  @YdbColumn('Utf8')
+  note?: string;
+}
+
+@YdbEntity('ctr_explicit_orders')
+@YdbIndex({ columns: ['orgId'] })
+class CtrExplicit extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  id!: string;
+
+  @YdbColumn('Uuid')
+  orgId!: string;
+
+  @YdbColumn('Utf8')
+  note?: string;
+
+  @ManyToOne(() => CtrTarget, 'orgId')
+  target?: CtrTarget;
+}
+
 const ID = '11111111-1111-4111-8111-111111111111';
 const T = '33333333-3333-4333-8333-333333333333';
 const T2 = '44444444-4444-4444-8444-444444444444';
@@ -147,13 +208,55 @@ const entities = [
   CtrLine,
   CtrBytesTarget,
   CtrBytesOwner,
+  CtrDatePk,
+  CtrCompTarget,
+  CtrCompOwner,
+  CtrBatchRow,
+  CtrExplicit,
 ];
 
 function reset(): void {
   for (const entity of entities) {
     entity.setExecutor(undefined);
     entity.setCacheProvider(undefined);
+    entity.setEncryptionProvider(undefined);
   }
+}
+
+/** Records tag binding on reads and every tag eviction (cache-symmetry tests). */
+function recordingCache(): {
+  provider: any;
+  readTags: string[][];
+  evictions: string[][];
+  evicted: () => string[];
+} {
+  const readTags: string[][] = [];
+  const evictions: string[][] = [];
+  const provider = {
+    get: () => Promise.resolve(undefined),
+    set: (_key: string, _value: unknown, _ttl: number, tags?: string[]) => {
+      readTags.push(tags ?? []);
+      return Promise.resolve();
+    },
+    delByKeys: () => Promise.resolve(),
+    delByTags: (tags: string[]) => {
+      evictions.push(tags);
+      return Promise.resolve();
+    },
+    clear: () => Promise.resolve(),
+  };
+  return {
+    provider,
+    readTags,
+    evictions,
+    evicted: () => evictions.flat(),
+  };
+}
+
+/** pk tag of a recorded read tag set (the tagged, non-table entry). */
+function pkTagOf(tags: string[], entityName: string): string | undefined {
+  const tableTag = tags.find((tag) => tag.endsWith(entityName));
+  return tags.find((tag) => tag !== tableTag && tag.includes(`${entityName}:`));
 }
 
 afterEach(reset);
@@ -404,5 +507,357 @@ describe('relation write contract: single prepared state', () => {
     );
     expect(rekeyDb.calls).toHaveLength(1);
     rekeyDb.assertComplete();
+  });
+});
+
+describe('relation write contract: snapshot, rekey and cache symmetry', () => {
+  it('I1: single save() insert binds a validator-mutated id consistently', async () => {
+    const NEW = '55555555-5555-4555-8555-555555555555';
+    const db = createScriptedExecutor();
+    db.expect(/UPSERT INTO `ctr_enc_pk_owners`/).returns([[]]);
+    db.expect(/DELETE FROM `ctr_enc_pk_owners`/).returnsRows({
+      id: NEW,
+      note: 'n',
+    });
+    const contexts: any[] = [];
+    configureEntities([CtrEncPk], {
+      executor: db.executor as any,
+      encryptionProvider: {
+        encrypt: (_plain: string, _aad: string, ctx: any) => {
+          contexts.push(ctx);
+          return Promise.resolve(new Uint8Array([1]));
+        },
+        decrypt: () => Promise.resolve('s'),
+      },
+      validationProvider: {
+        validate: (entity: any) => {
+          if (!entity.id) entity.id = NEW;
+          return Promise.resolve([]);
+        },
+      },
+    });
+
+    const entity = new CtrEncPk();
+    entity.secret = 's';
+    entity.note = 'n';
+    await CtrEncPk.save(entity);
+
+    const expected = mapToYdb('Uuid', NEW) as any;
+    const bound = (db.calls[0].params.id as any) ?? null;
+    // save() insert binds the prepared id parameter.
+    expect((db.calls[0].params.id_0 as any)?.low128 ?? bound?.low128).toBe(
+      expected.low128,
+    );
+    expect(contexts[0].primaryKeyValue).toBe(
+      JSON.stringify([
+        'pk:v1',
+        [['id', 'Uuid', canonicalStoredValue('Uuid', NEW)]],
+      ]),
+    );
+
+    await CtrEncPk.delete(entity);
+    const del = db.calls[1].params.pk as any;
+    expect(del.low128).toBe(expected.low128);
+    db.assertComplete();
+  });
+
+  it('I1: 101-row batch uses the pre-statement snapshot for later batches', async () => {
+    const rows: CtrBatchRow[] = [];
+    for (let index = 0; index < 101; index += 1) {
+      const row = new CtrBatchRow();
+      row.id = `${String(index).padStart(8, '0')}-1111-4111-8111-111111111111`;
+      row.note = 'original';
+      rows.push(row);
+    }
+    const db = createScriptedExecutor();
+    db.expect(/UPSERT INTO `ctr_batch_rows`/).returns([[]]);
+    db.expect(/UPSERT INTO `ctr_batch_rows`/).returns([[]]);
+    const base = db.executor;
+    let executed = 0;
+    const wrapper: any = (strings: TemplateStringsArray) => {
+      const query: any = base(strings);
+      const then = query.then.bind(query);
+      query.then = (onFulfilled: any, onRejected: any) => {
+        if (strings[0].startsWith('UPSERT')) {
+          executed += 1;
+          if (executed === 1) rows[100].note = 'mutated';
+        }
+        return then(onFulfilled, onRejected);
+      };
+      return query;
+    };
+    configureEntities([CtrBatchRow], { executor: wrapper });
+
+    await CtrBatchRow.insertMany(rows);
+
+    const second = db.calls[1];
+    expect((second.params.note_0 as any).value).toBe('original');
+    db.assertComplete();
+  });
+
+  it('I2/§5: adopted primary rekey with unchanged navigation is rejected', async () => {
+    const db = createScriptedExecutor();
+    db.expect(/SELECT .* FROM `ctr_adopted_pk_owners`/).returnsRows({
+      accountId: T,
+      name: 'a',
+    });
+    CtrAdoptedPk.setExecutor(db.executor);
+
+    const [row] = await CtrAdoptedPk.findAll({});
+    row.account = { id: T } as any;
+    row.accountId = T2;
+    row.name = 'b';
+    await expect(CtrAdoptedPk.save(row)).rejects.toThrow(
+      /primary key columns cannot be changed/,
+    );
+    expect(db.calls).toHaveLength(1);
+    db.assertComplete();
+  });
+
+  it('I2/§5: attached primary relation clear rejects with RELATION_VALUE_REQUIRED', async () => {
+    const db = createScriptedExecutor();
+    db.expect(/SELECT .* FROM `ctr_line_owners`/).returnsRows({
+      lineId: ID,
+      targetId: T,
+    });
+    CtrLine.setExecutor(db.executor);
+
+    const [row] = await CtrLine.findAll({});
+    row.target = null as any;
+    await expect(CtrLine.save(row)).rejects.toThrow(/RELATION_VALUE_REQUIRED/);
+    expect(db.calls).toHaveLength(1);
+    db.assertComplete();
+  });
+
+  it('I4: updateBy rejects a navigation-supplied AAD column while encrypting', async () => {
+    const db = createScriptedExecutor();
+    CtrAadNav.setExecutor(db.executor);
+    CtrAadNav.setEncryptionProvider({
+      encrypt: () => Promise.resolve(new Uint8Array([1])),
+      decrypt: () => Promise.resolve('s'),
+    });
+
+    await expect(
+      CtrAadNav.updateBy({ id: ID, targetId: T }, {
+        secret: 's',
+        target: { id: T },
+      } as any),
+    ).rejects.toThrow(/cannot change @YdbSecurityAAD field\(s\) "targetId"/);
+    expect(db.calls).toHaveLength(0);
+  });
+
+  it('I4/§9.6: a plain-PK rekey is rejected when encrypted fields exist', async () => {
+    const db = createScriptedExecutor();
+    CtrEncPk.setExecutor(db.executor);
+
+    await expect(
+      CtrEncPk.updateBy({ id: ID }, { id: T2, note: 'n' }),
+    ).rejects.toThrow(/cannot change primary key component\(s\) "id"/);
+    expect(db.calls).toHaveLength(0);
+  });
+
+  it('I7/§9.6: an allowed plain-PK rekey evicts both old and new identities', async () => {
+    const NEW = '55555555-5555-4555-8555-555555555555';
+    const db = createScriptedExecutor();
+    const cache = recordingCache();
+    db.expect(/SELECT .* FROM `ctr_plain_owners`/).returnsRows({
+      id: ID,
+      targetId: T,
+      note: 'a',
+    });
+    db.expect(/SELECT .* FROM `ctr_plain_owners`/).returnsRows({
+      id: NEW,
+      targetId: T,
+      note: 'n',
+    });
+    db.expect(/UPDATE `ctr_plain_owners`/).returns([[]]);
+    configureEntities([CtrPlain], {
+      executor: db.executor as any,
+      cache: { provider: cache.provider },
+    });
+
+    await CtrPlain.find({ id: ID }, { cache: { ttlMs: 60_000 } });
+    await CtrPlain.find({ id: NEW }, { cache: { ttlMs: 60_000 } });
+    const oldTag = pkTagOf(cache.readTags[0], 'CtrPlain');
+    const newTag = pkTagOf(cache.readTags[1], 'CtrPlain');
+    expect(oldTag).toBeDefined();
+    expect(newTag).toBeDefined();
+
+    await CtrPlain.updateBy({ id: ID }, { id: NEW, note: 'n' });
+
+    const evicted = cache.evicted();
+    expect(evicted).toContain(oldTag);
+    expect(evicted).toContain(newTag);
+    db.assertComplete();
+  });
+
+  it('I7: Bytes-PK read and eviction tags are symmetric', async () => {
+    const bytes = new Uint8Array([1, 2, 3]);
+    const db = createScriptedExecutor();
+    const cache = recordingCache();
+    db.expect(/SELECT .* FROM `ctr_bytes_targets`/).returnsRows({ id: bytes });
+    db.expect(/DELETE FROM `ctr_bytes_targets`/).returnsRows({ id: bytes });
+    configureEntities([CtrBytesTarget], {
+      executor: db.executor as any,
+      cache: { provider: cache.provider },
+    });
+
+    await CtrBytesTarget.find({ id: bytes }, { cache: { ttlMs: 60_000 } });
+    const readTag = pkTagOf(cache.readTags[0], 'CtrBytesTarget');
+    expect(readTag).toBeDefined();
+    expect(readTag).not.toBe('CtrBytesTarget');
+
+    await CtrBytesTarget.delete({ id: new Uint8Array([1, 2, 3]) });
+
+    expect(cache.evicted()).toContain(readTag);
+    expect(cache.evicted()).not.toContain('CtrBytesTarget');
+    db.assertComplete();
+  });
+
+  it('I7: Date-PK read and eviction tags are symmetric', async () => {
+    const date = new Date('2026-12-07T00:00:00.000Z');
+    const db = createScriptedExecutor();
+    const cache = recordingCache();
+    db.expect(/SELECT .* FROM `ctr_date_pks`/).returnsRows({
+      id: date,
+      name: 'a',
+    });
+    db.expect(/DELETE FROM `ctr_date_pks`/).returnsRows({ id: date });
+    configureEntities([CtrDatePk], {
+      executor: db.executor as any,
+      cache: { provider: cache.provider },
+    });
+
+    await CtrDatePk.find({ id: date }, { cache: { ttlMs: 60_000 } });
+    const readTag = pkTagOf(cache.readTags[0], 'CtrDatePk');
+    expect(readTag).toBeDefined();
+
+    await CtrDatePk.delete({ id: new Date(date.getTime()) });
+
+    expect(cache.evicted()).toContain(readTag);
+    db.assertComplete();
+  });
+
+  it('I6/I7: enum-label read tag equals the ordinal eviction tag', async () => {
+    const db = createScriptedExecutor();
+    const cache = recordingCache();
+    db.expect(/SELECT .* FROM `ctr_enum_pks`/).returnsRows({
+      id: 0,
+      name: 'a',
+    });
+    db.expect(/UPDATE `ctr_enum_pks`/).returnsRows({ id: 0, name: 'b' });
+    configureEntities([CtrEnum], {
+      executor: db.executor as any,
+      cache: { provider: cache.provider },
+    });
+
+    const found = await CtrEnum.find(
+      { id: 10 as any },
+      {
+        cache: { ttlMs: 60_000 },
+      },
+    );
+    const readTag = pkTagOf(cache.readTags[0], 'CtrEnum');
+    expect(readTag).toBeDefined();
+
+    found!.name = 'b';
+    await CtrEnum.save(found!);
+
+    expect(cache.evicted()).toContain(readTag);
+    db.assertComplete();
+  });
+
+  it('I3/§4: a detached all-null navigation object suppresses the FK', async () => {
+    const db = createScriptedExecutor();
+    db.expect(/UPDATE `ctr_plain_owners`/).returnsRows({ id: ID, note: 'n2' });
+    CtrPlain.setExecutor(db.executor);
+
+    const fresh = new CtrPlain();
+    fresh.id = ID;
+    fresh.targetId = T;
+    fresh.target = { id: null } as any;
+    fresh.note = 'n2';
+    await CtrPlain.save(fresh);
+
+    expect(db.calls[0].sql).not.toContain('targetId');
+    db.assertComplete();
+  });
+
+  it('I3/§4: an attached clear writes NULL even when the FK was not projected', async () => {
+    const db = createScriptedExecutor();
+    db.expect(/SELECT .* FROM `ctr_plain_owners`/).returnsRows({
+      id: ID,
+      note: 'a',
+    });
+    db.expect(/UPDATE `ctr_plain_owners`/).returnsRows({ id: ID, note: 'b' });
+    CtrPlain.setExecutor(db.executor);
+
+    const [row] = await CtrPlain.findAll({}, { select: ['id', 'note'] });
+    row.target = null as any;
+    row.note = 'b';
+    await CtrPlain.save(row);
+
+    expect(db.calls[1].sql).toContain('`targetId` = $targetId');
+    db.assertComplete();
+  });
+
+  it('§4: a non-object navigation value is rejected before SQL', async () => {
+    const db = createScriptedExecutor();
+    CtrPlain.setExecutor(db.executor);
+
+    await expect(
+      CtrPlain.updateBy({ id: ID }, { target: 'nope' } as any),
+    ).rejects.toThrow(/navigation value must be a target object/);
+    expect(db.calls).toHaveLength(0);
+  });
+
+  it('§6: NULL plus absent component leaves the navigation untouched', () => {
+    const relation = getYdbRelationsMetadata(CtrCompOwner).find(
+      (entry) => entry.propertyKey === 'target',
+    )!;
+    const join = resolveRelationJoin(CtrCompOwner, relation);
+
+    const partial = new CtrCompOwner();
+    setShadowValues(partial, new Map<string, unknown>([['targetId', null]]));
+    expect(
+      readOwnedTuple(CtrCompOwner, join, partial as Record<string, any>).state,
+    ).toBe('absent');
+
+    const allNull = new CtrCompOwner();
+    setShadowValues(
+      allNull,
+      new Map<string, unknown>([
+        ['targetId', null],
+        ['targetRegionId', null],
+      ]),
+    );
+    expect(
+      readOwnedTuple(CtrCompOwner, join, allNull as Record<string, any>).state,
+    ).toBe('null');
+  });
+
+  it('I9: explicit schema/dump stay byte-identical and dev-equivalent', () => {
+    expect(getShadowJoinColumns(CtrExplicit)).toEqual([]);
+    const expected = buildExpectedTableSchema(
+      getYdbEntityMetadata(CtrExplicit)!,
+    );
+    expect(Object.keys(expected.columns)).toEqual(['id', 'orgId', 'note']);
+    expect(expected).toEqual({
+      tableName: 'ctr_explicit_orders',
+      columns: { id: 'Uuid', orgId: 'Uuid', note: 'Utf8' },
+      primaryKey: ['id'],
+      indexes: [
+        {
+          name: 'ctr_explicit_orders__orgId',
+          columns: ['orgId'],
+          unique: false,
+        },
+      ],
+      ttl: undefined,
+    });
+
+    const first = JSON.stringify(buildMetadataDump([CtrExplicit, CtrTarget]));
+    const second = JSON.stringify(buildMetadataDump([CtrExplicit, CtrTarget]));
+    expect(second).toBe(first);
   });
 });

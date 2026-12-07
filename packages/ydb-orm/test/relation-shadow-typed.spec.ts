@@ -1233,9 +1233,9 @@ describe('typed shadow relation writes and cache fidelity', () => {
     const insert = db.calls[2];
     expect(insert.sql).toBe(
       'UPSERT INTO `shadow_order_lines` ' +
-        '(`line_id`, `organizationId`, `organizationRegionId`, `quantity`) ' +
-        'VALUES ($line_id_0, $organizationId_0, $organizationRegionId_0, ' +
-        '$quantity_0)',
+        '(`line_id`, `quantity`, `organizationId`, `organizationRegionId`) ' +
+        'VALUES ($line_id_0, $quantity_0, $organizationId_0, ' +
+        '$organizationRegionId_0)',
     );
     const uuid = mapToYdb('Uuid', STATE) as any;
     expect((insert.params.organizationId_0 as any).low128).toBe(uuid.low128);
