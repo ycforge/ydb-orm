@@ -18,6 +18,7 @@ import {
   getYdbEnumMetadata,
   type YdbEnumMeta,
 } from '../decorators/enum.decorator.js';
+import { isLoaderAssignedRelation } from './relation-load-state.js';
 
 export type RelationWriteScope = 'insert' | 'update' | 'patch';
 
@@ -115,21 +116,6 @@ function assertNoConflict(
   });
 }
 
-function missingComponents(
-  join: ResolvedRelationJoin,
-  nav: Record<string, any>,
-): string[] {
-  const components = readPhysicalKeyComponents(join.target, nav);
-  return join.columns
-    .filter((column) => {
-      const component = components.find(
-        (item) => item.field === column.referencedProperty,
-      );
-      return !component?.present || component.value === undefined;
-    })
-    .map((column) => column.referencedProperty);
-}
-
 /**
  * Builds the relation write plan for one entity/patch.
  *
@@ -166,34 +152,70 @@ export function buildRelationWritePlan(
     }
 
     if (navOwn && nav === null) {
+      if (isLoaderAssignedRelation(source, relation.propertyKey)) {
+        // A loader-produced null (missing target) must not clear a stored FK.
+        continue;
+      }
+      if (relation.joinColumn !== undefined) {
+        const declared = join.columns.map((column) =>
+          declaredComponent(owner, column, source),
+        );
+        if (declared.some((component) => component.present)) {
+          // Explicit relations stay scalar-driven: a navigation null never
+          // overrides a declared FK value.
+          continue;
+        }
+      }
       plans.push(nullPlan(owner, relation, join));
       continue;
     }
 
     if (navOwn && nav !== undefined) {
       const navObject = nav as Record<string, any>;
-      const missing = missingComponents(join, navObject);
-      if (missing.length) {
-        throw new YdbRelationError(
-          'RELATION_VALUE_INCOMPLETE',
-          `${where(owner, relation)}: navigation object is missing target primary key component(s) ` +
-            `${missing.map((name) => `"${name}"`).join(', ')} of ${join.target.name} ` +
-            `(expected tuple: ${join.columns.map((column) => column.referencedProperty).join(', ')})`,
-        );
-      }
       const components = join.columns.map((column) =>
         targetComponent(join, column, navObject),
       );
-      const nullCount = components.filter(
-        (component) => component.stored === null,
-      ).length;
-      if (nullCount > 0 && nullCount < components.length) {
+      const missingColumns = join.columns.filter(
+        (_, index) => !components[index].present,
+      );
+      if (missingColumns.length) {
+        const primaryMissing = missingColumns.filter(
+          (column) => column.primary,
+        );
+        if (primaryMissing.length) {
+          throw new YdbRelationError(
+            'RELATION_VALUE_REQUIRED',
+            `${where(owner, relation)}: primary relation component(s) ${primaryMissing
+              .map((column) => `"${column.databaseName}"`)
+              .join(', ')} are not supplied`,
+          );
+        }
+        throw new YdbRelationError(
+          'RELATION_VALUE_INCOMPLETE',
+          `${where(owner, relation)}: navigation object is missing target primary key component(s) ` +
+            `${missingColumns.map((column) => `"${column.referencedProperty}"`).join(', ')} of ${join.target.name} ` +
+            `(expected tuple: ${join.columns.map((column) => column.referencedProperty).join(', ')})`,
+        );
+      }
+      const nullColumns = join.columns.filter(
+        (_, index) => components[index].stored === null,
+      );
+      if (nullColumns.length > 0 && nullColumns.length < components.length) {
+        const primaryNull = nullColumns.filter((column) => column.primary);
+        if (primaryNull.length) {
+          throw new YdbRelationError(
+            'RELATION_VALUE_REQUIRED',
+            `${where(owner, relation)}: primary relation component(s) ${primaryNull
+              .map((column) => `"${column.databaseName}"`)
+              .join(', ')} cannot be null`,
+          );
+        }
         throw new YdbRelationError(
           'RELATION_VALUE_INCOMPLETE',
           `${where(owner, relation)}: navigation object mixes null and non-null target primary key components`,
         );
       }
-      if (nullCount === components.length) {
+      if (nullColumns.length === components.length) {
         plans.push(nullPlan(owner, relation, join));
         continue;
       }
@@ -259,27 +281,48 @@ export function buildRelationWritePlan(
     }
 
     if (hasDeclared) {
-      if (presentDeclared.length !== join.columns.length) {
+      const missingColumns = join.columns.filter(
+        (_, index) => !declared[index].present,
+      );
+      if (missingColumns.length) {
+        const primaryMissing = missingColumns.filter(
+          (column) => column.primary,
+        );
+        if (primaryMissing.length) {
+          throw new YdbRelationError(
+            'RELATION_VALUE_REQUIRED',
+            `${where(owner, relation)}: primary relation component(s) ${primaryMissing
+              .map((column) => `"${column.databaseName}"`)
+              .join(', ')} are not supplied`,
+          );
+        }
         throw new YdbRelationError(
           'RELATION_VALUE_INCOMPLETE',
           `${where(owner, relation)}: a composite foreign key must be supplied completely; ` +
-            `missing component(s) ` +
-            `${join.columns
-              .filter((_, index) => !declared[index].present)
+            `missing component(s) ${missingColumns
               .map((column) => `"${column.databaseName}"`)
               .join(', ')}`,
         );
       }
-      const nullCount = declared.filter(
-        (component) => component.stored === null,
-      ).length;
-      if (nullCount > 0 && nullCount < declared.length) {
+      const nullColumns = join.columns.filter(
+        (_, index) => declared[index].stored === null,
+      );
+      if (nullColumns.length > 0 && nullColumns.length < declared.length) {
+        const primaryNull = nullColumns.filter((column) => column.primary);
+        if (primaryNull.length) {
+          throw new YdbRelationError(
+            'RELATION_VALUE_REQUIRED',
+            `${where(owner, relation)}: primary relation component(s) ${primaryNull
+              .map((column) => `"${column.databaseName}"`)
+              .join(', ')} cannot be null`,
+          );
+        }
         throw new YdbRelationError(
           'RELATION_VALUE_INCOMPLETE',
           `${where(owner, relation)}: declared foreign key components mix null and non-null values`,
         );
       }
-      if (nullCount === declared.length) {
+      if (nullColumns.length === declared.length) {
         plans.push(nullPlan(owner, relation, join));
         continue;
       }

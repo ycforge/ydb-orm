@@ -439,22 +439,18 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     source: Record<string, any>,
     action: string,
   ): Record<string, any> {
-    return this.resolveKeyValues(meta, source, action).stored;
+    return this.resolveKeyValues(meta, source, action);
   }
 
   /**
-   * Resolves and validates the complete physical key. `stored` is used for SQL
-   * binding / eviction; `entity` keeps entity-facing values for public filters
-   * (`find`), where WHERE normalization expects labels, not ordinals.
+   * Resolves and validates the complete physical key and returns its stored
+   * representation for SQL binding and eviction.
    */
   private resolveKeyValues(
     meta: YdbEntityMetadata,
     source: Record<string, any>,
     action: string,
-  ): {
-    stored: Record<string, any>;
-    entity: Record<string, any>;
-  } {
+  ): Record<string, any> {
     const components = readPhysicalKeyComponents(this.entityClass, source);
     const byField = new Map(
       components.map((component) => [component.field, component]),
@@ -495,19 +491,15 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     }
 
     const stored: Record<string, any> = {};
-    const entity: Record<string, any> = {};
     for (const field of meta.primaryKeys) {
       const component = byField.get(field);
       stored[field] = component?.stored ?? source[field];
-      entity[field] =
-        source[field] !== undefined ? source[field] : component?.value;
     }
     for (const component of components) {
       if (!component.shadow) continue;
       stored[component.field] = component.stored;
-      entity[component.field] = component.stored;
     }
-    return { stored, entity };
+    return stored;
   }
 
   /** Normalize key components to the values actually stored by the SDK. */
@@ -1969,6 +1961,14 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       innerCtx,
       options,
     );
+    if (innerCtx.keys.length > MAX_IN_CLAUSE_VALUES) {
+      throw new YdbRelationError(
+        'RELATION_COMPOSITE_UNSUPPORTED',
+        `related filter "${join.relation.propertyKey}" on ${this.entityClass.name}: ` +
+          `the target probe predicate uses ${innerCtx.keys.length} parameters, ` +
+          `more than the bounded probe budget (${MAX_IN_CLAUSE_VALUES}); narrow the filter`,
+      );
+    }
 
     const projection =
       join.direction === 'inverse'
@@ -3506,17 +3506,16 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         );
       }
     }
-    const keyValues = this.resolveKeyValues(
+    const filter = this.resolveKeyValues(
       meta,
       typeof pkValue === 'object' && pkValue !== null
         ? pkValue
         : { [pkFields[0]]: pkValue },
       'delete',
     );
-    const filter = keyValues.stored;
 
     if (getLifecycleHooks(this.entityClass).beforeRemove.length) {
-      const entity = await this.findByPhysicalKey(keyValues.stored, options);
+      const entity = await this.findByPhysicalKey(filter, options);
       if (!entity) return null;
       await this.callHooks('beforeRemove', entity);
     }

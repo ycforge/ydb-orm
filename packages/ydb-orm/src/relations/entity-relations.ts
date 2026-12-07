@@ -46,6 +46,10 @@ import {
 } from './relation-identity.js';
 import { getYdbEnumMetadata } from '../decorators/enum.decorator.js';
 import { YdbRelationError } from '../core/relation-error.js';
+import {
+  markLoaderAssignedRelation,
+  clearLoaderAssignedRelation,
+} from '../persistence/relation-load-state.js';
 
 /** Canonical value key for relations (#174): Bytes and Date are compared by
  * value, not by reference (hydration creates independent Uint8Array/Date
@@ -683,6 +687,7 @@ export class YdbEntityRelations<T extends YdbBaseEntity> {
       if (rel.shadow === true) {
         for (const item of items) {
           (item as any)[rel.propertyKey] = null;
+          markLoaderAssignedRelation(item, rel.propertyKey);
         }
       }
       return [];
@@ -740,8 +745,14 @@ export class YdbEntityRelations<T extends YdbBaseEntity> {
 
     for (let index = 0; index < items.length; index += 1) {
       const tuple = tuples[index];
-      (items[index] as any)[rel.propertyKey] =
+      const value =
         tuple.key !== undefined ? (byPk.get(tuple.key) ?? null) : null;
+      (items[index] as any)[rel.propertyKey] = value;
+      if (value === null) {
+        markLoaderAssignedRelation(items[index], rel.propertyKey);
+      } else {
+        clearLoaderAssignedRelation(items[index], rel.propertyKey);
+      }
     }
     return parents;
   }
