@@ -178,6 +178,46 @@ class CtrDatePk extends YdbBaseEntity {
   name?: string;
 }
 
+@YdbEntity('ctr_aad_dates')
+class CtrAadDate extends YdbBaseEntity {
+  @YdbSecurityAAD()
+  @YdbPrimaryColumn('Timestamp')
+  id!: Date;
+
+  @YdbEncrypted({ blindIndex: false })
+  secret?: string;
+}
+
+@YdbEntity('ctr_lazy_rows')
+class CtrLazy extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  id!: string;
+
+  @YdbEncrypted({ lazy: true, blindIndex: false })
+  secret?: Uint8Array;
+
+  @YdbColumn('Utf8')
+  note?: string;
+}
+
+@YdbEntity('ctr_interleaved')
+class CtrInterleaved extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  id!: string;
+
+  @YdbColumn('Utf8')
+  a?: string;
+
+  @YdbColumn('Uuid')
+  targetId?: string;
+
+  @YdbColumn('Utf8')
+  b?: string;
+
+  @ManyToOne(() => CtrTarget)
+  target?: CtrTarget;
+}
+
 @YdbEntity('ctr_comp_targets')
 class CtrCompTarget extends YdbBaseEntity {
   @YdbPrimaryColumn('Uuid')
@@ -242,6 +282,9 @@ const entities = [
   CtrBytesAdopted,
   CtrAadPk,
   CtrDatePk,
+  CtrAadDate,
+  CtrLazy,
+  CtrInterleaved,
   CtrCompTarget,
   CtrCompOwner,
   CtrBatchRow,
@@ -1129,5 +1172,200 @@ describe('relation write contract: prepared snapshots and single-bind order', ()
     const bound = db.calls[1].params.id as any;
     expect(bound.value).toBe(expected.value);
     db.assertComplete();
+  });
+
+  it('I1/I5: lazy ciphertext is snapshotted for later batches', async () => {
+    const rows = Array.from({ length: 101 }, (_, index) => ({
+      id: `${String(index).padStart(8, '0')}-1111-4111-8111-111111111111`,
+      secret: new Uint8Array([1]),
+      note: 'n',
+    }));
+    const db = createScriptedExecutor();
+    db.expect(/SELECT .* FROM `ctr_lazy_rows`/).returns([rows]);
+    db.expect(/UPSERT INTO `ctr_lazy_rows`/).returns([[]]);
+    db.expect(/UPSERT INTO `ctr_lazy_rows`/).returns([[]]);
+    const base = db.executor;
+    let executed = 0;
+    const wrapper: any = (strings: TemplateStringsArray) => {
+      const query: any = base(strings);
+      const then = query.then.bind(query);
+      query.then = (onFulfilled: any, onRejected: any) => {
+        if (strings[0].startsWith('UPSERT')) {
+          executed += 1;
+          if (executed === 1) rows[100].secret[0] = 99;
+        }
+        return then(onFulfilled, onRejected);
+      };
+      return query;
+    };
+    let encryptCalls = 0;
+    configureEntities([CtrLazy], {
+      executor: wrapper,
+      encryptionProvider: {
+        encrypt: () => {
+          encryptCalls += 1;
+          return Promise.resolve(new Uint8Array([7]));
+        },
+        decrypt: () => Promise.resolve('s'),
+      },
+    });
+
+    const hydrated = await CtrLazy.findAll({});
+    expect(hydrated).toHaveLength(101);
+    await CtrLazy.insertMany(hydrated);
+
+    const second = db.calls[2].params.secret_0 as any;
+    const value = second?.value ?? second;
+    expect(Array.from(value as Uint8Array)).toEqual([1]);
+    expect(encryptCalls).toBe(0);
+    db.assertComplete();
+  });
+
+  it('I2: replacing a mutable Date PK is a rekey', async () => {
+    const db = createScriptedExecutor();
+    db.expect(/SELECT .* FROM `ctr_date_pks`/).returnsRows({
+      id: new Date(100),
+      name: 'a',
+    });
+    CtrDatePk.setExecutor(db.executor);
+
+    const [row] = await CtrDatePk.findAll({});
+    row.id = new Date(200);
+    row.name = 'b';
+    await expect(CtrDatePk.save(row)).rejects.toThrow(
+      /primary key columns cannot be changed/,
+    );
+    expect(db.calls).toHaveLength(1);
+    db.assertComplete();
+  });
+
+  it('I2: attached null PK with no SET fields reports RELATION_VALUE_REQUIRED', async () => {
+    const db = createScriptedExecutor();
+    db.expect(/SELECT .* FROM `ctr_date_pks`/).returnsRows({
+      id: new Date(100),
+    });
+    CtrDatePk.setExecutor(db.executor);
+
+    const [row] = await CtrDatePk.findAll({});
+    row.id = null as any;
+    await expect(CtrDatePk.save(row)).rejects.toThrow(
+      /RELATION_VALUE_REQUIRED/,
+    );
+    expect(db.calls).toHaveLength(1);
+    db.assertComplete();
+  });
+
+  it('I1/I2: the rekey guard runs during preparation, before async encryption', async () => {
+    const db = createScriptedExecutor();
+    db.expect(/SELECT .* FROM `ctr_enc_pk_owners`/).returnsRows({
+      id: ID,
+      secret: new Uint8Array([1]),
+      note: 'a',
+    });
+    db.expect(/UPDATE `ctr_enc_pk_owners`/).returnsRows({
+      id: ID,
+      secret: new Uint8Array([2]),
+      note: 'b',
+    });
+    CtrEncPk.setExecutor(db.executor);
+    CtrEncPk.setEncryptionProvider({
+      encrypt: () => {
+        entity.id = T2;
+        return Promise.resolve(new Uint8Array([2]));
+      },
+      decrypt: () => Promise.resolve('s'),
+    });
+
+    const [entity] = await CtrEncPk.findAll({});
+    entity.note = 'b';
+    await CtrEncPk.save(entity);
+
+    const expected = mapToYdb('Uuid', ID) as any;
+    const bound = db.calls[1].params.id as any;
+    expect(bound.low128).toBe(expected.low128);
+    expect(bound.high128).toBe(expected.high128);
+    db.assertComplete();
+  });
+
+  it('I4: a PK-backed AAD uses the prepared key, not the mutated Date', async () => {
+    const db = createScriptedExecutor();
+    db.expect(/SELECT .* FROM `ctr_aad_dates`/).returnsRows({
+      id: new Date(1000),
+      secret: new Uint8Array([1]),
+    });
+    db.expect(/UPDATE `ctr_aad_dates`/).returnsRows({
+      id: new Date(1000),
+      secret: new Uint8Array([2]),
+    });
+    const aads: string[] = [];
+    CtrAadDate.setExecutor(db.executor);
+    CtrAadDate.setEncryptionProvider({
+      encrypt: (_plain: string, aad: string) => {
+        aads.push(aad);
+        return Promise.resolve(new Uint8Array([2]));
+      },
+      decrypt: () => Promise.resolve('s'),
+    });
+
+    const [row] = await CtrAadDate.findAll({});
+    row.secret = 'new';
+    row.id.setTime(2000);
+    await CtrAadDate.save(row);
+
+    expect(aads[0]).toContain('1970-01-01T00:00:01.000Z');
+    expect(aads[0]).not.toContain('1970-01-01T00:00:02.000Z');
+    const expected = mapToYdb('Timestamp', new Date(1000)) as any;
+    const bound = db.calls[1].params.id as any;
+    expect(bound.value).toBe(expected.value);
+    db.assertComplete();
+  });
+
+  it('I9: relation and scalar parameters bind in emitted column order', async () => {
+    const insertDb = createScriptedExecutor();
+    insertDb.expect(/UPSERT INTO `ctr_interleaved`/).returns([[]]);
+    CtrInterleaved.setExecutor(insertDb.executor);
+
+    const inserted = new CtrInterleaved();
+    inserted.id = ID;
+    inserted.a = 'A';
+    inserted.b = 'B';
+    inserted.target = { id: T } as CtrTarget;
+    await CtrInterleaved.insertMany([inserted]);
+
+    expect(Object.keys(insertDb.calls[0].params)).toEqual([
+      'id_0',
+      'a_0',
+      'targetId_0',
+      'b_0',
+    ]);
+    expect(insertDb.calls[0].sql).toContain('(`id`, `a`, `targetId`, `b`)');
+    const insertParams = insertDb.calls[0].params as any;
+    expect(insertParams.a_0.value).toBe('A');
+    expect(insertParams.b_0.value).toBe('B');
+    const targetId = mapToYdb('Uuid', T) as any;
+    expect(insertParams.targetId_0.low128).toBe(targetId.low128);
+    insertDb.assertComplete();
+
+    const updateDb = createScriptedExecutor();
+    updateDb.expect(/UPDATE `ctr_interleaved`/).returnsRows({ id: ID });
+    CtrInterleaved.setExecutor(updateDb.executor);
+
+    const update = new CtrInterleaved();
+    update.id = ID;
+    update.a = 'A2';
+    update.b = 'B2';
+    update.target = { id: T } as CtrTarget;
+    await CtrInterleaved.save(update);
+
+    expect(Object.keys(updateDb.calls[0].params)).toEqual([
+      'a',
+      'targetId',
+      'b',
+      'id',
+    ]);
+    expect(updateDb.calls[0].sql).toContain(
+      'SET `a` = $a, `targetId` = $targetId, `b` = $b',
+    );
+    updateDb.assertComplete();
   });
 });
