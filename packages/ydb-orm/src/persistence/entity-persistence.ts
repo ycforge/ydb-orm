@@ -100,6 +100,7 @@ import { resolveReadProjection } from './read-projection.js';
 import {
   captureStoredState,
   getStoredPhysicalKey,
+  getStoredRelationTuple,
   mergeStoredPhysicalKey,
   mergeStoredRelationTuple,
   replaceStoredState,
@@ -642,26 +643,30 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
   }
 
   /**
-   * Field-keyed binding for write paths (insert/update): keys are column names,
-   * so enum/JSON conversion is derived from the key itself.
+   * Field-keyed binding for write paths (insert/update): one traversal in the
+   * exact emitted column order. Planned relation values are already storage-
+   * normalized; ordinary columns apply enum/JSON conversion.
    */
-  private bindParams(
+  private bindWriteParams(
     query: any,
     data: Record<string, any>,
-    keys: string[],
+    keys: readonly string[],
+    relationValues: ReadonlyMap<string, unknown>,
     dbSchema: Record<string, YdbPrimitive>,
   ): void {
-    const meta = this.getMeta();
-    const effectiveSchema = dbSchema ?? meta.schema;
     const enums = getYdbEnumMetadata(this.entityClass);
-    for (const k of keys) {
-      const type = effectiveSchema[k];
-      let value = data[k];
-      if (!type) throw new Error(`No schema for field: ${k}`);
-      const enumMeta = enums.find((e) => e.propertyKey === k);
+    for (const key of keys) {
+      const type = dbSchema[key];
+      if (!type) throw new Error(`No schema for field: ${key}`);
+      if (relationValues.has(key)) {
+        query.parameter(key, mapToYdb(type, relationValues.get(key), key));
+        continue;
+      }
+      let value = data[key];
+      const enumMeta = enums.find((e) => e.propertyKey === key);
       value = this.convertEnumOut(value, enumMeta);
-      value = this.convertJsonOut(k, value);
-      query.parameter(k, mapToYdb(type, value, k));
+      value = this.convertJsonOut(key, value);
+      query.parameter(key, mapToYdb(type, value, key));
     }
   }
 
@@ -800,11 +805,15 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     entity: Record<string, any>,
     source?: object,
     physicalKey?: Record<string, unknown>,
+    aadSource?: Record<string, any>,
   ): Promise<Record<string, any>> {
     const meta = this.getMeta();
     if (!meta.encryptedFields.length) return entity;
 
     const encryptionProvider = this.requireEncryptionProvider();
+    // AAD inputs come from the prepared snapshot, which may carry captured FK
+    // values that are not part of the effective SET list (I4).
+    const aadEntity = aadSource ?? entity;
 
     const baseContext: YdbEncryptionContext = {
       entityName: this.entityClass.name,
@@ -816,7 +825,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
 
     const aadFields: Record<string, string> = {};
     for (const aadName of meta.aadFields) {
-      const av = entity[aadName];
+      const av = aadEntity[aadName];
       if (av !== undefined && av !== null)
         aadFields[aadName] = this.canonicalKeyValue(aadName, av);
     }
@@ -834,7 +843,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         const original = source
           ? lazyOriginalBindings.get(source)?.get(ef.propertyKey)
           : undefined;
-        if (original !== this.lazyBinding(meta, entity, ef)) {
+        if (original !== this.lazyBinding(meta, aadEntity, ef)) {
           throw new Error(
             `Cannot save lazy encrypted field "${ef.propertyKey}" after changing its primary key or AAD. Decrypt it before changing the binding.`,
           );
@@ -853,7 +862,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         continue;
       }
 
-      const aad = ef.aadOverride ?? this.buildAAD(entity, meta.aadFields);
+      const aad = ef.aadOverride ?? this.buildAAD(aadEntity, meta.aadFields);
       const context: YdbEncryptionContext = {
         ...baseContext,
         fieldName: ef.propertyKey,
@@ -2293,16 +2302,28 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
   }
 
   /**
-   * One prepared entity copy per write: planned FK columns are applied in the
-   * entity-facing representation used by AAD/encryption, and suppressed
-   * columns (detached `null` clear) are dropped.
+   * One prepared entity copy per write: every persisted value is deep-cloned
+   * (Date/Bytes/arrays/plain objects), planned FK columns are applied in the
+   * entity-facing representation used by AAD/encryption, and suppressed columns
+   * (detached `null` clear) are dropped. Pending lazy ciphertext keeps its
+   * identity so the lazy pass-through check still recognises it.
    */
   private preparedEntity(
     source: Record<string, any>,
     values: ReadonlyMap<string, unknown>,
     suppressed?: ReadonlySet<string>,
   ): Record<string, any> {
-    const copy = { ...source };
+    const pendingLazy = lazyPendingCiphertext.get(source);
+    const copy: Record<string, any> = {};
+    for (const [key, value] of Object.entries(source)) {
+      Object.defineProperty(copy, key, {
+        value:
+          pendingLazy?.get(key) === value ? value : cloneStoredValue(value),
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+    }
     if (suppressed) {
       for (const column of suppressed) delete copy[column];
     }
@@ -2315,6 +2336,68 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       );
     }
     return copy;
+  }
+
+  /** Deep-clones an input record (WHERE/patch snapshots) before any await. */
+  private cloneRecord(source: Record<string, any>): Record<string, any> {
+    const copy: Record<string, any> = {};
+    for (const [key, value] of Object.entries(source)) {
+      Object.defineProperty(copy, key, {
+        value: cloneStoredValue(value),
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+    }
+    return copy;
+  }
+
+  /**
+   * AAD inputs prepared independently of the effective SET list: an AAD field
+   * supplied only through navigation (or captured on a previous write) must
+   * keep its value on an update that does not write it (`I4`).
+   */
+  private preparedAadValues(
+    source: Record<string, any>,
+    entityValues: Record<string, any>,
+  ): Record<string, any> {
+    const meta = this.getMeta();
+    if (!meta.aadFields.length) return entityValues;
+    const stored = getStoredPhysicalKey(source);
+    if (!stored) return entityValues;
+    const values = { ...entityValues };
+    const enums = getYdbEnumMetadata(this.entityClass);
+    for (const field of meta.aadFields) {
+      if (values[field] !== undefined) continue;
+      let storedValue: unknown;
+      if (Object.hasOwn(stored, field)) {
+        storedValue = stored[field];
+      } else {
+        for (const relation of getYdbRelationsMetadata(this.entityClass)) {
+          if (
+            relation.type !== 'many-to-one' ||
+            relation.joinColumn !== undefined
+          )
+            continue;
+          const join = resolveRelationJoin(this.entityClass, relation);
+          const column = join.columns.find(
+            (candidate) => candidate.sourceProperty === field,
+          );
+          if (!column) continue;
+          const tuple = getStoredRelationTuple(source, relation.propertyKey);
+          if (tuple?.has(column.databaseName)) {
+            storedValue = tuple.get(column.databaseName);
+            break;
+          }
+        }
+      }
+      if (storedValue === undefined) continue;
+      const enumMeta = enums.find((item) => item.propertyKey === field);
+      values[field] = cloneStoredValue(
+        enumMeta ? this.convertEnumIn(storedValue, enumMeta) : storedValue,
+      );
+    }
+    return values;
   }
 
   /** Flattened storage values of relation write plans, keyed by physical column. */
@@ -2388,16 +2471,62 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     return merged;
   }
 
+  /**
+   * I2: rejects a changed/null declared physical key component on an attached
+   * update before SQL. The captured tuple is the row identity; silently
+   * updating by it while the caller supplied another key would target the
+   * wrong row. Shadow/navigation components are handled by the relation plan.
+   */
+  private assertAttachedPhysicalKeyUnchanged(
+    entity: object,
+    storedState: Record<string, unknown> | undefined,
+  ): void {
+    if (!storedState) return;
+    const components = readPhysicalKeyComponents(
+      this.entityClass,
+      entity as Record<string, any>,
+    );
+    for (const component of components) {
+      if (!Object.hasOwn(entity, component.field)) continue;
+      const raw = (entity as Record<string, any>)[component.field];
+      if (raw === undefined) continue;
+      if (raw === null) {
+        throw new YdbRelationError(
+          'RELATION_VALUE_REQUIRED',
+          `${this.entityClass.name}: primary key component "${component.field}" cannot be null`,
+        );
+      }
+      // Mutable PK components (Date, Bytes/typed-array views) are snapshotted
+      // by contract I5: an in-place mutation must still bind the captured key,
+      // not be treated as a rekey (which is indistinguishable from assigning a
+      // different mutable value).
+      if (raw instanceof Date || ArrayBuffer.isView(raw)) continue;
+      const captured = storedState[component.field];
+      if (captured === undefined) continue;
+      if (
+        canonicalStoredValue(component.type, component.stored) !==
+        canonicalStoredValue(component.type, captured)
+      ) {
+        throw new Error(
+          `Cannot update ${this.entityClass.name}: primary key columns cannot be changed ` +
+            `("${component.field}" differs from the stored key). Delete and re-insert the row instead.`,
+        );
+      }
+    }
+  }
+
   /** Updates the stored physical/relation tuple after a successful write. */
   private applyStoredPlan(
     instance: object,
     plans: readonly RelationWritePlan[],
     pkFilter: Record<string, any>,
+    relationValues: ReadonlyMap<string, unknown>,
   ): void {
     for (const plan of plans) {
       const tuple = new Map<string, unknown>();
       for (const value of plan.values) {
-        tuple.set(value.column.databaseName, value.value);
+        const column = value.column.databaseName;
+        tuple.set(column, relationValues.get(column));
       }
       mergeStoredRelationTuple(instance, plan.relation.propertyKey, tuple);
     }
@@ -3183,7 +3312,16 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       entity as Record<string, any>,
       relationValues,
     );
-    const data = await this.encryptEntity(entityValues, entity, pkFilter);
+    const aadValues = this.preparedAadValues(
+      entity as Record<string, any>,
+      entityValues,
+    );
+    const data = await this.encryptEntity(
+      entityValues,
+      entity,
+      pkFilter,
+      aadValues,
+    );
     const keys = this.orderColumns([
       ...Object.keys(data).filter(
         (k) =>
@@ -3199,20 +3337,12 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     const sql = `UPSERT INTO ${quoteIdentifier(tableName)} (${columns}) VALUES (${values})`;
 
     const query = exec([sql] as unknown as TemplateStringsArray);
-    this.bindParams(
-      query,
-      data,
-      keys.filter((k) => !relationValues.has(k)),
-      dbSchema,
-    );
-    for (const [key, value] of relationValues) {
-      query.parameter(key, mapToYdb(dbSchema[key], value, key));
-    }
+    this.bindWriteParams(query, data, keys, relationValues, dbSchema);
 
     await this.executeQuery(query, options);
 
     this.applyShadowPlan(entity, relationValues);
-    this.applyStoredPlan(entity, relationPlans, pkFilter);
+    this.applyStoredPlan(entity, relationPlans, pkFilter, relationValues);
     await this.callHooks('afterInsert', entity);
     await this.evictAfterWrite(undefined, options, pkFilter);
 
@@ -3280,7 +3410,16 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         : this.requirePkValues(meta, entity as Record<string, any>, 'update'),
     );
 
-    const data = await this.encryptEntity(entityValues, entity, pkFilter);
+    const data = await this.encryptEntity(
+      entityValues,
+      entity,
+      pkFilter,
+      this.preparedAadValues(entity as Record<string, any>, entityValues),
+    );
+    // I2: any supplied declared physical component must equal the captured key
+    // before SQL; otherwise the update would silently address the old row. The
+    // lazy-binding check above keeps its established precedence.
+    this.assertAttachedPhysicalKeyUnchanged(entity, storedState);
     const keys = this.orderColumns([
       ...Object.keys(data).filter(
         (k) =>
@@ -3306,16 +3445,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       RETURNING *
     `;
     const query = exec([sql] as unknown as TemplateStringsArray);
-    this.bindParams(
-      query,
-      data,
-      keys.filter((k) => !relationValues.has(k)),
-      dbSchema,
-    );
-    for (const [key, value] of relationValues) {
-      if (pkFields.includes(key)) continue;
-      query.parameter(key, mapToYdb(dbSchema[key], value, key));
-    }
+    this.bindWriteParams(query, data, keys, relationValues, dbSchema);
     this.bindNormalizedParams(query, pkFilter, pkFields, dbSchema);
 
     const rows = await this.executeQuery<Record<string, any>[][]>(
@@ -3408,11 +3538,15 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         entity as Record<string, any>,
         relationValues,
       );
+      const aadValues = this.preparedAadValues(
+        entity as Record<string, any>,
+        entityValues,
+      );
       const pkFilter = this.applyPlanPrimaryKey(
         this.requirePkValues(meta, entity as Record<string, any>, 'insert'),
         plans,
       );
-      return { plans, relationValues, entityValues, pkFilter };
+      return { plans, relationValues, entityValues, aadValues, pkFilter };
     });
     const planValues = prepared.map((row) => row.relationValues);
     const pkFilters = prepared.map((row) => row.pkFilter);
@@ -3434,6 +3568,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
             prepared[start + index].entityValues,
             e,
             pkFilters[start + index],
+            prepared[start + index].aadValues,
           ),
       );
       const groups = new Map<
@@ -3502,7 +3637,12 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
 
     entities.forEach((entity, index) => {
       this.applyShadowPlan(entity, planValues[index]);
-      this.applyStoredPlan(entity, prepared[index].plans, pkFilters[index]);
+      this.applyStoredPlan(
+        entity,
+        prepared[index].plans,
+        pkFilters[index],
+        planValues[index],
+      );
     });
 
     // afterInsert: only after all write batches have completed successfully.
@@ -3545,14 +3685,20 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     const { tableName } = meta;
     const dbSchema = getEntityDbSchema(meta);
 
+    // One prepared input snapshot BEFORE the first await: SQL WHERE bindings,
+    // encryption context and eviction tags all derive from it, so mutating the
+    // caller's objects during an await cannot split them (I1/I4).
+    const whereSnapshot = this.cloneRecord(where);
+    const patchSnapshot = this.cloneRecord(patch);
+
     const updateDateCol = this.getUpdateDateColumn();
     const relationPlans = buildRelationWritePlan(
       this.entityClass,
-      patch as Record<string, any>,
+      patchSnapshot,
       'patch',
     );
     const relationValues = this.collectPlanValues(relationPlans);
-    const data = { ...patch };
+    const data = { ...patchSnapshot };
     for (const plan of relationPlans) {
       delete data[plan.relation.propertyKey];
     }
@@ -3560,6 +3706,11 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       if (data[relation.propertyKey] === undefined) {
         delete data[relation.propertyKey];
       }
+    }
+    // An explicit `undefined` is omission, not a value: adopted FK components
+    // and ordinary columns must not enter SET as undefined (I3).
+    for (const key of Object.keys(data)) {
+      if (data[key] === undefined) delete data[key];
     }
     if (updateDateCol && data[updateDateCol] === undefined) {
       data[updateDateCol] = new Date();
@@ -3608,7 +3759,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         let aadFields: Record<string, string> = {};
         if (!ef.aadOverride && meta.aadFields.length) {
           const missingAadFields = meta.aadFields.filter(
-            (f) => where[f] === undefined || where[f] === null,
+            (f) => whereSnapshot[f] === undefined || whereSnapshot[f] === null,
           );
           if (missingAadFields.length) {
             throw new Error(
@@ -3619,7 +3770,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
           }
           const resolved: Record<string, string> = {};
           for (const f of meta.aadFields) {
-            const unique = this.extractUniqueAadValue(f, where[f]);
+            const unique = this.extractUniqueAadValue(f, whereSnapshot[f]);
             if (!unique) {
               throw new Error(
                 `updateBy() on ${this.entityClass.name} cannot resolve a unique AAD predicate ` +
@@ -3632,7 +3783,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         }
         const pkValues: Record<string, unknown> = {};
         for (const pk of this.getPkFields(meta)) {
-          const unique = this.extractUniqueAadValue(pk, where[pk]);
+          const unique = this.extractUniqueAadValue(pk, whereSnapshot[pk]);
           if (!unique)
             throw new Error(
               `updateBy() encrypted field "${ef.propertyKey}" requires equality on the complete primary key. Use per-row save() for bulk encryption.`,
@@ -3733,7 +3884,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         `updateBy() on ${this.entityClass.name} cannot change primary key ` +
           `component(s) ${pkChanged.map((key) => `"${key}"`).join(', ')}: ` +
           `encrypted field(s) are bound to the primary key and would become ` +
-          `undecryptable. Use per-row save() instead.`,
+          `undecryptable. Delete and re-insert the row instead.`,
       );
     }
 
@@ -3745,7 +3896,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       fields: whereFields,
       effectiveConditions,
       compositeFilter,
-    } = await this.buildWhere(where, options);
+    } = await this.buildWhere(whereSnapshot, options);
     // Require at least one meaningful leaf predicate (#237): an empty related
     // filter produces non-empty SQL with neither parameters nor conditions.
     if (!effectiveConditions) {
@@ -3789,7 +3940,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     // cannot be proven, the whole table tag is used.
     const evictionTags = this.updateByEvictionTags(
       meta,
-      where,
+      whereSnapshot,
       pkChanged,
       preparedSetValues,
     );
@@ -3938,9 +4089,13 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
 
     const exec = this.getExecutor(options?.trx);
     const meta = this.getMeta();
+    // One prepared predicate snapshot BEFORE the first await: SQL bindings and
+    // eviction tags must describe the same rows even if the caller mutates its
+    // object during execution (I1/I7).
+    const whereSnapshot = this.cloneRecord(where);
 
     const { whereClause, values, keys, dbSchema, fields, effectiveConditions } =
-      await this.buildWhere(where, options);
+      await this.buildWhere(whereSnapshot, options);
     // Require at least one meaningful leaf predicate (#237): an empty related
     // filter produces non-empty SQL with neither parameters nor conditions.
     if (!effectiveConditions) {
@@ -3949,6 +4104,10 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
           `— refusing full-table delete`,
       );
     }
+    const fingerprint = this.fullPkFingerprint(meta, whereSnapshot);
+    const evictionTags = [
+      fingerprint ? this.pkTag(fingerprint) : this.tableTag(),
+    ];
 
     const pkColumns = this.getPkFields(meta).map(quoteIdentifier).join(', ');
     const sql = `DELETE FROM ${quoteIdentifier(meta.tableName)} ${whereClause} RETURNING ${pkColumns}`;
@@ -3959,7 +4118,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       query,
       options,
     );
-    await this.evictAfterWrite(where, options);
+    await this.evictTags(evictionTags, options);
     return rows[0]?.length ?? 0;
   }
 

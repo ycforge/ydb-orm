@@ -25,6 +25,26 @@ export function cloneStoredValue(value: unknown): unknown {
   if (value instanceof Uint8Array) return new Uint8Array(value);
   if (value instanceof Date) return new Date(value.getTime());
   if (Array.isArray(value)) return value.map(cloneStoredValue);
+  if (value !== null && typeof value === 'object') {
+    const prototype = Object.getPrototypeOf(value);
+    // Plain objects/records (JSON columns, nested operator values) are
+    // snapshotted structurally; class instances are identity-preserving.
+    if (prototype === Object.prototype || prototype === null) {
+      const copy: Record<string, unknown> = {};
+      for (const [key, item] of Object.entries(
+        value as Record<string, unknown>,
+      )) {
+        // defineProperty keeps keys like "__proto__" as own data properties.
+        Object.defineProperty(copy, key, {
+          value: cloneStoredValue(item),
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        });
+      }
+      return copy;
+    }
+  }
   return value;
 }
 
