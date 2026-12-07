@@ -88,9 +88,12 @@ export function readOwnedTuple(
     nav !== null && typeof nav === 'object'
       ? (nav as Record<string, any>)
       : undefined;
-  const navComponents = navObject
-    ? readPhysicalKeyComponents(join.target, navObject)
-    : undefined;
+  const mainIsExplicit =
+    join.direction === 'owned' && join.relation.joinColumn !== undefined;
+  const navComponents =
+    navObject && !mainIsExplicit
+      ? readPhysicalKeyComponents(join.target, navObject)
+      : undefined;
   const declaredEntity =
     join.direction === 'inverse' ? join.target : join.owner;
 
@@ -268,6 +271,17 @@ export function readPhysicalKeyComponents(
   owner: typeof YdbBaseEntity,
   source: Record<string, any>,
 ): PhysicalKeyComponent[] {
+  return readPhysicalKeyComponentsInner(owner, source, new Set());
+}
+
+function readPhysicalKeyComponentsInner(
+  owner: typeof YdbBaseEntity,
+  source: Record<string, any>,
+  seen: ReadonlySet<typeof YdbBaseEntity>,
+): PhysicalKeyComponent[] {
+  if (seen.has(owner)) return [];
+  const nextSeen = new Set(seen);
+  nextSeen.add(owner);
   const meta = getYdbEntityMetadata(owner);
   if (!meta) return [];
   const model = getEntityJoinModel(owner);
@@ -280,6 +294,7 @@ export function readPhysicalKeyComponents(
     let value: unknown;
     let known = false;
     let enumMeta: YdbEnumMeta | undefined;
+    let navStored: unknown;
 
     if (Object.hasOwn(source, field)) {
       value = source[field];
@@ -288,19 +303,20 @@ export function readPhysicalKeyComponents(
     }
     if (!known && relationEntry) {
       const nav = source[relationEntry.relationProperty];
-      if (
-        nav !== null &&
-        typeof nav === 'object' &&
-        Object.hasOwn(nav, relationEntry.column.referencedProperty)
-      ) {
-        value = (nav as Record<string, unknown>)[
-          relationEntry.column.referencedProperty
-        ];
-        known = value !== undefined;
-        enumMeta = enumFor(
+      if (nav !== null && typeof nav === 'object') {
+        const nested = readPhysicalKeyComponentsInner(
           relationEntry.target,
-          relationEntry.column.referencedProperty,
+          nav as Record<string, unknown>,
+          nextSeen,
         );
+        const component = nested.find(
+          (item) => item.field === relationEntry.column.referencedProperty,
+        );
+        if (component?.present && component.value !== undefined) {
+          value = component.value;
+          known = true;
+          navStored = component.stored;
+        }
       }
     }
     if (!known && relationEntry && hasShadowValue(source, field)) {
@@ -315,7 +331,11 @@ export function readPhysicalKeyComponents(
       shadow: !declaredType,
       present: known,
       value,
-      stored: known ? convertEnumToStorage(value, enumMeta) : undefined,
+      stored: known
+        ? navStored !== undefined
+          ? navStored
+          : convertEnumToStorage(value, enumMeta)
+        : undefined,
       relationProperty: relationEntry?.relationProperty,
     });
   }

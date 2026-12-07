@@ -1809,7 +1809,10 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     }
     const ownKeys = Object.keys(predicate);
     if (ownKeys.length === 0 || ownKeys.length >= keys.length) return false;
-    return ownKeys.every((key) => keys.includes(key));
+    if (ownKeys.some((key) => !keys.includes(key))) return false;
+    return ownKeys.every((key) =>
+      this.isDirectIdentityValue((predicate as Record<string, unknown>)[key]),
+    );
   }
 
   private buildNullRelationCondition(
@@ -1980,9 +1983,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
 
     const columnCount = join.columns.length;
     const parameterBudget = Math.floor(MAX_IN_CLAUSE_VALUES / columnCount);
-    const remainingParameters = MAX_IN_CLAUSE_VALUES - innerCtx.keys.length;
-    const totalBudget = Math.floor(remainingParameters / columnCount);
-    const maxIdentities = Math.min(parameterBudget, totalBudget);
+    const maxIdentities = parameterBudget;
     if (maxIdentities < 1) {
       throw new YdbRelationError(
         'RELATION_COMPOSITE_UNSUPPORTED',
@@ -2845,6 +2846,41 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     return this.insert(entity, options);
   }
 
+  /**
+   * Reads one row by the resolved physical key. Bypasses public WHERE
+   * normalization so stored enum ordinals are bound directly.
+   */
+  private async findByPhysicalKey(
+    filter: Record<string, any>,
+    options?: QueryOptions,
+  ): Promise<T | null> {
+    const exec = this.getExecutor(options?.trx);
+    const meta = this.getMeta();
+    const dbSchema = getEntityDbSchema(meta);
+    const fields = this.getPkFields(meta);
+    const whereClause = fields
+      .map((field, index) => `${quoteIdentifier(field)} = $pk${index}`)
+      .join(' AND ');
+    const sql =
+      `SELECT ${this.buildDefaultSelect(meta)} FROM ${quoteIdentifier(meta.tableName)} ` +
+      `WHERE ${whereClause} LIMIT 1`;
+    const query = exec([sql] as unknown as TemplateStringsArray);
+    fields.forEach((field, index) => {
+      query.parameter(
+        `pk${index}`,
+        mapToYdb(dbSchema[field], filter[field], field),
+      );
+    });
+    const rows = await this.executeQuery<Record<string, any>[][]>(
+      query,
+      options,
+    );
+    const raw = rows[0]?.[0] ?? null;
+    if (!raw) return null;
+    const [entity] = await this.hydrate([raw], options);
+    return entity ?? null;
+  }
+
   private async insert(entity: T, options?: QueryOptions): Promise<T> {
     const exec = this.getExecutor(options?.trx);
     const meta = this.getMeta();
@@ -3480,7 +3516,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     const filter = keyValues.stored;
 
     if (getLifecycleHooks(this.entityClass).beforeRemove.length) {
-      const entity = await this.find(keyValues.entity, options);
+      const entity = await this.findByPhysicalKey(keyValues.stored, options);
       if (!entity) return null;
       await this.callHooks('beforeRemove', entity);
     }
