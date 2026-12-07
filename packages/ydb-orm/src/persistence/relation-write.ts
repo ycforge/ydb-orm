@@ -19,6 +19,7 @@ import {
   type YdbEnumMeta,
 } from '../decorators/enum.decorator.js';
 import { getShadowValue, hasShadowValue } from './relation-shadow-store.js';
+import { isUntouchedLoadedRelation } from './relation-load-state.js';
 
 export type RelationWriteScope = 'insert' | 'update' | 'patch';
 
@@ -137,7 +138,19 @@ export function buildRelationWritePlan(
       continue;
     }
     const join = resolveRelationJoin(owner, relation);
-    const navOwn = Object.hasOwn(source, relation.propertyKey);
+    const primaryRelation = join.columns.some((column) => column.primary);
+    const untouchedLoaded = isUntouchedLoadedRelation(
+      source,
+      relation.propertyKey,
+    );
+    if (untouchedLoaded && !(scope === 'insert' && primaryRelation)) {
+      // Loader-produced values never derive, clear or conflict on writes.
+      // A primary INSERT may still fall back to the stored physical tuple.
+      continue;
+    }
+    const navOwn = untouchedLoaded
+      ? false
+      : Object.hasOwn(source, relation.propertyKey);
     const nav = navOwn ? source[relation.propertyKey] : undefined;
 
     if (
@@ -256,7 +269,7 @@ export function buildRelationWritePlan(
     // loaded with a dangling FK). UPDATE/patch never rewrites stored values
     // unless the caller supplies them.
     const components =
-      scope === 'insert'
+      scope === 'insert' && primaryRelation
         ? join.columns.map((column, index) => {
             if (declared[index].present) return declared[index];
             if (hasShadowValue(source, column.databaseName)) {

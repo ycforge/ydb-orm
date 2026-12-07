@@ -46,6 +46,7 @@ import {
 } from './relation-identity.js';
 import { getYdbEnumMetadata } from '../decorators/enum.decorator.js';
 import { YdbRelationError } from '../core/relation-error.js';
+import { setLoadedRelationValue } from '../persistence/relation-load-state.js';
 
 /** Canonical value key for relations (#174): Bytes and Date are compared by
  * value, not by reference (hydration creates independent Uint8Array/Date
@@ -648,7 +649,7 @@ export class YdbEntityRelations<T extends YdbBaseEntity> {
       readOwnedTuple(constructor, join, item as Record<string, any>),
     );
 
-    if (strict) {
+    if (strict && rel.shadow !== true) {
       for (const tuple of tuples) {
         if (tuple.state === 'absent') {
           throw new Error(
@@ -681,8 +682,13 @@ export class YdbEntityRelations<T extends YdbBaseEntity> {
     );
     if (!complete.length && !strict) {
       if (rel.shadow === true) {
-        for (const item of items) {
-          (item as any)[rel.propertyKey] = null;
+        for (let index = 0; index < items.length; index += 1) {
+          const tuple = tuples[index];
+          if (tuple.state === 'absent') {
+            setLoadedRelationValue(items[index], rel.propertyKey, undefined);
+          } else if (tuple.state === 'null') {
+            setLoadedRelationValue(items[index], rel.propertyKey, null);
+          }
         }
       }
       return [];
@@ -741,20 +747,21 @@ export class YdbEntityRelations<T extends YdbBaseEntity> {
     for (let index = 0; index < items.length; index += 1) {
       const item = items[index];
       const tuple = tuples[index];
+      let value: YdbBaseEntity | null = null;
       if (tuple.key !== undefined) {
-        const parent = byPk.get(tuple.key);
-        if (parent !== undefined) {
-          (item as any)[rel.propertyKey] = parent;
-          continue;
-        }
-        if (rel.shadow === true) {
-          // Dangling implicit FK: do not materialize null, otherwise a later
-          // save would clear a still-stored relation.
-          delete (item as any)[rel.propertyKey];
-          continue;
-        }
+        value = byPk.get(tuple.key) ?? null;
       }
-      (item as any)[rel.propertyKey] = null;
+      if (rel.shadow === true) {
+        if (tuple.state === 'absent') {
+          setLoadedRelationValue(item, rel.propertyKey, undefined);
+        } else if (tuple.state === 'null') {
+          setLoadedRelationValue(item, rel.propertyKey, null);
+        } else {
+          setLoadedRelationValue(item, rel.propertyKey, value);
+        }
+      } else {
+        (item as any)[rel.propertyKey] = value;
+      }
     }
     return parents;
   }
