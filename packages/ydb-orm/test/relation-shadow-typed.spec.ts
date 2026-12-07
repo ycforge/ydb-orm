@@ -10,6 +10,9 @@ import {
   ManyToOne,
   OneToOne,
   runWithRetry,
+  configureEntities,
+  createOrmScope,
+  releaseOrmScope,
 } from '../src/index.js';
 import { Organization } from './fixtures/relation_shadow/organization.entity.js';
 import { Order } from './fixtures/relation_shadow/order.entity.js';
@@ -85,6 +88,21 @@ class LegacyOneToOneOwner extends YdbBaseEntity {
   profile?: LegacyOneToOneTarget;
 }
 
+@YdbEntity('rs_scope_orgs')
+class ScopeShadowOrg extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  id!: string;
+}
+
+@YdbEntity('rs_scope_owners')
+class ScopeShadowOwner extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  id!: string;
+
+  @ManyToOne(() => ScopeShadowOrg)
+  organization?: ScopeShadowOrg;
+}
+
 const OWNER = '11111111-1111-4111-8111-111111111111';
 const STATE = '22222222-2222-4222-8222-222222222222';
 
@@ -98,6 +116,8 @@ describe('typed shadow relation writes and cache fidelity', () => {
       FidelityOwner,
       LegacyOneToOneTarget,
       LegacyOneToOneOwner,
+      ScopeShadowOrg,
+      ScopeShadowOwner,
       Order,
       Organization,
     ]) {
@@ -237,6 +257,32 @@ describe('typed shadow relation writes and cache fidelity', () => {
     expect(String((db.calls[0].params.organizationId_0 as any).value)).toBe(
       String((db.calls[1].params.organizationId_0 as any).value),
     );
+    db.assertComplete();
+  });
+
+  it('writes and reads shadow values inside a named ORM scope', async () => {
+    const db = createScriptedExecutor();
+    db.expect(/UPSERT INTO `rs_scope_owners`/).returns([[]]);
+    db.expect(/SELECT .* FROM `rs_scope_owners`/).returnsRows({
+      id: OWNER,
+      organizationId: STATE,
+    });
+    const scope = createOrmScope('shadow-named-scope');
+    configureEntities([ScopeShadowOrg, ScopeShadowOwner], {
+      executor: db.executor,
+      scope,
+    });
+
+    const owner = new ScopeShadowOwner();
+    owner.id = OWNER;
+    owner.organization = { id: STATE } as ScopeShadowOrg;
+    await ScopeShadowOwner.insertMany([owner]);
+
+    const found = (await ScopeShadowOwner.findAll({}))[0];
+    expect(db.calls[0].sql).toContain('`organizationId`');
+    expect(Object.keys(found)).not.toContain('organizationId');
+
+    releaseOrmScope(scope);
     db.assertComplete();
   });
 });
