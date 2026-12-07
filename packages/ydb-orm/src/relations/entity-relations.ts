@@ -674,8 +674,8 @@ export class YdbEntityRelations<T extends YdbBaseEntity> {
       }
     }
 
-    // null/absent relation values are left out of the IN (...) — they are
-    // assigned null, as find() with a "PK = NULL" condition would return.
+    // null/absent relation values are left out of the IN (...). A stored
+    // all-null tuple loads as null; absent tuples stay untouched.
     const complete = tuples.filter(
       (tuple) => tuple.state === 'complete' && tuple.key !== undefined,
     );
