@@ -6,6 +6,7 @@ import {
   YdbPrimaryColumn,
   YdbBaseEntity,
   YdbEnum,
+  YdbEncrypted,
   InMemoryQueryCache,
   ManyToOne,
   EagerLoad,
@@ -15,6 +16,7 @@ import {
   BeforeRemove,
   withRetryPolicy,
   mapToYdb,
+  canonicalStoredValue,
   configureEntities,
   getOrCreateRepository,
   createOrmScope,
@@ -131,6 +133,27 @@ class ProjectedAdoptedOrder extends YdbBaseEntity {
 
   @ManyToOne(() => ScopeShadowOrg)
   target?: ScopeShadowOrg;
+}
+
+@YdbEntity('rs_bytes_keys')
+class BytesKey extends YdbBaseEntity {
+  @YdbPrimaryColumn('Bytes')
+  id!: Uint8Array;
+
+  @YdbColumn('Utf8')
+  label!: string;
+}
+
+@YdbEntity('rs_enc_shadow_owners')
+class EncShadowOwner extends YdbBaseEntity {
+  @YdbColumn('Utf8')
+  name!: string;
+
+  @YdbEncrypted({ blindIndex: false })
+  secret!: string;
+
+  @ManyToOne(() => ScopeShadowOrg, { primary: true })
+  key?: ScopeShadowOrg;
 }
 
 @YdbEntity('rs_mixed_adopted_owners')
@@ -297,8 +320,8 @@ class LeafMid extends YdbBaseEntity {
   @YdbColumn('Utf8')
   name!: string;
 
-  @ManyToOne(() => LeafKey, { primary: true })
-  key?: LeafKey;
+  @ManyToOne(() => ScopeShadowOrg, { primary: true })
+  key?: ScopeShadowOrg;
 }
 
 @YdbEntity('rs_leaves')
@@ -347,6 +370,8 @@ describe('typed shadow relation writes and cache fidelity', () => {
       ScopeShadowOwner,
       ProjectedAdoptedOrder,
       MixedAdoptedOwner,
+      BytesKey,
+      EncShadowOwner,
       OrderLine,
       ShadowOnlyTarget,
       ShadowOnlyOwner,
@@ -1149,6 +1174,202 @@ describe('typed shadow relation writes and cache fidelity', () => {
     expect(db.calls[2].sql).not.toContain('organizationId =');
     expect(db.calls[3].sql).not.toContain('organizationId =');
     db.assertComplete();
+  });
+
+  it('derives the insert PK and shadow tuple from one prepared tuple (R11-B1)', async () => {
+    const lineId = '11111111-1111-4111-8111-111111111111';
+    const db = createScriptedExecutor();
+    db.expect(/SELECT .* FROM `shadow_order_lines`/).returnsRows({
+      line_id: lineId,
+      quantity: 2,
+      organizationId: STATE,
+      organizationRegionId: 'eu',
+    });
+    db.expect(/SELECT .* FROM `shadow_organizations`/).returnsRows({
+      id: STATE,
+      region_id: 'eu',
+      name: 'Acme',
+    });
+    db.expect(/UPSERT INTO `shadow_order_lines`/).returns([[]]);
+    OrderLine.setExecutor(db.executor);
+    Organization.setExecutor(db.executor);
+
+    const [line] = await OrderLine.findAll({});
+    await line.loadRelations(['organization']);
+    line.organization!.id = ORG_B;
+    line.organization!.region_id = 'us';
+    await OrderLine.insertMany([line]);
+
+    const insert = db.calls[2];
+    const uuid = mapToYdb('Uuid', ORG_B) as any;
+    expect((insert.params.organizationId_0 as any).low128).toBe(uuid.low128);
+    expect((insert.params.organizationId_0 as any).high128).toBe(uuid.high128);
+    expect((insert.params.organizationRegionId_0 as any).value).toBe('us');
+    db.assertComplete();
+  });
+
+  it('binds an unchanged populated primary relation on insertMany (R11-B1)', async () => {
+    const lineId = '11111111-1111-4111-8111-111111111111';
+    const db = createScriptedExecutor();
+    db.expect(/SELECT .* FROM `shadow_order_lines`/).returnsRows({
+      line_id: lineId,
+      quantity: 1,
+      organizationId: STATE,
+      organizationRegionId: 'eu',
+    });
+    db.expect(/SELECT .* FROM `shadow_organizations`/).returnsRows({
+      id: STATE,
+      region_id: 'eu',
+      name: 'Acme',
+    });
+    db.expect(/UPSERT INTO `shadow_order_lines`/).returns([[]]);
+    OrderLine.setExecutor(db.executor);
+    Organization.setExecutor(db.executor);
+
+    const [line] = await OrderLine.findAll({});
+    await line.loadRelations(['organization']);
+    await OrderLine.insertMany([line]);
+
+    const insert = db.calls[2];
+    expect(insert.sql).toBe(
+      'UPSERT INTO `shadow_order_lines` ' +
+        '(`line_id`, `organizationId`, `organizationRegionId`, `quantity`) ' +
+        'VALUES ($line_id_0, $organizationId_0, $organizationRegionId_0, ' +
+        '$quantity_0)',
+    );
+    const uuid = mapToYdb('Uuid', STATE) as any;
+    expect((insert.params.organizationId_0 as any).low128).toBe(uuid.low128);
+    expect((insert.params.organizationId_0 as any).high128).toBe(uuid.high128);
+    expect((insert.params.organizationRegionId_0 as any).value).toBe('eu');
+    expect((insert.params.quantity_0 as any).value).toBe(1);
+    db.assertComplete();
+  });
+
+  it('compiles a stateless updateBy clear to typed NULL (R11-B2)', async () => {
+    const db = createScriptedExecutor();
+    db.expect(/UPDATE `shadow_orders`/).returns([[]]);
+    Order.setExecutor(db.executor);
+
+    await Order.updateBy({ id: ORDER_ID }, { organization: null } as any);
+
+    const sql = db.calls[0].sql;
+    expect(sql).toContain('`organizationId` = $s0');
+    expect(sql).toContain('`organizationRegionId` = $s1');
+    expect(sql).toContain(
+      'SET `organizationId` = $s0, `organizationRegionId` = $s1',
+    );
+    const s0 = db.calls[0].params.s0 as any;
+    const s1 = db.calls[0].params.s1 as any;
+    expect(s0.item).toBeNull();
+    expect(s1.item).toBeNull();
+    expect(s0.type).toEqual({ itemType: {} });
+    db.assertComplete();
+
+    const primary = createScriptedExecutor();
+    OrderLine.setExecutor(primary.executor);
+    await expect(
+      OrderLine.updateBy({ line_id: ORDER_ID }, { organization: null } as any),
+    ).rejects.toThrow(/RELATION_VALUE_REQUIRED/);
+    expect(primary.calls).toHaveLength(0);
+  });
+
+  it('refreshes the input stored tuple and catches a stale navigation (R11-B3)', async () => {
+    const oldId = '22222222-2222-4222-8222-222222222222';
+    const newId = '33333333-3333-4333-8333-333333333333';
+    const db = createScriptedExecutor();
+    db.expect(/SELECT .* FROM `shadow_orders`/).returnsRows({
+      id: ORDER_ID,
+      title: 'old',
+      accountId: oldId,
+    });
+    db.expect(/SELECT .* FROM `shadow_accounts`/).returnsRows({
+      id: oldId,
+      label: 'old',
+    });
+    db.expect(/UPDATE `shadow_orders`/).returnsRows({
+      id: ORDER_ID,
+      title: 'old',
+      accountId: newId,
+    });
+    Order.setExecutor(db.executor);
+    Account.setExecutor(db.executor);
+
+    const [order] = await Order.findAll({});
+    await order.loadRelations(['account']);
+    order.accountId = newId;
+    await Order.save(order);
+
+    order.account = { id: oldId } as Account;
+    await expect(Order.save(order)).rejects.toThrow(/RELATION_VALUE_CONFLICT/);
+    expect(db.calls).toHaveLength(3);
+    db.assertComplete();
+  });
+
+  it('binds the captured Bytes PK and the same encryption tuple (R11-B4/B5)', async () => {
+    const key = new Uint8Array([1]);
+    const db = createScriptedExecutor();
+    db.expect(/SELECT .* FROM `rs_bytes_keys`/).returnsRows({
+      id: key,
+      label: 'row',
+    });
+    db.expect(/DELETE FROM `rs_bytes_keys`/).returnsRows({
+      id: new Uint8Array([1]),
+      label: 'row',
+    });
+    BytesKey.setExecutor(db.executor);
+
+    const [entity] = await BytesKey.findAll({});
+    entity.id[0] = 2;
+    await BytesKey.delete(entity);
+
+    const bound = (db.calls[1].params.pk as any).value as Uint8Array;
+    expect(Array.from(bound)).toEqual([1]);
+    db.assertComplete();
+
+    const contexts: any[] = [];
+    const provider = {
+      encrypt: (_plain: string, _aad: string, ctx: any) => {
+        contexts.push(ctx);
+        return Promise.resolve(new Uint8Array([9]));
+      },
+      decrypt: () => Promise.resolve('secret'),
+    };
+    const encDb = createScriptedExecutor();
+    encDb.expect(/SELECT .* FROM `rs_enc_shadow_owners`/).returnsRows({
+      keyId: STATE,
+      name: 'enc',
+      secret: new Uint8Array([1]),
+    });
+    encDb.expect(/UPDATE `rs_enc_shadow_owners`/).returnsRows({
+      keyId: STATE,
+      name: 'enc',
+      secret: new Uint8Array([9]),
+    });
+    EncShadowOwner.setExecutor(encDb.executor);
+    EncShadowOwner.setEncryptionProvider(provider);
+
+    const [enc] = await EncShadowOwner.findAll({});
+    enc.secret = 'changed';
+    await EncShadowOwner.save(enc);
+
+    const expectedPk = JSON.stringify([
+      'pk:v1',
+      [['keyId', 'Uuid', canonicalStoredValue('Uuid', STATE)]],
+    ]);
+    expect(contexts[0].primaryKeyValue).toBe(expectedPk);
+    const whereSql = encDb.calls[1].sql;
+    expect(whereSql).toContain('WHERE `keyId` = $keyId');
+    const whereKey = encDb.calls[1].params.keyId as any;
+    const uuid = mapToYdb('Uuid', STATE) as any;
+    expect(whereKey.low128).toBe(uuid.low128);
+    expect(whereKey.high128).toBe(uuid.high128);
+
+    const copy = { ...enc };
+    await expect(EncShadowOwner.save(copy as any)).rejects.toThrow(
+      /RELATION_VALUE_REQUIRED/,
+    );
+    db.assertComplete();
+    encDb.assertComplete();
   });
 
   it('keeps the legacy one-to-one write behavior: navigation does not write the FK', async () => {

@@ -541,20 +541,31 @@ Rules:
   (`organization` + `id` → `organizationId`, `organization` + `region_id` →
   `organizationRegionId`). `relationJoinColumnName()` is the only generator.
 - **Writes** — a full or partial target object is accepted; a partial object must
-  contain the **whole** PK tuple (`{ id, region_id }`). `null` clears every
-  component; an unset (`undefined`) property leaves the FK unchanged.
+  contain the **whole** PK tuple (`{ id, region_id }`). An unset (`undefined`)
+  property leaves the FK unchanged. `null` clears every component on an attached
+  instance (`save`/`update`) when the stored tuple is non-null; a fresh keyed
+  instance without a stored snapshot does not derive a clear from `null` on
+  update (the FK is omitted from SET); a stateless `updateBy({ relation: null })`
+  compiles a typed `NULL`, while a primary relation rejects with
+  `RELATION_VALUE_REQUIRED`.
 - **Dangling reference** — when a shadow FK points to a missing row, the relation
   property stays unset (`undefined`, absent from `Object.keys()`) so a later
-  `save()` cannot clear the stored FK. An explicit `null` assigned by the
-  application clears every component; an all-NULL stored tuple loads as `null`.
-  A projection without FK columns likewise leaves the relation unset and never
+  `save()` cannot clear the stored FK. An explicit `null` assigned on an attached
+  instance clears every component; an all-NULL stored tuple loads as `null`. A
+  projection without FK columns likewise leaves the relation unset and never
   writes NULL.
 - **Reloads and equality** — a successful `loadRelations()`/eager reload
   refreshes the property; a miss leaves the current value (a pending `null` or
-  object survives), and an own `null` skips the query. An object with the same
-  canonical tuple as the stored FK is unchanged and is not written. Mutating a
-  PK component of a loaded primary relation is a rekey: `save()` rejects it and
-  `delete()` uses the stored tuple.
+  object survives), and an own `null` skips the query. Only on an attached
+  instance is an object with the same canonical tuple as the stored FK treated
+  as unchanged (omitted from SET); `insert`/`insertMany` always write the
+  supplied tuple. After `save()`/`update()` the input instance refreshes its
+  stored tuple from `RETURNING`, so a later assignment of the old object
+  conflicts with the new scalar. The stored tuple is immutable: `WHERE`,
+  encryption/AAD, eviction and `delete()` use one normalized tuple, and mutable
+  components (`Bytes`, arrays) are captured as copies. Mutating a PK component
+  of a loaded primary relation is a rekey: `save()` rejects it and `delete()`
+  uses the stored tuple.
 - **Explicit relations** — `@ManyToOne`/`@OneToOne` with a declared join column
   remain scalar-driven: a navigation object never writes, clears or conflicts
   with the declared scalar FK.
