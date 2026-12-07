@@ -1,0 +1,205 @@
+import 'reflect-metadata';
+import { randomUUID } from 'node:crypto';
+import {
+  createE2eContext,
+  closeE2eContext,
+  hasYdbCredentials,
+  createTableForEntity,
+  dropTableForEntity,
+  type E2eContext,
+} from './setup.js';
+import type { YdbExecutor } from '../../src/index.js';
+import {
+  E2eShadowAccount,
+  E2eShadowOrganization,
+  E2eShadowOrder,
+  E2eShadowEagerOrder,
+  E2eShadowInverseOrganization,
+  E2eShadowInverseOrder,
+} from './relation-shadow-entities.js';
+
+let ctx: E2eContext | null = null;
+
+const ENTITIES = [
+  E2eShadowAccount,
+  E2eShadowOrganization,
+  E2eShadowOrder,
+  E2eShadowEagerOrder,
+  E2eShadowInverseOrganization,
+  E2eShadowInverseOrder,
+];
+
+beforeAll(async () => {
+  ctx = await createE2eContext();
+  if (!ctx) return;
+  for (const Entity of ENTITIES) {
+    await createTableForEntity(ctx.executor, Entity);
+  }
+  for (const Entity of ENTITIES) {
+    Entity.setExecutor(ctx.executor);
+  }
+});
+
+afterAll(async () => {
+  if (!ctx) return;
+  for (const Entity of [...ENTITIES].reverse()) {
+    await dropTableForEntity(ctx.executor, Entity);
+    Entity.setExecutor(undefined as any);
+  }
+  closeE2eContext(ctx);
+});
+
+const describeE2e = () => (hasYdbCredentials() ? describe : describe.skip);
+
+function account(label = 'main'): E2eShadowAccount {
+  const entity = new E2eShadowAccount();
+  entity.id = randomUUID();
+  entity.label = label;
+  return entity;
+}
+
+function organization(name = 'Acme', region = 'eu'): E2eShadowOrganization {
+  const entity = new E2eShadowOrganization();
+  entity.id = randomUUID();
+  entity.region_id = region;
+  entity.name = name;
+  return entity;
+}
+
+function order(
+  organizationRef: E2eShadowOrganization,
+  accountRef?: E2eShadowAccount,
+): E2eShadowOrder {
+  const entity = new E2eShadowOrder();
+  entity.id = randomUUID();
+  entity.title = 'order';
+  entity.organization = organizationRef;
+  entity.account = accountRef;
+  return entity;
+}
+
+describeE2e()('relation-owned shadow foreign keys e2e', () => {
+  it('round-trips a single-PK implicit relation via a partial target object', async () => {
+    const acc = account('single');
+    await E2eShadowAccount.insertMany([acc]);
+    const org = organization();
+    await E2eShadowOrganization.insertMany([org]);
+    const entity = order(org, { id: acc.id } as E2eShadowAccount);
+    await E2eShadowOrder.insertMany([entity]);
+
+    const found = (await E2eShadowOrder.find({ id: entity.id }))!;
+    await found.loadRelations(['account']);
+    expect(found.account?.id).toBe(acc.id);
+    expect(found.account?.label).toBe('single');
+  });
+
+  it('round-trips a composite-PK implicit relation and clears it with null', async () => {
+    const org = organization('Composite', 'eu-central');
+    await E2eShadowOrganization.insertMany([org]);
+    const entity = order(org);
+    await E2eShadowOrder.insertMany([entity]);
+
+    const found = (await E2eShadowOrder.find({ id: entity.id }))!;
+    await found.loadRelations(['organization']);
+    expect(found.organization?.name).toBe('Composite');
+    expect(found.organization?.region_id).toBe('eu-central');
+
+    found.organization = null as any;
+    await E2eShadowOrder.save(found);
+    const reloaded = (await E2eShadowOrder.find({ id: entity.id }))!;
+    await reloaded.loadRelations(['organization']);
+    expect(reloaded.organization).toBeNull();
+  });
+
+  it('eager loading batches shared composite targets', async () => {
+    const shared = organization('Shared', 'eu');
+    const other = organization('Other', 'us');
+    await E2eShadowOrganization.insertMany([shared, other]);
+    const first = new E2eShadowEagerOrder();
+    first.id = randomUUID();
+    first.title = 'first';
+    first.organization = shared;
+    const second = new E2eShadowEagerOrder();
+    second.id = randomUUID();
+    second.title = 'second';
+    second.organization = {
+      id: shared.id,
+      region_id: shared.region_id,
+    } as E2eShadowOrganization;
+    const third = new E2eShadowEagerOrder();
+    third.id = randomUUID();
+    third.title = 'third';
+    third.organization = other;
+    await E2eShadowEagerOrder.insertMany([first, second, third]);
+
+    const loaded = await E2eShadowEagerOrder.findAll({
+      id: { $in: [first.id, second.id, third.id] },
+    } as any);
+    const byId = new Map(loaded.map((entity) => [entity.id, entity]));
+    expect(byId.get(first.id)?.organization?.name).toBe('Shared');
+    expect(byId.get(second.id)?.organization?.name).toBe('Shared');
+    expect(byId.get(third.id)?.organization?.name).toBe('Other');
+  });
+
+  it('filters by the full composite identity and by a non-PK target field', async () => {
+    const org = organization('Filterable', 'eu');
+    await E2eShadowOrganization.insertMany([org]);
+    const entity = order(org);
+    await E2eShadowOrder.insertMany([entity]);
+
+    const direct = await E2eShadowOrder.findAll({
+      organization: { id: org.id, region_id: org.region_id },
+    });
+    expect(direct.map((item) => item.id)).toContain(entity.id);
+
+    const evaluated = await E2eShadowOrder.findAll({
+      organization: { name: 'Filterable' },
+    });
+    expect(evaluated.map((item) => item.id)).toContain(entity.id);
+  });
+
+  it('groups inverse children by the complete parent tuple', async () => {
+    const parent = new E2eShadowInverseOrganization();
+    parent.id = randomUUID();
+    parent.region_id = 'eu';
+    await E2eShadowInverseOrganization.insertMany([parent]);
+
+    const child1 = new E2eShadowInverseOrder();
+    child1.id = randomUUID();
+    child1.organization = parent;
+    const child2 = new E2eShadowInverseOrder();
+    child2.id = randomUUID();
+    child2.organization = {
+      id: parent.id,
+      region_id: parent.region_id,
+    } as E2eShadowInverseOrganization;
+    await E2eShadowInverseOrder.insertMany([child1, child2]);
+
+    const found = (await E2eShadowInverseOrganization.find({ id: parent.id }))!;
+    await found.loadRelations(['orders']);
+    expect(found.orders?.map((child) => child.id).sort()).toEqual(
+      [child1.id, child2.id].sort(),
+    );
+  });
+
+  it('rolls back the row together with prepared relation values', async () => {
+    if (!ctx) return;
+    const org = organization('Rollback', 'eu');
+    await E2eShadowOrganization.insertMany([org]);
+    const entity = order(org);
+
+    await expect(
+      (
+        ctx.executor as unknown as {
+          transaction<T>(fn: (trx: YdbExecutor) => Promise<T>): Promise<T>;
+        }
+      ).transaction(async (trx) => {
+        await E2eShadowOrder.insertMany([entity], { trx });
+        throw new Error('force rollback');
+      }),
+    ).rejects.toThrow(/Transaction failed|force rollback/);
+
+    const found = await E2eShadowOrder.find({ id: entity.id });
+    expect(found).toBeNull();
+  });
+});

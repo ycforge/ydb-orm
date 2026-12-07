@@ -1,0 +1,144 @@
+import 'reflect-metadata';
+import { describe, it, expect } from '@jest/globals';
+import { YdbEntity } from '../decorators/entity.decorator.js';
+import { YdbColumn, YdbPrimaryColumn } from '../decorators/column.decorator.js';
+import { ManyToOne } from '../decorators/relation.decorators.js';
+import { YdbBaseEntity } from '../entity/base-entity.js';
+import { getYdbEntityMetadata } from '../metadata/entity-metadata.js';
+import { Type_PrimitiveTypeId } from '@ydbjs/api/value';
+import {
+  buildExpectedTableSchema,
+  checkTableSchema,
+  generateCreateTableYql,
+  type YdbTableDescription,
+} from './schema-sync.js';
+
+@YdbEntity('rs_organizations')
+class RsOrganization extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  id!: string;
+
+  @YdbPrimaryColumn('Utf8')
+  region_id!: string;
+}
+
+@YdbEntity('rs_orders')
+class RsOrder extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  id!: string;
+
+  @YdbColumn('Utf8')
+  title!: string;
+
+  @ManyToOne(() => RsOrganization)
+  organization?: RsOrganization;
+}
+
+@YdbEntity('rs_lines')
+class RsLine extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  line_id!: string;
+
+  @ManyToOne(() => RsOrganization, { primary: true })
+  organization?: RsOrganization;
+}
+
+function description(
+  columns: Record<string, Type_PrimitiveTypeId>,
+  primaryKey: string[],
+): YdbTableDescription {
+  return {
+    columns: new Map(Object.entries(columns)),
+    primaryKey,
+    indexes: [],
+  };
+}
+
+describe('schema sync: relation-owned shadow columns', () => {
+  it('builds expected columns and physical PK in deterministic order', () => {
+    const order = buildExpectedTableSchema(getYdbEntityMetadata(RsOrder)!);
+    expect(Object.keys(order.columns)).toEqual([
+      'id',
+      'title',
+      'organizationId',
+      'organizationRegionId',
+    ]);
+    expect(order.primaryKey).toEqual(['id']);
+    expect(order.shadowColumns).toEqual([
+      'organizationId',
+      'organizationRegionId',
+    ]);
+
+    const line = buildExpectedTableSchema(getYdbEntityMetadata(RsLine)!);
+    expect(line.primaryKey).toEqual([
+      'line_id',
+      'organizationId',
+      'organizationRegionId',
+    ]);
+  });
+
+  it('emits shadow columns in CREATE TABLE', () => {
+    const yql = generateCreateTableYql(
+      buildExpectedTableSchema(getYdbEntityMetadata(RsLine)!),
+    );
+    expect(yql).toContain('`organizationId` Uuid');
+    expect(yql).toContain('`organizationRegionId` Utf8');
+    expect(yql).toContain(
+      'PRIMARY KEY (`line_id`, `organizationId`, `organizationRegionId`)',
+    );
+  });
+
+  it('reports a missing non-PK shadow column as an additive change', () => {
+    const expected = buildExpectedTableSchema(getYdbEntityMetadata(RsOrder)!);
+    const check = checkTableSchema(
+      expected,
+      description(
+        {
+          id: Type_PrimitiveTypeId.UUID,
+          title: Type_PrimitiveTypeId.UTF8,
+          organizationId: Type_PrimitiveTypeId.UUID,
+        },
+        ['id'],
+      ),
+    );
+    expect(check.missingColumns).toEqual([['organizationRegionId', 'Utf8']]);
+  });
+
+  it('treats a shadow PK divergence as a primary key mismatch (manual migration)', () => {
+    const expected = buildExpectedTableSchema(getYdbEntityMetadata(RsLine)!);
+    const check = checkTableSchema(
+      expected,
+      description(
+        {
+          line_id: Type_PrimitiveTypeId.UUID,
+          organizationId: Type_PrimitiveTypeId.UUID,
+          organizationRegionId: Type_PrimitiveTypeId.UTF8,
+        },
+        ['line_id'],
+      ),
+    );
+    expect(check.primaryKeyMatches).toBe(false);
+    expect(check.missingPrimaryKeyColumns).toEqual([
+      'organizationId',
+      'organizationRegionId',
+    ]);
+  });
+
+  it('never suggests a rename for a shadow column', () => {
+    const expected = buildExpectedTableSchema(getYdbEntityMetadata(RsOrder)!);
+    const check = checkTableSchema(
+      expected,
+      description(
+        {
+          id: Type_PrimitiveTypeId.UUID,
+          title: Type_PrimitiveTypeId.UTF8,
+          legacy_organization_id: Type_PrimitiveTypeId.UUID,
+        },
+        ['id'],
+      ),
+    );
+    expect(check.missingColumns).toHaveLength(2);
+    expect(check.extraColumns).toEqual(['legacy_organization_id']);
+    expect(check.likelyRenames).toEqual([]);
+  });
+});
