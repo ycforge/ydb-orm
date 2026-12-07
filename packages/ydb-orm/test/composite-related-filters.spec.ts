@@ -310,6 +310,45 @@ describe('composite related filters', () => {
     db.assertComplete();
   });
 
+  it('keeps legacy operator predicates on explicit single-PK relations (R3-B2)', async () => {
+    const db = createScriptedExecutor();
+    db.expect(/SELECT .* FROM `memberships`/).returns([[]]);
+    MembershipEntity.setExecutor(db.executor);
+    UserEntity.setExecutor(db.executor);
+
+    await MembershipEntity.findAll({
+      user: { uuid: { $gt: '00000000-0000-4000-8000-000000000000' } } as any,
+    });
+
+    expect(db.calls).toHaveLength(1);
+    expect(db.calls[0].sql).toContain(
+      '`user_uuid` IN (SELECT `uuid` FROM `users` WHERE `uuid` > $w0',
+    );
+    db.assertComplete();
+  });
+
+  it('enforces the parameter budget on the completed source statement (R3-B5)', async () => {
+    const db = createScriptedExecutor();
+    db.expect(/SELECT DISTINCT .* FROM `shadow_organizations`/).returnsRows({
+      id: ORG_A,
+      region_id: 'eu',
+    });
+    Order.setExecutor(db.executor);
+    Organization.setExecutor(db.executor);
+
+    const ids = Array.from({ length: 499 }, (_, index) => `id-${index}`);
+    await expect(
+      Order.findAll({
+        organization: { name: 'Acme' },
+        id: { $in: ids },
+      }),
+    ).rejects.toThrow(/501 parameters.*500/);
+    expect(
+      db.calls.some((call) => call.sql.includes('FROM `shadow_orders`')),
+    ).toBe(false);
+    db.assertComplete();
+  });
+
   it('query builder threads its options into composite filter evaluation', async () => {
     const db = createScriptedExecutor();
     db.expect(/SELECT DISTINCT .* FROM `shadow_organizations`/)

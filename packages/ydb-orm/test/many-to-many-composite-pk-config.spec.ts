@@ -455,7 +455,10 @@ describe('join-column selector resolution is strict (#87)', () => {
   });
 
   it('supported selector (target) => target.property resolves the correct column at runtime', async () => {
-    const childRow = { uuid: 'c1', parent_ref: 7n };
+    const childRow = {
+      uuid: '11111111-2222-4333-8444-555555555555',
+      parent_ref: 7n,
+    };
     const mock = createMockExecutor([[[childRow]]], { sequential: true });
     SelParent.setExecutor(mock.executor);
 
@@ -465,7 +468,9 @@ describe('join-column selector resolution is strict (#87)', () => {
 
     expect(mock.queries[0].sql).toContain('`parent_ref` IN ($p0)');
     expect(mock.queries[0].params.p0).toBeInstanceOf(Int64);
-    expect(parent.children?.map((c) => c.uuid)).toEqual(['c1']);
+    expect(parent.children?.map((c) => c.uuid)).toEqual([
+      '11111111-2222-4333-8444-555555555555',
+    ]);
   });
 
   it('unsupported selectors fail validation and runtime instead of producing a guessed name', async () => {

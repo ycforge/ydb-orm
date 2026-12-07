@@ -8,6 +8,8 @@ import {
   YdbEnum,
   InMemoryQueryCache,
   ManyToOne,
+  ManyToMany,
+  JoinTable,
   OneToOne,
   withRetryPolicy,
   mapToYdb,
@@ -147,6 +149,65 @@ class NumericEnumExplicitOwner extends YdbBaseEntity {
   target?: NumericEnumTarget;
 }
 
+@YdbEntity('rs_numeric_composite_targets')
+class NumericCompositeTarget extends YdbBaseEntity {
+  @YdbPrimaryColumn('Int32')
+  @YdbEnum({ values: ['1', '0'], storage: 'Int32' })
+  id!: number;
+
+  @YdbPrimaryColumn('Utf8')
+  region!: string;
+
+  @YdbColumn('Utf8')
+  name!: string;
+}
+
+@YdbEntity('rs_numeric_composite_owners')
+class NumericCompositeOwner extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  uuid!: string;
+
+  @ManyToOne(() => NumericCompositeTarget)
+  target?: NumericCompositeTarget;
+}
+
+@YdbEntity('rs_adopted_pk_owners')
+class AdoptedPkNavOwner extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  accountId!: string;
+
+  @YdbColumn('Utf8')
+  name!: string;
+
+  @ManyToOne(() => ScopeShadowOrg, { primary: true })
+  account?: ScopeShadowOrg;
+}
+
+@YdbEntity('rs_m2m_keys')
+class M2mKeySource extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  id!: string;
+}
+
+@YdbEntity('rs_m2m_targets')
+class M2mTarget extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  id!: string;
+
+  @YdbColumn('Utf8')
+  name!: string;
+}
+
+@YdbEntity('rs_m2m_shadow_owners')
+class M2mShadowOwner extends YdbBaseEntity {
+  @ManyToOne(() => M2mKeySource, { primary: true })
+  key?: M2mKeySource;
+
+  @ManyToMany(() => M2mTarget)
+  @JoinTable('rs_m2m_links')
+  targets?: M2mTarget[];
+}
+
 const OWNER = '11111111-1111-4111-8111-111111111111';
 const STATE = '22222222-2222-4222-8222-222222222222';
 
@@ -167,6 +228,12 @@ describe('typed shadow relation writes and cache fidelity', () => {
       NumericEnumTarget,
       NumericEnumOwner,
       NumericEnumExplicitOwner,
+      NumericCompositeTarget,
+      NumericCompositeOwner,
+      AdoptedPkNavOwner,
+      M2mKeySource,
+      M2mTarget,
+      M2mShadowOwner,
       Order,
       Organization,
     ]) {
@@ -311,15 +378,15 @@ describe('typed shadow relation writes and cache fidelity', () => {
       );
     }
     const expectedUuid = mapToYdb('Uuid', STATE) as any;
-    expect((db.calls[0].params.organizationId_0 as any).low128).toBe(
-      expectedUuid.low128,
-    );
-    expect((db.calls[0].params.organizationId_0 as any).high128).toBe(
-      expectedUuid.high128,
-    );
-    expect(
-      String((db.calls[0].params.organizationRegionId_0 as any).value),
-    ).toBe('eu');
+    for (const call of db.calls) {
+      expect((call.params.organizationId_0 as any).low128).toBe(
+        expectedUuid.low128,
+      );
+      expect((call.params.organizationId_0 as any).high128).toBe(
+        expectedUuid.high128,
+      );
+      expect((call.params.organizationRegionId_0 as any).value).toBe('eu');
+    }
     expect(db.calls[1].idempotent).toBe(true);
     db.assertComplete();
   });
@@ -411,6 +478,89 @@ describe('typed shadow relation writes and cache fidelity', () => {
 
     expect(owner.target).toBeInstanceOf(NumericEnumTarget);
     expect(owner.target?.id).toBe('1');
+    db.assertComplete();
+  });
+
+  it('binds evaluated probe tuples as stored enum values (R3-B1)', async () => {
+    const db = createScriptedExecutor();
+    db.expect(
+      /SELECT DISTINCT .* FROM `rs_numeric_composite_targets`/,
+    ).returnsRows({ id: 0, region: 'eu' });
+    db.expect(/SELECT .* FROM `rs_numeric_composite_owners`/).returns([[]]);
+    NumericCompositeOwner.setExecutor(db.executor);
+    NumericCompositeTarget.setExecutor(db.executor);
+
+    await NumericCompositeOwner.findAll({
+      target: { name: 'Acme' },
+    });
+
+    const sourceCall = db.calls[1];
+    const intParams = Object.values(sourceCall.params).filter(
+      (value) => (value as any)?.type?.constructor?.name === 'Int32Type',
+    );
+    expect(intParams).toHaveLength(1);
+    expect((intParams[0] as any).value).toBe(0);
+    const utf8Params = Object.values(sourceCall.params).filter(
+      (value) => (value as any)?.type?.constructor?.name === 'Utf8Type',
+    );
+    expect(utf8Params.map((value) => (value as any).value)).toContain('eu');
+    db.assertComplete();
+  });
+
+  it('accepts an adopted PK supplied through the navigation object (R3-B3)', async () => {
+    const db = createScriptedExecutor();
+    db.expect(/UPSERT INTO `rs_adopted_pk_owners`/).returns([[]]);
+    db.expect(/UPDATE `rs_adopted_pk_owners`/).returnsRows({
+      accountId: STATE,
+      name: 'updated',
+    });
+    AdoptedPkNavOwner.setExecutor(db.executor);
+
+    const inserted = new AdoptedPkNavOwner();
+    inserted.name = 'created';
+    inserted.account = { id: STATE } as ScopeShadowOrg;
+    await AdoptedPkNavOwner.insertMany([inserted]);
+
+    expect(db.calls[0].sql).toContain('`accountId`');
+    const insertedAccount = Object.values(db.calls[0].params).find(
+      (value) => (value as any)?.type?.constructor?.name === 'UuidType',
+    );
+    expect(insertedAccount).toBeDefined();
+
+    const updated = new AdoptedPkNavOwner();
+    updated.name = 'updated';
+    updated.account = { id: STATE } as ScopeShadowOrg;
+    await AdoptedPkNavOwner.save(updated);
+
+    expect(db.calls[1].sql).toContain('WHERE `accountId` = $accountId');
+    db.assertComplete();
+  });
+
+  it('uses the physical shadow key for many-to-many filters and loading (R3-B4)', async () => {
+    const ownerId = '11111111-1111-4111-8111-111111111111';
+    const targetId = '22222222-2222-4222-8222-222222222222';
+    const db = createScriptedExecutor();
+    db.expect(/SELECT .* FROM `rs_m2m_shadow_owners`/).returns([[]]);
+    db.expect(/SELECT .* FROM `rs_m2m_links`/).returnsRows({
+      rs_m2m_shadow_owners_keyId: ownerId,
+      rs_m2m_targets_id: targetId,
+    });
+    db.expect(/SELECT .* FROM `rs_m2m_targets`/).returnsRows({
+      id: targetId,
+      name: 'target',
+    });
+    M2mShadowOwner.setExecutor(db.executor);
+    M2mTarget.setExecutor(db.executor);
+
+    await M2mShadowOwner.findAll({ targets: { id: targetId } });
+    expect(db.calls[0].sql).toContain('`keyId` IN (SELECT');
+    expect(db.calls[0].sql).not.toContain('undefined');
+
+    const owner = new M2mShadowOwner();
+    owner.key = { id: ownerId } as M2mKeySource;
+    await owner.loadRelations(['targets']);
+    expect(owner.targets?.map((target) => target.id)).toEqual([targetId]);
+    expect(db.calls[1].sql).toContain('`rs_m2m_shadow_owners_keyId` IN ($p0)');
     db.assertComplete();
   });
 });

@@ -381,6 +381,24 @@ describe('composite relation loading', () => {
     db.assertComplete();
   });
 
+  it('deduplicates raw rows before hydration using canonical UUID identity (R3-M1)', async () => {
+    const lower = 'aaaaaaaa-1111-4111-8111-111111111111';
+    const upper = lower.toUpperCase();
+    const db = createScriptedExecutor();
+    db.expect(/SELECT .* FROM `shadow_b2_children`/).returnsRows(
+      { id: lower, parentId: ORG_A },
+      { id: upper, parentId: ORG_A },
+    );
+    B2Child.setExecutor(db.executor);
+
+    const rows = await getOrCreateRepository(
+      B2Child,
+    ).persistence.fetchByColumnIn('id', [lower]);
+
+    expect(rows).toHaveLength(1);
+    db.assertComplete();
+  });
+
   it('pages and orders by every physical PK component (S-B2)', async () => {
     const db = createScriptedExecutor();
     db.expect(/SELECT .* FROM `shadow_b2_children`/).returns([[]]);

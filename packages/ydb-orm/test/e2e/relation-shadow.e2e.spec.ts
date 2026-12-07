@@ -13,8 +13,10 @@ import {
   buildExpectedTableSchema,
   getYdbEntityMetadata,
   planMigration,
+  withRetryPolicy,
   YdbSchemaSyncer,
 } from '../../src/index.js';
+import { unavailableError } from '../helpers/ydb-responses.js';
 import {
   E2eShadowAccount,
   E2eShadowOrganization,
@@ -223,6 +225,75 @@ describeE2e()('relation-owned shadow foreign keys e2e', () => {
     expect(pkPlan.warnings.join(' ')).toMatch(/primary key/);
     expect(pkPlan.up.join('\n')).not.toContain('PRIMARY KEY');
   });
+
+  it('retries prepared relation values on a transient failure and keeps typed FK bindings', async () => {
+    if (!ctx) return;
+    const org = organization('Retry', 'eu');
+    await E2eShadowOrganization.insertMany([org]);
+    const entity = order(org);
+
+    const captured: Array<{
+      sql: string;
+      params: Record<string, unknown>;
+    }> = [];
+    let attempts = 0;
+    const flaky = ((strings: TemplateStringsArray) => {
+      attempts += 1;
+      const record = { sql: strings[0], params: {} as Record<string, unknown> };
+      captured.push(record);
+      const base = ctx!.executor(strings);
+      const shouldFail = attempts === 1;
+      const proxy: any = new Proxy(base as any, {
+        get(target, property) {
+          if (property === 'parameter') {
+            return (name: string, value: unknown) => {
+              record.params[name] = value;
+              target.parameter(name, value);
+              return proxy;
+            };
+          }
+          if (property === 'then') {
+            if (shouldFail) {
+              return (resolve: any, reject: any) =>
+                Promise.reject(unavailableError()).then(resolve, reject);
+            }
+            return target.then.bind(target);
+          }
+          const value = target[property];
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+      return proxy;
+    }) as YdbExecutor;
+
+    const retrying = withRetryPolicy(flaky, {
+      maxAttempts: 2,
+      sleep: () => Promise.resolve(),
+    });
+    E2eShadowOrder.setExecutor(retrying);
+    try {
+      await E2eShadowOrder.insertMany([entity], { idempotent: true });
+    } finally {
+      E2eShadowOrder.setExecutor(ctx.executor);
+    }
+
+    expect(attempts).toBe(2);
+    expect(captured).toHaveLength(2);
+    expect(captured[0].sql).toBe(captured[1].sql);
+    for (const attempt of captured) {
+      expect((attempt.params.organizationId_0 as any).low128).toBe(
+        (captured[0].params.organizationId_0 as any).low128,
+      );
+      expect((attempt.params.organizationId_0 as any).high128).toBe(
+        (captured[0].params.organizationId_0 as any).high128,
+      );
+      expect((attempt.params.organizationRegionId_0 as any).value).toBe('eu');
+    }
+
+    const found = (await E2eShadowOrder.find({ id: entity.id }))!;
+    await found.loadRelations(['organization']);
+    expect(found.organization?.name).toBe('Retry');
+  }, 60_000);
 
   it('rolls back the row together with prepared relation values', async () => {
     if (!ctx) return;

@@ -295,9 +295,8 @@ describe('Related-entity filters (#17): findAll({ relation: { column } })', () =
     );
 
     // An invalid predicate shape.
-    // `null` on a primary inverse relation is a required-value error (A6).
     await expect(RfUser.findAll({ roles: null as any })).rejects.toThrow(
-      /RELATION_VALUE_REQUIRED: related filter "roles"/,
+      /Invalid filter on relation "roles".*got null/,
     );
     await expect(RfUser.findAll({ roles: [{}] as any })).rejects.toThrow(
       /Invalid filter on relation "roles".*got array/,
