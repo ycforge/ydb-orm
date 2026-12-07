@@ -208,6 +208,42 @@ class M2mShadowOwner extends YdbBaseEntity {
   targets?: M2mTarget[];
 }
 
+@YdbEntity('rs_adopted_enum_owners')
+class AdoptedEnumOwner extends YdbBaseEntity {
+  @YdbPrimaryColumn('Int32')
+  accountId!: number;
+
+  @YdbColumn('Utf8')
+  name!: string;
+
+  @ManyToOne(() => NumericEnumTarget, { primary: true })
+  account?: NumericEnumTarget;
+}
+
+@YdbEntity('rs_leaf_keys')
+class LeafKey extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  id!: string;
+}
+
+@YdbEntity('rs_leaf_mids')
+class LeafMid extends YdbBaseEntity {
+  @YdbColumn('Utf8')
+  name!: string;
+
+  @ManyToOne(() => LeafKey, { primary: true })
+  key?: LeafKey;
+}
+
+@YdbEntity('rs_leaves')
+class LeafEntity extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  id!: string;
+
+  @ManyToOne(() => LeafMid)
+  mid?: LeafMid;
+}
+
 const OWNER = '11111111-1111-4111-8111-111111111111';
 const STATE = '22222222-2222-4222-8222-222222222222';
 
@@ -234,6 +270,10 @@ describe('typed shadow relation writes and cache fidelity', () => {
       M2mKeySource,
       M2mTarget,
       M2mShadowOwner,
+      AdoptedEnumOwner,
+      LeafKey,
+      LeafMid,
+      LeafEntity,
       Order,
       Organization,
     ]) {
@@ -561,6 +601,71 @@ describe('typed shadow relation writes and cache fidelity', () => {
     await owner.loadRelations(['targets']);
     expect(owner.targets?.map((target) => target.id)).toEqual([targetId]);
     expect(db.calls[1].sql).toContain('`rs_m2m_shadow_owners_keyId` IN ($p0)');
+    db.assertComplete();
+  });
+
+  it('binds a navigation-supplied adopted enum PK as the stored ordinal (R4-B2)', async () => {
+    const db = createScriptedExecutor();
+    db.expect(/UPSERT INTO `rs_adopted_enum_owners`/).returns([[]]);
+    db.expect(/UPDATE `rs_adopted_enum_owners`/).returnsRows({
+      accountId: 0,
+      name: 'updated',
+    });
+    db.expect(/DELETE FROM `rs_adopted_enum_owners`/).returnsRows({
+      accountId: 0,
+      name: 'updated',
+    });
+    AdoptedEnumOwner.setExecutor(db.executor);
+
+    const inserted = new AdoptedEnumOwner();
+    inserted.name = 'created';
+    inserted.account = { id: 1 } as NumericEnumTarget;
+    await AdoptedEnumOwner.insertMany([inserted]);
+    expect((db.calls[0].params.accountId_0 as any).value).toBe(0);
+
+    const updated = new AdoptedEnumOwner();
+    updated.name = 'updated';
+    updated.account = { id: 1 } as NumericEnumTarget;
+    await AdoptedEnumOwner.save(updated);
+    expect((db.calls[1].params.accountId as any).value).toBe(0);
+
+    await AdoptedEnumOwner.delete({
+      account: { id: 1 } as NumericEnumTarget,
+    });
+    expect((db.calls[2].params.pk as any).value).toBe(0);
+    db.assertComplete();
+  });
+
+  it('matches and writes targets whose PK is itself a shadow FK (R4-B3)', async () => {
+    const keyId = '22222222-2222-4222-8222-222222222222';
+    const db = createScriptedExecutor();
+    db.expect(/SELECT .* FROM `rs_leaves`/).returnsRows({
+      id: OWNER,
+      midKeyId: keyId,
+    });
+    db.expect(/SELECT .* FROM `rs_leaf_mids`/).returnsRows({
+      keyId,
+      name: 'mid',
+    });
+    db.expect(/UPSERT INTO `rs_leaves`/).returns([[]]);
+    LeafEntity.setExecutor(db.executor);
+    LeafMid.setExecutor(db.executor);
+    LeafKey.setExecutor(db.executor);
+
+    const leaf = (await LeafEntity.find({ id: OWNER }))!;
+    await leaf.loadRelations(['mid']);
+    expect(leaf.mid?.name).toBe('mid');
+
+    const next = new LeafEntity();
+    next.id = '11111111-1111-4111-8111-111111111111';
+    next.mid = leaf.mid;
+    await LeafEntity.insertMany([next]);
+
+    expect(db.calls[2].sql).toContain('`midKeyId`');
+    const bound = Object.values(db.calls[2].params).find(
+      (value) => (value as any)?.type?.constructor?.name === 'UuidType',
+    );
+    expect(bound).toBeDefined();
     db.assertComplete();
   });
 });

@@ -10,10 +10,29 @@ import {
   InverseOrder,
 } from './fixtures/relation_shadow/org-inverse.entity.js';
 import { YdbTransactionManager } from '../src/index.js';
+import {
+  YdbEntity,
+  YdbColumn,
+  YdbPrimaryColumn,
+  YdbBaseEntity,
+  ManyToOne,
+} from '../src/index.js';
 import { createScriptedExecutor } from './helpers/ydb-mock.js';
 
 const ORG_A = '22222222-2222-4222-8222-222222222222';
 const USER = '5ad91505-d4f6-4a81-ab65-9dbc68cf4ed5';
+
+@YdbEntity('wide_filter_entities')
+class WideFilterEntity extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  id!: string;
+
+  @ManyToOne(() => Organization)
+  organization?: Organization;
+}
+for (let index = 0; index < 499; index += 1) {
+  YdbColumn('Utf8')(WideFilterEntity.prototype, `c${index}`);
+}
 
 describe('composite related filters', () => {
   afterEach(() => {
@@ -24,6 +43,7 @@ describe('composite related filters', () => {
     OrderLine.setExecutor(undefined);
     InverseOrganization.setExecutor(undefined);
     InverseOrder.setExecutor(undefined);
+    WideFilterEntity.setExecutor(undefined);
   });
 
   it('full composite identity becomes direct equality predicates: one source query', async () => {
@@ -310,6 +330,24 @@ describe('composite related filters', () => {
     db.assertComplete();
   });
 
+  it('keeps legacy explicit single-PK undefined predicates (R4-B1)', async () => {
+    const db = createScriptedExecutor();
+    db.expect(/SELECT .* FROM `memberships`/).returns([[]]);
+    db.expect(/SELECT .* FROM `memberships`/).returns([[]]);
+    MembershipEntity.setExecutor(db.executor);
+    UserEntity.setExecutor(db.executor);
+
+    await MembershipEntity.findAll({ user: { uuid: undefined } as any });
+    await MembershipEntity.findAll({
+      user: { uuid: { $eq: undefined } } as any,
+    });
+
+    for (const call of db.calls) {
+      expect(call.sql).toContain('`user_uuid` IN (SELECT `uuid` FROM `users`)');
+    }
+    db.assertComplete();
+  });
+
   it('keeps legacy operator predicates on explicit single-PK relations (R3-B2)', async () => {
     const db = createScriptedExecutor();
     db.expect(/SELECT .* FROM `memberships`/).returns([[]]);
@@ -336,7 +374,11 @@ describe('composite related filters', () => {
     Order.setExecutor(db.executor);
     Organization.setExecutor(db.executor);
 
-    const ids = Array.from({ length: 499 }, (_, index) => `id-${index}`);
+    const ids = Array.from(
+      { length: 499 },
+      (_, index) =>
+        `00000000-0000-4000-8000-${String(index).padStart(12, '0')}`,
+    );
     await expect(
       Order.findAll({
         organization: { name: 'Acme' },
@@ -346,6 +388,58 @@ describe('composite related filters', () => {
     expect(
       db.calls.some((call) => call.sql.includes('FROM `shadow_orders`')),
     ).toBe(false);
+    db.assertComplete();
+  });
+
+  it('probe budget is independent of predicate order and zero matches stay valid (R4-M1)', async () => {
+    const db = createScriptedExecutor();
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      db.expect(/SELECT DISTINCT .* FROM `shadow_organizations`/).returns([[]]);
+      db.expect(/SELECT .* FROM `shadow_orders`/).returns([[]]);
+    }
+    Order.setExecutor(db.executor);
+    Organization.setExecutor(db.executor);
+
+    const ids = Array.from(
+      { length: 499 },
+      (_, index) =>
+        `00000000-0000-4000-8000-${String(index).padStart(12, '0')}`,
+    );
+    await Order.findAll({
+      organization: { name: 'none' },
+      id: { $in: ids },
+    });
+    await Order.findAll({
+      id: { $in: ids },
+      organization: { name: 'none' },
+    });
+
+    const sourceCalls = [db.calls[1], db.calls[3]];
+    for (const call of sourceCalls) {
+      expect(Object.keys(call.params)).toHaveLength(499);
+      expect(call.sql).toContain('1 = 0');
+    }
+    db.assertComplete();
+  });
+
+  it('applies the parameter cap to the completed SET statement (R4-M1)', async () => {
+    const db = createScriptedExecutor();
+    db.expect(/SELECT DISTINCT .* FROM `shadow_organizations`/).returnsRows({
+      id: ORG_A,
+      region_id: 'eu',
+    });
+    WideFilterEntity.setExecutor(db.executor);
+    Organization.setExecutor(db.executor);
+
+    const patch: Record<string, unknown> = {};
+    for (let index = 0; index < 499; index += 1) {
+      patch[`c${index}`] = 'v';
+    }
+
+    await expect(
+      WideFilterEntity.updateBy({ organization: { name: 'Acme' } }, patch),
+    ).rejects.toThrow(/501 parameters.*500/);
+    expect(db.calls.some((call) => call.sql.startsWith('UPDATE'))).toBe(false);
     db.assertComplete();
   });
 

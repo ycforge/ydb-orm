@@ -8,6 +8,7 @@ import {
   ManyToOne,
   OneToMany,
   EagerLoad,
+  AfterFind,
   getOrCreateRepository,
 } from '../src/index.js';
 import { Organization } from './fixtures/relation_shadow/organization.entity.js';
@@ -73,11 +74,18 @@ class B2Parent extends YdbBaseEntity {
 
 @YdbEntity('shadow_b2_children')
 class B2Child extends YdbBaseEntity {
+  static afterFindCount = 0;
+
   @YdbPrimaryColumn('Uuid')
   id!: string;
 
   @ManyToOne(() => B2Parent, { primary: true })
   parent?: B2Parent;
+
+  @AfterFind
+  onAfterFind(): void {
+    B2Child.afterFindCount += 1;
+  }
 }
 
 const ORG_A = '22222222-2222-4222-8222-222222222222';
@@ -390,12 +398,14 @@ describe('composite relation loading', () => {
       { id: upper, parentId: ORG_A },
     );
     B2Child.setExecutor(db.executor);
+    B2Child.afterFindCount = 0;
 
     const rows = await getOrCreateRepository(
       B2Child,
     ).persistence.fetchByColumnIn('id', [lower]);
 
     expect(rows).toHaveLength(1);
+    expect(B2Child.afterFindCount).toBe(1);
     db.assertComplete();
   });
 

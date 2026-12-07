@@ -586,7 +586,7 @@ describe('updateBy() / deleteBy()', () => {
 
       await expect(
         MembershipEntity.deleteBy({ user: { uuid: undefined } }),
-      ).rejects.toThrow(/RELATION_VALUE_INCOMPLETE/);
+      ).rejects.toThrow(/no effective WHERE condition.*full-table delete/);
       expect(mock.queries).toHaveLength(0);
     });
 
