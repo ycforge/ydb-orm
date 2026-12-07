@@ -35,6 +35,7 @@ import {
 } from './resolve-join-table.js';
 import { valueIdentityKey } from '../core/value-identity.js';
 import { resolveRelationJoin } from './relation-join-columns.js';
+import { getPhysicalPrimaryKeys } from './relation-join-columns.js';
 import {
   physicalTupleKey,
   readOwnedTuple,
@@ -215,7 +216,9 @@ export class YdbEntityRelations<T extends YdbBaseEntity> {
     const ownerPkType = joinTable.ownerColumnType;
     const inverseColumn = joinTable.inverseColumn;
     const ownerColumn = joinTable.ownerColumn;
-    const targetPkField = getPrimaryKey(Target);
+    const targetPkField = getPhysicalPrimaryKeys(
+      getYdbEntityMetadata(Target)!,
+    )[0];
 
     const result = new Map<string, YdbBaseEntity[]>();
     // Shared cache of inverse entities: one instance per PK across chunks.
@@ -267,7 +270,10 @@ export class YdbEntityRelations<T extends YdbBaseEntity> {
           hydration,
         );
         for (const entity of relatedEntities) {
-          byInversePk.set(relationKey((entity as any)[targetPkField]), entity);
+          byInversePk.set(
+            relationKey(readPhysicalKeyComponents(Target, entity)[0]?.stored),
+            entity,
+          );
         }
       }
 
@@ -564,8 +570,6 @@ export class YdbEntityRelations<T extends YdbBaseEntity> {
     }
 
     if (rel.type === 'many-to-many') {
-      const pkField = getPrimaryKey(constructor);
-
       const joinTable = resolveManyToManyJoinTable(constructor, rel);
       if (!joinTable) {
         if (strict) {
@@ -578,21 +582,29 @@ export class YdbEntityRelations<T extends YdbBaseEntity> {
         return [];
       }
 
+      const ownerKeys = items.map((item) =>
+        readPhysicalKeyComponents(constructor, item as Record<string, any>),
+      );
       if (strict) {
-        for (const item of items) {
-          if ((item as any)[pkField] === undefined) {
+        for (const components of ownerKeys) {
+          const missing = components.find(
+            (component) =>
+              !component.present ||
+              component.value === undefined ||
+              component.value === null,
+          );
+          if (missing) {
             throw new Error(
               `Cannot load many-to-many relation "${rel.propertyKey}": ` +
-                `primary key "${pkField}" is undefined on ${constructor.name}`,
+                `primary key "${missing.field}" is undefined on ${constructor.name}`,
             );
           }
         }
       }
 
+      const ownerValues = ownerKeys.map((components) => components[0]?.stored);
       const pks = dedupeInValues(
-        items
-          .map((item) => (item as any)[pkField])
-          .filter((v) => v !== undefined && v !== null),
+        ownerValues.filter((value) => value !== undefined && value !== null),
       );
       if (!pks.length && !strict) return [];
 
@@ -606,9 +618,13 @@ export class YdbEntityRelations<T extends YdbBaseEntity> {
         hydration,
       );
 
-      for (const item of items) {
-        const group = related.get(relationKey((item as any)[pkField]));
-        (item as any)[rel.propertyKey] = group ? [...group] : [];
+      for (let index = 0; index < items.length; index += 1) {
+        const value = ownerValues[index];
+        const group =
+          value !== undefined && value !== null
+            ? related.get(relationKey(value))
+            : undefined;
+        (items[index] as any)[rel.propertyKey] = group ? [...group] : [];
       }
 
       // Unique target instances (by reference): one tag shared by several

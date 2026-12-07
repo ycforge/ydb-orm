@@ -40,8 +40,9 @@ function enumFor(
 }
 
 /**
- * Converts an entity-facing value to the value actually stored by YDB.
- * Idempotent for values that already are storage values (`Int32` enum index).
+ * Converts an entity-facing enum value (label/name) to the value actually
+ * stored by YDB. The input must be entity-facing: raw `Int32` ordinals are not
+ * interpreted and must be used directly where a stored value is expected.
  */
 export function convertEnumToStorage(
   value: unknown,
