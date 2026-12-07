@@ -105,7 +105,6 @@ import {
   mergeStoredPhysicalKey,
   mergeStoredRelationTuple,
   replaceStoredState,
-  syncStoredPhysicalKeyRefs,
   cloneStoredValue,
 } from './relation-stored-state.js';
 import { canonicalStoredValue } from '../core/canonical-value.js';
@@ -850,7 +849,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         const original = source
           ? lazyOriginalBindings.get(source)?.get(ef.propertyKey)
           : undefined;
-        if (original !== this.lazyBinding(meta, aadEntity, ef)) {
+        if (original !== this.lazyBinding(meta, aadEntity, ef, physicalKey)) {
           throw new Error(
             `Cannot save lazy encrypted field "${ef.propertyKey}" after changing its primary key or AAD. Decrypt it before changing the binding.`,
           );
@@ -2479,7 +2478,11 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
   }
 
   /** Refreshes the input instance from a RETURNING row after a write. */
-  private refreshAfterWrite(entity: object, row: Record<string, any>): void {
+  private refreshAfterWrite(
+    entity: object,
+    row: Record<string, any>,
+    preparedRefs?: Readonly<Record<string, unknown>>,
+  ): void {
     const shadow = new Map<string, unknown>();
     for (const column of getShadowJoinColumns(this.entityClass)) {
       if (Object.hasOwn(row, column.databaseName)) {
@@ -2487,10 +2490,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       }
     }
     setShadowValues(entity, shadow);
-    replaceStoredState(entity, row, this.entityClass);
-    // The application keeps mutating its instance, not the returned row:
-    // re-bind captured-key references to the instance's current own fields.
-    syncStoredPhysicalKeyRefs(entity);
+    replaceStoredState(entity, row, this.entityClass, preparedRefs);
   }
 
   /** Makes the bound/recorded insert PK equal to the prepared relation tuple. */
@@ -2605,12 +2605,30 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     return this.clonePhysicalKey(storedState);
   }
 
+  /**
+   * Captures the physical-key component references as they are at preparation
+   * time. These are carried through the async write so post-write capture can
+   * distinguish an in-place mutation from a replacement performed later.
+   */
+  private capturePreparedPhysicalKeyRefs(
+    entity: Record<string, any>,
+  ): Record<string, unknown> {
+    const refs: Record<string, unknown> = {
+      ...(getStoredPhysicalKeyRefs(entity) ?? {}),
+    };
+    for (const field of this.getPkFields(this.getMeta())) {
+      if (Object.hasOwn(entity, field)) refs[field] = entity[field];
+    }
+    return refs;
+  }
+
   /** Updates the stored physical/relation tuple after a successful write. */
   private applyStoredPlan(
     instance: object,
     plans: readonly RelationWritePlan[],
     pkFilter: Record<string, any>,
     relationValues: ReadonlyMap<string, unknown>,
+    preparedRefs?: Readonly<Record<string, unknown>>,
   ): void {
     for (const plan of plans) {
       const tuple = new Map<string, unknown>();
@@ -2620,7 +2638,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       }
       mergeStoredRelationTuple(instance, plan.relation.propertyKey, tuple);
     }
-    mergeStoredPhysicalKey(instance, pkFilter);
+    mergeStoredPhysicalKey(instance, pkFilter, preparedRefs);
   }
 
   private resolveReadCache(
@@ -3407,6 +3425,9 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       entityValues,
       pkFilter,
     );
+    const preparedRefs = this.capturePreparedPhysicalKeyRefs(
+      entity as Record<string, any>,
+    );
     const data = await this.encryptEntity(
       entityValues,
       entity,
@@ -3434,7 +3455,13 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     await this.executeQuery(query, options);
 
     this.applyShadowPlan(entity, relationValues);
-    this.applyStoredPlan(entity, relationPlans, pkFilter, relationValues);
+    this.applyStoredPlan(
+      entity,
+      relationPlans,
+      pkFilter,
+      relationValues,
+      preparedRefs,
+    );
     await this.callHooks('afterInsert', entity);
     await this.evictAfterWrite(undefined, options, pkFilter);
 
@@ -3512,6 +3539,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       );
     }
 
+    const preparedRefs = this.capturePreparedPhysicalKeyRefs(entityRecord);
     const data = await this.encryptEntity(
       entityValues,
       entity,
@@ -3561,7 +3589,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       );
     }
     await this.decryptResult(raw);
-    this.refreshAfterWrite(entity, raw);
+    this.refreshAfterWrite(entity, raw, preparedRefs);
     await this.evictAfterWrite(undefined, options, pkFilter);
     return this.instantiate(raw);
   }
@@ -3653,6 +3681,9 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         aadValues,
         pkFilter,
         lazyFields: this.lazyPendingFields(entity),
+        preparedRefs: this.capturePreparedPhysicalKeyRefs(
+          entity as Record<string, any>,
+        ),
       };
     });
     const planValues = prepared.map((row) => row.relationValues);
@@ -3750,6 +3781,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         prepared[index].plans,
         pkFilters[index],
         planValues[index],
+        prepared[index].preparedRefs,
       );
     });
 

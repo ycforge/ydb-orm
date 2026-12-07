@@ -104,9 +104,18 @@ export function replaceStoredState(
   instance: object,
   row: Record<string, any>,
   entityClass: typeof YdbBaseEntity,
+  references?: Readonly<Record<string, unknown>>,
 ): void {
   states.delete(instance);
   captureStoredState(instance, row, entityClass);
+  if (references) {
+    const state = stateOf(instance);
+    for (const [field, reference] of Object.entries(references)) {
+      if (state.physicalKey.has(field)) {
+        state.physicalKeyRefs.set(field, reference);
+      }
+    }
+  }
 }
 
 /** Stored physical key values, when the instance came from a read/write. */
@@ -133,6 +142,10 @@ export function getStoredPhysicalKeyRefs(
 /**
  * Re-binds captured-key references to the instance's current own fields after
  * a write: the application keeps mutating the instance, not the returned row.
+ *
+ * Deprecated in favour of passing the references captured at preparation time;
+ * reading the live instance after async work can misclassify a replacement as
+ * an in-place mutation.
  */
 export function syncStoredPhysicalKeyRefs(instance: object): void {
   const state = states.get(instance);
@@ -174,11 +187,14 @@ export function mergeStoredRelationTuple(
 export function mergeStoredPhysicalKey(
   instance: object,
   values: Record<string, unknown>,
+  references?: Readonly<Record<string, unknown>>,
 ): void {
   const state = stateOf(instance);
   for (const [field, value] of Object.entries(values)) {
     state.physicalKey.set(field, cloneStoredValue(value));
-    if (Object.hasOwn(instance, field)) {
+    if (references && Object.hasOwn(references, field)) {
+      state.physicalKeyRefs.set(field, references[field]);
+    } else if (!references && Object.hasOwn(instance, field)) {
       state.physicalKeyRefs.set(
         field,
         (instance as Record<string, unknown>)[field],
