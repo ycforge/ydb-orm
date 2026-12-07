@@ -543,11 +543,12 @@ Rules:
 - **Writes** — a full or partial target object is accepted; a partial object must
   contain the **whole** PK tuple (`{ id, region_id }`). `null` clears every
   component; an unset (`undefined`) property leaves the FK unchanged.
-- **Dangling reference** — when a shadow FK points to a missing row, the loaded
-  relation property is `null` (visible via `=== null`, `in`, `Object.keys()`,
-  `toJSON()`), but a `save()` without an application assignment does not clear
-  the stored FK. An explicit `null` assigned by the application clears every
-  component.
+- **Dangling reference** — when a shadow FK points to a missing row, the relation
+  property stays unset (`undefined`, absent from `Object.keys()`) so a later
+  `save()` cannot clear the stored FK. An explicit `null` assigned by the
+  application clears every component; an all-NULL stored tuple loads as `null`.
+  A projection without FK columns likewise leaves the relation unset and never
+  writes NULL.
 - **Explicit relations** — `@ManyToOne`/`@OneToOne` with a declared join column
   remain scalar-driven: a navigation object never writes, clears or conflicts
   with the declared scalar FK.

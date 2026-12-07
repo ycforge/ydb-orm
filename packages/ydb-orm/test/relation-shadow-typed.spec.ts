@@ -23,6 +23,7 @@ import {
   validateEntityMetadataIssues,
 } from '../src/index.js';
 import { Organization } from './fixtures/relation_shadow/organization.entity.js';
+import { Account } from './fixtures/relation_shadow/single-target.entity.js';
 import { Order } from './fixtures/relation_shadow/order.entity.js';
 import { OrderLine } from './fixtures/relation_shadow/order-line.entity.js';
 import { createScriptedExecutor } from './helpers/ydb-mock.js';
@@ -129,6 +130,21 @@ class ProjectedAdoptedOrder extends YdbBaseEntity {
 
   @ManyToOne(() => ScopeShadowOrg)
   target?: ScopeShadowOrg;
+}
+
+@YdbEntity('rs_mixed_adopted_owners')
+class MixedAdoptedOwner extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  id!: string;
+
+  @YdbColumn('Uuid')
+  organizationId!: string;
+
+  @YdbColumn('Utf8')
+  note!: string;
+
+  @ManyToOne(() => Organization)
+  organization?: Organization;
 }
 
 @YdbEntity('rs_shadow_only_targets')
@@ -328,6 +344,7 @@ describe('typed shadow relation writes and cache fidelity', () => {
       ScopeShadowOrg,
       ScopeShadowOwner,
       ProjectedAdoptedOrder,
+      MixedAdoptedOwner,
       OrderLine,
       ShadowOnlyTarget,
       ShadowOnlyOwner,
@@ -565,10 +582,12 @@ describe('typed shadow relation writes and cache fidelity', () => {
 
     const order = (await Order.findAll({}))[0];
     await order.loadRelations(['organization']);
-    expect(order.organization).toBeNull();
-    expect('organization' in order).toBe(true);
-    expect(Object.keys(order)).toContain('organization');
-    expect(JSON.parse(JSON.stringify(order)).organization).toBeNull();
+    expect(order.organization).toBeUndefined();
+    expect('organization' in order).toBe(false);
+    expect(Object.keys(order)).not.toContain('organization');
+    expect(JSON.parse(JSON.stringify(order))).not.toHaveProperty(
+      'organization',
+    );
 
     order.title = 'new';
     await Order.save(order);
@@ -604,7 +623,7 @@ describe('typed shadow relation writes and cache fidelity', () => {
 
     const order = (await Order.findAll({}))[0];
     await order.loadRelations(['organization']);
-    expect(order.organization).toBeNull();
+    expect(order.organization).toBeUndefined();
 
     order.organization = null as any;
     await Order.save(order);
@@ -685,7 +704,7 @@ describe('typed shadow relation writes and cache fidelity', () => {
 
     const line = (await OrderLine.findAll({}))[0];
     await line.loadRelations(['organization']);
-    expect(line.organization).toBeNull();
+    expect(line.organization).toBeUndefined();
 
     await OrderLine.insertMany([line]);
 
@@ -744,13 +763,209 @@ describe('typed shadow relation writes and cache fidelity', () => {
 
     const order = (await Order.findAll({}))[0];
     await order.loadRelations(['organization']);
-    expect(order.organization).toBeNull();
+    expect(order.organization).toBeUndefined();
 
     await Order.insertMany([order]);
 
     const insert = db.calls[2];
     expect(insert.sql).not.toContain('organizationId');
     expect(insert.sql).not.toContain('organizationRegionId');
+    db.assertComplete();
+  });
+
+  it('keeps an untouched implicit adopted relation while the scalar changes (R9)', async () => {
+    const accountId = '22222222-2222-4222-8222-222222222222';
+    const nextAccountId = '33333333-3333-4333-8333-333333333333';
+    const orderId = '11111111-1111-4111-8111-111111111111';
+    const db = createScriptedExecutor();
+    db.expect(/SELECT .* FROM `shadow_orders`/).returnsRows({
+      id: orderId,
+      title: 'old',
+      accountId,
+    });
+    db.expect(/SELECT .* FROM `shadow_accounts`/).returnsRows({
+      id: accountId,
+      label: 'main',
+    });
+    db.expect(/UPDATE `shadow_orders`/).returnsRows({
+      id: orderId,
+      title: 'new',
+      accountId,
+    });
+    db.expect(/UPDATE `shadow_orders`/).returnsRows({
+      id: orderId,
+      title: 'new',
+      accountId: nextAccountId,
+    });
+    Order.setExecutor(db.executor);
+    Account.setExecutor(db.executor);
+
+    const order = (await Order.findAll({}))[0];
+    await order.loadRelations(['account']);
+    expect(order.account?.label).toBe('main');
+
+    order.title = 'new';
+    await Order.save(order);
+    expect(db.calls[2].sql).not.toContain('accountId = NULL');
+
+    order.accountId = nextAccountId;
+    await Order.save(order);
+    const update = db.calls[3];
+    const bound = update.params.accountId as any;
+    const expected = mapToYdb('Uuid', nextAccountId) as any;
+    expect(bound.low128).toBe(expected.low128);
+    expect(bound.high128).toBe(expected.high128);
+    db.assertComplete();
+  });
+
+  it('rejects an application object conflicting with an adopted scalar (R9)', async () => {
+    const accountId = '22222222-2222-4222-8222-222222222222';
+    const otherId = '33333333-3333-4333-8333-333333333333';
+    const orderId = '11111111-1111-4111-8111-111111111111';
+    const db = createScriptedExecutor();
+    db.expect(/SELECT .* FROM `shadow_orders`/).returnsRows({
+      id: orderId,
+      title: 'old',
+      accountId,
+    });
+    db.expect(/SELECT .* FROM `shadow_accounts`/).returnsRows({
+      id: accountId,
+      label: 'main',
+    });
+    Order.setExecutor(db.executor);
+    Account.setExecutor(db.executor);
+
+    const order = (await Order.findAll({}))[0];
+    await order.loadRelations(['account']);
+    order.account = { id: otherId } as Account;
+
+    await expect(Order.save(order)).rejects.toThrow(/RELATION_VALUE_CONFLICT/);
+    expect(db.calls).toHaveLength(2);
+    db.assertComplete();
+  });
+
+  it('keeps a pending app assignment across loadRelations (R9)', async () => {
+    const orderId = '11111111-1111-4111-8111-111111111111';
+    const db = createScriptedExecutor();
+    db.expect(/SELECT .* FROM `shadow_orders`/).returnsRows({
+      id: orderId,
+      title: 'old',
+      organizationId: STATE,
+      organizationRegionId: 'eu',
+    });
+    db.expect(/SELECT .* FROM `shadow_organizations`/).returns([[]]);
+    db.expect(/SELECT .* FROM `shadow_organizations`/).returnsRows({
+      id: ORG_B,
+      region_id: 'us',
+      name: 'New',
+    });
+    db.expect(/UPDATE `shadow_orders`/).returnsRows({
+      id: orderId,
+      title: 'old',
+      organizationId: ORG_B,
+      organizationRegionId: 'us',
+    });
+    Order.setExecutor(db.executor);
+    Organization.setExecutor(db.executor);
+
+    const order = (await Order.findAll({}))[0];
+    await order.loadRelations(['organization']);
+    expect(order.organization).toBeUndefined();
+
+    order.organization = { id: ORG_B, region_id: 'us' } as Organization;
+    await order.loadRelations(['organization']);
+    expect(order.organization?.name).toBe('New');
+
+    await Order.save(order);
+    const update = db.calls[3];
+    const bound = update.params.organizationId as any;
+    const expected = mapToYdb('Uuid', ORG_B) as any;
+    expect(bound.low128).toBe(expected.low128);
+    expect((update.params.organizationRegionId as any).value).toBe('us');
+    db.assertComplete();
+  });
+
+  it('validates a partial adopted declared tuple even with untouched loader nav (R9)', async () => {
+    const orderId = '11111111-1111-4111-8111-111111111111';
+    const db = createScriptedExecutor();
+    db.expect(/SELECT .* FROM `rs_mixed_adopted_owners`/).returnsRows({
+      id: orderId,
+      organizationId: STATE,
+      organizationRegionId: 'eu',
+      note: 'old',
+    });
+    db.expect(/SELECT .* FROM `shadow_organizations`/).returnsRows({
+      id: STATE,
+      region_id: 'eu',
+      name: 'Acme',
+    });
+    MixedAdoptedOwner.setExecutor(db.executor);
+    Organization.setExecutor(db.executor);
+
+    const owner = (await MixedAdoptedOwner.findAll({}))[0];
+    await owner.loadRelations(['organization']);
+    expect(owner.organization?.name).toBe('Acme');
+
+    await expect(MixedAdoptedOwner.save(owner)).rejects.toThrow(
+      /RELATION_VALUE_INCOMPLETE/,
+    );
+    expect(db.calls.some((call) => call.sql.startsWith('UPDATE'))).toBe(false);
+    db.assertComplete();
+  });
+
+  it('survives freeze, Reflect.set, Object.assign and descriptor replacement (R9)', async () => {
+    const orderId = '11111111-1111-4111-8111-111111111111';
+    const db = createScriptedExecutor();
+    db.expect(/SELECT .* FROM `shadow_orders`/).returnsRows({
+      id: orderId,
+      title: 'old',
+      organizationId: STATE,
+      organizationRegionId: 'eu',
+    });
+    db.expect(/SELECT .* FROM `shadow_organizations`/).returnsRows({
+      id: STATE,
+      region_id: 'eu',
+      name: 'Acme',
+    });
+    db.expect(/UPDATE `shadow_orders`/).returnsRows({
+      id: orderId,
+      title: 'old',
+      organizationId: ORG_B,
+      organizationRegionId: 'us',
+    });
+    db.expect(/UPDATE `shadow_orders`/).returnsRows({
+      id: orderId,
+      title: 'old',
+      organizationId: ORG_B,
+      organizationRegionId: 'us',
+    });
+    Order.setExecutor(db.executor);
+    Organization.setExecutor(db.executor);
+
+    const order = (await Order.findAll({}))[0];
+    await order.loadRelations(['organization']);
+    expect(
+      Reflect.set(order, 'organization', {
+        id: ORG_B,
+        region_id: 'us',
+      }),
+    ).toBe(true);
+    await Order.save(order);
+    expect(db.calls[2].sql).toContain('`organizationId`');
+
+    Object.assign(order, {
+      organization: { id: ORG_B, region_id: 'us' } as Organization,
+    });
+    Object.defineProperty(order, 'organization', {
+      value: { id: ORG_B, region_id: 'us' },
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+    Object.freeze(order);
+    expect(Object.isFrozen(order)).toBe(true);
+    await Order.save(order);
+    expect(db.calls[3].sql).toContain('`organizationId`');
     db.assertComplete();
   });
 
