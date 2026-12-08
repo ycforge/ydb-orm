@@ -1342,6 +1342,90 @@ describe('YdbEncryptionManager createMissingTek', () => {
     ).toBe(false);
   });
 
+  it('fails retries when a duplicate is inside the replayed prefix', async () => {
+    const db = createScriptedExecutor();
+    const { manager } = createManagerHarness({ db });
+    const secondId = '11111111-1111-4111-8111-111111111111';
+    const secondPk = `["pk:v1",[["id","Uuid","${secondId}"]]]`;
+    const laterId = '22222222-2222-4222-8222-222222222222';
+    const sourceId = 'stream-prefix-duplicate';
+    async function* source() {
+      await Promise.resolve();
+      yield { id: ORG_ID };
+      yield { id: ORG_ID };
+      yield { id: secondId };
+      yield { id: laterId };
+    }
+    db.expect(SELECT_JOB)
+      .outsideTransaction()
+      .returnsRows(
+        tekJob({
+          target: { keyspace: 'mgr-org', tenantSource: 'async', sourceId },
+          overrides: {
+            state: 'failed',
+            fencing_token: 4n,
+            checkpoint: secondPk,
+          },
+        }),
+      );
+    const handle = await manager.createMissingTek({
+      keyspace: 'mgr-org',
+      tenants: source(),
+      reattach: { jobId: 'job-1', sourceId },
+    });
+
+    const job = tekJob({
+      target: { keyspace: 'mgr-org', tenantSource: 'async', sourceId },
+      overrides: {
+        state: 'failed',
+        fencing_token: 4n,
+        checkpoint: secondPk,
+      },
+    });
+    const running = tekJob({
+      target: { keyspace: 'mgr-org', tenantSource: 'async', sourceId },
+      overrides: {
+        state: 'running',
+        fencing_token: 5n,
+        lease_owner: 'worker-1',
+        checkpoint: secondPk,
+      },
+    });
+    db.expect(SELECT_JOB).outsideTransaction().returnsRows(job);
+    db.expect(SELECT_JOB).outsideTransaction().returnsRows(job);
+    db.expect(SELECT_JOB).inTransaction().returnsRows(job);
+    db.expect(CLAIM_UPDATE).inTransaction().returnsRows({ fencing_token: 5n });
+    // Every retry fails on the same corrupt prefix without consuming the suffix.
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      db.expect(SELECT_JOB).inTransaction().returnsRows(running);
+      db.expect(SELECT_JOB).outsideTransaction().returnsRows(running);
+    }
+    db.expect(FAIL_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
+    db.expect(INSERT_AUDIT).inTransaction().returnsRows();
+
+    const result = await handle.run();
+
+    db.assertComplete();
+    expect(result.state).toBe('failed');
+    expect(
+      db.calls.some((call) =>
+        call.sql.startsWith('INSERT INTO `mgr_org_tenant_keys`'),
+      ),
+    ).toBe(false);
+    const serialized = (value: unknown) =>
+      JSON.stringify(value, (_key, item: unknown) =>
+        typeof item === 'bigint' ? item.toString() : item,
+      );
+    expect(
+      db.calls.some(
+        (call) =>
+          call.params.r0_id !== undefined &&
+          serialized(call.params.r0_id) ===
+            serialized(mapToYdb('Uuid', laterId)),
+      ),
+    ).toBe(false);
+  });
+
   it('rejects an empty explicit tenant list before registering a job', async () => {
     const db = createScriptedExecutor();
     const { manager } = createManagerHarness({ db });

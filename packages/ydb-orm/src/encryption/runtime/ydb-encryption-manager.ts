@@ -2952,6 +2952,13 @@ class CreateMissingTekHandler implements YdbJobRunHandler {
    * reattachment can always resume unambiguously.
    */
   private readonly seen = new Set<string>();
+  /**
+   * Sticky failure of the streamed source itself (e.g. a duplicate inside the
+   * replayed committed prefix). The iterator is already advanced when this is
+   * detected, so every retry must fail the same way instead of continuing
+   * past the corrupt prefix.
+   */
+  private fatalSourceError?: Error;
   private pending?: {
     identities: YdbTenantIdentity[];
     done: boolean;
@@ -3176,6 +3183,9 @@ class CreateMissingTekHandler implements YdbJobRunHandler {
     checkpoint: string | undefined,
     signal: AbortSignal | undefined,
   ): Promise<{ identities: YdbTenantIdentity[]; done: boolean }> {
+    if (this.fatalSourceError !== undefined) {
+      throw this.fatalSourceError;
+    }
     if (!this.iterable) {
       stateInvalid(
         `createMissingTek job of keyspace "${this.descriptor.name}" has no tenant source`,
@@ -3201,11 +3211,13 @@ class CreateMissingTekHandler implements YdbJobRunHandler {
         if (checkpoint !== undefined) {
           if (this.seen.has(identity.primaryKeyValue)) {
             // A replayed prefix must be strictly unique too: otherwise the
-            // committed checkpoint does not identify one occurrence.
-            throw new Error(
+            // committed checkpoint does not identify one occurrence. The
+            // iterator already advanced, so retain the failure across retries.
+            this.fatalSourceError = new Error(
               'createMissingTek replayed stream repeated an identity before the ' +
                 'persisted checkpoint',
             );
+            throw this.fatalSourceError;
           }
           this.seen.add(identity.primaryKeyValue);
           if (identity.primaryKeyValue !== checkpoint) {
