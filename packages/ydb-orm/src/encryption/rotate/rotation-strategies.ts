@@ -852,12 +852,12 @@ async function resolveEscrow(
   if (!manifest.sink) return undefined;
   const rewrapWith = manifest.rewrapWith;
   if (manifest.outputPath !== undefined) {
-    // Durable ownership marker decides create-vs-append; job state only gates
-    // creating an export when no marker exists (a committed job must never
-    // start an empty replacement).
-    // Committed export-bearing progress, not job state: a first run that
-    // failed on a temporary filesystem error may still create its export.
-    const committed = job.rowsProcessed > 0 || job.checkpoint !== undefined;
+    // Durable ownership marker decides create-vs-append. Creation without a
+    // marker is gated on actual export-bearing progress (rewritten rows), not
+    // on job state or a checkpoint from a batch that skipped every row: a
+    // failed first run may retry creation, while a job that produced retired
+    // records must never start an empty replacement.
+    const committed = job.rowsProcessed > 0;
     const sink = await openOwnedRetiredEekSink({
       path: manifest.outputPath,
       jobId: job.jobId,
