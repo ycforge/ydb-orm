@@ -1,5 +1,6 @@
 import 'reflect-metadata';
 import { describe, expect, it } from '@jest/globals';
+import { Type_PrimitiveTypeId } from '@ydbjs/api/value';
 import {
   ENVELOPE_COLUMN,
   ENVELOPE_SCHEME_COLUMN,
@@ -13,6 +14,7 @@ import {
   buildEntityEnvelopeColumns,
   buildExpectedSchemas,
   buildExpectedTableSchema,
+  buildJobExpectedTableSchema,
   ensureTable,
   generateCreateTableYql,
   getYdbEntityMetadata,
@@ -356,5 +358,35 @@ describe('migration plan for encryption schema (contract M.2)', () => {
     expect(statement).toContain('CREATE TABLE `region_tenant_keys`');
     expect(statement).toContain('CREATE TABLE `ydb_encryption_jobs`');
     expect(statement).toContain('CREATE TABLE `ydb_encryption_audit`');
+  });
+
+  it('upgrades an existing job table with a nullable verification_state column', () => {
+    const expected = buildJobExpectedTableSchema();
+    const typeIds: Record<string, Type_PrimitiveTypeId> = {
+      Utf8: Type_PrimitiveTypeId.UTF8,
+      Timestamp: Type_PrimitiveTypeId.TIMESTAMP,
+      Int64: Type_PrimitiveTypeId.INT64,
+    };
+    // An existing job table created before verification progress existed.
+    const columns = new Map<string, Type_PrimitiveTypeId>();
+    for (const [column, type] of Object.entries(expected.columns)) {
+      if (column !== 'verification_state') {
+        columns.set(column, typeIds[type]);
+      }
+    }
+    expect(columns.has('verification_state')).toBe(false);
+
+    const plan = planMigration(
+      [expected],
+      [{ columns, primaryKey: ['job_id'], indexes: [] }],
+    );
+
+    expect(plan.up).toEqual([
+      'ALTER TABLE `ydb_encryption_jobs` ADD COLUMN `verification_state` Utf8?',
+    ]);
+    expect(plan.down).toEqual([
+      'ALTER TABLE `ydb_encryption_jobs` DROP COLUMN `verification_state`',
+    ]);
+    expect(plan.warnings).toEqual([]);
   });
 });
