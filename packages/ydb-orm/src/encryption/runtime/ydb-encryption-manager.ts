@@ -347,7 +347,7 @@ export const DEFAULT_STREAM_IDENTITY_BUDGET = 100_000;
  * without limit.
  */
 export function assertStreamIdentityBudget(size: number, budget: number): void {
-  if (size < budget) return;
+  if (size <= budget) return;
   throw new YdbEncryptionError(
     'ENCRYPTION_JOB_STATE_INVALID',
     `createMissingTek stream exceeded the ${budget}-identity ` +
@@ -3014,7 +3014,7 @@ class CreateMissingTekHandler implements YdbJobRunHandler {
    */
   private trackIdentity(identity: string): void {
     if (this.seen.has(identity)) return;
-    assertStreamIdentityBudget(this.seen.size, this.identityBudget);
+    assertStreamIdentityBudget(this.seen.size + 1, this.identityBudget);
     this.seen.add(identity);
   }
 
@@ -3057,6 +3057,15 @@ class CreateMissingTekHandler implements YdbJobRunHandler {
         );
       }
       batchIdentities.add(identity.primaryKeyValue);
+    }
+    if (this.source === 'async') {
+      // Check the whole batch BEFORE any fallible write: a post-commit check
+      // would allow an over-budget batch to commit or a final batch to finish
+      // unvalidated.
+      assertStreamIdentityBudget(
+        this.seen.size + batchIdentities.size,
+        this.identityBudget,
+      );
     }
     for (const identity of batch.identities) {
       signal?.throwIfAborted();

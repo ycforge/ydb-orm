@@ -1265,6 +1265,62 @@ describe('YdbEncryptionManager createMissingTek', () => {
     ).toBe(false);
   });
 
+  it('rejects an over-budget streamed batch before any key write', async () => {
+    const db = createScriptedExecutor();
+    const { manager } = createManagerHarness({
+      db,
+      managerOptions: { streamIdentityBudget: 1 },
+    });
+    const secondId = '11111111-1111-4111-8111-111111111111';
+    async function* source() {
+      await Promise.resolve();
+      yield { id: ORG_ID };
+      yield { id: secondId };
+    }
+    expectJobDedupeLookup(db);
+    db.expect(INSERT_JOB).inTransaction().returnsRows();
+    db.expect(INSERT_AUDIT).inTransaction().returnsRows();
+    const handle = await manager.createMissingTek({
+      keyspace: 'mgr-org',
+      tenants: source(),
+      sourceId: 'budget-stream',
+      batchSize: 2,
+    });
+
+    const target = {
+      keyspace: 'mgr-org',
+      tenantSource: 'async',
+      sourceId: 'budget-stream',
+    };
+    const job = tekJob({ target });
+    const running = tekJob({
+      target,
+      overrides: {
+        state: 'running',
+        fencing_token: 1n,
+        lease_owner: 'worker-1',
+      },
+    });
+    db.expect(SELECT_JOB).outsideTransaction().returnsRows(job);
+    db.expect(SELECT_JOB).outsideTransaction().returnsRows(job);
+    db.expect(SELECT_JOB).inTransaction().returnsRows(job);
+    db.expect(CLAIM_UPDATE).inTransaction().returnsRows({ fencing_token: 1n });
+    // The whole batch is rejected before any key write; a budget checked only
+    // after commit would insert both rows here.
+    db.expect(SELECT_JOB).inTransaction().returnsRows(running);
+
+    await expect(handle.run()).rejects.toThrow(
+      /exceeded the 1-identity duplicate-tracking budget/,
+    );
+
+    db.assertComplete();
+    expect(
+      db.calls.some((call) =>
+        call.sql.startsWith('INSERT INTO `mgr_org_tenant_keys`'),
+      ),
+    ).toBe(false);
+  });
+
   it('validates the replayed stream prefix through the committed checkpoint', async () => {
     const db = createScriptedExecutor();
     const { manager } = createManagerHarness({ db });
