@@ -69,8 +69,8 @@ import {
 } from '../runtime/entity-envelope-access.js';
 import {
   buildRetiredEekRecord,
+  openOwnedRetiredEekSink,
   rewrapRetiredEekForArchival,
-  YdbJsonlRetiredEekSink,
 } from '../escrow/jsonl-sink.js';
 import type {
   YdbRetiredEekRecord,
@@ -852,13 +852,18 @@ async function resolveEscrow(
   if (!manifest.sink) return undefined;
   const rewrapWith = manifest.rewrapWith;
   if (manifest.outputPath !== undefined) {
-    const resumed =
+    // Durable ownership marker decides create-vs-append; job state only gates
+    // creating an export when no marker exists (a committed job must never
+    // start an empty replacement).
+    const committed =
       job.rowsProcessed > 0 ||
       job.checkpoint !== undefined ||
       job.state === 'failed';
-    const sink = resumed
-      ? await YdbJsonlRetiredEekSink.openAppend({ path: manifest.outputPath })
-      : await YdbJsonlRetiredEekSink.open({ path: manifest.outputPath });
+    const sink = await openOwnedRetiredEekSink({
+      path: manifest.outputPath,
+      jobId: job.jobId,
+      allowCreate: !committed,
+    });
     return {
       sink,
       ...(rewrapWith !== undefined ? { rewrapWith } : {}),

@@ -1,4 +1,4 @@
-import { open, type FileHandle } from 'node:fs/promises';
+import { open, readFile, unlink, type FileHandle } from 'node:fs/promises';
 import { YdbEncryptionError } from '../errors.js';
 import type {
   YdbMasterKeyProvider,
@@ -31,6 +31,13 @@ export const RETIRED_EEK_EXPORT_ID_PREFIX = 'v1:';
 
 /** Owner-only file mode for CLI escrow files (contract J.5). */
 export const RETIRED_EEK_FILE_MODE = 0o600;
+
+/** Job-to-export ownership marker format (durable ownership proof). */
+export const RETIRED_EEK_OWNER_FORMAT =
+  'ycforge.ydb-orm.retired-eek-export-owner/v1';
+
+/** Ownership sidecar suffix of a job-owned export file. */
+export const RETIRED_EEK_OWNER_SUFFIX = '.owner';
 
 type RetiredEekErrorCode =
   'ENCRYPTION_ESCROW_WRITE_FAILED' | 'ENCRYPTION_RECOVERY_INCOMPATIBLE';
@@ -689,26 +696,43 @@ export interface YdbRetiredEekRawHandle {
 export async function writeAllBytes(
   handle: YdbRetiredEekRawHandle,
   chunk: string,
+  startPosition?: number,
 ): Promise<void> {
   const buffer = Buffer.from(chunk, 'utf8');
   let offset = 0;
+  let position = startPosition;
   while (offset < buffer.length) {
     const { bytesWritten } = await handle.write(
       buffer,
       offset,
       buffer.length - offset,
-      null,
+      position ?? null,
     );
     if (!Number.isInteger(bytesWritten) || bytesWritten <= 0) {
       throw new Error('escrow file write made no progress');
     }
     offset += bytesWritten;
+    if (position !== undefined) position += bytesWritten;
   }
 }
 
-function fileHandle(handle: FileHandle): YdbRetiredEekFileHandle {
+async function fileHandle(
+  handle: FileHandle,
+  append: boolean,
+): Promise<YdbRetiredEekFileHandle> {
+  // Append handles continue at the current size; `write` uses explicit
+  // positions so a resumed export never overwrites existing records.
+  let position: number | undefined;
+  if (append) {
+    position = (await handle.stat()).size;
+  }
   return {
-    write: (chunk) => writeAllBytes(handle, chunk),
+    write: (chunk) => {
+      if (position === undefined) return writeAllBytes(handle, chunk);
+      const at = position;
+      position += Buffer.byteLength(chunk, 'utf8');
+      return writeAllBytes(handle, chunk, at);
+    },
     sync: async () => {
       await handle.sync();
     },
@@ -732,16 +756,18 @@ export const nodeRetiredEekFilePort: YdbRetiredEekFilePort = {
     } catch {
       // Best effort: not every platform/filesystem supports chmod.
     }
-    return fileHandle(handle);
+    return fileHandle(handle, false);
   },
   async openAppend(path, mode) {
-    const handle = await open(path, 'a', mode);
+    // `r+` never creates a missing export: a resume without its file must fail
+    // closed instead of starting an empty replacement.
+    const handle = await open(path, 'r+', mode);
     try {
       await handle.chmod(mode);
     } catch {
       // Best effort: not every platform/filesystem supports chmod.
     }
-    return fileHandle(handle);
+    return fileHandle(handle, true);
   },
 };
 
@@ -1091,6 +1117,171 @@ export class YdbJsonlRetiredEekSink implements YdbRetiredEekSink {
     if (tracked === undefined) return;
     tracked.refs -= 1;
     if (tracked.refs <= 0) this.identityRefs.delete(exportId);
+  }
+}
+
+interface RetiredEekOwnerRecord {
+  format: typeof RETIRED_EEK_OWNER_FORMAT;
+  jobId: string;
+  path: string;
+}
+
+function ownerFilePath(path: string): string {
+  return `${path}${RETIRED_EEK_OWNER_SUFFIX}`;
+}
+
+function parseOwnerFile(content: string, path: string): RetiredEekOwnerRecord {
+  let parsed: CanonicalJsonValue;
+  try {
+    parsed = parseCanonicalJson(content.trim());
+  } catch {
+    return fail(
+      'ENCRYPTION_ESCROW_WRITE_FAILED',
+      'escrow export ownership marker is not canonical JSON',
+      { path },
+    );
+  }
+  if (
+    !isRecord(parsed) ||
+    parsed.format !== RETIRED_EEK_OWNER_FORMAT ||
+    typeof parsed.jobId !== 'string' ||
+    parsed.jobId.length === 0 ||
+    parsed.path !== path
+  ) {
+    return fail(
+      'ENCRYPTION_ESCROW_WRITE_FAILED',
+      'escrow export ownership marker is invalid or belongs to another export',
+      { path },
+    );
+  }
+  return {
+    format: RETIRED_EEK_OWNER_FORMAT,
+    jobId: parsed.jobId,
+    path,
+  };
+}
+
+async function readOwnerFile(
+  path: string,
+): Promise<RetiredEekOwnerRecord | undefined> {
+  let content: string;
+  try {
+    content = await readFile(ownerFilePath(path), 'utf8');
+  } catch (error) {
+    if ((error as { code?: unknown } | undefined)?.code === 'ENOENT') {
+      return undefined;
+    }
+    return fail(
+      'ENCRYPTION_ESCROW_WRITE_FAILED',
+      `escrow export ownership could not be read: ${describeError(error)}`,
+      { path },
+    );
+  }
+  return parseOwnerFile(content, path);
+}
+
+async function createOwnerFile(
+  path: string,
+  jobId: string,
+): Promise<'created' | 'existing'> {
+  const content = `${canonicalJson({
+    format: RETIRED_EEK_OWNER_FORMAT,
+    jobId,
+    path,
+  })}
+`;
+  let handle: FileHandle;
+  try {
+    handle = await open(ownerFilePath(path), 'wx', RETIRED_EEK_FILE_MODE);
+  } catch (error) {
+    if ((error as { code?: unknown } | undefined)?.code === 'EEXIST') {
+      const existing = await readOwnerFile(path);
+      if (existing?.jobId === jobId) return 'existing';
+      return fail(
+        'ENCRYPTION_ESCROW_WRITE_FAILED',
+        'escrow export is owned by another job',
+        { path },
+      );
+    }
+    return fail(
+      'ENCRYPTION_ESCROW_WRITE_FAILED',
+      `escrow export ownership could not be recorded: ${describeError(error)}`,
+      { path },
+    );
+  }
+  try {
+    try {
+      await handle.chmod(RETIRED_EEK_FILE_MODE);
+    } catch {
+      // Best effort: not every platform/filesystem supports chmod.
+    }
+    await handle.writeFile(content, 'utf8');
+    await handle.sync();
+  } catch (error) {
+    await handle.close().catch(() => undefined);
+    await unlink(ownerFilePath(path)).catch(() => undefined);
+    return fail(
+      'ENCRYPTION_ESCROW_WRITE_FAILED',
+      `escrow export ownership could not be recorded: ${describeError(error)}`,
+      { path },
+    );
+  }
+  await handle.close();
+  return 'created';
+}
+
+/**
+ * Opens or resumes one job-owned export using a durable ownership marker.
+ *
+ * Ownership is a `0600` sidecar (`<path>.owner`) recording the job id and the
+ * export path, so it is independent of job state/checkpoints:
+ *
+ * - an existing marker must name this job; the export is then opened for
+ *   append WITHOUT creating a missing file;
+ * - without a marker a file may only be created when the job has not yet
+ *   committed export-bearing progress (`allowCreate`); otherwise the original
+ *   export is missing and the run fails closed instead of writing a
+ *   replacement that omits previously retired records.
+ *
+ * A first run that finds an unrelated pre-existing file removes the marker it
+ * just wrote and fails; the retry therefore fails for the same reason.
+ */
+export async function openOwnedRetiredEekSink(options: {
+  path: string;
+  jobId: string;
+  allowCreate: boolean;
+}): Promise<YdbJsonlRetiredEekSink> {
+  const existing = await readOwnerFile(options.path);
+  if (existing !== undefined) {
+    if (existing.jobId !== options.jobId) {
+      return fail(
+        'ENCRYPTION_ESCROW_WRITE_FAILED',
+        'escrow export is owned by another job',
+        { path: options.path },
+      );
+    }
+    // Resuming an owned export: append-only and fail closed if it vanished.
+    return YdbJsonlRetiredEekSink.openAppend({ path: options.path });
+  }
+  if (!options.allowCreate) {
+    return fail(
+      'ENCRYPTION_ESCROW_WRITE_FAILED',
+      'escrow export ownership is missing; refusing to create a replacement ' +
+        'export for a job that already committed records',
+      { path: options.path },
+    );
+  }
+  const ownership = await createOwnerFile(options.path, options.jobId);
+  if (ownership === 'existing') {
+    return YdbJsonlRetiredEekSink.openAppend({ path: options.path });
+  }
+  try {
+    return await YdbJsonlRetiredEekSink.open({ path: options.path });
+  } catch (error) {
+    // The marker belongs to a file this run refused to adopt; leave no marker
+    // behind so a retry fails closed the same way.
+    await unlink(ownerFilePath(options.path)).catch(() => undefined);
+    throw error;
   }
 }
 
