@@ -31,6 +31,7 @@ export {
   YdbTenantMoveRows,
   decodeTenantMoveStoredValue,
 } from './encryption/move/tenant-move.js';
+export { createEncryptionRotationStrategies } from './encryption/rotate/rotation-strategies.js';
 export type {
   YdbTenantMoveCheckpoint,
   YdbTenantMoveIdentity,

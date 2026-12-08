@@ -455,6 +455,10 @@ export {
   createEncryptionManager,
   getEncryptionManager,
 } from './encryption/runtime/ydb-encryption-manager.js';
+export {
+  BUILT_IN_ROTATION_JOB_KINDS,
+  createEncryptionRotationStrategies,
+} from './encryption/rotate/rotation-strategies.js';
 export type {
   YdbEncryptionEntityStatus,
   YdbEncryptionKeyVersionStatus,

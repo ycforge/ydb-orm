@@ -123,6 +123,7 @@ import { YdbKeyService as YdbKeyServiceImpl } from '../keys/key-service.js';
 import { YdbAuditStore as YdbAuditStoreImpl } from '../keys/audit-store.js';
 import { YdbJobStore as YdbJobStoreImpl } from '../jobs/job-store.js';
 import { YdbJobRunner as YdbJobRunnerImpl } from '../jobs/job-runner.js';
+import { createEncryptionRotationStrategies } from '../rotate/rotation-strategies.js';
 
 /**
  * Programmatic encryption manager (design spec §19, contracts A.15 / I.8 /
@@ -251,6 +252,12 @@ export interface YdbEncryptionStrategyContext {
   executor: YdbExecutor;
   runtime: YdbEncryptionRuntime;
   entities: readonly (typeof YdbBaseEntity)[];
+  /** Exact-version TEK storage (rotation key state). */
+  keyStore: YdbTekStore;
+  /** Key materialization service (wrap/unwrap/EEK creation). */
+  keyService: YdbKeyService;
+  /** Job table access (progress/destination persistence helpers). */
+  jobStore: YdbJobStore;
 }
 
 /**
@@ -292,6 +299,11 @@ export interface YdbEncryptionStrategyPlan {
   /** Physical PK schema of the batch target (keyset + checkpoint validation). */
   checkpointColumns: readonly YdbKeysetColumn[];
   handler: YdbJobRunHandler;
+  /**
+   * Called once in the `run()` finally path (success, failure and abort), so
+   * an escrow sink is always closed by the job that opened it (contract J.3).
+   */
+  finalize?(): void | Promise<void>;
 }
 
 /** One rotation/move strategy (implemented by WS4b2). */
@@ -615,6 +627,9 @@ export class YdbEncryptionManager {
       executor: this.executor,
       runtime: this.runtime,
       entities: this.entities,
+      keyStore: this.keyStore,
+      keyService: this.keyService,
+      jobStore: this.jobStore,
     };
   }
 
@@ -2565,25 +2580,37 @@ export class YdbEncryptionManager {
         ...(input !== undefined ? { input } : {}),
       });
     }
-    return this.jobRunner.run({
-      jobId,
-      handler: plan.handler,
-      checkpointColumns: plan.checkpointColumns,
-      ...(input !== undefined &&
-      typeof (input as { batchSize?: unknown }).batchSize === 'number'
-        ? { batchSize: (input as { batchSize: number }).batchSize }
-        : {}),
-      ...(this.options.leaseMs !== undefined
-        ? { leaseMs: this.options.leaseMs }
-        : {}),
-      ...(this.options.heartbeatMs !== undefined
-        ? { heartbeatMs: this.options.heartbeatMs }
-        : {}),
-      ...(this.options.maxVerificationPages !== undefined
-        ? { maxVerificationPages: this.options.maxVerificationPages }
-        : {}),
-      ...(effectiveSignal !== undefined ? { signal: effectiveSignal } : {}),
-    });
+    try {
+      return await this.jobRunner.run({
+        jobId,
+        handler: plan.handler,
+        checkpointColumns: plan.checkpointColumns,
+        ...(input !== undefined &&
+        typeof (input as { batchSize?: unknown }).batchSize === 'number'
+          ? { batchSize: (input as { batchSize: number }).batchSize }
+          : {}),
+        ...(this.options.leaseMs !== undefined
+          ? { leaseMs: this.options.leaseMs }
+          : {}),
+        ...(this.options.heartbeatMs !== undefined
+          ? { heartbeatMs: this.options.heartbeatMs }
+          : {}),
+        ...(this.options.maxVerificationPages !== undefined
+          ? { maxVerificationPages: this.options.maxVerificationPages }
+          : {}),
+        ...(effectiveSignal !== undefined ? { signal: effectiveSignal } : {}),
+      });
+    } finally {
+      // Escrow sinks are owned by the run, not by the caller's handle
+      // (contract J.3); a finalize failure must not mask the job outcome.
+      if (plan.finalize !== undefined) {
+        try {
+          await plan.finalize();
+        } catch {
+          // Best effort: the sink already reported its own failure.
+        }
+      }
+    }
   }
 
   /** @internal Current status/result projection of one job. */
@@ -3477,9 +3504,7 @@ export function createEncryptionManager(
       jobRunner,
       verifier,
       audit,
-      ...(factory.strategies !== undefined
-        ? { strategies: factory.strategies }
-        : {}),
+      strategies: factory.strategies ?? createEncryptionRotationStrategies(),
       ...(factory.schemaInspector !== undefined
         ? { schemaInspector: factory.schemaInspector }
         : {}),
