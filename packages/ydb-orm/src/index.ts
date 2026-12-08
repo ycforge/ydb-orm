@@ -638,6 +638,33 @@ export type {
   EntityCreateWizardOptions,
 } from './cli/entity-wizard.js';
 export { PromptCancelledError } from './cli/prompt.js';
+// Encryption CLI dispatch without the binary (programmatic callers/tests).
+export {
+  runEncryptionCommand,
+  readTenantIdentitiesFile,
+  readTenantMovePairsFile,
+  tenantsFileSourceId,
+  entityDiscoverySourceId,
+  openEscrowFile,
+  discoverEntityTenants,
+  CLI_DEFAULT_JOB_TABLE,
+} from './cli/encryption-commands.js';
+export type {
+  CliEncryptionManager,
+  EncryptionCommandDeps,
+  EscrowFileOptions,
+  EscrowSinkOpener,
+  TenantDiscovery,
+} from './cli/encryption-commands.js';
+export {
+  jobRunExitCode,
+  mergeVerificationReports,
+  filterStatusByJob,
+} from './cli/encryption-output.js';
+export type {
+  EncryptionIo,
+  EncryptionJsonReport,
+} from './cli/encryption-output.js';
 // Metadata dump (#37): programmatic entry for external tools (#36 etc.).
 export {
   buildMetadataDump,

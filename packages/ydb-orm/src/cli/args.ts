@@ -298,10 +298,15 @@ function parsePkTuple(flag: string, raw: string): string {
   return canonicalJson(parsed as CanonicalJsonValue);
 }
 
-/** Validates a tenant identity object: `{ name, primaryKeyValue }` only. */
-function parseTenantIdentity(flag: string, raw: string): CliTenantIdentity {
-  const parsed = parseJsonStrict(flag)(raw);
-
+/**
+ * Validates an already-parsed tenant identity value: `{ name, primaryKeyValue }`
+ * only. Shared by `--tenant`-style flags and streamed `--tenants-file` lines,
+ * so both paths accept exactly the same canonical shape.
+ */
+export function parseTenantIdentityValue(
+  flag: string,
+  parsed: unknown,
+): CliTenantIdentity {
   const fail = (): never => {
     throw new CliArgsError(
       `Option ${flag} must be a canonical tenant identity JSON object: ` +
@@ -327,6 +332,11 @@ function parseTenantIdentity(flag: string, raw: string): CliTenantIdentity {
     name,
     primaryKeyValue: parsePkTuple(`${flag}.primaryKeyValue`, primaryKeyValue),
   };
+}
+
+/** Validates a raw tenant identity JSON string. */
+function parseTenantIdentity(flag: string, raw: string): CliTenantIdentity {
+  return parseTenantIdentityValue(flag, parseJsonStrict(flag)(raw));
 }
 
 /** Assigns a parsed value-flag to the result object. */

@@ -296,6 +296,7 @@ export function isEncryptionOnlyFlag(name: string): boolean {
 /** Flags accepted by every command, regardless of its own table row. */
 export const GLOBAL_COMMAND_FLAGS: readonly CliFlagName[] = [
   '--config',
+  '--json',
   '--verbose',
   '--help',
   '-h',
@@ -435,15 +436,22 @@ export const ENCRYPTION_COMMANDS: readonly EncryptionCommandDescriptor[] = [
     summary: 'Create missing TEKs for explicit or discovered tenants',
     usage:
       'encryption:tek:create --keyspace <name> ' +
-      '[--tenant <json> | --tenants-file <path> | --from-entity <name>]',
+      '[--tenant <json> | --tenants-file <path> | --from-entity <name>] [--dry-run]',
     help:
       'Создать недостающие TEK для явных local/external tenant-ов или для ' +
       'local tenant-ов, обнаруженных по зарегистрированным таблицам (по ' +
       'умолчанию). Для local tenant-а бизнес-строка должна существовать: ' +
       'команда не создаёт её. --from-entity — best-effort перечисление ' +
       'tenant-ов по FK одной зависимой таблицы; набор заведомо неполный и ' +
-      'пригоден только для external tenant-ов.',
-    flags: ['--keyspace', '--tenant', '--tenants-file', '--from-entity'],
+      'пригоден только для external tenant-ов. С --dry-run команда только ' +
+      'читает источники и печатает план, не создавая job.',
+    flags: [
+      '--keyspace',
+      '--tenant',
+      '--tenants-file',
+      '--from-entity',
+      '--dry-run',
+    ],
     required: ['--keyspace'],
     conflicts: [
       ['--tenant', '--tenants-file'],
@@ -501,11 +509,14 @@ export const ENCRYPTION_COMMANDS: readonly EncryptionCommandDescriptor[] = [
   {
     name: 'encryption:job:run',
     summary: 'Run or resume an encryption job by id',
-    usage: 'encryption:job:run --job <id> [--dry-run]',
+    usage: 'encryption:job:run --job <id> [--tenants-file <path>] [--dry-run]',
     help:
       'Запустить или продолжить job по идентификатору. Повторный запуск ' +
-      'возобновляет job с чекпоинта; завершённый job ничего не делает.',
-    flags: ['--job', '--dry-run'],
+      'возобновляет job с чекпоинта; завершённый job ничего не делает. ' +
+      'Стриминговый job createMissingTek нельзя возобновить без источника ' +
+      'tenant-ов: передайте тот же --tenants-file, что и при создании, — ' +
+      'команда перепривяжется к job-у (reattach) по стабильному sourceId.',
+    flags: ['--job', '--tenants-file', '--dry-run'],
     required: ['--job'],
     readOnly: false,
     writes: 'data',
