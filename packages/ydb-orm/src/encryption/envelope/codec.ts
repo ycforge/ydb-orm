@@ -381,7 +381,6 @@ function validateVersions(
     if (!isValidKeyVersion(eek.version)) {
       return invalid('envelope.eek.version is not a positive decimal version');
     }
-    decodeBase64(eek.wrappedKey, 'envelope.eek.wrappedKey');
     if (
       eek.wrapping.kind === 'tek' &&
       !isValidKeyVersion(eek.wrapping.reference.tekVersion)
@@ -450,6 +449,20 @@ export function decodeEnvelope(
   // 2. Parse (duplicate keys, grammar).
   const parsed = parseCanonicalJson(text);
   const object = asObject(parsed, 'envelope');
+
+  // 2b. Base64 canonicality belongs to the parse phase (D.3 step 2), before
+  // format/field/wrapping/version checks. Inspect the raw eek without trusting
+  // its full shape yet.
+  if (
+    object.eek !== null &&
+    typeof object.eek === 'object' &&
+    !Array.isArray(object.eek)
+  ) {
+    const rawEek = object.eek as Record<string, CanonicalJsonValue>;
+    if (typeof rawEek.wrappedKey === 'string') {
+      decodeBase64(rawEek.wrappedKey, 'envelope.eek.wrappedKey');
+    }
+  }
 
   // 3. Format.
   if (object.format !== ENVELOPE_FORMAT) {

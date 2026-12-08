@@ -279,5 +279,33 @@ describe('parser hardening and validation order (D.2/D.3)', () => {
         encryptedFields: ['secret'],
       }),
     ).toThrow(/eek.wrapping.kind must be "tek"/);
+
+    const base64BeforeVersion =
+      '{"format":"ydb-orm.envelope/v1","mode":"full",' +
+      `"tenant":{"name":"org","primaryKeyValue":${JSON.stringify(TENANT_PK)}},` +
+      '"eek":{"id":"eek-01","version":"0","keyFormatId":"kf",' +
+      '"wrappedKey":"AQI","wrapping":{"kind":"tek","reference":' +
+      JSON.stringify(TEK) +
+      '}},"fields":{"secret":{"providerId":"acme.aes-gcm:v1","key":' +
+      '{"kind":"eek","eekId":"eek-01","eekVersion":"1"}}}}';
+    expect(() =>
+      decodeEnvelope(new TextEncoder().encode(base64BeforeVersion), {
+        encryptedFields: ['secret'],
+      }),
+    ).toThrow(/not canonical padded base64/);
+  });
+
+  it('validates base64 canonicality before version checks', () => {
+    const malformedBase64 =
+      '{"format":"ydb-orm.envelope/v1","mode":"full",' +
+      `"tenant":{"name":"org","primaryKeyValue":${JSON.stringify(TENANT_PK)}},` +
+      '"eek":{"id":"eek-01","version":"0","keyFormatId":"kf",' +
+      '"wrappedKey":"AQI","wrapping":{"kind":"tek","reference":' +
+      JSON.stringify(TEK) +
+      '}},"fields":{"secret":{"providerId":"acme.aes-gcm:v1","key":' +
+      '{"kind":"eek","eekId":"eek-01","eekVersion":"0"}}}}';
+    expect(() =>
+      decodeEnvelope(new TextEncoder().encode(malformedBase64)),
+    ).toThrow(/not canonical padded base64/);
   });
 });
