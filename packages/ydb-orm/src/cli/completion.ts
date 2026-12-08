@@ -141,7 +141,7 @@ const DIRECTORY_FLAGS = new Set(['--dir']);
 function renderBash(): string {
   return `# bash completion for ydb-orm
 _ydb_orm() {
-  local cur prev cmd i word
+  local cur prev cmd i word line count
   COMPREPLY=()
   cur="\${COMP_WORDS[COMP_CWORD]}"
   prev="\${COMP_WORDS[COMP_CWORD-1]}"
@@ -151,26 +151,38 @@ _ydb_orm() {
     return 0
   fi
 
-  # Resolve the command, skipping leading options and their values
-  # (--config config.ts encryption:init --dry). A value flag consumes the
-  # next token unless it uses the inline --flag=value form.
+  # Resolve the command from the raw line, not COMP_WORDS: Bash splits the
+  # latter on COMP_WORDBREAKS, so encryption:init and --config=x arrive
+  # as multiple tokens. Skip leading options and their values.
   cmd=""
-  i=1
-  while [[ \${i} -lt \${COMP_CWORD} ]]; do
-    word="\${COMP_WORDS[i]}"
-    if [[ "\${word}" != -* ]]; then
-      cmd="\${word}"
-      break
+  line="\${COMP_LINE:0:\${COMP_POINT}}"
+  if [[ -n "\${line}" ]]; then
+    local -a line_words
+    read -r -a line_words <<< "\${line}"
+    count=\${#line_words[@]}
+    if [[ "\${line}" != *[[:space:]] && \${count} -gt 0 ]]; then
+      count=$((count - 1))
     fi
-    case "\${word}" in
-      ${VALUE_FLAG_NAMES.join('|')})
-        i=$((i + 2))
-        ;;
-      *)
-        i=$((i + 1))
-        ;;
-    esac
-  done
+    i=1
+    while [[ \${i} -lt \${count} ]]; do
+      word="\${line_words[i]}"
+      if [[ "\${word}" != -* ]]; then
+        cmd="\${word}"
+        break
+      fi
+      case "\${word}" in
+        --*=*)
+          i=$((i + 1))
+          ;;
+        ${VALUE_FLAG_NAMES.join('|')})
+          i=$((i + 2))
+          ;;
+        *)
+          i=$((i + 1))
+          ;;
+      esac
+    done
+  fi
 
   case "\${prev}" in
     ${[...FILE_FLAGS].join('|')})

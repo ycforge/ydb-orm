@@ -61,8 +61,15 @@ function scriptOffersCommand(script: string, name: string): boolean {
   return script.includes(name) || script.includes(name.replace(/:/g, '\\:'));
 }
 
-/** Runs the generated bash completion function for a simulated command line. */
-function bashCompletions(script: string, words: string[]): string[] {
+/**
+ * Runs the generated bash completion function. `line` is the raw `COMP_LINE`;
+ * `words` may be intentionally pre-split the way Bash splits `COMP_WORDS`.
+ */
+function bashCompletions(
+  script: string,
+  words: string[],
+  line: string = words.join(' '),
+): string[] {
   const cword = words.length - 1;
   const array = words
     .map((word) => `'${word.replace(/'/g, `'\\''`)}'`)
@@ -73,6 +80,8 @@ function bashCompletions(script: string, words: string[]): string[] {
       '-c',
       [
         'eval "$YDB_ORM_COMPLETION_SCRIPT"',
+        'COMP_LINE="$YDB_ORM_COMP_LINE"',
+        'COMP_POINT="$YDB_ORM_COMP_POINT"',
         `COMP_WORDS=(${array})`,
         `COMP_CWORD=${cword}`,
         '_ydb_orm',
@@ -81,7 +90,12 @@ function bashCompletions(script: string, words: string[]): string[] {
     ],
     {
       encoding: 'utf8',
-      env: { ...process.env, YDB_ORM_COMPLETION_SCRIPT: script },
+      env: {
+        ...process.env,
+        YDB_ORM_COMPLETION_SCRIPT: script,
+        YDB_ORM_COMP_LINE: line,
+        YDB_ORM_COMP_POINT: String(line.length),
+      },
     },
   );
   return output.split('\n').filter(Boolean);
@@ -352,6 +366,48 @@ describe('completion command', () => {
       'migration:run',
       '--',
     ]);
+    expect(legacy).toContain('--config');
+    for (const flag of ENCRYPTION_ONLY_FLAGS) {
+      expect(legacy).not.toContain(flag);
+    }
+  });
+
+  it('bash resolves the command with real Bash tokenization', () => {
+    const script = renderCompletionScript('bash');
+
+    // Bash splits COMP_WORDS on COMP_WORDBREAKS (`=`, `:`, ...), so the
+    // resolver must use COMP_LINE instead.
+    const encryptionLine = 'ydb-orm --config=config.ts encryption:init --dry';
+    const encryption = bashCompletions(
+      script,
+      [
+        'ydb-orm',
+        '--config',
+        '=',
+        'config.ts',
+        'encryption',
+        ':',
+        'init',
+        '--dry',
+      ],
+      encryptionLine,
+    );
+    expect(encryption).toContain('--dry-run');
+
+    const lowerLine = 'ydb-orm --dir ./migrations encryption:init --dry';
+    const lower = bashCompletions(
+      script,
+      ['ydb-orm', '--dir', './migrations', 'encryption', ':', 'init', '--dry'],
+      lowerLine,
+    );
+    expect(lower).toContain('--dry-run');
+
+    const legacyLine = 'ydb-orm --config config.ts migration:run --';
+    const legacy = bashCompletions(
+      script,
+      ['ydb-orm', '--config', 'config.ts', 'migration', ':', 'run', '--'],
+      legacyLine,
+    );
     expect(legacy).toContain('--config');
     for (const flag of ENCRYPTION_ONLY_FLAGS) {
       expect(legacy).not.toContain(flag);
