@@ -14,6 +14,10 @@ import {
   DESTROY_CONFIRMATION_FORMAT,
   ENCRYPTION_COMMANDS,
   ENCRYPTION_COMMAND_NAMES,
+  ENCRYPTION_ONLY_FLAGS,
+  EXAMPLE_PK_TUPLE,
+  EXAMPLE_TENANT_IDENTITY_JSON,
+  LEGACY_COMMAND_FLAGS,
   RESET_LEASES_CONFIRMATION_DEFAULT,
   buildDestroyConfirmationToken,
   buildResetLeasesConfirmationToken,
@@ -31,6 +35,7 @@ import {
   EXIT_ENCRYPTION_UNSAFE,
   EXIT_ENCRYPTION_VERIFICATION,
   encryptionExitCodeForErrorCode,
+  exitCodeOf,
 } from '../../src/cli/exit-codes.js';
 
 const PK_TUPLE =
@@ -260,7 +265,7 @@ describe('parseArgs — encryption value validation', () => {
     'rejects TEK version %s',
     (value) => {
       expect(() => parseArgs([`--tek-version=${value}`])).toThrow(
-        /Option --tek-version must be a positive decimal integer/,
+        /Option --tek-version must be a positive decimal Int64/,
       );
     },
   );
@@ -357,6 +362,288 @@ describe('parseArgs — canonical identity JSON', () => {
     expect(() => parseArgs(['--confirm='])).toThrow(
       /Option --confirm requires a non-empty value/,
     );
+  });
+});
+
+describe('encryption-only flags on legacy commands (blocker 1)', () => {
+  const flagValue: Record<string, string | undefined> = {
+    '--keyspace': 'public',
+    '--tenant': TENANT,
+    '--tenants-file': './tenants.jsonl',
+    '--entity': 'order',
+    '--pk': PK_TUPLE,
+    '--job': 'job-1',
+    '--strategy': 'rewrap-eek',
+    '--batch-size': '10',
+    '--dry-run': undefined,
+    '--rewrap-provider': 'kms.local',
+    '--force': undefined,
+    '--confirm': 'token',
+    '--from-entity': 'order',
+    '--from-tenant': TENANT,
+    '--to-tenant': TENANT_B,
+    '--tek-version': '2',
+    '--tek-id': 'tek-1',
+    '--state': 'pending',
+  };
+
+  it.each(ENCRYPTION_ONLY_FLAGS)(
+    'rejects %s on migration:run before dispatch',
+    (flag) => {
+      const value = flagValue[flag];
+      const argv = [
+        'migration:run',
+        flag,
+        ...(value === undefined ? [] : [value]),
+      ];
+      expect(() => parseArgs(argv)).toThrow(
+        /only supported by encryption commands/,
+      );
+    },
+  );
+
+  it.each([
+    'migration:create',
+    'migration:run',
+    'migration:revert',
+    'migration:repair',
+    'migration:show',
+    'schema:verify',
+    'entity:create',
+    'metadata:dump',
+  ])('rejects --dry-run for legacy command %s', (command) => {
+    expect(() => parseArgs([command, '--dry-run'])).toThrow(
+      /only supported by encryption commands/,
+    );
+  });
+
+  it('rejects programmatically assembled legacy args too', () => {
+    expect(() =>
+      validateParsedArgs({ command: 'migration:run', dryRun: true }),
+    ).toThrow(/only supported by encryption commands/);
+  });
+
+  it('keeps legacy flags on legacy commands', () => {
+    expect(() =>
+      parseArgs([
+        'migration:run',
+        '--config',
+        'config.ts',
+        '--dir',
+        './migrations',
+        '--json',
+        '--verbose',
+      ]),
+    ).not.toThrow();
+    expect(() =>
+      parseArgs(['migration:repair', 'name', '--as-reverted']),
+    ).not.toThrow();
+    expect(() =>
+      parseArgs(['entity:diagram', '--output', './diagram.mmd']),
+    ).not.toThrow();
+  });
+
+  it('uses only the registered legacy flag set', () => {
+    expect(LEGACY_COMMAND_FLAGS).toEqual(
+      expect.arrayContaining([
+        '--config',
+        '--dir',
+        '--output',
+        '--json',
+        '--as-applied',
+        '--as-reverted',
+        '--verbose',
+        '--help',
+        '-h',
+      ]),
+    );
+    expect(ENCRYPTION_ONLY_FLAGS).not.toContain('--json');
+    expect(ENCRYPTION_ONLY_FLAGS).toContain('--dry-run');
+    expect(ENCRYPTION_ONLY_FLAGS).toContain('--force');
+  });
+
+  it('still parses encryption flags when no command is given', () => {
+    // `ydb-orm --dry-run` only prints help; nothing can be executed.
+    expect(parseArgs(['--dry-run']).dryRun).toBe(true);
+  });
+});
+
+describe('zero-arity encryption flags (blocker 2)', () => {
+  it.each(['--force=false', '--force=', '--dry-run=false', '--dry-run='])(
+    'rejects inline value %s',
+    (token) => {
+      expect(() => parseArgs([token])).toThrow(/does not take a value/);
+    },
+  );
+
+  it('still accepts bare boolean flags', () => {
+    expect(parseArgs(['--force']).force).toBe(true);
+    expect(parseArgs(['--dry-run']).dryRun).toBe(true);
+  });
+
+  it('keeps legacy inline boolean behavior for --json', () => {
+    expect(parseArgs(['--json=false']).json).toBe(true);
+  });
+});
+
+describe('destroy guard exit code (major 1)', () => {
+  const base = [
+    'encryption:tek:destroy',
+    '--keyspace',
+    'public',
+    '--tenant',
+    TENANT,
+    '--tek-version',
+    '2',
+  ];
+
+  function exitCodeOfParse(argv: string[]): number {
+    try {
+      parseArgs(argv);
+    } catch (error) {
+      return exitCodeOf(error);
+    }
+    throw new Error('expected parseArgs to throw');
+  }
+
+  it('tags missing --force and --confirm with exit 5', () => {
+    expect(exitCodeOfParse(base)).toBe(EXIT_ENCRYPTION_UNSAFE);
+    expect(exitCodeOfParse([...base, '--force'])).toBe(EXIT_ENCRYPTION_UNSAFE);
+    expect(
+      exitCodeOfParse([...base, '--confirm', 'destroy:public:tek-1:2']),
+    ).toBe(EXIT_ENCRYPTION_UNSAFE);
+  });
+
+  it('keeps ordinary usage errors at exit 1', () => {
+    expect(
+      exitCodeOfParse([
+        'encryption:tek:destroy',
+        '--tenant',
+        TENANT,
+        '--tek-version',
+        '2',
+        '--force',
+        '--confirm',
+        'destroy:public:tek-1:2',
+      ]),
+    ).toBe(EXIT_ENCRYPTION_ERROR);
+  });
+
+  it('does not tag reset-leases missing --confirm with exit 5', () => {
+    expect(exitCodeOfParse(['encryption:job:reset-leases'])).toBe(
+      EXIT_ENCRYPTION_ERROR,
+    );
+  });
+});
+
+describe('TEK version Int64 bounds (major 2)', () => {
+  it('accepts Int64 max', () => {
+    expect(parseArgs(['--tek-version=9223372036854775807']).tekVersion).toBe(
+      '9223372036854775807',
+    );
+  });
+
+  it('rejects Int64 max + 1 without Number rounding', () => {
+    expect(() => parseArgs(['--tek-version=9223372036854775808'])).toThrow(
+      /positive decimal Int64/,
+    );
+  });
+
+  it('rejects clearly oversized values', () => {
+    expect(() => parseArgs(['--tek-version=99999999999999999999'])).toThrow(
+      /positive decimal Int64/,
+    );
+  });
+});
+
+describe('pk:v1 tuple strictness (major 3)', () => {
+  it('rejects duplicate component names', () => {
+    expect(() =>
+      parseArgs(['--pk=["pk:v1",[["id","Uuid","a"],["id","Utf8","b"]]]']),
+    ).toThrow(/must be a canonical pk:v1 JSON tuple/);
+  });
+
+  it('rejects unknown component type tags', () => {
+    expect(() => parseArgs(['--pk=["pk:v1",[["id","Nope","a"]]]'])).toThrow(
+      /must be a canonical pk:v1 JSON tuple/,
+    );
+  });
+
+  it.each([
+    'Uuid',
+    'Utf8',
+    'Bytes',
+    'Int32',
+    'Int64',
+    'Bool',
+    'Double',
+    'Float',
+    'Date',
+    'Datetime',
+    'Timestamp',
+    'Json',
+    'JsonDocument',
+  ])('accepts YDB primitive type %s', (type) => {
+    expect(() =>
+      parseArgs([`--pk=["pk:v1",[["id","${type}","x"]]]`]),
+    ).not.toThrow();
+  });
+
+  it('validates the nested tenant primaryKeyValue the same way', () => {
+    const duplicate = JSON.stringify({
+      name: 'acme',
+      primaryKeyValue: '["pk:v1",[["id","Uuid","a"],["id","Utf8","b"]]]',
+    });
+    const unknownType = JSON.stringify({
+      name: 'acme',
+      primaryKeyValue: '["pk:v1",[["id","Nope","a"]]]',
+    });
+
+    expect(() => parseArgs([`--tenant=${duplicate}`])).toThrow(CliArgsError);
+    expect(() => parseArgs([`--tenant=${unknownType}`])).toThrow(CliArgsError);
+  });
+
+  it('leaves component order and entity-specific columns to the runtime', () => {
+    expect(() =>
+      parseArgs(['--pk=["pk:v1",[["b","Int32","1"],["a","Uuid","x"]]]']),
+    ).not.toThrow();
+  });
+});
+
+describe('encryption positional arguments (major 4)', () => {
+  it('rejects a positional without echoing it', () => {
+    const secret = 'super-secret-positional-value';
+    let message = '';
+    try {
+      parseArgs(['encryption:status', secret]);
+    } catch (error) {
+      message = (error as Error).message;
+    }
+
+    expect(message).toBe(
+      'encryption:status does not accept positional arguments.',
+    );
+    expect(message).not.toContain(secret);
+  });
+
+  it('rejects multiple positionals without echoing them', () => {
+    let message = '';
+    try {
+      parseArgs(['encryption:init', 'first-secret', 'second-secret']);
+    } catch (error) {
+      message = (error as Error).message;
+    }
+
+    expect(message).toBe(
+      'encryption:init does not accept positional arguments.',
+    );
+    expect(message).not.toContain('first-secret');
+    expect(message).not.toContain('second-secret');
+  });
+
+  it('keeps legacy positional arguments working', () => {
+    expect(parseArgs(['migration:create', 'name']).positional).toBe('name');
+    expect(parseArgs(['entity:create', 'user']).positional).toBe('user');
   });
 });
 
@@ -697,6 +984,38 @@ describe('command catalog (spec §20.1, contract L.1)', () => {
     ]);
 
     expect(validateCommandFlags('migration:run', ['--force'])).toEqual([]);
+  });
+
+  it('uses the contract manager method for job:run (nit 1)', () => {
+    expect(findEncryptionCommand('encryption:job:run')?.managerMethod).toBe(
+      'handle.run()',
+    );
+  });
+
+  it('documents a canonical tenant identity and copyable examples (nit 2)', () => {
+    const tenantFlag = getCliFlag('--tenant');
+    expect(tenantFlag?.help).toContain(
+      '{"name":string,"primaryKeyValue":"pk:v1-..."}',
+    );
+    expect(tenantFlag?.help).not.toContain('"pk:v1-...",}');
+
+    // The exported example must pass the parser, not be a placeholder.
+    expect(() =>
+      parseArgs([`--tenant=${EXAMPLE_TENANT_IDENTITY_JSON}`]),
+    ).not.toThrow();
+    expect(() => parseArgs([`--pk=${EXAMPLE_PK_TUPLE}`])).not.toThrow();
+
+    for (const command of ENCRYPTION_COMMANDS) {
+      for (const example of command.examples ?? []) {
+        if (example.includes('--tenant ')) {
+          expect(example).toContain(EXAMPLE_TENANT_IDENTITY_JSON);
+        }
+        if (example.includes('--pk')) {
+          expect(example).toContain(EXAMPLE_PK_TUPLE);
+        }
+        expect(example).not.toMatch(/"pk:v1-\.\.\."/);
+      }
+    }
   });
 
   it('renders deterministic Russian help for every command', () => {

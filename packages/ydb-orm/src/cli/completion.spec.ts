@@ -12,6 +12,11 @@ import {
  * would only be noticed by a user in the terminal.
  */
 
+/** zsh escapes colons in `_describe` candidates (`encryption\\:init`). */
+function offeredInScript(script: string, name: string): boolean {
+  return script.includes(name) || script.includes(name.replace(/:/g, '\\:'));
+}
+
 describe('renderCompletionScript', () => {
   it.each([...COMPLETION_SHELLS])('generates script for %s', (shell) => {
     const script = renderCompletionScript(shell);
@@ -19,7 +24,7 @@ describe('renderCompletionScript', () => {
     expect(script.length).toBeGreaterThan(0);
     // Every CLI command is present in the script
     for (const command of CLI_COMMANDS) {
-      expect(script).toContain(command.name);
+      expect(offeredInScript(script, command.name)).toBe(true);
     }
     // Supported shells are listed (completion arguments)
     expect(script).toContain(COMPLETION_SHELLS.join(' '));
@@ -36,7 +41,8 @@ describe('renderCompletionScript', () => {
     const script = renderCompletionScript('zsh');
     expect(script).toContain('#compdef ydb-orm');
     for (const command of CLI_COMMANDS) {
-      expect(script).toContain(`'${command.name}:${command.description}'`);
+      const candidate = command.name.replace(/:/g, '\\:');
+      expect(script).toContain(`'${candidate}:${command.description}'`);
     }
   });
 
@@ -70,9 +76,12 @@ describe('isCompletionShell / constants aligned', () => {
     for (const shell of COMPLETION_SHELLS) {
       const script = renderCompletionScript(shell);
       for (const flag of CLI_FLAGS) {
-        // fish uses the long form without dashes: -l/--config → config
         if (shell === 'fish') {
-          expect(script).toContain(flag.replace(/^--/, ''));
+          // fish uses -l for long flags and -s for the `-h` alias.
+          const form = flag.startsWith('--')
+            ? `-l ${flag.slice(2)}`
+            : `-s ${flag.slice(1)}`;
+          expect(script).toContain(form);
         } else {
           expect(script).toContain(flag);
         }
