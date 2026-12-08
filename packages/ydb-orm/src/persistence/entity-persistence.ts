@@ -4166,6 +4166,9 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       const pending = writer.hasPendingKeyFamily(plan);
       const callerOwned = this.executorInCallerTransaction(exec, options);
       let keyRowsWritten = false;
+      // `doomedFailure` may itself be `undefined` (a rejection without a
+      // reason), so the doomed state is tracked by its own flag.
+      let doomed = false;
       let doomedFailure: unknown;
       if (pending && callerOwned) {
         // A caller-owned transaction can be committed by the caller after a
@@ -4174,7 +4177,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         // the SDK rolls it back instead of committing key rows alone.
         try {
           getNativeTransaction(exec).onCommit(() => {
-            if (doomedFailure !== undefined) {
+            if (doomed) {
               throw doomedFailure instanceof Error
                 ? doomedFailure
                 : new Error(
@@ -4214,6 +4217,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         }
       } catch (error) {
         if (pending && callerOwned && keyRowsWritten) {
+          doomed = true;
           doomedFailure = error;
         }
         writer.release(plan);

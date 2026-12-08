@@ -1797,6 +1797,46 @@ describe('WS3a scripted insert/read', () => {
     expect(db.transactionEvents.at(-1)?.type).toBe('rollback');
   });
 
+  it('dooms a caller-owned transaction when the post-key failure is undefined', async () => {
+    const db = createScriptedExecutor();
+    configure(db, 'full', [EeFullOrder]);
+    db.expect(/SELECT tek_id, current_version, latest_version/).returnsRows();
+    db.expect(/INSERT INTO `ee_org_tenant_keys`/)
+      .inTransaction()
+      .returnsRows();
+
+    const order = new EeFullOrder();
+    order.organization = { id: ORG_ID } as EeOrg;
+    order.secret = 'undefined-failure';
+    order.revision = 1;
+
+    let caught = false;
+    await expect(
+      db.transaction().execute(async (trx) => {
+        const original = (trx as any).getMockImplementation();
+        (trx as any).mockImplementation((strings: TemplateStringsArray) => {
+          const query = original(strings);
+          if (strings[0].includes('INSERT INTO `ee_full_orders`')) {
+            query.then = (
+              _resolve: unknown,
+              reject: (reason?: unknown) => void,
+            ) => reject(undefined);
+          }
+          return query;
+        });
+        try {
+          await EeFullOrder.save(order, { trx });
+        } catch (error) {
+          expect(error).toBeUndefined();
+          caught = true;
+        }
+      }),
+    ).rejects.toThrow(/failed after key rows/);
+    db.assertComplete();
+    expect(caught).toBe(true);
+    expect(db.transactionEvents.at(-1)?.type).toBe('rollback');
+  });
+
   it('rejects a master that returns a stable but foreign provider id', async () => {
     const db = createScriptedExecutor();
     const data = authenticatedStubEncryptionStack('foreign');
