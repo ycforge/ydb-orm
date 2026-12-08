@@ -1286,6 +1286,7 @@ export class YdbEnvelopeWriter {
       { ...(options.signal ? { signal: options.signal } : {}) },
       owned,
     );
+    assertPersistedTek(tek, this.entityClass.name);
     try {
       const rewrapped = await this.keyService.rewrapEekForWrite({
         eek,
@@ -1362,6 +1363,7 @@ export class YdbEnvelopeWriter {
         { ...(options.signal ? { signal: options.signal } : {}) },
         owned,
       );
+      assertPersistedTek(tek, this.entityClass.name);
     }
 
     let eekEntry: YdbEnvelopeEek | undefined;
