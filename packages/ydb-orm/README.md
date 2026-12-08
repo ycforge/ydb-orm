@@ -1086,6 +1086,35 @@ interface YdbDataCryptoProvider {
 | `CRYPTO_PROVIDER_UNAVAILABLE`  | без автоматической смены AAD/провайдера и без Legacy-downgrade       |
 | `CRYPTO_UNSUPPORTED_OPERATION` | ошибка операции или bootstrap для статических путей                  |
 
+Коды `YdbEncryptionError` (`code`, стабильный машинный канал; сообщение
+начинается с кода, key bytes/plaintext в него не попадают):
+
+| Код                                        | Когда возникает                                                        |
+| ------------------------------------------ | ---------------------------------------------------------------------- |
+| `ENCRYPTION_MODE_INVALID`                  | несовместимая комбинация режима/провайдеров/ключа, ошибка конфигурации |
+| `ENCRYPTION_PROVIDER_ID_DUPLICATE`         | два разных провайдера с одним ID в одном реестре                       |
+| `ENCRYPTION_PROVIDER_NOT_REGISTERED`       | конверт ссылается на незарегистрированный provider ID                  |
+| `ENCRYPTION_PROVIDER_INCOMPATIBLE`         | несовместимый `keyFormatId`/capability или ответ провайдера            |
+| `ENCRYPTION_TENANT_REQUIRED`               | обязательный tenant binding отсутствует/неполон                        |
+| `ENCRYPTION_TENANT_AMBIGUOUS`              | объявлено более одного binding/keyspace                                |
+| `ENCRYPTION_TENANT_UNRESOLVED`             | поиск/update не может определить tenant без дополнительных данных      |
+| `ENCRYPTION_TENANT_BINDING_MISMATCH`       | сырые tenant FK не совпадают с tenant-ом конверта                      |
+| `ENCRYPTION_ENVELOPE_INVALID`              | разбор/версия/схема/согласованность конверта                           |
+| `ENCRYPTION_KEY_NOT_FOUND`                 | точная версия TEK/EEK/MEK недоступна                                   |
+| `ENCRYPTION_KEY_DISABLED`                  | ключ отключён                                                          |
+| `ENCRYPTION_CURRENT_KEY_DISABLED`          | запись требует текущий TEK, но он отключён                             |
+| `ENCRYPTION_LEGACY_DISABLED`               | Legacy-строка, а `legacy.readFallback` выключен                        |
+| `ENCRYPTION_LEGACY_PROVIDER_MISSING`       | `readFallback` включён без legacy-провайдера                           |
+| `ENCRYPTION_PROVIDER_MIGRATION_INCOMPLETE` | попытка убрать провайдера, на который ещё ссылаются данные             |
+| `ENCRYPTION_ROTATION_CONFLICT`             | конкурентное изменение current-версии                                   |
+| `ENCRYPTION_JOB_LEASE_LOST`                | lease/fencing token больше не валиден                                  |
+| `ENCRYPTION_JOB_STATE_INVALID`             | недопустимый переход job-а/стратегия (в т.ч. `backfillLegacy`)         |
+| `ENCRYPTION_KEY_REFERENCED`                | destroy заблокирован живыми ссылками/незавершёнными job-ами            |
+| `ENCRYPTION_ESCROW_WRITE_FAILED`           | сбой escrow sink до коммита батча                                      |
+| `ENCRYPTION_RECOVERY_INCOMPATIBLE`         | export/строка/провайдер/привязка несовместимы                          |
+| `ENCRYPTION_CACHE_INVALID`                 | в кеше неверный тип ciphertext или нет binding-колонки                 |
+| `ENCRYPTION_TENANT_MOVE_REQUIRED`          | массовая смена tenant-а через общий `where` вместо явного job-а        |
+
 #### Кеш ключей
 
 - В процессе, на каждый ORM scope; LRU с TTL (по умолчанию 5 минут, 1000

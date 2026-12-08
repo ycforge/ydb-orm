@@ -1063,6 +1063,35 @@ Provider errors (`YdbEncryptionProviderError`):
 | `CRYPTO_PROVIDER_UNAVAILABLE`  | no automatic AAD/provider switch and no Legacy downgrade           |
 | `CRYPTO_UNSUPPORTED_OPERATION` | operation error or bootstrap failure for static paths              |
 
+`YdbEncryptionError` codes (`code` is the stable machine channel; the message
+starts with the code and never contains key bytes or plaintext):
+
+| Code                                       | Raised when                                                            |
+| ------------------------------------------ | ---------------------------------------------------------------------- |
+| `ENCRYPTION_MODE_INVALID`                  | incompatible mode/provider/key combination or invalid configuration    |
+| `ENCRYPTION_PROVIDER_ID_DUPLICATE`         | two different providers share one ID in a registry                     |
+| `ENCRYPTION_PROVIDER_NOT_REGISTERED`       | an envelope references an unavailable provider ID                      |
+| `ENCRYPTION_PROVIDER_INCOMPATIBLE`         | incompatible `keyFormatId`/capability or provider response             |
+| `ENCRYPTION_TENANT_REQUIRED`               | the required tenant binding is missing/incomplete                      |
+| `ENCRYPTION_TENANT_AMBIGUOUS`              | more than one binding/keyspace is declared                             |
+| `ENCRYPTION_TENANT_UNRESOLVED`             | search/update cannot determine one tenant without extra data           |
+| `ENCRYPTION_TENANT_BINDING_MISMATCH`       | raw tenant FKs differ from the envelope tenant                         |
+| `ENCRYPTION_ENVELOPE_INVALID`              | envelope parse/version/schema/consistency failure                      |
+| `ENCRYPTION_KEY_NOT_FOUND`                 | the exact TEK/EEK/MEK generation is unavailable                        |
+| `ENCRYPTION_KEY_DISABLED`                  | the key is disabled                                                    |
+| `ENCRYPTION_CURRENT_KEY_DISABLED`          | a write needs the current TEK, but it is disabled                      |
+| `ENCRYPTION_LEGACY_DISABLED`               | a Legacy row while `legacy.readFallback` is off                        |
+| `ENCRYPTION_LEGACY_PROVIDER_MISSING`       | `readFallback` is on without a legacy provider                         |
+| `ENCRYPTION_PROVIDER_MIGRATION_INCOMPLETE` | an operator removes a provider still referenced by live data           |
+| `ENCRYPTION_ROTATION_CONFLICT`             | concurrent current-version change                                      |
+| `ENCRYPTION_JOB_LEASE_LOST`                | lease/fencing token is no longer valid                                 |
+| `ENCRYPTION_JOB_STATE_INVALID`             | invalid job transition/strategy (including `backfillLegacy`)           |
+| `ENCRYPTION_KEY_REFERENCED`                | destroy blocked by live references/unfinished jobs                     |
+| `ENCRYPTION_ESCROW_WRITE_FAILED`           | escrow sink failed before the batch commit                             |
+| `ENCRYPTION_RECOVERY_INCOMPATIBLE`         | export/row/provider/binding cannot be used together                    |
+| `ENCRYPTION_CACHE_INVALID`                 | cached ciphertext has an invalid type or misses a binding column       |
+| `ENCRYPTION_TENANT_MOVE_REQUIRED`          | bulk tenant change through a general `where` instead of the explicit job |
+
 #### Key cache
 
 - In-process, per ORM scope; bounded LRU with TTL (default five minutes, 1000
