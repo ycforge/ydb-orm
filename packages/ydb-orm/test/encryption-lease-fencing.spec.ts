@@ -19,6 +19,8 @@ const HEARTBEAT_UPDATE =
   /^UPDATE `ydb_encryption_jobs` SET lease_expires_at = \$lease_expires_at/;
 const BATCH_UPDATE =
   /^UPDATE `ydb_encryption_jobs` SET checkpoint = \$checkpoint, lease_expires_at/;
+const CHECKPOINT_UPDATE =
+  /^UPDATE `ydb_encryption_jobs` SET checkpoint = \$checkpoint, updated_at = \$updated_at WHERE job_id = \$job_id AND lease_owner = \$lease_owner AND fencing_token = \$fencing_token AND state = \$state/;
 const TERMINAL_UPDATE =
   /^UPDATE `ydb_encryption_jobs` SET lease_expires_at = \$lease_expires_at, updated_at = \$updated_at WHERE job_id = \$job_id AND lease_owner = \$lease_owner AND fencing_token = \$fencing_token AND state = \$state/;
 const DATA_UPDATE = /^UPDATE `orders`/;
@@ -389,6 +391,45 @@ describe('fencing CAS in the batch transaction (contract I.2–I.3)', () => {
     expect(failure).toMatchObject({ code: 'ENCRYPTION_JOB_LEASE_LOST' });
     // The SDK wrapper message ("Transaction failed.") never wins.
     expect((failure as Error).message).toContain('ENCRYPTION_JOB_LEASE_LOST');
+  });
+
+  it('persists a checkpoint under the owner+fencing CAS', async () => {
+    const { db, store } = createStore();
+    db.expect(CHECKPOINT_UPDATE)
+      .inTransaction()
+      .returnsRows({ job_id: 'job-1' });
+
+    await store.saveCheckpoint({
+      jobId: 'job-1',
+      owner: 'worker-a',
+      fencingToken: '1',
+      checkpoint: CHECKPOINT,
+      checkpointColumns: CHECKPOINT_COLUMNS,
+    });
+
+    db.assertComplete();
+    const update = db.calls[0];
+    expect(value(update.params.checkpoint)).toBe(CHECKPOINT);
+    expect(value(update.params.fencing_token)).toBe(1n);
+    expect(value(update.params.lease_owner)).toBe('worker-a');
+    // The guard validates every ownership dimension.
+    expect(update.sql).toContain(
+      'WHERE job_id = $job_id AND lease_owner = $lease_owner AND fencing_token = $fencing_token AND state = $state',
+    );
+  });
+
+  it('rejects a checkpoint that does not match the target PK schema', async () => {
+    const { db, store } = createStore();
+    await expect(
+      store.saveCheckpoint({
+        jobId: 'job-1',
+        owner: 'worker-a',
+        fencingToken: '1',
+        checkpoint: `["pk:v1",[["other","Uuid","${'5e9d0693-5aa5-4c21-a511-b4de4cf20960'}"]]]`,
+        checkpointColumns: CHECKPOINT_COLUMNS,
+      }),
+    ).rejects.toMatchObject({ code: 'ENCRYPTION_JOB_STATE_INVALID' });
+    expect(db.calls).toHaveLength(0);
   });
 });
 
