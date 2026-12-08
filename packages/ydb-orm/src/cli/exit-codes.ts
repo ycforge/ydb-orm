@@ -109,3 +109,19 @@ export function exitCodeOf(error: unknown): number {
   }
   return DEFAULT_EXIT_CODE;
 }
+
+/**
+ * Exit code of an untagged encryption-command failure (contract L.5): the
+ * first recognized `code` in the cause chain decides; everything else is 1.
+ */
+export function encryptionExitCodeOf(error: unknown): number {
+  let current: unknown = error;
+  while (current instanceof Error) {
+    const code = (current as Error & { code?: unknown }).code;
+    if (typeof code === 'string' && code.length > 0) {
+      return encryptionExitCodeForErrorCode(code);
+    }
+    current = (current as Error & { cause?: unknown }).cause;
+  }
+  return EXIT_ENCRYPTION_ERROR;
+}

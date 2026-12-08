@@ -454,6 +454,8 @@ export {
   attachEncryptionManager,
   createEncryptionManager,
   getEncryptionManager,
+  assertStreamIdentityBudget,
+  DEFAULT_STREAM_IDENTITY_BUDGET,
 } from './encryption/runtime/ydb-encryption-manager.js';
 export type {
   YdbEncryptionEntityStatus,
@@ -638,6 +640,57 @@ export type {
   EntityCreateWizardOptions,
 } from './cli/entity-wizard.js';
 export { PromptCancelledError } from './cli/prompt.js';
+// Encryption CLI dispatch without the binary (programmatic callers/tests).
+export {
+  runEncryptionCommand,
+  readTenantIdentitiesFile,
+  readTenantMovePairsFile,
+  tenantsFileSourceId,
+  entityDiscoverySourceId,
+  openEscrowFile,
+  discoverEntityTenants,
+  CLI_DEFAULT_JOB_TABLE,
+} from './cli/encryption-commands.js';
+export type {
+  CliEncryptionManager,
+  EncryptionCommandDeps,
+  EscrowFileOptions,
+  EscrowSinkOpener,
+  TenantDiscovery,
+} from './cli/encryption-commands.js';
+export {
+  jobRunExitCode,
+  mergeVerificationReports,
+  filterStatusByJob,
+  formatEncryptionError,
+  toCliJobRunReport,
+  toCliJobStatus,
+  toCliStatusReport,
+} from './cli/encryption-output.js';
+export type {
+  CliJobIssue,
+  CliJobRunReport,
+  CliJobStatusReport,
+  EncryptionIo,
+  EncryptionJsonReport,
+} from './cli/encryption-output.js';
+export { cliFailure } from './cli/failure.js';
+export type { CliFailureReport } from './cli/failure.js';
+export {
+  createDestroyPreflight,
+  createKeyspaceFamilyLoader,
+  DESTROY_COVERAGE_LIMITATIONS,
+} from './cli/encryption-preflight.js';
+export type {
+  DestroyPreflight,
+  DestroyPreflightInput,
+  DestroyPreflightResult,
+  EncryptionPreflightEnv,
+  KeyspaceFamily,
+  KeyspaceFamilyInput,
+  KeyspaceFamilyLoader,
+  KeyspaceFamilyVersion,
+} from './cli/encryption-preflight.js';
 // Metadata dump (#37): programmatic entry for external tools (#36 etc.).
 export {
   buildMetadataDump,

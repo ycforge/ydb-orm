@@ -306,6 +306,19 @@ describe('completion command', () => {
     expect(verifyBlock).not.toContain('--force');
   });
 
+  it('zsh job:run block offers --tenants-file for streamed resume', () => {
+    const script = renderCompletionScript('zsh');
+    const jobBlock = zshCaseBlock(
+      script,
+      'encryption:job:run',
+      'encryption:mek:rewrap',
+    );
+    expect(jobBlock).toContain('--job');
+    expect(jobBlock).toContain('--tenants-file');
+    expect(jobBlock).toContain('--from-entity');
+    expect(jobBlock).not.toContain('--force');
+  });
+
   it('zsh escapes colons in _describe candidates (major 5)', () => {
     const script = renderCompletionScript('zsh');
 
