@@ -89,10 +89,13 @@ export function retiredEekExportId(input: YdbRetiredEekExportIdInput): string {
 }
 
 /** Decodes an export id back into its six canonical components. */
-export function parseRetiredEekExportId(exportId: string): string[] {
+export function parseRetiredEekExportId(
+  exportId: string,
+  code: RetiredEekErrorCode = 'ENCRYPTION_RECOVERY_INCOMPATIBLE',
+): string[] {
   if (!exportId.startsWith(RETIRED_EEK_EXPORT_ID_PREFIX)) {
     return fail(
-      'ENCRYPTION_RECOVERY_INCOMPATIBLE',
+      code,
       `exportId does not start with "${RETIRED_EEK_EXPORT_ID_PREFIX}"`,
     );
   }
@@ -101,27 +104,18 @@ export function parseRetiredEekExportId(exportId: string): string[] {
   try {
     const bytes = Buffer.from(encoded, 'base64url');
     if (bytes.toString('base64url') !== encoded) {
-      return fail(
-        'ENCRYPTION_RECOVERY_INCOMPATIBLE',
-        'exportId is not canonical base64url',
-      );
+      return fail(code, 'exportId is not canonical base64url');
     }
     payload = parseCanonicalJson(bytes.toString('utf8'));
   } catch {
-    return fail(
-      'ENCRYPTION_RECOVERY_INCOMPATIBLE',
-      'exportId payload is not canonical JSON',
-    );
+    return fail(code, 'exportId payload is not canonical JSON');
   }
   if (
     !Array.isArray(payload) ||
     payload.length !== 6 ||
     payload.some((item) => typeof item !== 'string')
   ) {
-    return fail(
-      'ENCRYPTION_RECOVERY_INCOMPATIBLE',
-      'exportId payload is not a six-string tuple',
-    );
+    return fail(code, 'exportId payload is not a six-string tuple');
   }
   return payload as string[];
 }
@@ -280,8 +274,12 @@ export function assertRetiredEekRecord(
   }
   assertFields(value, code);
   const exportedAt = readString(value, 'exportedAt', 'record', code);
-  if (Number.isNaN(Date.parse(exportedAt))) {
-    return fail(code, 'record.exportedAt must be an ISO 8601 timestamp');
+  try {
+    if (new Date(exportedAt).toISOString() !== exportedAt) {
+      return fail(code, 'record.exportedAt must be an ISO 8601 UTC timestamp');
+    }
+  } catch {
+    return fail(code, 'record.exportedAt must be an ISO 8601 UTC timestamp');
   }
 
   const wrapping = value.wrapping as YdbRetiredEekRecord['wrapping'];
@@ -292,7 +290,7 @@ export function assertRetiredEekRecord(
     return fail(code, 'a MEK-wrapped record must not carry a tenant identity');
   }
   if (wrapping.kind === 'recipient') {
-    const parts = parseRetiredEekExportId(exportId);
+    const parts = parseRetiredEekExportId(exportId, code);
     const expected = [
       tenant !== undefined ? (tenant as { name: string }).name : '',
       entity.tableName as string,

@@ -148,6 +148,19 @@ describe('retired EEK export identity', () => {
     ]);
   });
 
+  it('rejects a record whose export timestamp is not ISO 8601 UTC', async () => {
+    const fixture = await fullModeFixture();
+    const { port } = fakePort();
+    const sink = await YdbJsonlRetiredEekSink.open({
+      path: '/virtual/timestamp.jsonl',
+      port,
+    });
+    await expect(
+      sink.write({ ...fixture.record, exportedAt: '2026-12-08' }),
+    ).rejects.toMatchObject({ code: 'ENCRYPTION_ESCROW_WRITE_FAILED' });
+    await sink.close();
+  });
+
   it('rejects records whose exportId is not the deterministic identity', async () => {
     const fixture = await fullModeFixture();
     const tampered: YdbRetiredEekRecord = {
