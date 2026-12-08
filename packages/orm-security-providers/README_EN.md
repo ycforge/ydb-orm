@@ -107,7 +107,10 @@ the caller may zeroize its own buffer afterwards.
 `keyFormatId = 'ycforge.raw-aes-256:v1'` describes the interpretation of the
 plaintext key bytes. The provider refuses to wrap an EEK declared in another
 format (`CRYPTO_INVALID_KEY_REFERENCE`); changing the format requires a new key
-generation (TEK/EEK rotation), never a reinterpretation of old bytes.
+generation (TEK/EEK rotation), never a reinterpretation of old bytes. A custom
+`keyFormatId` must have the stable shape
+`/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/`: empty, whitespace or otherwise
+malformed values are rejected at provider construction.
 
 ## Encryption and layout
 
@@ -124,7 +127,10 @@ is passed to GCM as associated data:
 
 - AAD mismatch, ciphertext/tag corruption or a foreign key always fail with
   `CRYPTO_AUTHENTICATION_FAILED` — never partial or empty plaintext;
-- a fresh IV per encryption means the same plaintext never repeats a ciphertext;
+- a fresh random 96-bit IV per encryption makes a repeated ciphertext for the
+  same plaintext improbable (birthday bound over the IV space), not impossible;
+- ill-formed strings (unpaired UTF-16 surrogates) are rejected instead of being
+  replaced by U+FFFD, which would collapse distinct AAD/values onto equal bytes;
 - key material of the wrong length fails `CRYPTO_INVALID_KEY_REFERENCE` before
   any crypto runs.
 
