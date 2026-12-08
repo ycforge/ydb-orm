@@ -167,8 +167,21 @@ const encryption: YdbEncryptionOptions = {
 export class AppModule {}
 ```
 
-`forRoot`/`forRootAsync` validates `mode`, Legacy-provider coexistence and
-`readFallback` **before** creating the driver.
+Validation happens in two phases:
+
+- **Before the driver is created** the connection options are validated: `mode`
+  presence, Legacy-provider coexistence (`encryptionProvider` vs
+  `encryption.legacy`), `readFallback` without a provider, and registry
+  construction (stable IDs, `keyFormatId`, write ∈ read).
+- **During `YdbOrmModule.forFeature([...])`** each entity's effective
+  configuration is resolved: mode, exactly one tenant binding and the
+  provider-ID subset. This runs after the driver exists but before the
+  repository becomes usable; a failure rolls back the entity binding and
+  triggers cleanup (runtime → driver).
+- **Physical name collisions** (`keysTable`/job/audit) are checked by the
+  expected-schema builder — during `sync`, `encryption:init`,
+  `migration:generate` and `schema:verify`; a violation fails with
+  `ENCRYPTION_MODE_INVALID` naming both owners.
 
 ### Injecting the manager
 
@@ -203,9 +216,14 @@ export class EncryptionAdminService {
 
 ### Rotation and strategies
 
-Row rewriting is performed by a `YdbEncryptionRotationStrategies`
-implementation provided through the `YDB_ENCRYPTION_STRATEGIES` DI token (or
-`getEncryptionStrategiesToken(name)`).
+`rotateTek`, `rewrapMek`, `rotateEek` and `moveTenant` only register a job and
+return a `YdbEncryptionJobHandle`; execution starts with `handle.run()`. Row
+rewriting is performed by the stock `YdbEncryptionRotationStrategies` shipped
+with the release and used by the manager (and CLI) by default.
+
+`YDB_ENCRYPTION_STRATEGIES` (or `getEncryptionStrategiesToken(name)`) is the
+replacement point for a custom implementation, for example a wrapper over a
+corporate job runner:
 
 ```ts
 import { Module } from '@nestjs/common';
@@ -224,16 +242,19 @@ import { getEncryptionStrategiesToken } from '@ycforge/ydb-orm-nestjs';
 export class EncryptionStrategiesModule {}
 ```
 
-Import the module in `YdbCoreModule.forRootAsync({ imports: [...] })`. Without
-an injected implementation `rotateTek`, `rewrapMek`, `rotateEek` and
-`moveTenant` fail closed with `ENCRYPTION_MODE_INVALID` instead of performing a
-partial rotation. `YDB_ENCRYPTION_STRATEGIES` is a thin DI slot; it does not
-re-export the core cryptographic API.
+Import the module in `YdbCoreModule.forRootAsync({ imports: [...] })` only when
+you actually need a custom implementation. `YDB_ENCRYPTION_STRATEGIES` is a thin
+DI slot; it does not re-export the core cryptographic API.
 
 ### Multiple configurations
 
-Each named configuration has its own providers, registry, key cache, key tables
-and job/audit tables:
+Named configurations isolate **runtime state**: their own provider instances,
+registry, key cache, ORM scope and manager. Physical table names are **shared by
+default** — `ydb_encryption_jobs`, `ydb_encryption_audit` and
+`${tenantName}_tenant_keys` — so two configurations in one database must set
+different `jobs.tableName`, `audit.tableName` and `keysTable` (or use different
+tenant names). Otherwise they read and lock the same key/job rows even though
+their registries and caches are independent.
 
 ```ts
 YdbCoreModule.forRootAsync({ useFactory: () => defaultOptions });
@@ -250,6 +271,24 @@ class ReportingAdmin {
   ) {}
 }
 ```
+
+```ts
+YdbCoreModule.forRootAsync({
+  name: 'reporting',
+  useFactory: () => ({
+    ...reportingOptions,
+    encryption: {
+      ...reportingEncryption,
+      jobs: { tableName: 'reporting_encryption_jobs' },
+      audit: { tableName: 'reporting_encryption_audit' },
+    },
+  }),
+});
+```
+
+Keyspace tables are declared on the tenant descriptor
+(`@YdbTenantEntity({ keysTable })` or
+`@YdbExtendedTenant(name, { keysTable })`).
 
 An entity belongs to exactly one active configuration; registering it in a
 second one fails bootstrap. The manager is bound to its `YdbOrmScope`: after the

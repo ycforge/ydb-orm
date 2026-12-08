@@ -140,7 +140,7 @@ YdbCoreModule.forRootAsync({
 | `InjectEncryptionManager(name?)`               | инъекция scoped `YdbEncryptionManager`                 |
 | `getEncryptionManagerToken(name?)`             | токен менеджера (всегда symbol)                        |
 | `YDB_ENCRYPTION_MANAGER`                       | базовый токен менеджера                                |
-| `YDB_ENCRYPTION_STRATEGIES`                    | слот для `YdbEncryptionRotationStrategies`             |
+| `YDB_ENCRYPTION_STRATEGIES`                    | точка замены штатных стратегий (`YdbEncryptionRotationStrategies`) |
 | `getEncryptionStrategiesToken(name?)`          | токен стратегий ротации/переноса tenant-а              |
 
 Важные правила:
@@ -151,12 +151,18 @@ YdbCoreModule.forRootAsync({
   `InjectEncryptionManager`.
 - **Legacy-конфигурация не ломается.** Без `encryption` (или с
   `mode: 'legacy'`) токен менеджера резолвится в `undefined`, а не падает.
-- **Bootstrap-валидация.** `mode`, совместимость Legacy-провайдеров и
-  `readFallback` проверяются до создания драйвера.
+- **Bootstrap-валидация.** Опции подключения (`mode`, совместимость
+  Legacy-провайдеров, `readFallback`, реестр) проверяются до создания драйвера;
+  режим/tenant-binding/ID провайдеров каждой сущности — в
+  `YdbOrmModule.forFeature([...])` до того, как репозиторий станет доступен.
+  Коллизии физических имён ловит schema builder (`sync`/`encryption:init`/
+  `migration:generate`).
 - **Lifecycle.** При shutdown key cache затирается до закрытия owned driver;
   авто-планировщика job-ов нет.
-- **Именованные конфигурации.** У каждой свой менеджер, реестр, key cache и
-  таблицы ключей: `@InjectEncryptionManager('reporting')`.
+- **Именованные конфигурации.** У каждой свой менеджер, реестр и key cache;
+  физические имена job/audit/keyspace-таблиц по умолчанию общие, поэтому в
+  одной БД задайте разные `jobs.tableName`, `audit.tableName` и `keysTable`:
+  `@InjectEncryptionManager('reporting')`.
 
 Подробно: [README](README.md#envelope-шифрование) и
 [ядро](../ydb-orm/README.md#envelope-шифрование-mek--tek--eek).

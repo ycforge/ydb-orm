@@ -164,8 +164,21 @@ const encryption: YdbEncryptionOptions = {
 export class AppModule {}
 ```
 
-`forRoot`/`forRootAsync` валидирует `mode`, совместимость Legacy-провайдеров и
-`readFallback` **до** создания драйвера.
+Проверки разделены по времени:
+
+- **До создания драйвера** валидируются опции подключения: наличие `mode`,
+  совместимость Legacy-провайдеров (`encryptionProvider` vs
+  `encryption.legacy`), `readFallback` без провайдера и построение реестра
+  (стабильные ID, `keyFormatId`, write ∈ read).
+- **Во время `YdbOrmModule.forFeature([...])`** разрешается эффективная
+  конфигурация каждой сущности: режим, ровно один tenant binding и subset
+  provider ID. Это происходит уже после создания драйвера, но до того, как
+  репозиторий станет доступен; ошибка откатывает привязку сущности и запускает
+  cleanup (runtime → driver).
+- **Коллизии физических имён** `keysTable`/job/audit проверяются построением
+  ожидаемых схем — при `sync`, `encryption:init`, `migration:generate` и
+  `schema:verify`; нарушение даёт `ENCRYPTION_MODE_INVALID` с именами обоих
+  владельцев.
 
 ### Инъекция менеджера
 
@@ -200,9 +213,15 @@ export class EncryptionAdminService {
 
 ### Ротация и стратегии
 
-Построчное переписывание строк выполняет реализация
-`YdbEncryptionRotationStrategies`, подключаемая через DI-токен
-`YDB_ENCRYPTION_STRATEGIES` (или `getEncryptionStrategiesToken(name)`).
+Методы `rotateTek`, `rewrapMek`, `rotateEek` и `moveTenant` только
+регистрируют job и возвращают `YdbEncryptionJobHandle`; выполнение запускает
+`handle.run()`. Построчное переписывание выполняют штатные
+`YdbEncryptionRotationStrategies`, которые входят в релиз и используются
+менеджером (и CLI) по умолчанию.
+
+`YDB_ENCRYPTION_STRATEGIES` (или `getEncryptionStrategiesToken(name)`) — точка
+замены штатных стратегий собственной реализацией, например обёрткой над
+корпоративным job-раннером:
 
 ```ts
 import { Module } from '@nestjs/common';
@@ -221,16 +240,19 @@ import { getEncryptionStrategiesToken } from '@ycforge/ydb-orm-nestjs';
 export class EncryptionStrategiesModule {}
 ```
 
-Импортируйте модуль в `YdbCoreModule.forRootAsync({ imports: [...] })`. Без
-внедрённой реализации `rotateTek`, `rewrapMek`, `rotateEek` и `moveTenant`
-завершаются `ENCRYPTION_MODE_INVALID` (fail closed), а не частичной ротацией.
-`YDB_ENCRYPTION_STRATEGIES` — тонкая DI-обёртка: она не реэкспортирует
-криптографический API ядра.
+Импортируйте модуль в `YdbCoreModule.forRootAsync({ imports: [...] })` только
+если действительно нужна своя реализация. `YDB_ENCRYPTION_STRATEGIES` — тонкая
+DI-обёртка: она не реэкспортирует криптографический API ядра.
 
 ### Несколько конфигураций
 
-У каждой именованной конфигурации свои провайдеры, реестр, key cache, таблицы
-ключей и job/audit-таблицы:
+Именованные конфигурации изолируют **runtime-состояние**: свои экземпляры
+провайдеров, реестр, key cache, ORM scope и менеджер. Физические имена таблиц
+по умолчанию **общие** — `ydb_encryption_jobs`, `ydb_encryption_audit` и
+`${tenantName}_tenant_keys`, — поэтому две конфигурации в одной БД должны
+задать разные `jobs.tableName`, `audit.tableName` и `keysTable` (или
+использовать разные tenant-имена). Иначе они будут читать и блокировать одни и
+те же строки ключей/job-ов, хотя реестры и кеши у них независимы.
 
 ```ts
 YdbCoreModule.forRootAsync({ useFactory: () => defaultOptions });
@@ -247,6 +269,23 @@ class ReportingAdmin {
   ) {}
 }
 ```
+
+```ts
+YdbCoreModule.forRootAsync({
+  name: 'reporting',
+  useFactory: () => ({
+    ...reportingOptions,
+    encryption: {
+      ...reportingEncryption,
+      jobs: { tableName: 'reporting_encryption_jobs' },
+      audit: { tableName: 'reporting_encryption_audit' },
+    },
+  }),
+});
+```
+
+Keyspace-таблицы задаются на tenant-дескрипторе (`@YdbTenantEntity({ keysTable })`
+или `@YdbExtendedTenant(name, { keysTable })`).
 
 Одна сущность принадлежит только одной активной конфигурации; попытка
 зарегистрировать её во второй — ошибка bootstrap. Менеджер привязан к своему
