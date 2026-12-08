@@ -73,3 +73,6 @@ report.[0-9]*.[0-9]*.[0-9]*.[0-9]*.json
 ycf-cli
 
 .tmp/
+
+# git worktrees used for parallel feature work
+.worktrees/
