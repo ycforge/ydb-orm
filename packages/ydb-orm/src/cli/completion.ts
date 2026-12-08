@@ -9,8 +9,10 @@
 import {
   COMPLETION_FLAG_NAMES,
   ENCRYPTION_COMMANDS,
+  LEGACY_COMMAND_FLAGS,
   encryptionCommandFlags,
   getCliFlag,
+  isEncryptionOnlyFlag,
 } from './command-catalog.js';
 import type { CliFlagDescriptor } from './command-catalog.js';
 
@@ -65,6 +67,39 @@ export const CLI_COMMANDS: readonly CliCommand[] = [
 /** Flags the CLI parses (see CLI_FLAG_SPECS in command-catalog.ts). */
 export const CLI_FLAGS: readonly string[] = COMPLETION_FLAG_NAMES;
 
+/** Legacy command names, used to condition fish flag registrations. */
+const LEGACY_COMMAND_NAMES: readonly string[] = BASE_COMMANDS.map(
+  (command) => command.name,
+);
+
+/**
+ * Flags accepted by legacy commands but not by encryption commands
+ * (`--config`/`--output`/`--json`/help are shared and stay unconditional).
+ */
+const SHARED_FLAG_NAMES = new Set([
+  '--config',
+  '--output',
+  '--json',
+  '--verbose',
+  '--help',
+  '-h',
+]);
+const LEGACY_ONLY_FLAGS = LEGACY_COMMAND_FLAGS.filter(
+  (flag) => !SHARED_FLAG_NAMES.has(flag),
+);
+const LEGACY_ONLY_FLAG_SET = new Set<string>(LEGACY_ONLY_FLAGS);
+
+/** Flags offered after an encryption command (no legacy-only flags). */
+const ENCRYPTION_FLAG_WORDS = CLI_FLAGS.filter(
+  (flag) => !LEGACY_ONLY_FLAG_SET.has(flag),
+).join(' ');
+
+/** fish condition: the command line already contains an encryption command. */
+const FISH_ENCRYPTION_CONDITION = `__fish_seen_subcommand_from ${ENCRYPTION_COMMANDS.map((command) => command.name).join(' ')}`;
+
+/** fish condition: the command line already contains a legacy command. */
+const FISH_LEGACY_CONDITION = `__fish_seen_subcommand_from ${LEGACY_COMMAND_NAMES.join(' ')}`;
+
 /** Supported shells. */
 export const COMPLETION_SHELLS = ['bash', 'zsh', 'fish'] as const;
 
@@ -101,10 +136,11 @@ const DIRECTORY_FLAGS = new Set(['--dir']);
 function renderBash(): string {
   return `# bash completion for ydb-orm
 _ydb_orm() {
-  local cur prev
+  local cur prev cmd
   COMPREPLY=()
   cur="\${COMP_WORDS[COMP_CWORD]}"
   prev="\${COMP_WORDS[COMP_CWORD-1]}"
+  cmd="\${COMP_WORDS[1]}"
 
   if [[ \${COMP_CWORD} -eq 1 ]]; then
     COMPREPLY=( $(compgen -W "${commandNames()}" -- "\${cur}") )
@@ -127,7 +163,12 @@ _ydb_orm() {
   esac
 
   if [[ "\${cur}" == -* ]]; then
-    COMPREPLY=( $(compgen -W "${CLI_FLAGS.join(' ')}" -- "\${cur}") )
+    # Encryption-only flags are parse errors on legacy commands (args.ts).
+    if [[ "\${cmd}" == encryption:* ]]; then
+      COMPREPLY=( $(compgen -W "${ENCRYPTION_FLAG_WORDS}" -- "\${cur}") )
+    else
+      COMPREPLY=( $(compgen -W "${LEGACY_COMMAND_FLAGS.join(' ')}" -- "\${cur}") )
+    fi
   fi
   return 0
 }
@@ -235,8 +276,16 @@ function renderFish(): string {
     const option = name.startsWith('--')
       ? `-l ${name.slice(2)}`
       : `-s ${name.slice(1)}`;
+    // Encryption-only candidates are parse errors after a legacy command;
+    // legacy-only ones are errors on encryption commands. Shared flags stay
+    // unconditional.
+    const condition = isEncryptionOnlyFlag(name)
+      ? ` -n '${FISH_ENCRYPTION_CONDITION}'`
+      : LEGACY_ONLY_FLAG_SET.has(name)
+        ? ` -n '${FISH_LEGACY_CONDITION}'`
+        : '';
     lines.push(
-      `complete -c ydb-orm ${option}${takesValue}${fileHint} -d ${shellQuote(flag.description)}`,
+      `complete -c ydb-orm ${option}${takesValue}${fileHint}${condition} -d ${shellQuote(flag.description)}`,
     );
   }
   return lines.join('\n') + '\n';

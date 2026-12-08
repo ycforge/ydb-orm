@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { describe, expect, it } from '@jest/globals';
 import {
   CLI_COMMANDS,
@@ -8,6 +9,7 @@ import {
 import {
   COMPLETION_FLAG_NAMES,
   ENCRYPTION_COMMANDS,
+  ENCRYPTION_ONLY_FLAGS,
 } from '../../src/cli/command-catalog.js';
 
 /** Shell form that lists a catalog flag (long flags vs the `-h` alias). */
@@ -52,6 +54,72 @@ function zshCommandCandidates(script: string): string[] {
  */
 function scriptOffersCommand(script: string, name: string): boolean {
   return script.includes(name) || script.includes(name.replace(/:/g, '\\:'));
+}
+
+/** Runs the generated bash completion function for a simulated command line. */
+function bashCompletions(script: string, words: string[]): string[] {
+  const cword = words.length - 1;
+  const array = words
+    .map((word) => `'${word.replace(/'/g, `'\\''`)}'`)
+    .join(' ');
+  const output = execFileSync(
+    'bash',
+    [
+      '-c',
+      [
+        'eval "$YDB_ORM_COMPLETION_SCRIPT"',
+        `COMP_WORDS=(${array})`,
+        `COMP_CWORD=${cword}`,
+        '_ydb_orm',
+        `printf '%s\\n' "\${COMPREPLY[@]}"`,
+      ].join('\n'),
+    ],
+    {
+      encoding: 'utf8',
+      env: { ...process.env, YDB_ORM_COMPLETION_SCRIPT: script },
+    },
+  );
+  return output.split('\n').filter(Boolean);
+}
+
+/** Evaluates a fish `-n` condition against the simulated command line. */
+function fishConditionAllows(
+  condition: string | undefined,
+  words: string[],
+): boolean {
+  if (!condition) return true;
+  const seen = /__fish_seen_subcommand_from\s+(.*)$/.exec(condition);
+  if (!seen) return true;
+  return seen[1]
+    .trim()
+    .split(/\s+/)
+    .some((name) => words.includes(name));
+}
+
+/** Simulates fish flag candidates from the generated registrations. */
+function fishCompletions(script: string, words: string[]): string[] {
+  const current = words[words.length - 1] ?? '';
+  const result = new Set<string>();
+  for (const line of script.split('\n')) {
+    if (!line.startsWith('complete -c ydb-orm ')) continue;
+    const long = /(?:^|\s)-l\s+(\S+)/.exec(line);
+    const short = /(?:^|\s)-s\s+(\S+)/.exec(line);
+    if (!long && !short) continue;
+    const condition = /(?:^|\s)-n\s+'([^']*)'/.exec(line)?.[1];
+    if (!fishConditionAllows(condition, words)) continue;
+    const option = long ? `--${long[1]}` : `-${short![1]}`;
+    if (option.startsWith(current)) result.add(option);
+  }
+  return [...result];
+}
+
+/** The zsh fallback branch used for legacy/unknown commands. */
+function zshDefaultBlock(script: string): string {
+  const start = script.indexOf('\n        *)\n');
+  const end = script.indexOf('\n      esac', start);
+  expect(start).toBeGreaterThanOrEqual(0);
+  expect(end).toBeGreaterThan(start);
+  return script.slice(start, end);
 }
 
 /** Slice of one zsh command case block, up to the next command pattern. */
@@ -156,6 +224,52 @@ describe('completion command', () => {
     expect(zshCommandCandidates(script)).toEqual(
       CLI_COMMANDS.map((command) => command.name),
     );
+  });
+
+  it('bash hides encryption-only flags after a legacy command', () => {
+    const script = renderCompletionScript('bash');
+
+    const legacy = bashCompletions(script, ['ydb-orm', 'migration:run', '--']);
+    expect(legacy).toEqual(expect.arrayContaining(['--config', '--json']));
+    for (const flag of ENCRYPTION_ONLY_FLAGS) {
+      expect(legacy).not.toContain(flag);
+    }
+
+    const encryption = bashCompletions(script, [
+      'ydb-orm',
+      'encryption:init',
+      '--',
+    ]);
+    expect(encryption).toContain('--dry-run');
+    expect(encryption).not.toContain('--dir');
+  });
+
+  it('fish hides encryption-only flags after a legacy command', () => {
+    const script = renderCompletionScript('fish');
+
+    const legacy = fishCompletions(script, ['ydb-orm', 'migration:run', '--']);
+    expect(legacy).toContain('--config');
+    for (const flag of ENCRYPTION_ONLY_FLAGS) {
+      expect(legacy).not.toContain(flag);
+    }
+
+    const encryption = fishCompletions(script, [
+      'ydb-orm',
+      'encryption:init',
+      '--dry',
+    ]);
+    expect(encryption).toContain('--dry-run');
+    expect(
+      fishCompletions(script, ['ydb-orm', 'encryption:init', '--']),
+    ).not.toContain('--dir');
+  });
+
+  it('zsh fallback branch hides encryption-only flags', () => {
+    const block = zshDefaultBlock(renderCompletionScript('zsh'));
+    expect(block).toContain('--config');
+    for (const flag of ENCRYPTION_ONLY_FLAGS) {
+      expect(block).not.toContain(flag);
+    }
   });
 
   it.each([...COMPLETION_SHELLS])('%s output is deterministic', (shell) => {
