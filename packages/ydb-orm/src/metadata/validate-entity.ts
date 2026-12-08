@@ -3,6 +3,7 @@ import {
   getYdbRelationsMetadata,
   resolveRelationJoinColumn,
   resolveRelationJoinTableDefinition,
+  resolvePhysicalPrimaryKey,
   RelationMetadata,
 } from '../decorators/relation.decorators.js';
 import { getYdbIndexesMetadata } from '../decorators/index.decorator.js';
@@ -13,6 +14,8 @@ import {
 } from '../decorators/ttl.decorator.js';
 import { getYdbEntityMetadata } from './entity-metadata.js';
 import type { YdbBaseEntity } from '../entity/base-entity.js';
+import { YdbRelationError } from '../core/relation-error.js';
+import { resolveRelationJoin } from '../relations/relation-join-columns.js';
 
 /** Validation context: which providers are configured in the module. */
 export interface EntityValidationContext {
@@ -137,12 +140,18 @@ export function validateEntityMetadataIssues(
 
   const entityName = meta.target.name;
 
-  if (meta.primaryKeys.length === 0) {
+  let physicalPkLength = 0;
+  try {
+    physicalPkLength = resolvePhysicalPrimaryKey(entity).length;
+  } catch {
+    // A broken primary relation is reported by its own validation issue.
+  }
+  if (physicalPkLength === 0) {
     issues.push(
       entityIssue(
         entity,
         'MISSING_PRIMARY_KEY',
-        `entity "${entityName}" must declare at least one primary key via @YdbPrimaryColumn`,
+        `entity "${entityName}" must declare at least one primary key via @YdbPrimaryColumn or a primary relation (\`{ primary: true }\`)`,
       ),
     );
   }
@@ -246,6 +255,18 @@ export function validateEntityMetadataIssues(
       .filter((ef) => ef.blindIndex)
       .map((ef) => blindIndexColumnName(ef.propertyKey)),
   ]);
+  for (const relation of relations) {
+    if (relation.type === 'many-to-many') continue;
+    try {
+      const resolved = resolveRelationJoin(entity, relation);
+      if (resolved.direction !== 'owned') continue;
+      for (const column of resolved.columns) {
+        if (column.shadow) allowedColumns.add(column.databaseName);
+      }
+    } catch {
+      // Reported by validateRelation with the same code/message.
+    }
+  }
   for (const idx of getYdbIndexesMetadata(entity)) {
     if (!idx.columns.length) {
       issues.push(
@@ -317,9 +338,14 @@ function validateRelation(
 
   // Strict join column resolution (#87): same resolver as in runtime
   // relations. Invalid selector or missing join column — issue with
-  // clear description, not a silently guessed string.
+  // clear description, not a silently guessed string. The shadow form has no
+  // join column: its generated columns are resolved below.
   let joinColumn: string | undefined;
-  if (rel.type !== 'many-to-many') {
+  if (
+    rel.type !== 'many-to-many' &&
+    rel.shadow !== true &&
+    rel.inverse === undefined
+  ) {
     try {
       joinColumn = resolveRelationJoinColumn(rel.joinColumn, {
         entityName: entity.name,
@@ -337,85 +363,113 @@ function validateRelation(
     }
   }
 
-  if (rel.type === 'one-to-many') {
-    if (joinColumn !== undefined && !targetMeta.schema[joinColumn]) {
-      issues.push(
-        relationIssue(
-          entity,
-          'RELATION_JOIN_COLUMN_NOT_ON_TARGET',
-          `one-to-many "${rel.propertyKey}": join column "${joinColumn}" is not a column of ${Target.name}`,
-          rel.propertyKey,
-        ),
-      );
-    }
+  if (
+    rel.type === 'one-to-many' &&
+    joinColumn !== undefined &&
+    !targetMeta.schema[joinColumn]
+  ) {
+    issues.push(
+      relationIssue(
+        entity,
+        'RELATION_JOIN_COLUMN_NOT_ON_TARGET',
+        `one-to-many "${rel.propertyKey}": join column "${joinColumn}" is not a column of ${Target.name}`,
+        rel.propertyKey,
+      ),
+    );
   }
 
-  if (rel.type === 'many-to-one' || rel.type === 'one-to-one') {
-    if (joinColumn !== undefined && !schema[joinColumn]) {
-      issues.push(
-        relationIssue(
-          entity,
-          'RELATION_JOIN_COLUMN_NOT_ON_SOURCE',
-          `${rel.type} "${rel.propertyKey}": join column "${joinColumn}" is not a column of ${entity.name}`,
-          rel.propertyKey,
-        ),
-      );
-    }
+  if (
+    (rel.type === 'many-to-one' || rel.type === 'one-to-one') &&
+    joinColumn !== undefined &&
+    !schema[joinColumn]
+  ) {
+    issues.push(
+      relationIssue(
+        entity,
+        'RELATION_JOIN_COLUMN_NOT_ON_SOURCE',
+        `${rel.type} "${rel.propertyKey}": join column "${joinColumn}" is not a column of ${entity.name}`,
+        rel.propertyKey,
+      ),
+    );
   }
 
-  if (rel.type === 'many-to-many') {
-    const ownJoin = getYdbJoinTableMetadata(entity).find(
-      (jt) => jt.propertyKey === rel.propertyKey,
-    );
-    const inverseRel = getYdbRelationsMetadata(Target).find(
-      (r) => r.type === 'many-to-many' && r.target() === entity,
-    );
-    const inverseJoin = inverseRel
-      ? getYdbJoinTableMetadata(Target).find(
-          (jt) => jt.propertyKey === inverseRel.propertyKey,
-        )
-      : undefined;
-
-    if (ownJoin && inverseJoin) {
-      issues.push(
-        relationIssue(
-          entity,
-          'M2M_BOTH_JOIN_TABLES',
-          `many-to-many "${rel.propertyKey}": both sides have @JoinTable ` +
-            `(${entity.name} and ${Target.name}) — only one owning side is allowed`,
-          rel.propertyKey,
-        ),
-      );
-    } else if (!ownJoin && !inverseJoin) {
-      issues.push(
-        relationIssue(
-          entity,
-          'M2M_NO_JOIN_TABLE',
-          `many-to-many "${rel.propertyKey}" requires @JoinTable on one of the sides ` +
-            `(${entity.name} or ${Target.name})`,
-          rel.propertyKey,
-        ),
-      );
-    } else {
-      // m2m configuration errors (no PK, composite PK, non-inferrable
-      // join column type, etc.) are caught by the same resolver that
-      // builds the schema and reads runtime (#87): module init fails with
-      // the same error that schema sync/verify/relations would give later.
-      try {
-        resolveRelationJoinTableDefinition(
-          ownJoin ? entity : Target,
-          ownJoin ? rel : inverseRel!,
-        );
-      } catch (err) {
+  if (rel.type !== 'many-to-many') {
+    try {
+      resolveRelationJoin(entity, rel);
+    } catch (err) {
+      if (err instanceof YdbRelationError) {
         issues.push(
-          relationIssue(
-            entity,
-            'M2M_JOIN_TABLE_INVALID',
-            (err as Error).message,
-            rel.propertyKey,
-          ),
+          relationIssue(entity, err.code, err.message, rel.propertyKey),
         );
       }
+      // Plain resolveRelationJoinColumn errors were already reported above as
+      // RELATION_JOIN_COLUMN_INVALID; rethrowing would duplicate the failure.
+    }
+  } else {
+    issues.push(...validateManyToMany(entity, rel, Target, targetMeta));
+  }
+
+  return issues;
+}
+
+function validateManyToMany(
+  entity: typeof YdbBaseEntity,
+  rel: RelationMetadata,
+  Target: typeof YdbBaseEntity,
+  _targetMeta: ReturnType<typeof getYdbEntityMetadata>,
+): EntityValidationIssue[] {
+  const issues: EntityValidationIssue[] = [];
+  const ownJoin = getYdbJoinTableMetadata(entity).find(
+    (jt) => jt.propertyKey === rel.propertyKey,
+  );
+  const inverseRel = getYdbRelationsMetadata(Target).find(
+    (r) => r.type === 'many-to-many' && r.target() === entity,
+  );
+  const inverseJoin = inverseRel
+    ? getYdbJoinTableMetadata(Target).find(
+        (jt) => jt.propertyKey === inverseRel.propertyKey,
+      )
+    : undefined;
+
+  if (ownJoin && inverseJoin) {
+    issues.push(
+      relationIssue(
+        entity,
+        'M2M_BOTH_JOIN_TABLES',
+        `many-to-many "${rel.propertyKey}": both sides have @JoinTable ` +
+          `(${entity.name} and ${Target.name}) — only one owning side is allowed`,
+        rel.propertyKey,
+      ),
+    );
+  } else if (!ownJoin && !inverseJoin) {
+    issues.push(
+      relationIssue(
+        entity,
+        'M2M_NO_JOIN_TABLE',
+        `many-to-many "${rel.propertyKey}" requires @JoinTable on one of the sides ` +
+          `(${entity.name} or ${Target.name})`,
+        rel.propertyKey,
+      ),
+    );
+  } else {
+    // m2m configuration errors (no PK, composite PK, non-inferrable
+    // join column type, etc.) are caught by the same resolver that
+    // builds the schema and reads runtime (#87): module init fails with
+    // the same error that schema sync/verify/relations would give later.
+    try {
+      resolveRelationJoinTableDefinition(
+        ownJoin ? entity : Target,
+        ownJoin ? rel : inverseRel!,
+      );
+    } catch (err) {
+      const message = (err as Error).message;
+      const code =
+        err instanceof YdbRelationError
+          ? err.code
+          : /composite primary keys/i.test(message)
+            ? 'RELATION_COMPOSITE_UNSUPPORTED'
+            : 'M2M_JOIN_TABLE_INVALID';
+      issues.push(relationIssue(entity, code, message, rel.propertyKey));
     }
   }
 

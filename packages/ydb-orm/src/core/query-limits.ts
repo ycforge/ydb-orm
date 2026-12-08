@@ -24,6 +24,13 @@
 export const MAX_IN_CLAUSE_VALUES = 500;
 
 /**
+ * Default number of source identities in one composite relation fetch query.
+ * Each identity expands into `components` parameters, so the effective chunk
+ * is additionally bounded by MAX_IN_CLAUSE_VALUES and the SQL-text budget.
+ */
+export const RELATION_COMPOSITE_FETCH_CHUNK = 100;
+
+/**
  * Splits a list of values into chunks of MAX_IN_CLAUSE_VALUES (or an explicit size).
  * Element order is preserved; the last chunk may be smaller.
  */

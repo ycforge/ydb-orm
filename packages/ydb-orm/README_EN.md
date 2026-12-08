@@ -496,6 +496,12 @@ Supported relation forms and the generated YQL (a semi-join `IN` with a non-corr
 | many-to-one / one-to-one | `root.fk IN (SELECT target.pk FROM target WHERE pred)`                                               |
 | many-to-many             | `root.pk IN (SELECT jt.owner FROM jt WHERE jt.inverse IN (SELECT target.pk FROM target WHERE pred))` |
 
+For **composite** shadow relations (`REL-13.2`/`REL-13.3`) the shape depends on the predicate:
+
+- a predicate containing the **complete target PK** is translated directly into equality predicates on the FK columns (`fk1 = $w AND fk2 = $w`) — one query, no target fetch;
+- a predicate over non-PK target columns first fetches target identities (`SELECT pk1, pk2 FROM target WHERE ...`) and then applies a bounded grouped predicate to the root query `(fk1 = $w AND fk2 = $w) OR (...)`. An identity set too large for one bounded predicate is rejected with `RELATION_COMPOSITE_UNSUPPORTED` (no unbounded generated query, `limit`/`offset` unchanged);
+- single-column relations keep the legacy `IN (SELECT ...)` shape and query count.
+
 An empty predicate `{ tags: {} }` means «there is at least one related row». Relations can be nested (`{ linkedUser: { roles: { role: 'admin' } } }`).
 
 Constraints and guarantees:
@@ -507,9 +513,128 @@ Constraints and guarantees:
 
 ## Decorators
 
+### Relations without a scalar FK (relation-owned shadow foreign keys)
+
+`@ManyToOne` can own the physical FK columns itself — no declared scalar property
+is required. This works for single and composite target PKs:
+
+```ts
+@YdbEntity('organizations')
+class Organization extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid') id: string;
+  @YdbPrimaryColumn('Utf8') region_id: string;
+}
+
+@YdbEntity('orders')
+class Order extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid') id: string;
+
+  // Physical columns: organizationId, organizationRegionId
+  @ManyToOne(() => Organization)
+  organization: Organization;
+}
+```
+
+Rules:
+
+- **Naming** — `camelCase(`${relationProperty}_${referencedProperty}`)`
+  (`organization` + `id` → `organizationId`, `organization` + `region_id` →
+  `organizationRegionId`). `relationJoinColumnName()` is the only generator.
+- **Writes** — a full or partial target object is accepted; a partial object must
+  contain the **whole** PK tuple (`{ id, region_id }`). An unset (`undefined`)
+  property leaves the FK unchanged. For a **non-primary** relation, `null` clears
+  every component on an attached instance (`save`/`update`); a fresh keyed
+  instance without a stored snapshot does not derive a clear from `null` on
+  update (the FK is omitted from SET); a stateless
+  `updateBy(where, { relation: null })` compiles a typed `NULL`. For a **primary**
+  relation, `null` (and the equivalent all-null object) rejects with
+  `RELATION_VALUE_REQUIRED` before SQL, while a changed non-null tuple is a rekey
+  error. An explicit clear on an attached instance also works when the FK columns
+  were not selected: attachment is defined by the captured physical key.
+- **Composite declared FK** — a composite FK supplied only through declared
+  scalars must be complete or all-null; a mix of `null` and non-null values is
+  rejected (`RELATION_VALUE_INCOMPLETE`, or `RELATION_VALUE_REQUIRED` when a
+  primary component is `null`).
+- **Dangling reference** — when a shadow FK points to a missing row, the relation
+  property stays unset (`undefined`, absent from `Object.keys()`) so a later
+  `save()` cannot clear the stored FK. An explicit `null` assigned on an attached
+  instance clears every component; an all-NULL stored tuple loads as `null`. A
+  projection without FK columns leaves the relation unset: an ordinary `save()`
+  writes no FK columns, while an explicit `null` on an attached instance clears
+  them with a typed `NULL` even without a selected tuple.
+- **Reloads and equality** — a successful `loadRelations()`/eager reload
+  refreshes the property; a miss leaves the current value (a pending `null` or
+  object survives), and an own `null` skips the query. Only on an attached
+  instance is an object with the same canonical tuple as the stored FK treated
+  as unchanged (omitted from SET); `insert`/`insertMany` always write the
+  supplied tuple. After `save()`/`update()` the input instance refreshes its
+  stored tuple from `RETURNING`, so a later assignment of the old object
+  conflicts with the new scalar. The stored tuple is immutable: `WHERE`,
+  encryption/AAD, eviction and `delete()` use one normalized tuple, and mutable
+  components (`Bytes`, arrays) are captured as copies. Mutating a PK component
+  (declared or primary relation) of a loaded instance is a rekey: `save()`
+  rejects it and `delete()` uses the stored tuple. For a fresh/detached instance
+  with a complete key,
+  `save()` still addresses that row (the legacy "update when the key is
+  complete" semantics). Bulk `updateBy` may change a plain declared PK component
+  (legacy), but not a primary-relation component (shadow or adopted) — such a
+  patch is rejected before SQL. When the entity has `@YdbEncrypted` fields, a
+  PK-changing `updateBy` is rejected: ciphertext and AAD are bound to the old
+  key, and rekeying an existing row is not performed — delete and re-insert it.
+  An allowed rekey evicts the cache for both
+  identities — the old one prepared from `where` and the new one from the
+  prepared patch; when the identity cannot be proven, the table tag is evicted.
+- **Explicit relations** — `@ManyToOne`/`@OneToOne` with a declared join column
+  remain scalar-driven: a navigation object never writes, clears or conflicts
+  with the declared scalar FK.
+- **Conflicts** — a declared scalar and a navigation object disagreeing on the
+  identity fail with `RELATION_VALUE_CONFLICT` before any SQL.
+- **Hidden values** — shadow values never become enumerable properties: they are
+  absent from `Object.keys()`/`toJSON()` but drive `loadRelations()`/eager loading.
+- **PK ownership** — `@ManyToOne(() => Target, { primary: true })` includes every
+  generated component in the owning PK. Declared PK columns come first, shadow
+  components follow relation declaration order and target PK order. Changing PK
+  participation of an existing table requires a manual migration.
+- **Adoption** — a declared column with the generated name and the exact referenced
+  PK type is reused (and stays visible); no duplicate shadow column is created.
+  A type mismatch fails with `RELATION_SHADOW_COLUMN_TYPE_MISMATCH`.
+  `{ primary: true }` applies only to generated shadow components: for an adopted
+  declared column its own `@YdbPrimaryColumn` decides PK membership, and the
+  option is ignored.
+- **Inverse side** — `@OneToMany(() => Order, { inverse: (order) => order.organization })`.
+  `{ inverse }` is mandatory for a composite parent; columns come from the child
+  `@ManyToOne`, no second FK list exists.
+- **Errors** — `RELATION_JOIN_OPTIONS_CONFLICT`, `RELATION_INVERSE_MISMATCH`,
+  `RELATION_SHADOW_COLUMN_COLLISION`, `RELATION_VALUE_INCOMPLETE`,
+  `RELATION_VALUE_REQUIRED`, `RELATION_STORED_VALUE_INCOMPLETE`,
+  `RELATION_COMPOSITE_UNSUPPORTED` (`YdbRelationError`, `code`).
+- **Schema and dump** — shadow columns are part of schema sync,
+  `migration:generate`, `metadata:dump` (**version 2**, declarative data only) and
+  ER diagrams. Indexes over physical shadow names are allowed.
+
+The explicit form (`@YdbColumn('Uuid') organizationId` +
+`@ManyToOne(() => Organization, 'organizationId')`) is unchanged: SQL shapes,
+schemas and error messages stay as before.
+
+#### Upgrading
+
+- `metadata:dump` format version is now `2`. Committed v1 dumps and consumers of
+  the old shape must be regenerated with `ydb-orm metadata:dump`; v1 and v2 are
+  not interchangeable. Only shadow columns gain the new optional keys; declared
+  entities keep their payload.
+- Rename-hint behavior for metadata-built tables without shadow columns is
+  unchanged (hints are still reported). Ambiguity is possible only for a removed
+  shadow source whose previous shadow columns are not supplied.
+- `RELATION_COMPOSITE_UNSUPPORTED` is raised for one-to-one and many-to-many
+  composite targets that were previously modelled incorrectly.
+- Adding/removing `{ primary: true }` on an existing table is reported as a PK
+  divergence and requires a manual migration.
+- Explicit FK declarations, single-PK SQL shapes and related-filter query counts
+  are unchanged.
+
 - `@YdbEntity('table')` — the table name; the class goes into the global entity registry (used by schema sync).
 - `@YdbColumn('Uuid' | 'Utf8' | 'Bytes' | 'Int32' | 'Int64' | 'Bool' | 'Double' | 'Float' | 'Date' | 'Datetime' | 'Timestamp' | 'Json' | 'JsonDocument')` — a column. Date types accept `Date`, a number (ms since the epoch), or an ISO string; **`Timestamp` precision is limited to milliseconds**: a JS `Date` stores only ms, so sub-millisecond values (micro-/nanoseconds) are not persisted — on read, the low-order YDB microseconds are lost.
-- `@YdbPrimaryColumn(type)` — a primary key column (composite PK is supported: several such columns). **A PK is required**: an entity without `@YdbPrimaryColumn` cannot be initialized — `validateEntityMetadata` (at module startup), schema sync, and runtime operations throw the error `must declare at least one primary key via @YdbPrimaryColumn`. There is no «default `uuid` PK». If a column named `uuid` of type `Uuid` is declared among the PK columns, its value is generated automatically on insert (UUID v7 by default, configurable via the `uuidVersion` option).
+- `@YdbPrimaryColumn(type)` — a primary key column (composite PK is supported: several such columns). **A PK is required**: an entity without `@YdbPrimaryColumn` cannot be initialized — `validateEntityMetadata` (at module startup), schema sync, and runtime operations throw the error `must declare at least one primary key via @YdbPrimaryColumn or a primary relation ({ primary: true })`. There is no «default `uuid` PK». If a column named `uuid` of type `Uuid` is declared among the PK columns, its value is generated automatically on insert (UUID v7 by default, configurable via the `uuidVersion` option).
 - `@YdbEncrypted({ blindIndex, lazy })` — the field is encrypted before write and decrypted after read; `blindIndex: true` (by default) adds a synthetic `{field}_bi` column for hash-based lookup. The ciphertext is stored in a `Bytes` column (raw bytes); for such fields, the type from `@YdbColumn` is ignored. With `lazy: true` decryption is deferred: the field is not decrypted on SELECT (CPU savings), the plaintext is returned by `await entity.decryptField('field')` / `await entity.decryptLazyFields()` (the result is cached on the instance); `toJSON()`/`JSON.stringify()` throw an error while lazy fields are not decrypted.
 - `@YdbSecurityAAD()` — an unencrypted field participates in AAD (can only be applied to PK columns).
 - `@YdbJson()` — the field is stored as a JSON string in `Utf8`; the ORM serializes/parses values automatically. Native `Json`/`JsonDocument` are available via `@YdbColumn('Json')` / `@YdbColumn('JsonDocument')`.
@@ -1336,7 +1461,7 @@ Without a config, the CLI reads `YDB_ENDPOINT` (or `YDB_CONNECTION_STRING`), but
 
 `migration:generate` builds a diff across all `entities` from the config: no table → `CREATE TABLE` (+ `DROP TABLE` in `down`), missing columns → `ADD COLUMN` (+ `DROP COLUMN` in `down`). Type/PK mismatches and extra columns are not changed automatically — they get into the migration as `WARNING` comments.
 
-If a mismatch looks like a rename (exactly one extra DB column and one new entity column with the same type, without PK/indexes/TTL/blind-index involvement), the generator does not silently emit ADD/DROP: a hint comment of the form `ALTER TABLE ... RENAME COLUMN ... TO ...` is added to `up()`/`down()`, and the application remains manual — YQL does not support `RENAME COLUMN` yet. On ambiguity (several candidates, key columns, encryption metadata) the previous behavior applies: `ADD COLUMN` + `WARNING`.
+If a mismatch looks like a rename (exactly one extra DB column and one new entity column with the same type, without PK/indexes/TTL/blind-index involvement), the generator does not silently emit ADD/DROP: a hint comment of the form `ALTER TABLE ... RENAME COLUMN ... TO ...` is added to `up()`/`down()`, and the application remains manual — YQL does not support `RENAME COLUMN` yet. On ambiguity (several candidates, key columns, encryption metadata) the previous behavior applies: `ADD COLUMN` + `WARNING`. Metadata-built tables without shadow columns keep rename hints. The remaining limitation: when the last shadow source was removed and `previousShadowColumns` is not supplied, the removed shadow column may look like a rename candidate, so the hint can be ambiguous and must be reviewed manually.
 
 ### Programmatic API
 

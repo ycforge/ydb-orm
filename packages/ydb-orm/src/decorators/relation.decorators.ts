@@ -1,6 +1,8 @@
 import 'reflect-metadata';
 import { YdbPrimitive } from '../core/types.js';
-import { YdbBaseEntity } from '../entity/base-entity.js';
+import type { YdbBaseEntity } from '../entity/base-entity.js';
+import { YdbRelationError } from '../core/relation-error.js';
+import { relationJoinColumnName } from '../core/relation-naming.js';
 import { getYdbEntityMetadata } from '../metadata/entity-metadata.js';
 import { getRegisteredYdbEntities } from '../metadata/entity-registry.js';
 
@@ -20,6 +22,27 @@ export interface RelationMetadata {
   joinColumn?: string | ((target: any) => any);
   /** For many-to-many — a selector of the inverse property (bidirectional relations). */
   inverseSide?: (target: any) => string;
+  /** Many-to-one without a join column: FK columns are generated and hidden. */
+  shadow?: boolean;
+  /** Shadow many-to-one: every generated FK component joins the owning PK. */
+  primary?: boolean;
+  /** One-to-many: selector of the child many-to-one (single and composite). */
+  inverse?: (target: any) => any;
+}
+
+/** Options of the implicit (relation-owned shadow FK) many-to-one form. */
+export interface YdbShadowManyToOneOptions {
+  /**
+   * Include every generated shadow FK component in the owning entity's PK.
+   * Default: false.
+   */
+  primary?: boolean;
+}
+
+/** Options of the inverse one-to-many form. */
+export interface YdbOneToManyInverseOptions {
+  /** Must select a many-to-one navigation property on the target entity. */
+  inverse: (target: any) => any;
 }
 
 export interface JoinTableMetadata {
@@ -208,54 +231,181 @@ function invalidSelectorMessage(what: string, where: string): string {
   );
 }
 
+/**
+ * Appends/replaces one relation entry with copy-on-write semantics: the
+ * inherited array and its metadata objects are never mutated. Re-declaring a
+ * relation on the same property in a subclass replaces the inherited entry in
+ * place (last declaration wins), so an override never produces two FK sets.
+ */
 function defineRelation(prototype: object, metadata: RelationMetadata): void {
   const constructor = (prototype as any).constructor;
   const inherited: RelationMetadata[] =
     Reflect.getMetadata(YDB_RELATIONS_KEY, constructor) || [];
-  const relations: RelationMetadata[] = [...inherited, metadata];
+  const index = inherited.findIndex(
+    (r) => r.propertyKey === metadata.propertyKey,
+  );
+  const relations =
+    index >= 0
+      ? inherited.map((r, i) => (i === index ? metadata : r))
+      : [...inherited, metadata];
   Reflect.defineMetadata(YDB_RELATIONS_KEY, relations, constructor);
+}
+
+/** True for a plain options object (not an array and not a selector function). */
+function isOptionsObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function assertNoExtraOptions(
+  options: Record<string, unknown>,
+  allowed: readonly string[],
+  detail: string,
+): void {
+  for (const key of Object.keys(options)) {
+    if (!allowed.includes(key)) {
+      throw new YdbRelationError('RELATION_JOIN_OPTIONS_CONFLICT', detail);
+    }
+  }
 }
 
 /**
  * Declares a one-to-many relation: each row in the target table references
- * this entity via the FK column (or a property selector resolving to one).
+ * this entity via the FK column (or a property selector resolving to one), or
+ * through the inverse navigation property (`{ inverse }`).
  *
  * @param target - Lazy identity of the related entity class.
- * @param joinColumn - The FK column name or a `(target) => target.property` selector.
+ * @param joinColumn - The FK column name / property selector, or `{ inverse }`.
  * @returns Property decorator function.
  */
 export function OneToMany(
   target: () => typeof YdbBaseEntity,
   joinColumn: string | ((target: any) => any),
+): PropertyDecorator;
+export function OneToMany(
+  target: () => typeof YdbBaseEntity,
+  options: YdbOneToManyInverseOptions,
+): PropertyDecorator;
+export function OneToMany(
+  target: () => typeof YdbBaseEntity,
+  joinColumnOrOptions?:
+    string | ((target: any) => any) | YdbOneToManyInverseOptions,
 ): PropertyDecorator {
+  if (arguments.length > 2) {
+    throw new YdbRelationError(
+      'RELATION_JOIN_OPTIONS_CONFLICT',
+      'OneToMany accepts at most two arguments: OneToMany(target, joinColumn) or OneToMany(target, { inverse }).',
+    );
+  }
   return (prototype, propertyKey) => {
+    const property = propertyKey as string;
+    const where = `OneToMany "${property}"`;
+    if (isOptionsObject(joinColumnOrOptions)) {
+      const options = joinColumnOrOptions;
+      assertNoExtraOptions(
+        options,
+        ['inverse'],
+        `${where}: only { inverse } is supported; a join column and options cannot be combined.`,
+      );
+      if (typeof options.inverse !== 'function') {
+        throw new YdbRelationError(
+          'RELATION_INVERSE_MISMATCH',
+          `${where}: { inverse } must be a function selecting a ManyToOne navigation property on the target entity.`,
+        );
+      }
+      defineRelation(prototype, {
+        propertyKey: property,
+        type: 'one-to-many',
+        target,
+        inverse: options.inverse as (target: any) => any,
+      });
+      return;
+    }
     defineRelation(prototype, {
-      propertyKey: propertyKey as string,
+      propertyKey: property,
       type: 'one-to-many',
       target,
-      joinColumn,
+      joinColumn: joinColumnOrOptions as string | ((target: any) => any),
     });
   };
 }
 
 /**
- * Declares a many-to-one relation: this entity references the target's row
- * via the FK column (or a property selector resolving to one).
+ * Declares a many-to-one relation.
+ *
+ * Three forms are supported:
+ * - `ManyToOne(target)` — implicit shadow FK columns derived from the target PK;
+ * - `ManyToOne(target, { primary })` — same, with the generated components
+ *   participating in the owning primary key;
+ * - `ManyToOne(target, joinColumn)` — explicit declared FK column (unchanged).
  *
  * @param target - Lazy identity of the related entity class.
- * @param joinColumn - The FK column name or a `(target) => target.property` selector.
+ * @param joinColumnOrOptions - Join column declaration or shadow options.
  * @returns Property decorator function.
  */
 export function ManyToOne(
   target: () => typeof YdbBaseEntity,
+): PropertyDecorator;
+export function ManyToOne(
+  target: () => typeof YdbBaseEntity,
+  options: YdbShadowManyToOneOptions,
+): PropertyDecorator;
+export function ManyToOne(
+  target: () => typeof YdbBaseEntity,
   joinColumn: string | ((target: any) => any),
+): PropertyDecorator;
+export function ManyToOne(
+  target: () => typeof YdbBaseEntity,
+  joinColumnOrOptions?:
+    string | ((target: any) => any) | YdbShadowManyToOneOptions,
 ): PropertyDecorator {
+  if (arguments.length > 2) {
+    throw new YdbRelationError(
+      'RELATION_JOIN_OPTIONS_CONFLICT',
+      'ManyToOne accepts at most two arguments: ManyToOne(target), ManyToOne(target, { primary }) or ManyToOne(target, joinColumn).',
+    );
+  }
   return (prototype, propertyKey) => {
+    const property = propertyKey as string;
+    if (isOptionsObject(joinColumnOrOptions)) {
+      const options = joinColumnOrOptions;
+      assertNoExtraOptions(
+        options,
+        ['primary'],
+        `ManyToOne "${property}": options cannot be combined with a join column declaration; use ManyToOne(target) or ManyToOne(target, joinColumn).`,
+      );
+      if (
+        options.primary !== undefined &&
+        typeof options.primary !== 'boolean'
+      ) {
+        throw new YdbRelationError(
+          'RELATION_JOIN_OPTIONS_CONFLICT',
+          `ManyToOne "${property}": { primary } must be a boolean.`,
+        );
+      }
+      defineRelation(prototype, {
+        propertyKey: property,
+        type: 'many-to-one',
+        target,
+        shadow: true,
+        primary: options.primary === true,
+      });
+      return;
+    }
+    if (joinColumnOrOptions === undefined) {
+      defineRelation(prototype, {
+        propertyKey: property,
+        type: 'many-to-one',
+        target,
+        shadow: true,
+        primary: false,
+      });
+      return;
+    }
     defineRelation(prototype, {
-      propertyKey: propertyKey as string,
+      propertyKey: property,
       type: 'many-to-one',
       target,
-      joinColumn,
+      joinColumn: joinColumnOrOptions as string | ((target: any) => any),
     });
   };
 }
@@ -325,14 +475,18 @@ export function JoinTable(
     const constructor = (prototype as any).constructor;
     const inherited: JoinTableMetadata[] =
       Reflect.getMetadata(YDB_JOIN_TABLES_KEY, constructor) || [];
-    const joinTables: JoinTableMetadata[] = [
-      ...inherited,
-      {
-        propertyKey: propertyKey as string,
-        tableName,
-        ...options,
-      },
-    ];
+    const metadata: JoinTableMetadata = {
+      propertyKey: propertyKey as string,
+      tableName,
+      ...options,
+    };
+    const index = inherited.findIndex(
+      (jt) => jt.propertyKey === metadata.propertyKey,
+    );
+    const joinTables: JoinTableMetadata[] =
+      index >= 0
+        ? inherited.map((jt, i) => (i === index ? metadata : jt))
+        : [...inherited, metadata];
     Reflect.defineMetadata(YDB_JOIN_TABLES_KEY, joinTables, constructor);
   };
 }
@@ -355,6 +509,84 @@ export function getYdbRelationsMetadata(target: any): RelationMetadata[] {
  */
 export function getYdbJoinTableMetadata(target: any): JoinTableMetadata[] {
   return Reflect.getMetadata(YDB_JOIN_TABLES_KEY, target) || [];
+}
+
+/**
+ * One component of an entity's physical primary key. Shadow components are
+ * relation-owned FK columns that participate in the PK.
+ */
+export interface YdbPhysicalKeyComponent {
+  property: string;
+  type: YdbPrimitive;
+  shadow: boolean;
+}
+
+/**
+ * Resolves the complete physical primary key: declared components first, then
+ * shadow components of `{ primary: true }` many-to-one relations (in relation
+ * declaration order and target PK order).
+ *
+ * Recurses into targets so a parent whose PK contains a shadow component still
+ * yields the full tuple. Cyclic physical PK definitions are rejected.
+ */
+export function resolvePhysicalPrimaryKey(
+  entity: typeof YdbBaseEntity,
+  seen: ReadonlySet<typeof YdbBaseEntity> = new Set(),
+): YdbPhysicalKeyComponent[] {
+  if (seen.has(entity)) {
+    throw new YdbRelationError(
+      'RELATION_COMPOSITE_UNSUPPORTED',
+      `cyclic physical primary key involving ${entity.name}: a primary relation chain returns to the same entity`,
+    );
+  }
+  const meta = getYdbEntityMetadata(entity);
+  if (!meta) {
+    throw new YdbRelationError(
+      'RELATION_JOIN_COLUMN_NOT_ON_SOURCE',
+      `${entity.name} is not decorated with @YdbEntity`,
+    );
+  }
+
+  const components: YdbPhysicalKeyComponent[] = [];
+  const add = (component: YdbPhysicalKeyComponent): void => {
+    if (components.some((item) => item.property === component.property)) {
+      return;
+    }
+    components.push(component);
+  };
+
+  for (const property of meta.primaryKeys) {
+    add({
+      property,
+      type: meta.schema[property],
+      shadow: false,
+    });
+  }
+
+  const nextSeen = new Set(seen);
+  nextSeen.add(entity);
+  for (const relation of getYdbRelationsMetadata(entity)) {
+    if (relation.type !== 'many-to-one') continue;
+    if (relation.shadow !== true || relation.primary !== true) continue;
+    const targetKey = resolvePhysicalPrimaryKey(relation.target(), nextSeen);
+    for (const component of targetKey) {
+      const generated = relationJoinColumnName(
+        relation.propertyKey,
+        component.property,
+      );
+      // Adoption: a declared column with the generated name keeps its own PK
+      // participation. Non-PK declared columns are not added as shadow PK
+      // components; declared PK components are already in `meta.primaryKeys`.
+      if (Object.hasOwn(meta.schema, generated)) continue;
+      add({
+        property: generated,
+        type: component.type,
+        shadow: true,
+      });
+    }
+  }
+
+  return components;
 }
 
 /**
@@ -400,14 +632,19 @@ export function resolveRelationJoinTableDefinition(
     `${Entity.name}.${relation.propertyKey} -> ${InverseEntity.name} ` +
     `(join table "${joinTable.tableName}")`;
 
-  if (meta.primaryKeys.length === 0) {
+  const ownerPhysical = resolvePhysicalPrimaryKey(
+    Entity as typeof YdbBaseEntity,
+  );
+  const inversePhysical = resolvePhysicalPrimaryKey(InverseEntity);
+
+  if (ownerPhysical.length === 0) {
     throw new Error(
       `Cannot build many-to-many join table for relation "${relationDesc}": ` +
         `owner entity ${Entity.name} declares no primary key. ` +
         `Mark at least one column with @YdbPrimaryColumn.`,
     );
   }
-  if (inverseMeta.primaryKeys.length === 0) {
+  if (inversePhysical.length === 0) {
     throw new Error(
       `Cannot build many-to-many join table for relation "${relationDesc}": ` +
         `inverse entity ${InverseEntity.name} declares no primary key. ` +
@@ -421,25 +658,27 @@ export function resolveRelationJoinTableDefinition(
   // refusal is deterministic: the same resolver is used by schema generation,
   // metadata validation, eager loading, loadRelations and the join-table
   // runtime — there is no path with partial support.
-  if (meta.primaryKeys.length > 1) {
-    throw new Error(
+  if (ownerPhysical.length > 1) {
+    throw new YdbRelationError(
+      'RELATION_COMPOSITE_UNSUPPORTED',
       `Cannot build many-to-many join table for relation "${relationDesc}": ` +
         `owner entity ${Entity.name} has composite primary keys ` +
-        `(${meta.primaryKeys.join(', ')}) that are not supported in ` +
+        `(${ownerPhysical.map((component) => component.property).join(', ')}) that are not supported in ` +
         `many-to-many relations. Declare a single-column @YdbPrimaryColumn.`,
     );
   }
-  if (inverseMeta.primaryKeys.length > 1) {
-    throw new Error(
+  if (inversePhysical.length > 1) {
+    throw new YdbRelationError(
+      'RELATION_COMPOSITE_UNSUPPORTED',
       `Cannot build many-to-many join table for relation "${relationDesc}": ` +
         `inverse entity ${InverseEntity.name} has composite primary keys ` +
-        `(${inverseMeta.primaryKeys.join(', ')}) that are not supported in ` +
+        `(${inversePhysical.map((component) => component.property).join(', ')}) that are not supported in ` +
         `many-to-many relations. Declare a single-column @YdbPrimaryColumn.`,
     );
   }
 
-  const ownerPk = meta.primaryKeys[0];
-  const inversePk = inverseMeta.primaryKeys[0];
+  const ownerPk = ownerPhysical[0].property;
+  const inversePk = inversePhysical[0].property;
 
   // Default names are derived from the actual PK columns (#90):
   // for a "uuid" PK this is the previous `{table}_uuid`, for others — `{table}_{pk}`.
@@ -452,7 +691,7 @@ export function resolveRelationJoinTableDefinition(
   // Join-column type = the entity's exact PK column type (#90/#87).
   // If the type cannot be derived — a configuration error; there is no silent
   // fallback to Uuid: it would produce a schema incompatible with the data.
-  const ownerPkType = meta.schema[ownerPk];
+  const ownerPkType = ownerPhysical[0].type;
   if (!ownerPkType) {
     throw new Error(
       `Cannot derive type of join column "${resolvedJoinColumn}" ` +
@@ -462,7 +701,7 @@ export function resolveRelationJoinTableDefinition(
         `there is no implicit fallback.`,
     );
   }
-  const inversePkType = inverseMeta.schema[inversePk];
+  const inversePkType = inversePhysical[0].type;
   if (!inversePkType) {
     throw new Error(
       `Cannot derive type of inverse join column "${resolvedInverseJoinColumn}" ` +

@@ -503,6 +503,12 @@ await UserEntity.findAll({
 | many-to-one / one-to-one | `root.fk IN (SELECT target.pk FROM target WHERE pred)`                                               |
 | many-to-many             | `root.pk IN (SELECT jt.owner FROM jt WHERE jt.inverse IN (SELECT target.pk FROM target WHERE pred))` |
 
+Для **составных** shadow-связей (`REL-13.2`/`REL-13.3`) форма зависит от предиката:
+
+- если предикат задаёт **полный PK цели**, предикат транслируется напрямую в равенства по FK-колонкам (`fk1 = $w AND fk2 = $w`) — один запрос, без выборки цели;
+- если нужен не-PK столбец цели, сначала читаются идентичности цели (`SELECT pk1, pk2 FROM target WHERE ...`), затем к корню применяется bounded grouped predicate `(fk1 = $w AND fk2 = $w) OR (...)`. Слишком большой набор идентичностей отвергается `RELATION_COMPOSITE_UNSUPPORTED` (не раздуваем запрос и не ломаем `limit`/`offset`);
+- одиночные (одноколоночные) связи сохраняют прежнюю форму `IN (SELECT ...)` и число запросов.
+
 Пустой предикат `{ tags: {} }` означает «есть хотя бы одна связанная строка». Связи можно вкладывать (`{ linkedUser: { roles: { role: 'admin' } } }`). В bulk-операциях (`updateBy`/`deleteBy`) такой пустой предикат не считается значимым условием WHERE: если он единственный, операция отвергается как потенциально full-table.
 
 Ограничения и гарантии:
@@ -514,9 +520,130 @@ await UserEntity.findAll({
 
 ## Декораторы
 
+### Связи без скалярного FK (relation-owned shadow foreign keys)
+
+`@ManyToOne` может владеть физическими FK-колонками сам — без объявленного
+скалярного свойства. Это работает для односоставного и составного PK цели:
+
+```ts
+@YdbEntity('organizations')
+class Organization extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid') id: string;
+  @YdbPrimaryColumn('Utf8') region_id: string;
+}
+
+@YdbEntity('orders')
+class Order extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid') id: string;
+
+  // Физические колонки: organizationId, organizationRegionId
+  @ManyToOne(() => Organization)
+  organization: Organization;
+}
+```
+
+Правила:
+
+- **Именование** — `camelCase(`${relationProperty}_${referencedProperty}`)`
+  (`organization` + `id` → `organizationId`, `organization` + `region_id` →
+  `organizationRegionId`). Имя генерирует единственная функция
+  `relationJoinColumnName()`.
+- **Запись** — через полный или частичный объект цели; частичный обязан
+  содержать **весь** PK-кортеж (`{ id, region_id }`). `undefined` (свойство не
+  задано) оставляет FK без изменений. У **non-primary** связи `null` очищает все
+  компоненты у attached instance (`save`/`update`); у новой keyed сущности без
+  stored snapshot явный `null` в update не порождает очистку (FK не попадает в
+  SET); stateless `updateBy(where, { relation: null })` компилирует типизированный
+  `NULL`. У **primary** связи `null` (и эквивалентный ему all-null объект)
+  отвергается `RELATION_VALUE_REQUIRED` до SQL, а изменённый не-null tuple —
+  rekey-ошибкой. Явная очистка attached instance работает и тогда, когда
+  FK-колонки не были выбраны проекцией: attached определяется по сохранённому
+  physical key.
+- **Составной declared FK** — составной FK, заданный только объявленными
+  скалярами, должен быть полным или полностью `null`; смесь `null` и значений
+  отвергается (`RELATION_VALUE_INCOMPLETE`, при `null` в primary-компоненте —
+  `RELATION_VALUE_REQUIRED`).
+- **Висячая ссылка** — если shadow-FK указывает на отсутствующую строку,
+  свойство связи остаётся незаданным (`undefined`, ключа нет в `Object.keys()`),
+  чтобы последующий `save()` не стёр сохранённую связь. Явный `null`,
+  присвоенный приложением на attached instance, очищает все компоненты; tuple,
+  полностью NULL в БД, загружается как `null`. Проекция без FK-колонок оставляет
+  связь незаданной: обычный `save()` не пишет FK-колонки, а явный `null` у
+  attached instance очищает их типизированным `NULL` даже без выбранного tuple.
+- **Перезагрузка и равенство** — `loadRelations()`/eager при успехе обновляет
+  свойство, при промахе оставляет текущее значение (pending `null`/объект
+  сохраняются), а при собственном `null` не делает запрос. Только у attached
+  instance объект с тем же canonical-tuple, что и сохранённый FK, считается
+  неизменённым и не попадает в SET; `insert`/`insertMany` всегда пишут
+  переданный tuple. После `save()`/`update()` входной instance обновляет
+  сохранённый tuple из `RETURNING`, поэтому последующее присвоение старого
+  объекта конфликтует с новым скаляром. Сохранённый tuple неизменяем: `WHERE`,
+  encryption/AAD, eviction и `delete()` используют один нормализованный tuple,
+  а изменяемые компоненты (`Bytes`, массивы) снимаются копией при захвате.
+  Изменение PK-компонента (объявленного или primary-связи) у загруженного
+  instance — это rekey: `save()` отвергается, `delete()` использует сохранённый
+  tuple. У новой (fresh/detached)
+  сущности с полным ключом `save()` по-прежнему адресует эту строку (legacy
+  семантика «обновить, если ключ полный»). Bulk `updateBy` может менять обычный
+  объявленный PK-компонент (legacy), но не компонент primary-связи (shadow или
+  adopted) — такой патч отвергается до SQL. Если у сущности есть
+  `@YdbEncrypted`-поля, смена PK через `updateBy` запрещена: ciphertext и AAD
+  привязаны к старому ключу, поэтому rekey существующей строки не выполняется —
+  удалите строку и вставьте её заново. Разрешённый
+  rekey сносит кеш по обеим идентичностям — старой (из prepared `where`) и новой
+  (из prepared-патча); если идентичность доказать нельзя, сносится тег таблицы.
+- **Явные связи** — `@ManyToOne`/`@OneToOne` с объявленной join-колонкой
+  остаются scalar-driven: объект связи не пишется, не очищает и не конфликтует
+  с объявленным скалярным FK.
+- **Конфликт** — если объявленное скалярное поле и объект связи дают разные
+  идентичности, запись отвергается `RELATION_VALUE_CONFLICT` до SQL.
+- **Скрытость** — shadow-значения не становятся enumerable-свойствами: их нет
+  в `Object.keys()`/`toJSON()`, но они участвуют в `loadRelations()`/eager.
+- **Владение PK** — `@ManyToOne(() => Target, { primary: true })` включает все
+  сгенерированные компоненты в PK владельца. Объявленные PK-колонки всегда
+  идут первыми, shadow-компоненты — в порядке объявления связей и PK цели.
+  Изменение участия в PK существующей таблицы — ручная миграция.
+- **Adoption** — если колонка сгенерированного имени уже объявлена и её тип
+  совпадает с типом PK цели, используется она (остаётся видимой); duplicate
+  shadow-колонки не создаётся. Несовпадение типа — `RELATION_SHADOW_COLUMN_TYPE_MISMATCH`.
+  `{ primary: true }` применяется только к сгенерированным shadow-компонентам:
+  для adopted объявленной колонки участие в PK определяет её собственный
+  `@YdbPrimaryColumn`, а опция игнорируется.
+- **Обратная связь** — `@OneToMany(() => Order, { inverse: (order) => order.organization })`.
+  Для составного PK родителя форма `{ inverse }` обязательна; колонки берутся
+  из дочернего `@ManyToOne`, второй список FK не создаётся.
+- **Ошибки** — `RELATION_JOIN_OPTIONS_CONFLICT`, `RELATION_INVERSE_MISMATCH`,
+  `RELATION_SHADOW_COLUMN_COLLISION`, `RELATION_VALUE_INCOMPLETE`,
+  `RELATION_VALUE_REQUIRED`, `RELATION_STORED_VALUE_INCOMPLETE`,
+  `RELATION_COMPOSITE_UNSUPPORTED` (класс `YdbRelationError`, `code`).
+- **Схема и dump** — shadow-колонки входят в schema sync, `migration:generate`,
+  `metadata:dump` (формат **version 2**, только декларативные метаданные) и
+  ER-диаграммы. Индексы по физическим shadow-именам разрешены.
+
+Прежняя явная форма (`@YdbColumn('Uuid') organizationId` +
+`@ManyToOne(() => Organization, 'organizationId')`) не меняется: SQL-формы,
+схемы и сообщения об ошибках прежние.
+
+#### Обновление
+
+- Формат `metadata:dump` теперь **version 2**. Закоммиченные v1-дампы и
+  потребители старой формы нужно перегенерировать командой
+  `ydb-orm metadata:dump`; v1 и v2 не взаимозаменяемы. Новые опциональные ключи
+  получают только shadow-колонки; объявленные сущности сохраняют свой payload.
+- Поведение rename-подсказок для таблиц, построенных из метаданных и **без**
+  shadow-колонок, не изменилось (подсказки по-прежнему выдаются).
+  Неоднозначность возможна только для удалённого shadow-источника, если
+  предыдущие shadow-колонки не переданы.
+- `RELATION_COMPOSITE_UNSUPPORTED` теперь выдаётся для составных целей
+  one-to-one и many-to-many, которые раньше моделировались некорректно.
+- Добавление/удаление `{ primary: true }` у существующей таблицы считается
+  расхождением PK и требует ручной миграции.
+- Явные FK-объявления, SQL-формы single-PK связей и число запросов
+  related-фильтров не меняются.
+
 - `@YdbEntity('table')` — имя таблицы; класс попадает в глобальный реестр сущностей (используется schema sync).
 - `@YdbColumn('Uuid' | 'Utf8' | 'Bytes' | 'Int32' | 'Int64' | 'Bool' | 'Double' | 'Float' | 'Date' | 'Datetime' | 'Timestamp' | 'Json' | 'JsonDocument')` — колонка. Дата-типы принимают `Date`, число (мс от эпохи) или ISO-строку; **точность `Timestamp` ограничена миллисекундами**: JS `Date` хранит только мс, поэтому субмиллисекундные значения (микро-/наносекунды) не сохраняются — при чтении младшие разряды YDB-микросекунд теряются.
-- `@YdbPrimaryColumn(type)` — колонка первичного ключа (поддерживается составной PK: несколько таких колонок). **PK обязателен**: без `@YdbPrimaryColumn` сущность нельзя инициализировать — `validateEntityMetadata` (при старте модуля), schema sync и runtime-операции бросают ошибку `must declare at least one primary key via @YdbPrimaryColumn`. «Дефолтного `uuid`-PK» не существует. Если среди PK-колонок объявлена колонка `uuid` типа `Uuid`, её значение генерируется автоматически при вставке (по умолчанию UUID v7, настраивается опцией `uuidVersion`).
+- `@YdbPrimaryColumn(type)` — колонка первичного ключа (поддерживается составной PK: несколько таких колонок). **PK обязателен**: без `@YdbPrimaryColumn` сущность нельзя инициализировать — `validateEntityMetadata` (при старте модуля), schema sync и runtime-операции бросают ошибку `must declare at least one primary key via @YdbPrimaryColumn или primary-связи ({ primary: true })`. «Дефолтного `uuid`-PK» не существует. Если среди PK-колонок объявлена колонка `uuid` типа `Uuid`, её значение генерируется автоматически при вставке (по умолчанию UUID v7, настраивается опцией `uuidVersion`).
 - `@YdbEncrypted({ blindIndex, lazy })` — поле шифруется перед записью и дешифруется после чтения; `blindIndex: true` (по умолчанию) добавляет synthetic колонку `{field}_bi` для поиска по хешу. Шифротекст хранится в колонке `Bytes` (raw bytes), тип из `@YdbColumn` для таких полей игнорируется. Опция `lazy: true` откладывает дешифровку: поле не дешифруется при SELECT (экономия CPU), plaintext возвращают `await entity.decryptField('field')` / `await entity.decryptLazyFields()` (результат кешируется в инстансе); `toJSON()`/`JSON.stringify()` бросают ошибку, пока lazy-поля не дешифрованы.
 - `@YdbSecurityAAD()` — незашифрованное поле участвует в AAD (может применяться только к PK-колонкам).
 - `@YdbJson()` — поле хранится как JSON-строка в `Utf8`; ORM автоматически сериализует/парсит значения. Нативные `Json`/`JsonDocument` доступны через `@YdbColumn('Json')` / `@YdbColumn('JsonDocument')`.
@@ -1534,7 +1661,7 @@ export default {
 
 `migration:generate` строит diff по всем `entities` из конфига: нет таблицы → `CREATE TABLE` (+ `DROP TABLE` в `down`), нет колонок → `ADD COLUMN` (+ `DROP COLUMN` в `down`). Расхождения типа/PK и лишние колонки не меняются автоматически — попадают в миграцию как `WARNING`-комментарии.
 
-Если расхождение выглядит как переименование (ровно одна лишняя колонка БД и одна новая колонка сущности с тем же типом, без участия PK/индексов/TTL/blind-index), генератор не делает ADD/DROP молча: в `up()`/`down()` добавляется комментарий-подсказка вида `ALTER TABLE ... RENAME COLUMN ... TO ...`, а применение остаётся ручным — YQL пока не поддерживает `RENAME COLUMN`. При неоднозначности (несколько кандидатов, ключевые колонки, метаданные шифрования) поведение прежнее: `ADD COLUMN` + `WARNING`.
+Если расхождение выглядит как переименование (ровно одна лишняя колонка БД и одна новая колонка сущности с тем же типом, без участия PK/индексов/TTL/blind-index), генератор не делает ADD/DROP молча: в `up()`/`down()` добавляется комментарий-подсказка вида `ALTER TABLE ... RENAME COLUMN ... TO ...`, а применение остаётся ручным — YQL пока не поддерживает `RENAME COLUMN`. При неоднозначности (несколько кандидатов, ключевые колонки, метаданные шифрования) поведение прежнее: `ADD COLUMN` + `WARNING`. Таблицы, построенные из метаданных и без shadow-колонок, сохраняют rename-подсказки. Остающееся ограничение: если последний shadow-источник удалён и `previousShadowColumns` не передан, удалённая shadow-колонка может выглядеть кандидатом на переименование — подсказку нужно проверить вручную.
 
 ### Программный API
 

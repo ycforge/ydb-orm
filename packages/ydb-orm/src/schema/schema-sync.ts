@@ -39,6 +39,8 @@ import {
   YdbTtlMetadata,
   YdbTtlUnit,
 } from '../decorators/ttl.decorator.js';
+import { getStrictEntityJoinModel } from '../relations/relation-join-columns.js';
+import type { YdbBaseEntity } from '../entity/base-entity.js';
 
 /** Expected secondary index of the table. */
 export interface ExpectedIndex {
@@ -78,6 +80,14 @@ export interface ExpectedTableSchema {
   primaryKey: string[];
   indexes: ExpectedIndex[];
   ttl?: YdbTtlMetadata;
+  /** Relation-owned shadow columns (physical names, declaration order). */
+  shadowColumns?: string[];
+  /** Previous metadata's shadow names, when the caller knows them. */
+  previousShadowColumns?: string[];
+  /** The entity currently declares relation-owned shadow columns. */
+  hasGeneratedColumns?: boolean;
+  /** Whether ambiguous rename hints are safe for this table. */
+  allowRenameHints?: boolean;
 }
 
 /** Normalized description of an existing table from DescribeTable. */
@@ -255,15 +265,21 @@ export function buildExpectedTableSchema(
   for (const ef of meta.encryptedFields) {
     if (ef.blindIndex) columns[blindIndexColumnName(ef.propertyKey)] = 'Utf8';
   }
-
-  if (meta.primaryKeys.length === 0) {
-    throw new Error(
-      `Cannot build schema for entity ${meta.target.name}: ` +
-        `no primary key is declared. Mark at least one column with @YdbPrimaryColumn.`,
-    );
+  const joinModel = getStrictEntityJoinModel(
+    meta.target as typeof YdbBaseEntity,
+  );
+  for (const column of joinModel.shadowColumns) {
+    columns[column.databaseName] = column.type;
   }
 
-  const primaryKey = [...meta.primaryKeys];
+  const primaryKey = [...joinModel.physicalPrimaryKeys];
+  if (primaryKey.length === 0) {
+    throw new Error(
+      `Cannot build schema for entity ${meta.target.name}: ` +
+        `no primary key is declared. Mark at least one column with @YdbPrimaryColumn ` +
+        `or a primary relation.`,
+    );
+  }
 
   for (const pk of primaryKey) {
     if (!columns[pk]) {
@@ -297,13 +313,22 @@ export function buildExpectedTableSchema(
     }
   }
 
-  return {
+  const schema: ExpectedTableSchema = {
     tableName: meta.tableName,
     columns,
     primaryKey,
     indexes,
     ttl: ttlOptions,
+    ...(joinModel.shadowColumns.length
+      ? {
+          shadowColumns: joinModel.shadowColumns.map(
+            (column) => column.databaseName,
+          ),
+          hasGeneratedColumns: true,
+        }
+      : {}),
   };
+  return schema;
 }
 
 /**
@@ -545,6 +570,23 @@ function detectLikelyRenames(
 
   const from = extraColumns[0];
   const [to, toType] = missingColumns[0];
+
+  // Relation-owned shadow columns are never rename candidates: their names
+  // are derived metadata, so a change is a relation change, not a rename.
+  // The heuristic is ambiguous for tables with generated columns (a removed
+  // shadow source is absent from the current list), so it is suppressed when
+  // the caller supplies previous shadow names or the entity has generated
+  // columns at all.
+  if (
+    expected.allowRenameHints === false ||
+    expected.hasGeneratedColumns === true ||
+    expected.shadowColumns?.includes(from) ||
+    expected.shadowColumns?.includes(to) ||
+    expected.previousShadowColumns?.includes(from) ||
+    expected.previousShadowColumns?.includes(to)
+  ) {
+    return [];
+  }
 
   // Type match: the necessary condition for "it is the same column".
   const actualTypeId = existing.columns.get(from);

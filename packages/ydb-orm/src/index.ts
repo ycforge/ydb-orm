@@ -50,6 +50,7 @@ export {
   getYdbJoinTableMetadata,
   getManyToManyJoinTables,
   resolveRelationJoinColumn,
+  resolvePhysicalPrimaryKey,
 } from './decorators/relation.decorators.js';
 export type {
   RelationMetadata,
@@ -57,7 +58,28 @@ export type {
   JoinTableMetadata,
   ManyToManyJoinTable,
   JoinColumnResolutionContext,
+  YdbShadowManyToOneOptions,
+  YdbOneToManyInverseOptions,
 } from './decorators/relation.decorators.js';
+export {
+  relationJoinColumnName,
+  resolveRelationJoin,
+  getEntityJoinModel,
+  getShadowJoinColumns,
+  getPhysicalPrimaryKeys,
+} from './relations/relation-join-columns.js';
+export type {
+  YdbRelationJoinColumn,
+  ResolvedRelationJoin,
+  EntityJoinModel,
+} from './relations/relation-join-columns.js';
+export {
+  YdbRelationError,
+  RELATION_ERROR_CODES,
+} from './core/relation-error.js';
+export type { YdbRelationErrorCode } from './core/relation-error.js';
+export { canonicalStoredValue } from './core/canonical-value.js';
+export type { ShadowValues } from './persistence/relation-shadow-store.js';
 export { EagerLoad, getEagerRelations } from './decorators/eager.decorator.js';
 export {
   YdbCache,

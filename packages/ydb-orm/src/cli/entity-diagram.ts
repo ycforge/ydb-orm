@@ -127,15 +127,21 @@ function collectForeignKeys(
   for (const entity of entities) ensure(entity.table);
   for (const entity of entities) {
     for (const relation of entity.relations) {
-      if (relation.joinColumn === undefined) continue;
+      const columns = relation.joinColumns ?? [];
+      const names = columns.length
+        ? columns.map((column) => column.name)
+        : relation.joinColumn !== undefined
+          ? [relation.joinColumn]
+          : [];
+      if (!names.length) continue;
       switch (relation.type) {
         case 'many-to-one':
         case 'one-to-one':
-          ensure(entity.table).add(relation.joinColumn);
+          for (const name of names) ensure(entity.table).add(name);
           break;
         case 'one-to-many': {
           const targetFks = result.get(relation.target.table);
-          if (targetFks) targetFks.add(relation.joinColumn);
+          if (targetFks) for (const name of names) targetFks.add(name);
           break;
         }
         default:
@@ -187,7 +193,12 @@ function renderAttribute(
   const keys: string[] = [];
   if (isPrimary) keys.push('PK');
   if (foreignKeys?.has(column.name)) keys.push('FK');
-  return renderAttributeLine(column.type, column.name, keys);
+  return renderAttributeLine(
+    column.type,
+    column.name,
+    keys,
+    column.shadow ? 'shadow' : undefined,
+  );
 }
 
 /**
@@ -198,15 +209,22 @@ function renderAttributeLine(
   rawType: string,
   rawName: string,
   keys: string[],
+  comment?: string,
 ): string {
   const type = sanitizeWord(rawType, 'string');
   const safe = sanitizeAttributeName(rawName);
 
   const parts = [`    ${type} ${safe.name}`];
   if (keys.length) parts.push(` ${keys.join(', ')}`);
-  // Preserve the original name as a comment: the sanitized name may
-  // differ from the physical column.
-  if (safe.changed) parts.push(` ${quoteMermaid(rawName)}`);
+  if (safe.changed) {
+    // Preserve the original name as a comment: the sanitized name may
+    // differ from the physical column.
+    parts.push(
+      ` ${quoteMermaid(comment ? `${rawName}; ${comment}` : rawName)}`,
+    );
+  } else if (comment) {
+    parts.push(` ${quoteMermaid(comment)}`);
+  }
   return parts.join('');
 }
 

@@ -255,6 +255,9 @@ class InheritChildEntity extends InheritParentEntity {
   @YdbColumn('Utf8')
   nickname!: string;
 
+  @YdbColumn('Uuid')
+  user_uuid!: string;
+
   @ManyToOne(() => UserEntity, (membership) => membership.user_uuid)
   ownRel?: UserEntity;
 }
@@ -726,6 +729,7 @@ describe('metadata:dump (#37)', () => {
         'nickname',
         'secret',
         'secret_bi',
+        'user_uuid',
         'uuid',
       ]);
       expect(child.columns.find((c) => c.name === 'secret')?.type).toBe(

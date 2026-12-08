@@ -13,6 +13,7 @@ import {
 import { getManyToManyJoinTables } from '../src/decorators/relation.decorators.js';
 import { buildExpectedSchemas } from '../src/schema/schema-sync.js';
 import { validateEntityMetadata } from '../src/metadata/validate-entity.js';
+import { validateEntityMetadataIssues } from '../src/metadata/validate-entity.js';
 import { YDB_PRIMARY_KEYS_KEY } from '../src/metadata/entity-metadata.js';
 import { createMockExecutor } from './helpers/mock-executor.js';
 
@@ -338,23 +339,29 @@ describe('many-to-many composite PK rejection is deterministic in every path (#8
       setup([[[{ tenant_id: 't1', photo_uuid: 'u1', title: 'p1' }]]]).executor,
     );
     let eagerMessage = '';
+    let eagerCode: string | undefined;
     try {
       await CompOwnerPhoto.findAll();
     } catch (err) {
       eagerMessage = (err as Error).message;
+      eagerCode = (err as { code?: string }).code;
     }
 
     CompOwnerPhoto.setExecutor(setup([[[]]]).executor);
     let loadMessage = '';
+    let loadCode: string | undefined;
     try {
       await photo.loadRelations(['tags']);
     } catch (err) {
       loadMessage = (err as Error).message;
+      loadCode = (err as { code?: string }).code;
     }
 
     // Один и тот же резолвер → одно и то же сообщение об ошибке.
     expect(eagerMessage).toMatch(COMPOSITE_PK_RE);
     expect(loadMessage).toBe(eagerMessage);
+    expect(eagerCode).toBe('RELATION_COMPOSITE_UNSUPPORTED');
+    expect(loadCode).toBe('RELATION_COMPOSITE_UNSUPPORTED');
   });
 
   it('composite-PK rejection surfaces as a validation issue at module init', () => {
@@ -365,6 +372,18 @@ describe('many-to-many composite PK rejection is deterministic in every path (#8
     const rightIssues = validateEntityMetadata(InvRight, validationCtx);
     expect(rightIssues.some((i) => COMPOSITE_PK_RE.test(i))).toBe(true);
     expect(rightIssues.some((i) => i.includes('InvRight'))).toBe(true);
+  });
+
+  it('carries RELATION_COMPOSITE_UNSUPPORTED in the structured issue (A7)', () => {
+    const issues = validateEntityMetadataIssues(CompOwnerPhoto, validationCtx);
+    const composite = issues.find(
+      (issue) =>
+        issue.code === 'RELATION_COMPOSITE_UNSUPPORTED' &&
+        COMPOSITE_PK_RE.test(issue.message),
+    );
+    expect(composite).toBeDefined();
+    // The legacy human-readable message is preserved verbatim.
+    expect(composite!.message).toContain('composite primary keys');
   });
 });
 
@@ -436,7 +455,10 @@ describe('join-column selector resolution is strict (#87)', () => {
   });
 
   it('supported selector (target) => target.property resolves the correct column at runtime', async () => {
-    const childRow = { uuid: 'c1', parent_ref: 7n };
+    const childRow = {
+      uuid: '11111111-2222-4333-8444-555555555555',
+      parent_ref: 7n,
+    };
     const mock = createMockExecutor([[[childRow]]], { sequential: true });
     SelParent.setExecutor(mock.executor);
 
@@ -446,7 +468,9 @@ describe('join-column selector resolution is strict (#87)', () => {
 
     expect(mock.queries[0].sql).toContain('`parent_ref` IN ($p0)');
     expect(mock.queries[0].params.p0).toBeInstanceOf(Int64);
-    expect(parent.children?.map((c) => c.uuid)).toEqual(['c1']);
+    expect(parent.children?.map((c) => c.uuid)).toEqual([
+      '11111111-2222-4333-8444-555555555555',
+    ]);
   });
 
   it('unsupported selectors fail validation and runtime instead of producing a guessed name', async () => {

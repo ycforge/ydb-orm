@@ -18,7 +18,9 @@ examples/
 ├── 10-repository/     YdbRepository / YdbEntityManager без DI
 ├── 11-advanced/       продвинутые декораторы: enum, json, TTL, индексы, таймстампы, хуки
 ├── 12-topics/         топики YDB: writer/reader, общие транзакции таблиц и сообщений
-└── 13-cache/          кеширование запросов: InMemoryQueryCache, MISS→HIT, инвалидация
+├── 13-cache/          кеширование запросов: InMemoryQueryCache, MISS→HIT, инвалидация
+└── 14-relation-shadow-fk/ связи без скалярного FK: shadow-колонки, составной PK,
+                          частичные объекты, связанные фильтры
 ```
 
 Общие сущности и провайдеры лежат в `shared/`, каждый пример импортирует

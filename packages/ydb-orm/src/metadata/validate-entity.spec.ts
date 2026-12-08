@@ -205,7 +205,9 @@ describe('validateEntityMetadata (backward-compatible string[])', () => {
   it('rejects entity without any primary key', () => {
     const issues = validateEntityMetadata(MissingPkColumn, ctx);
     expect(issues).toEqual([
-      expect.stringContaining('must declare at least one primary key'),
+      expect.stringContaining(
+        'must declare at least one primary key via @YdbPrimaryColumn or a primary relation',
+      ),
     ]);
   });
 
@@ -319,7 +321,9 @@ describe('validateEntityMetadataIssues (structured diagnostics)', () => {
   it('rejects entity without any primary key with a code', () => {
     const issues = validateEntityMetadataIssues(MissingPkColumn, ctx);
     expect(validationIssuesToMessages(issues)).toEqual([
-      expect.stringContaining('must declare at least one primary key'),
+      expect.stringContaining(
+        'must declare at least one primary key via @YdbPrimaryColumn or a primary relation',
+      ),
     ]);
     expect(issues[0].code).toBe('MISSING_PRIMARY_KEY');
   });

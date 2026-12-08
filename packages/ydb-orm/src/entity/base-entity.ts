@@ -315,6 +315,7 @@ export class YdbBaseEntity {
   static _buildWhereClause(
     this: typeof YdbBaseEntity,
     where: Record<string, any>,
+    options?: QueryOptions,
   ): Promise<{
     whereClause: string;
     values: Record<string, any>;
@@ -323,7 +324,7 @@ export class YdbBaseEntity {
     fields: Record<string, string>;
     effectiveConditions: number;
   }> {
-    return getOrCreateRepository(this).persistence.buildWhere(where);
+    return getOrCreateRepository(this).persistence.buildWhere(where, options);
   }
 
   /**
