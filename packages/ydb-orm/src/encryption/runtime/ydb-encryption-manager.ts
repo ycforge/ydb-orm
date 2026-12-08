@@ -6,6 +6,7 @@ import { resolveRetrieveLimit } from '../../core/query-limits.js';
 import { canonicalStoredValue } from '../../core/canonical-value.js';
 import { toSafeCount } from '../../core/safe-count.js';
 import { mapToYdb } from '../../core/mapper.js';
+import { getDefaultOrmScope, type YdbOrmScope } from '../../core/orm-scope.js';
 import {
   getYdbEntityMetadata,
   type YdbEntityMetadata,
@@ -32,10 +33,12 @@ import {
   type ExpectedTableSchema,
   type YdbTableDescription,
 } from '../../schema/schema-sync.js';
-import { YdbEncryptionError } from '../errors.js';
+import { YdbEncryptionError, isYdbEncryptionError } from '../errors.js';
+import { isKnownEncryptionErrorCode } from '../error-codes.js';
 import {
   isEnvelopeMode,
   type YdbEncryptionMode,
+  type YdbEncryptionOptions,
 } from '../config/ydb-encryption-options.js';
 import type { ResolvedEntityEncryptionConfig } from '../config/effective-config.js';
 import {
@@ -47,11 +50,18 @@ import {
   ENVELOPE_COLUMN,
   ENVELOPE_SCHEME_COLUMN,
 } from '../envelope/columns.js';
-import { encodeKeysetCheckpoint } from '../jobs/keyset.js';
-import { parseKeysetCheckpoint, type YdbKeysetColumn } from '../jobs/keyset.js';
-import { buildKeysetPageSql, bindKeysetCursor } from '../jobs/keyset.js';
 import { decodeEnvelope } from '../envelope/codec.js';
 import type { YdbEnvelopeV1 } from '../envelope/types.js';
+import {
+  bindKeysetCursor,
+  buildKeysetOrderBySql,
+  buildKeysetWhereSql,
+  encodeKeysetCheckpoint,
+  keysetCursorParam,
+  parseKeysetCheckpoint,
+  resolveKeysetPageSize,
+  type YdbKeysetColumn,
+} from '../jobs/keyset.js';
 import type {
   YdbCreateMissingTekInput,
   YdbDestroyTekInput,
@@ -87,15 +97,28 @@ import {
   type YdbJobRunner,
 } from '../jobs/job-runner.js';
 import {
+  checkEnvelopeRow,
   YdbEnvelopeVerifier,
   type YdbEnvelopeExpectation,
-  type YdbEnvelopeVerificationTable,
 } from '../jobs/verification.js';
 import type { YdbTekStore } from '../keys/tek-store.js';
 import type { YdbKeyService } from '../keys/key-service.js';
 import type { YdbAuditStore } from '../keys/audit-store.js';
-import type { YdbEncryptionRuntime } from './encryption-runtime.js';
+import {
+  createEncryptionRuntime,
+  type LegacyEncryptionProviders,
+  type YdbEncryptionRuntime,
+} from './encryption-runtime.js';
 import { YdbEnvelopeReader } from '../read/envelope-read.js';
+import {
+  clearStoredEnvelopeState,
+  setStoredEnvelopeState,
+} from '../read/envelope-state.js';
+import { YdbTekStore as YdbTekStoreImpl } from '../keys/tek-store.js';
+import { YdbKeyService as YdbKeyServiceImpl } from '../keys/key-service.js';
+import { YdbAuditStore as YdbAuditStoreImpl } from '../keys/audit-store.js';
+import { YdbJobStore as YdbJobStoreImpl } from '../jobs/job-store.js';
+import { YdbJobRunner as YdbJobRunnerImpl } from '../jobs/job-runner.js';
 
 /**
  * Programmatic encryption manager (design spec §19, contracts A.15 / I.8 /
@@ -107,6 +130,9 @@ import { YdbEnvelopeReader } from '../read/envelope-read.js';
  * no implementation is provided the rotation methods fail closed instead of
  * silently doing nothing. Nothing here schedules work — a job runs only when
  * the caller invokes `run()`.
+ *
+ * Diagnostics are metadata-only: no error message text from a provider is
+ * copied into reports or errors, only a recognized code plus a fixed label.
  */
 
 /** Read-only status filter (contract A.15). */
@@ -144,7 +170,7 @@ export interface YdbEncryptionKeyspaceStatus {
   latestVersion?: string;
   versions: YdbEncryptionKeyVersionStatus[];
   /**
-   * Stable diagnostic codes: `KEY_STATE_MISSING`,
+   * Stable diagnostic codes: `KEY_STATE_MISSING`, `KEY_SCAN_TRUNCATED`,
    * `CURRENT_KEY_DISABLED`, `MEK_PROVIDER_NOT_REGISTERED`,
    * `DATA_PROVIDER_NOT_REGISTERED`. Absent when the family is healthy.
    */
@@ -177,18 +203,37 @@ export interface YdbEncryptionStatus {
   migrationCounts: YdbEncryptionMigrationCount[];
 }
 
-/** Read-only verification filter (contract A.15). */
+/**
+ * Read-only verification filter (contract A.15 + resumable scan extension).
+ *
+ * `checkpoint`/`maxBatches` make a large verification bounded and resumable:
+ * one call scans at most `maxBatches` pages and returns the next checkpoint.
+ */
 export interface YdbEncryptionVerifyQuery {
   entity?: string;
   keyspace?: string;
   jobId?: string;
   /** Default 100, capped at 1000 rows per page. */
   batchSize?: number;
+  /** Page budget of one call (default 10). */
+  maxBatches?: number;
+  /** Resume pointer from a previous call. */
+  checkpoint?: string;
+}
+
+/** Verification report; counters cover the rows of this call. */
+export interface YdbEncryptionVerifyReport extends YdbEncryptionVerification {
+  /** True when every selected table was scanned to the end. */
+  complete: boolean;
+  /** Resume pointer while `complete` is false. */
+  checkpoint?: string;
+  /** Rows that could not be authenticated (legacy rows without envelope). */
+  unverifiedRows: number;
 }
 
 /**
- * Minimal schema inspector used by `init()`. `YdbSchemaSyncer` satisfies it;
- * production callers should pass it so column-level drift is diagnosed exactly.
+ * Minimal schema inspector used by `init()`. `YdbSchemaSyncer` satisfies it.
+ * `init()` requires one: column-name probes cannot prove types or primary keys.
  */
 export interface YdbEncryptionSchemaInspector {
   describeTable(tableName: string): Promise<YdbTableDescription | null>;
@@ -204,7 +249,11 @@ export interface YdbEncryptionStrategyContext {
   entities: readonly (typeof YdbBaseEntity)[];
 }
 
-/** Optional pre-registration output of a strategy (contract I.5 support). */
+/**
+ * Optional pre-registration output of a strategy. The hook runs inside the
+ * job-registration transaction (`contract I.5`), so target key state written
+ * with `trx` commits atomically with the job row.
+ */
 export interface YdbEncryptionStrategyJobPreparation {
   /** Additional persisted `target_ref` members (e.g. target TEK version). */
   targetRef?: Record<string, unknown>;
@@ -212,10 +261,14 @@ export interface YdbEncryptionStrategyJobPreparation {
   manifest?: Record<string, unknown>;
 }
 
-/** Request of the optional pre-registration strategy hook. */
+/** Request of the pre-registration strategy hook. */
 export interface YdbEncryptionStrategyRequest<Input> {
   context: YdbEncryptionStrategyContext;
   input: Input;
+  /** The job id being registered; use it for deterministic target metadata. */
+  jobId: string;
+  /** Registration transaction: all target key-state writes must use it. */
+  trx: YdbExecutor;
 }
 
 /** Request of the run-time strategy hook. */
@@ -239,11 +292,7 @@ export interface YdbEncryptionStrategyPlan {
 
 /** One rotation/move strategy (implemented by WS4b2). */
 export interface YdbEncryptionStrategy<Input> {
-  /**
-   * Runs once, before the job row is created. Must not write job rows; it can
-   * allocate/register target key state and return the public metadata that
-   * belongs into `target_ref`/`manifest`.
-   */
+  /** Atomic target-state registration inside the job-creation transaction. */
   prepareJob?(
     request: YdbEncryptionStrategyRequest<Input>,
   ):
@@ -287,6 +336,7 @@ export interface YdbEncryptionManagerDeps {
   keyService: YdbKeyService;
   jobStore: YdbJobStore;
   jobRunner: YdbJobRunner;
+  /** Structural verifier exposed for strategies; `verify()` uses one combined scan. */
   verifier: YdbEnvelopeVerifier;
   /**
    * Audit sink exposed for orchestrator extensions. TEK lifecycle and job
@@ -295,7 +345,7 @@ export interface YdbEncryptionManagerDeps {
   audit?: YdbAuditStore;
   /** Rotation/move strategies; absence makes those methods fail closed. */
   strategies?: YdbEncryptionRotationStrategies;
-  /** Exact schema inspector for `init()`; falls back to readable probes. */
+  /** Authoritative schema inspector required by `init()`. */
   schemaInspector?: YdbEncryptionSchemaInspector;
   options?: YdbEncryptionManagerOptions;
 }
@@ -311,20 +361,46 @@ interface EntityTableInfo {
   enrolled: boolean;
 }
 
-interface DecryptRowIssue {
-  tableName: string;
-  pk: string;
-  code: string;
-  detail?: string;
+/** Row-level scope derived from a persisted job target (contract I.7). */
+interface JobVerificationScope {
+  expectation?: YdbEnvelopeExpectation;
+  tableNames?: Set<string>;
+  keyspace?: string;
+  /** Multiple keyspaces of one job (rewrapMek filter). */
+  keyspaces?: Set<string>;
+  /** Canonical tenant tuple; only rows of this family are verified. */
+  tenantPk?: string;
+  /** Canonical entity PK tuple; only this row is verified. */
+  rowPk?: string;
 }
 
 const DEFAULT_STATUS_LIMIT = 100;
-const MAX_TEK_SCAN_ROWS = 1000;
 const MAX_JOB_SCAN_ROWS = 1000;
-const MAX_VERIFICATION_PAGES_PER_CALL = 10;
-/** Safety bound of the structural verify loop (pages, not rows). */
-const MAX_VERIFY_LOOP_PAGES = 10_000;
-const MAX_ISSUE_DETAIL_LENGTH = 300;
+/** Safety bound of one resumable verification call. */
+const MAX_VERIFICATION_PAGES = 10;
+const MAX_VERIFICATION_ISSUES = 1000;
+const MAX_ISSUE_DETAIL_LENGTH = 160;
+/** Bound of a persisted explicit createMissingTek tenant list. */
+const MAX_PERSISTED_TENANTS = 1000;
+
+const BASE_COVERAGE_LIMITATIONS = [
+  'Rows written or modified by raw SQL are outside this proof; verification covers only rows written through ORM metadata.',
+  'Tables not registered in the encryption configuration are outside this proof.',
+] as const;
+
+/** Fixed diagnostics: never include provider-supplied message text. */
+const DIAGNOSTIC_LABELS: Record<string, string> = {
+  ENCRYPTION_KEY_DISABLED: 'encrypted key is disabled',
+  ENCRYPTION_KEY_NOT_FOUND: 'encrypted key or version was not found',
+  ENCRYPTION_PROVIDER_NOT_REGISTERED: 'provider is not registered',
+  ENCRYPTION_ENVELOPE_INVALID: 'envelope is invalid',
+  CRYPTO_AUTHENTICATION_FAILED: 'provider reported an authentication failure',
+  CRYPTO_KEY_NOT_FOUND: 'provider reported the key is missing',
+  CRYPTO_KEY_DISABLED: 'provider reported the key is disabled',
+  CRYPTO_INVALID_KEY_REFERENCE: 'provider rejected the key reference',
+  CRYPTO_PROVIDER_UNAVAILABLE: 'provider is unavailable',
+  CRYPTO_UNSUPPORTED_OPERATION: 'provider does not support the operation',
+};
 
 function fail(
   code: YdbEncryptionError['code'],
@@ -334,26 +410,33 @@ function fail(
   throw new YdbEncryptionError(code, detail, context);
 }
 
+function stateInvalid(detail: string): never {
+  fail('ENCRYPTION_JOB_STATE_INVALID', detail);
+}
+
 function isPositiveInt64String(value: string): boolean {
   return /^[1-9][0-9]*$/.test(value) && BigInt(value) <= 9223372036854775807n;
 }
 
-function sanitizeDetail(detail: string): string {
-  const flattened = detail.replace(/\p{Cc}+/gu, ' ').trim();
-  return flattened.length > MAX_ISSUE_DETAIL_LENGTH
-    ? `${flattened.slice(0, MAX_ISSUE_DETAIL_LENGTH)}…`
-    : flattened;
-}
-
+/**
+ * Maps any failure onto a stable code plus a fixed metadata-only label.
+ * Provider/exception text can contain plaintext or key bytes and is never
+ * copied into a report or error.
+ */
 function describeError(error: unknown): { code: string; detail: string } {
-  if (error instanceof YdbEncryptionError) {
-    return { code: error.code, detail: sanitizeDetail(error.message) };
-  }
-  const message = error instanceof Error ? error.message : String(error);
-  return {
-    code: 'ENCRYPTION_ENVELOPE_INVALID',
-    detail: sanitizeDetail(message),
-  };
+  const rawCode =
+    error !== null && typeof error === 'object'
+      ? (error as { code?: unknown }).code
+      : undefined;
+  const code = isKnownEncryptionErrorCode(rawCode)
+    ? rawCode
+    : isYdbEncryptionError(error)
+      ? error.code
+      : 'ENCRYPTION_ENVELOPE_INVALID';
+  const detail = isKnownEncryptionErrorCode(code)
+    ? (DIAGNOSTIC_LABELS[code] ?? `encryption failure ${code}`)
+    : 'unrecognized encryption failure; provider details withheld';
+  return { code, detail: detail.slice(0, MAX_ISSUE_DETAIL_LENGTH) };
 }
 
 function toBytes(value: unknown): Uint8Array | null {
@@ -380,6 +463,21 @@ function isAsyncTenants(
   value:
     readonly YdbTenantIdentityInput[] | AsyncIterable<YdbTenantIdentityInput>,
 ): value is AsyncIterable<YdbTenantIdentityInput> {
+  return (
+    typeof (value as { [Symbol.asyncIterator]?: unknown })[
+      Symbol.asyncIterator
+    ] === 'function'
+  );
+}
+
+type TenantPair = {
+  from: YdbTenantIdentityInput;
+  to: YdbTenantIdentityInput;
+};
+
+function isAsyncPairs(
+  value: readonly TenantPair[] | AsyncIterable<TenantPair>,
+): value is AsyncIterable<TenantPair> {
   return (
     typeof (value as { [Symbol.asyncIterator]?: unknown })[
       Symbol.asyncIterator
@@ -443,10 +541,10 @@ export class YdbEncryptionManager {
   private readonly keyService: YdbKeyService;
   private readonly jobStore: YdbJobStore;
   private readonly jobRunner: YdbJobRunner;
-  private readonly verifier: YdbEnvelopeVerifier;
   private readonly strategies?: YdbEncryptionRotationStrategies;
   private readonly schemaInspector?: YdbEncryptionSchemaInspector;
   private readonly options: YdbEncryptionManagerOptions;
+  readonly verifier: YdbEnvelopeVerifier;
   readonly audit?: YdbAuditStore;
 
   constructor(deps: YdbEncryptionManagerDeps) {
@@ -457,8 +555,8 @@ export class YdbEncryptionManager {
     this.keyService = deps.keyService;
     this.jobStore = deps.jobStore;
     this.jobRunner = deps.jobRunner;
-    this.verifier = deps.verifier;
     this.audit = deps.audit;
+    this.verifier = deps.verifier;
     this.strategies = deps.strategies;
     this.schemaInspector = deps.schemaInspector;
     this.options = deps.options ?? {};
@@ -485,13 +583,22 @@ export class YdbEncryptionManager {
   // ───────────────────────────────────────────────────────────────────────────
 
   /**
-   * Idempotent creation of the internal encryption tables and schema
-   * validation. Creates/extends tables only through DDL that YDB tolerates
-   * being repeated; `dryRun` performs the same reads without any DDL.
+   * Idempotent creation of the internal encryption tables and authoritative
+   * schema validation. Requires `schemaInspector`; a column-name probe cannot
+   * prove types or primary keys, so there is no weaker mode.
    */
   async init(
     options: YdbEncryptionInitOptions = {},
   ): Promise<YdbEncryptionInitResult> {
+    const inspector = this.schemaInspector;
+    if (!inspector) {
+      fail(
+        'ENCRYPTION_MODE_INVALID',
+        'init() requires an authoritative schema inspector (for example ' +
+          'YdbSchemaSyncer.describeTable); column-name probes cannot validate ' +
+          'types or primary keys',
+      );
+    }
     const schemaOptions = this.schemaOptions();
     const expected = buildEncryptionExpectedSchemas(schemaOptions);
     const result: YdbEncryptionInitResult = {
@@ -499,16 +606,9 @@ export class YdbEncryptionManager {
       createdColumns: [],
       verifiedTables: [],
     };
+    const dryRun = options.dryRun === true;
     for (const table of expected) {
-      if (this.schemaInspector) {
-        await this.initTableWithInspector(
-          table,
-          options.dryRun === true,
-          result,
-        );
-      } else {
-        await this.initTableWithProbe(table, options.dryRun === true, result);
-      }
+      await this.initTable(inspector, table, dryRun, result);
     }
     return result;
   }
@@ -523,31 +623,77 @@ export class YdbEncryptionManager {
     };
   }
 
-  private async initTableWithInspector(
+  private async initTable(
+    inspector: YdbEncryptionSchemaInspector,
     expected: ExpectedTableSchema,
     dryRun: boolean,
     result: YdbEncryptionInitResult,
   ): Promise<void> {
-    const inspector = this.schemaInspector;
-    if (!inspector) return;
-    const existing = await inspector.describeTable(expected.tableName);
+    let existing = await inspector.describeTable(expected.tableName);
     if (!existing) {
       if (dryRun) {
         result.createdTables.push(expected.tableName);
         return;
       }
       await this.executeDdl(generateCreateTableYql(expected));
+      existing = await inspector.describeTable(expected.tableName);
+      if (!existing) {
+        fail(
+          'ENCRYPTION_MODE_INVALID',
+          `table "${expected.tableName}" is still missing after CREATE TABLE`,
+          { table: expected.tableName },
+        );
+      }
+      this.assertCompatible(expected, existing);
       result.createdTables.push(expected.tableName);
       return;
     }
 
+    const check = this.assertCompatible(expected, existing);
+    if (check.missingColumns.length > 0) {
+      const columns = check.missingColumns.map(([name]) => name);
+      if (!dryRun) {
+        await this.executeDdl(
+          generateAddColumnsYql(
+            expected.tableName,
+            check.missingColumns,
+            expected.optionalColumns ?? [],
+          ),
+        );
+        const after = await inspector.describeTable(expected.tableName);
+        if (!after) {
+          fail(
+            'ENCRYPTION_MODE_INVALID',
+            `table "${expected.tableName}" disappeared after ALTER TABLE`,
+            { table: expected.tableName },
+          );
+        }
+        const recheck = checkTableSchema(expected, after);
+        if (recheck.missingColumns.length > 0) {
+          fail(
+            'ENCRYPTION_MODE_INVALID',
+            `table "${expected.tableName}" still lacks columns ` +
+              `${recheck.missingColumns.map(([name]) => name).join(', ')} after ALTER TABLE`,
+            { table: expected.tableName },
+          );
+        }
+      }
+      result.createdColumns.push({ table: expected.tableName, columns });
+    }
+    result.verifiedTables.push(expected.tableName);
+  }
+
+  private assertCompatible(
+    expected: ExpectedTableSchema,
+    existing: YdbTableDescription,
+  ) {
     const check = checkTableSchema(expected, existing);
     if (!check.primaryKeyMatches) {
       fail(
         'ENCRYPTION_MODE_INVALID',
         `schema drift on table "${expected.tableName}": primary key differs from the ` +
           `expected [${expected.primaryKey.join(', ')}] (found ` +
-          `[${existing.primaryKey.join(', ')}]); YDB cannot alter a primary key`,
+          `[${existing.primaryKey.join(', ')}])`,
         { table: expected.tableName },
       );
     }
@@ -564,71 +710,7 @@ export class YdbEncryptionManager {
         { table: expected.tableName },
       );
     }
-    if (check.missingColumns.length > 0) {
-      const columns = check.missingColumns.map(([name]) => name);
-      if (!dryRun) {
-        await this.executeDdl(
-          generateAddColumnsYql(
-            expected.tableName,
-            check.missingColumns,
-            expected.optionalColumns ?? [],
-          ),
-        );
-      }
-      result.createdColumns.push({ table: expected.tableName, columns });
-    }
-    result.verifiedTables.push(expected.tableName);
-  }
-
-  /**
-   * Inspector-free path: a `LIMIT 0` probe validates that every expected column
-   * is readable; a failed probe is reconciled by attempting CREATE TABLE. A
-   * table that exists but fails the probe again is reported as schema drift.
-   */
-  private async initTableWithProbe(
-    expected: ExpectedTableSchema,
-    dryRun: boolean,
-    result: YdbEncryptionInitResult,
-  ): Promise<void> {
-    if (await this.probeTable(expected)) {
-      result.verifiedTables.push(expected.tableName);
-      return;
-    }
-    if (dryRun) {
-      result.createdTables.push(expected.tableName);
-      return;
-    }
-    try {
-      await this.executeDdl(generateCreateTableYql(expected));
-      result.createdTables.push(expected.tableName);
-      return;
-    } catch {
-      // The table may have been created concurrently or already exist with a
-      // drifted schema; only a successful read proves it usable.
-    }
-    if (await this.probeTable(expected)) {
-      result.verifiedTables.push(expected.tableName);
-      return;
-    }
-    fail(
-      'ENCRYPTION_MODE_INVALID',
-      `schema drift on table "${expected.tableName}": the table exists but does not ` +
-        `expose the required encryption columns; run migration:generate or fix it manually`,
-      { table: expected.tableName },
-    );
-  }
-
-  private async probeTable(expected: ExpectedTableSchema): Promise<boolean> {
-    const columns = Object.keys(expected.columns)
-      .map(quoteIdentifier)
-      .join(', ');
-    const sql = `SELECT ${columns} FROM ${quoteIdentifier(expected.tableName)} LIMIT 0`;
-    try {
-      await this.executor([sql] as unknown as TemplateStringsArray);
-      return true;
-    } catch {
-      return false;
-    }
+    return check;
   }
 
   private async executeDdl(yql: string): Promise<void> {
@@ -652,7 +734,7 @@ export class YdbEncryptionManager {
       if (query.keyspace !== undefined && descriptor.name !== query.keyspace) {
         continue;
       }
-      keyspaces.push(...(await this.describeKeyspace(descriptor)));
+      keyspaces.push(...(await this.describeKeyspace(descriptor, limit)));
     }
 
     const tables = this.entityTables().filter(
@@ -693,22 +775,25 @@ export class YdbEncryptionManager {
 
   private async describeKeyspace(
     descriptor: YdbTenantDescriptor,
+    limit: number,
   ): Promise<YdbEncryptionKeyspaceStatus[]> {
-    const families = await this.keyStore.listTekFamilies(descriptor, {
-      limit: MAX_TEK_SCAN_ROWS,
-    });
+    const { families, truncated } = await this.keyStore.listTekFamilies(
+      descriptor,
+      { limit },
+    );
     if (families.length === 0) {
       return [
         {
           name: descriptor.name,
           keysTable: descriptor.keysTable,
           versions: [],
-          issues: ['KEY_STATE_MISSING'],
+          issues: truncated ? ['KEY_SCAN_TRUNCATED'] : ['KEY_STATE_MISSING'],
         },
       ];
     }
     return families.map((family) => {
       const issues = new Set<string>();
+      if (truncated) issues.add('KEY_SCAN_TRUNCATED');
       const current = family.versions.find(
         (version) => version.version === family.state.currentVersion,
       );
@@ -780,202 +865,346 @@ export class YdbEncryptionManager {
       const row = (result[0] ?? [])[0];
       return toSafeCount(row?.c);
     } catch (error) {
+      const { code } = describeError(error);
       fail(
         'ENCRYPTION_MODE_INVALID',
-        `cannot count rows of table "${tableName}"; run encryption:init or ` +
-          `migration:generate (${error instanceof Error ? error.message : String(error)})`,
+        `cannot count rows of table "${tableName}" (${code}); run encryption:init ` +
+          'or migration:generate',
         { table: tableName },
       );
     }
   }
 
   // ───────────────────────────────────────────────────────────────────────────
-  // Verify (read-only)
+  // Verify (read-only, bounded, resumable)
   // ───────────────────────────────────────────────────────────────────────────
 
   /**
-   * Read-only unwrap/decrypt verification: a bounded structural scan first
-   * (references/envelope shape), then a decrypt pass that unwraps every
-   * non-lazy field and discards the plaintext. No DML/DDL, no plaintext output.
+   * Authenticates every supported encrypted field of the selected rows: one
+   * bounded keyset scan that parses the envelope, checks structural
+   * references and unwraps/decrypts all non-lazy AND lazy fields. Rows without
+   * an envelope (legacy) cannot be authenticated and are reported explicitly.
    */
   async verify(
     query: YdbEncryptionVerifyQuery = {},
-  ): Promise<YdbEncryptionVerification> {
-    const expectation = query.jobId
-      ? await this.resolveJobExpectation(query.jobId)
-      : undefined;
-    const tables = this.verificationTables(query, expectation);
+  ): Promise<YdbEncryptionVerifyReport> {
+    const scope = query.jobId
+      ? await this.resolveJobVerificationScope(query.jobId)
+      : {};
+    const tables = this.verificationTables(query, scope);
+    const report: YdbEncryptionVerifyReport = {
+      checkedRows: 0,
+      okRows: 0,
+      issues: [],
+      coverageLimitations: [...BASE_COVERAGE_LIMITATIONS],
+      complete: false,
+      unverifiedRows: 0,
+    };
     if (tables.length === 0) {
-      return {
-        checkedRows: 0,
-        okRows: 0,
-        issues: [],
-        coverageLimitations: [
-          'No enrolled entity table matched the verification filter.',
-        ],
-      };
+      report.coverageLimitations.push(
+        'No enrolled entity table matched the verification filter.',
+      );
+      report.complete = true;
+      return report;
     }
 
-    const structural = await this.structuralVerify(
-      tables,
-      query,
-      expectation?.expectation,
-    );
-    const decrypt = await this.decryptVerify(tables, query);
+    const limit = resolveKeysetPageSize(query.batchSize ?? 100);
+    const maxBatches = query.maxBatches ?? MAX_VERIFICATION_PAGES;
+    if (!Number.isInteger(maxBatches) || maxBatches < 1) {
+      stateInvalid(
+        `maxBatches must be a positive integer (got ${JSON.stringify(maxBatches)})`,
+      );
+    }
+    const resume = query.checkpoint
+      ? this.parseScanCheckpoint(query.checkpoint, tables)
+      : undefined;
 
-    const structuralIssueKeys = new Set(
-      structural.issues.map((issue) => `${issue.tableName}\u0000${issue.pk}`),
-    );
-    const okRows =
-      structural.okRows -
-      decrypt.failedRows.filter((key) => !structuralIssueKeys.has(key)).length;
+    let tableIndex = resume?.startIndex ?? 0;
+    let cursor = resume?.cursor;
+    let pages = 0;
+    let issuesTruncated = false;
+    let legacyRows = 0;
 
+    while (tableIndex < tables.length && pages < maxBatches) {
+      const table = tables[tableIndex];
+      const page = await this.selectVerificationPage(
+        table,
+        scope,
+        cursor,
+        limit,
+      );
+      pages += 1;
+      for (const row of page.rows) {
+        const pk = encodeKeysetCheckpoint(
+          table.keysetColumns,
+          table.keysetColumns.map((column) => row[column.column]),
+        );
+        report.checkedRows += 1;
+        const scheme =
+          typeof row[ENVELOPE_SCHEME_COLUMN] === 'string'
+            ? row[ENVELOPE_SCHEME_COLUMN]
+            : null;
+        const envelopeBytes = toBytes(row[ENVELOPE_COLUMN]);
+        const checked = checkEnvelopeRow({
+          tableName: table.meta.tableName,
+          pk,
+          scheme,
+          envelopeBytes,
+          expectation: {
+            ...(scope.expectation ?? {}),
+            requireEnvelope: false,
+          },
+          encryptedFields: table.encryptedFields,
+        });
+        let rowIssues = 0;
+        for (const issue of checked.issues) {
+          if (report.issues.length >= MAX_VERIFICATION_ISSUES) {
+            issuesTruncated = true;
+            continue;
+          }
+          report.issues.push({
+            tableName: table.meta.tableName,
+            pk,
+            code: issue.code,
+            ...(issue.detail !== undefined ? { detail: issue.detail } : {}),
+          });
+          rowIssues += 1;
+        }
+
+        if (scheme === null) {
+          legacyRows += 1;
+          report.unverifiedRows += 1;
+          continue;
+        }
+        if (checked.envelope === undefined) {
+          continue;
+        }
+
+        const authenticated = await this.authenticateRow(
+          table,
+          row,
+          checked.envelope,
+          envelopeBytes,
+          pk,
+        );
+        if (authenticated !== undefined) {
+          if (report.issues.length >= MAX_VERIFICATION_ISSUES) {
+            issuesTruncated = true;
+          } else {
+            report.issues.push({
+              tableName: table.meta.tableName,
+              pk,
+              code: authenticated.code,
+              detail: authenticated.detail,
+            });
+          }
+          rowIssues += 1;
+        }
+        if (rowIssues === 0) report.okRows += 1;
+      }
+
+      if (page.done) {
+        tableIndex += 1;
+        cursor = undefined;
+      } else {
+        const last = page.rows[page.rows.length - 1];
+        cursor = table.keysetColumns.map((column) => last[column.column]);
+      }
+    }
+
+    if (tableIndex >= tables.length) {
+      report.complete = true;
+    } else {
+      report.checkpoint = JSON.stringify({
+        nextTable: tables[tableIndex].meta.tableName,
+        ...(cursor !== undefined
+          ? {
+              pk: encodeKeysetCheckpoint(
+                tables[tableIndex].keysetColumns,
+                cursor,
+              ),
+            }
+          : {}),
+      });
+    }
+    if (legacyRows > 0) {
+      report.coverageLimitations.push(
+        `${legacyRows} legacy row(s) without an envelope were not authenticated by verify().`,
+      );
+    }
+    if (issuesTruncated) {
+      report.coverageLimitations.push(
+        `Verification stopped recording issues after ${MAX_VERIFICATION_ISSUES}; ` +
+          'counters still reflect every scanned row.',
+      );
+    }
+    return report;
+  }
+
+  /** Decrypts every non-lazy and lazy encrypted field; plaintext is discarded. */
+  private async authenticateRow(
+    table: EntityTableInfo,
+    row: Record<string, unknown>,
+    envelope: YdbEnvelopeV1,
+    envelopeBytes: Uint8Array | null,
+    pk: string,
+  ): Promise<{ code: string; detail: string } | undefined> {
+    const reader = this.createReader(table);
+    try {
+      await reader.decryptRow(row, {
+        ...(this.signal !== undefined ? { signal: this.signal } : {}),
+      });
+      const lazy = table.meta.encryptedFields.filter(
+        (field) => field.lazy && row[field.propertyKey] instanceof Uint8Array,
+      );
+      if (lazy.length > 0) {
+        setStoredEnvelopeState(row, {
+          scheme: envelope.mode,
+          envelopeBytes,
+          envelope,
+          entityPkValue: pk,
+        });
+        try {
+          for (const field of lazy) {
+            await reader.decryptLazyField(
+              row,
+              field,
+              row[field.propertyKey] as Uint8Array,
+              {
+                ...(this.signal !== undefined ? { signal: this.signal } : {}),
+              },
+            );
+          }
+        } finally {
+          clearStoredEnvelopeState(row);
+        }
+      }
+      return undefined;
+    } catch (error) {
+      return describeError(error);
+    }
+  }
+
+  private parseScanCheckpoint(
+    checkpoint: string,
+    tables: EntityTableInfo[],
+  ): { startIndex: number; cursor?: unknown[] } {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(checkpoint);
+    } catch {
+      return stateInvalid('verification checkpoint is not valid JSON');
+    }
+    if (
+      parsed === null ||
+      typeof parsed !== 'object' ||
+      Array.isArray(parsed)
+    ) {
+      return stateInvalid('verification checkpoint must be an object');
+    }
+    const value = parsed as { nextTable?: unknown; pk?: unknown };
+    if (typeof value.nextTable !== 'string') {
+      return stateInvalid('verification checkpoint is missing "nextTable"');
+    }
+    const startIndex = tables.findIndex(
+      (table) => table.meta.tableName === value.nextTable,
+    );
+    if (startIndex < 0) {
+      return stateInvalid(
+        `verification checkpoint references unknown table "${value.nextTable}"`,
+      );
+    }
+    if (value.pk === undefined) return { startIndex };
+    if (typeof value.pk !== 'string') {
+      return stateInvalid('verification checkpoint "pk" must be a string');
+    }
     return {
-      checkedRows: structural.checkedRows,
-      okRows: Math.max(0, okRows),
-      issues: [...structural.issues, ...decrypt.issues],
-      coverageLimitations: [
-        ...structural.coverageLimitations,
-        ...decrypt.coverageLimitations,
-      ],
+      startIndex,
+      cursor: parseKeysetCheckpoint(value.pk, tables[startIndex].keysetColumns),
     };
   }
 
-  private async structuralVerify(
-    tables: EntityTableInfo[],
-    query: YdbEncryptionVerifyQuery,
-    expectation?: YdbEnvelopeExpectation,
-  ): Promise<{
-    checkedRows: number;
-    okRows: number;
-    issues: YdbEncryptionVerification['issues'];
-    coverageLimitations: string[];
-  }> {
-    const verificationTables = tables.map((table) =>
-      this.verificationTable(table, expectation),
-    );
-    let checkedRows = 0;
-    let okRows = 0;
-    const issues: YdbEncryptionVerification['issues'] = [];
-    const coverageLimitations: string[] = [];
-    let checkpoint: string | undefined;
-
-    for (let page = 0; page < MAX_VERIFY_LOOP_PAGES; page += 1) {
-      const report = await this.verifier.verify({
-        tables: verificationTables,
-        ...(checkpoint !== undefined ? { checkpoint } : {}),
-        batchSize: query.batchSize,
-        maxBatches: MAX_VERIFICATION_PAGES_PER_CALL,
-        ...(this.signal !== undefined ? { signal: this.signal } : {}),
-      });
-      checkedRows += report.checkedRows;
-      okRows += report.okRows;
-      issues.push(...report.issues);
-      if (page === 0) coverageLimitations.push(...report.coverageLimitations);
-      if (report.complete) {
-        return { checkedRows, okRows, issues, coverageLimitations };
-      }
-      if (report.checkpoint === undefined) {
-        coverageLimitations.push(
-          'Verification scan stopped without a resume pointer; rerun to continue.',
-        );
-        return { checkedRows, okRows, issues, coverageLimitations };
-      }
-      checkpoint = report.checkpoint;
-    }
-
-    coverageLimitations.push(
-      `Verification stopped after ${MAX_VERIFY_LOOP_PAGES} page(s); the scan is ` +
-        'incomplete and must be rerun to finish.',
-    );
-    return { checkedRows, okRows, issues, coverageLimitations };
-  }
-
-  private async decryptVerify(
-    tables: EntityTableInfo[],
-    query: YdbEncryptionVerifyQuery,
-  ): Promise<{
-    issues: DecryptRowIssue[];
-    failedRows: string[];
-    coverageLimitations: string[];
-  }> {
-    const issues: DecryptRowIssue[] = [];
-    const failedRows: string[] = [];
-    const coverageLimitations: string[] = [];
-    let sawLegacyRows = false;
-
-    for (const table of tables) {
-      if (table.config.mode === 'legacy') continue;
-      const reader = this.createReader(table);
-      let cursor: unknown[] | undefined;
-      let done = false;
-      while (!done) {
-        const page = await this.decryptPage(table, cursor, query.batchSize);
-        for (const row of page.rows) {
-          const pk = encodeKeysetCheckpoint(
-            table.keysetColumns,
-            table.keysetColumns.map((column) => row[column.column]),
-          );
-          if (row[ENVELOPE_SCHEME_COLUMN] === null) {
-            sawLegacyRows = true;
-            continue;
-          }
-          try {
-            await reader.decryptRow(row, {
-              ...(this.signal !== undefined ? { signal: this.signal } : {}),
-            });
-          } catch (error) {
-            const described = describeError(error);
-            issues.push({ tableName: table.meta.tableName, pk, ...described });
-            failedRows.push(`${table.meta.tableName}\u0000${pk}`);
-          }
-        }
-        if (page.done) {
-          done = true;
-        } else {
-          cursor = table.keysetColumns.map(
-            (column) => page.rows[page.rows.length - 1][column.column],
-          );
-        }
-      }
-      if (table.meta.encryptedFields.some((field) => field.lazy)) {
-        coverageLimitations.push(
-          `Lazy encrypted fields of "${table.meta.tableName}" are reference-checked ` +
-            'but not decrypted by verify().',
-        );
-      }
-    }
-    if (sawLegacyRows) {
-      coverageLimitations.push(
-        'Legacy rows without an envelope were not decrypted by verify().',
-      );
-    }
-    return { issues, failedRows, coverageLimitations };
-  }
-
-  private async decryptPage(
+  private async selectVerificationPage(
     table: EntityTableInfo,
+    scope: JobVerificationScope,
     cursor: readonly unknown[] | undefined,
-    batchSize: number | undefined,
+    limit: number,
   ): Promise<{ rows: Record<string, unknown>[]; done: boolean }> {
-    const limit = resolveRetrieveLimit(batchSize ?? DEFAULT_STATUS_LIMIT);
     const projection = [
-      ...table.encryptedFields,
-      ...(table.meta.aadFields ?? []),
       ENVELOPE_SCHEME_COLUMN,
       ENVELOPE_COLUMN,
+      ...table.encryptedFields,
+      ...(table.meta.aadFields ?? []),
       ...table.tenantColumns.map((column) => column.column),
     ];
-    const sql = buildKeysetPageSql({
-      tableName: table.meta.tableName,
-      columns: table.keysetColumns,
-      projection: [...new Set(projection)],
-      hasCursor: cursor !== undefined,
-      limit,
-    });
-    const query = this.executor([sql] as unknown as TemplateStringsArray);
+    const projectionColumns = [...new Set(projection)].filter(
+      (column) => !table.keysetColumns.some((key) => key.column === column),
+    );
+    const select = [
+      ...table.keysetColumns.map((column) => quoteIdentifier(column.column)),
+      ...projectionColumns.map(quoteIdentifier),
+    ].join(', ');
+    const conditions: string[] = [];
+    const bindings: Array<{
+      name: string;
+      column: YdbKeysetColumn;
+      value: unknown;
+    }> = [];
+
     if (cursor !== undefined) {
-      bindKeysetCursor(query, table.keysetColumns, cursor);
+      conditions.push(`(${buildKeysetWhereSql(table.keysetColumns)})`);
+      table.keysetColumns.forEach((column, index) => {
+        bindings.push({
+          name: keysetCursorParam(index),
+          column,
+          value: cursor[index],
+        });
+      });
+    }
+    if (scope.rowPk !== undefined) {
+      const values = parseKeysetCheckpoint(scope.rowPk, table.keysetColumns);
+      table.keysetColumns.forEach((column, index) => {
+        conditions.push(`${quoteIdentifier(column.column)} = $f${index}`);
+        bindings.push({
+          name: `f${index}`,
+          column,
+          value: values[index],
+        });
+      });
+    }
+    if (scope.tenantPk !== undefined) {
+      const binding = table.config.tenantBinding;
+      if (!binding) {
+        stateInvalid(
+          `job target tenant cannot be applied to table "${table.meta.tableName}"`,
+        );
+      }
+      const tupleColumns = binding.columns.map((column) => ({
+        column: column.property,
+        type: column.type,
+      }));
+      const values = parseKeysetCheckpoint(scope.tenantPk, tupleColumns);
+      binding.columns.forEach((column, index) => {
+        conditions.push(`${quoteIdentifier(column.column)} = $t${index}`);
+        bindings.push({
+          name: `t${index}`,
+          column: { column: column.column, type: column.type },
+          value: values[index],
+        });
+      });
+    }
+
+    const where =
+      conditions.length > 0 ? `WHERE ${conditions.join(' AND ')} ` : '';
+    const sql =
+      `SELECT ${select} FROM ${quoteIdentifier(table.meta.tableName)} ${where}` +
+      `ORDER BY ${buildKeysetOrderBySql(table.keysetColumns)} LIMIT ${limit}`;
+    const query = this.executor([sql] as unknown as TemplateStringsArray);
+    for (const binding of bindings) {
+      query.parameter(
+        binding.name,
+        mapToYdb(binding.column.type, binding.value, binding.column.column),
+      );
     }
     if (this.signal !== undefined) {
       query.signal(this.signal);
@@ -1081,124 +1310,243 @@ export class YdbEncryptionManager {
 
   private verificationTables(
     query: YdbEncryptionVerifyQuery,
-    expectation:
-      | {
-          job: YdbEncryptionJobRow;
-          tableNames?: Set<string>;
-          keyspace?: string;
-        }
-      | undefined,
+    scope: JobVerificationScope,
   ): EntityTableInfo[] {
     let tables = this.entityTables().filter((table) => table.enrolled);
-    if (expectation?.tableNames) {
-      const names = expectation.tableNames;
+    if (scope.tableNames) {
+      const names = scope.tableNames;
       tables = tables.filter(
         (table) =>
           names.has(table.meta.tableName) || names.has(table.entity.name),
       );
     }
-    if (expectation?.keyspace !== undefined) {
-      const keyspace = expectation.keyspace;
+    const keyspaces =
+      scope.keyspaces ??
+      (scope.keyspace !== undefined ? new Set([scope.keyspace]) : undefined);
+    const singleKeyspace = query.keyspace;
+    if (keyspaces !== undefined) {
+      tables = tables.filter((table) => {
+        const name = table.config.tenantBinding?.descriptor.name;
+        return name !== undefined && keyspaces.has(name);
+      });
+    }
+    if (singleKeyspace !== undefined) {
       tables = tables.filter(
-        (table) => table.config.tenantBinding?.descriptor.name === keyspace,
+        (table) =>
+          table.config.tenantBinding?.descriptor.name === singleKeyspace,
       );
     }
     if (query.entity !== undefined) {
       const needle = query.entity;
       tables = tables.filter((table) => entityMatches(table, needle));
     }
-    if (query.keyspace !== undefined) {
-      const keyspace = query.keyspace;
-      tables = tables.filter(
-        (table) => table.config.tenantBinding?.descriptor.name === keyspace,
-      );
+    if (scope.rowPk !== undefined) {
+      tables = tables.filter((table) => table.keysetColumns.length > 0);
     }
     return tables;
   }
 
-  private verificationTable(
-    table: EntityTableInfo,
-    expectation?: YdbEnvelopeExpectation,
-  ): YdbEnvelopeVerificationTable {
-    return {
-      tableName: table.meta.tableName,
-      entityName: table.entity.name,
-      primaryKey: table.keysetColumns,
-      encryptedFields: table.encryptedFields,
-      ...(table.tenantColumns.length > 0
-        ? { tenantColumns: table.tenantColumns }
-        : {}),
-      ...(expectation !== undefined ? { expectation } : {}),
-    };
-  }
-
-  private async resolveJobExpectation(jobId: string): Promise<{
-    job: YdbEncryptionJobRow;
-    tableNames?: Set<string>;
-    keyspace?: string;
-    expectation: YdbEnvelopeExpectation;
-  }> {
+  private async resolveJobVerificationScope(
+    jobId: string,
+  ): Promise<JobVerificationScope> {
     const job = await this.jobStore.requireJob(jobId);
-    const target = this.readJobJson(job.targetRef);
+    const target = this.readJobTarget(job);
     const tableNames = new Set<string>();
     if (job.tableName !== undefined) tableNames.add(job.tableName);
     if (job.entityName !== undefined) tableNames.add(job.entityName);
 
-    const expectation: YdbEnvelopeExpectation = {};
-    if (
-      typeof target.mode === 'string' &&
-      isEnvelopeMode(target.mode as YdbEncryptionMode)
-    ) {
-      expectation.mode = target.mode as 'full' | 'per-tenant' | 'per-entity';
-    }
-    if (typeof target.tekId === 'string') expectation.tekId = target.tekId;
-    if (typeof target.tekVersion === 'string') {
-      expectation.tekVersion = target.tekVersion;
-    }
-    if (typeof target.minTekVersion === 'string') {
-      expectation.minTekVersion = target.minTekVersion;
-    }
-    if (typeof target.eekId === 'string') expectation.eekId = target.eekId;
-    if (typeof target.eekVersion === 'string') {
-      expectation.eekVersion = target.eekVersion;
-    }
-    if (
-      typeof target.mekProviderId === 'string' &&
-      typeof target.mekId === 'string' &&
-      typeof target.mekVersion === 'string'
-    ) {
-      expectation.mek = {
-        providerId: target.mekProviderId,
-        mekId: target.mekId,
-        mekVersion: target.mekVersion,
-      };
-    } else if (typeof target.mekProviderId === 'string') {
-      expectation.masterProviderId = target.mekProviderId;
-    }
-
-    const keyspace =
-      job.keyspace ??
-      (typeof target.keyspace === 'string' ? target.keyspace : undefined);
-    return {
-      job,
+    const scope: JobVerificationScope = {
       ...(tableNames.size > 0 ? { tableNames } : {}),
-      ...(keyspace !== undefined ? { keyspace } : {}),
-      expectation,
     };
+    const targetString = (value: unknown, field: string): string => {
+      if (typeof value !== 'string' || value.length === 0) {
+        return stateInvalid(
+          `job "${job.jobId}" target "${field}" must be a non-empty string`,
+        );
+      }
+      return value;
+    };
+    const resolveKeyspace = (value: unknown, field: string): string => {
+      const name = targetString(value, field);
+      this.resolveDescriptor(name);
+      return name;
+    };
+    const resolveTable = (value: unknown): EntityTableInfo => {
+      const name = targetString(value, 'table');
+      return this.requireEntityTable(name);
+    };
+
+    switch (job.kind) {
+      case 'rotateTek': {
+        const keyspace = resolveKeyspace(
+          target.keyspace ?? job.keyspace,
+          'keyspace',
+        );
+        const mode = target.mode;
+        if (!isEnvelopeMode(mode as YdbEncryptionMode)) {
+          stateInvalid(
+            `job "${job.jobId}" target "mode" is not an envelope mode`,
+          );
+        }
+        scope.keyspace = keyspace;
+        scope.expectation = {
+          mode: mode as 'full' | 'per-tenant' | 'per-entity',
+          ...(target.tekId !== undefined
+            ? { tekId: targetString(target.tekId, 'tekId') }
+            : {}),
+          ...(target.tekVersion !== undefined
+            ? { tekVersion: targetString(target.tekVersion, 'tekVersion') }
+            : {}),
+          ...(target.minTekVersion !== undefined
+            ? {
+                minTekVersion: targetString(
+                  target.minTekVersion,
+                  'minTekVersion',
+                ),
+              }
+            : {}),
+        };
+        if (target.tenant !== undefined) {
+          scope.tenantPk = this.readTargetTenant(target.tenant, job.jobId);
+        }
+        break;
+      }
+      case 'rewrapMek': {
+        const keyspaces = target.keyspaces;
+        if (keyspaces !== undefined) {
+          if (!Array.isArray(keyspaces)) {
+            stateInvalid(
+              `job "${job.jobId}" target "keyspaces" must be an array`,
+            );
+          }
+          const names = keyspaces.map((name) =>
+            resolveKeyspace(name, 'keyspaces[]'),
+          );
+          scope.keyspaces = new Set(names);
+        }
+        if (target.entities !== undefined) {
+          if (!Array.isArray(target.entities)) {
+            stateInvalid(
+              `job "${job.jobId}" target "entities" must be an array`,
+            );
+          }
+          for (const entry of target.entities) {
+            if (entry === null || typeof entry !== 'object') {
+              stateInvalid(
+                `job "${job.jobId}" target entity entry must be an object`,
+              );
+            }
+            const record = entry as Record<string, unknown>;
+            const tableName = record.tableName ?? record.name;
+            const table = resolveTable(tableName);
+            tableNames.add(table.meta.tableName);
+            tableNames.add(table.entity.name);
+          }
+        }
+        if (target.mekProviderId !== undefined) {
+          const providerId = targetString(
+            target.mekProviderId,
+            'mekProviderId',
+          );
+          if (!this.runtime.registry.master.has(providerId)) {
+            fail(
+              'ENCRYPTION_PROVIDER_NOT_REGISTERED',
+              `master provider "${providerId}" referenced by job "${job.jobId}" is not registered`,
+              { providerId },
+            );
+          }
+          scope.expectation = {
+            ...(scope.expectation ?? {}),
+            masterProviderId: providerId,
+            ...(target.mekId !== undefined
+              ? {
+                  mek: {
+                    providerId,
+                    mekId: targetString(target.mekId, 'mekId'),
+                    mekVersion: targetString(
+                      target.mekVersion ?? '',
+                      'mekVersion',
+                    ),
+                  },
+                }
+              : {}),
+          };
+        }
+        break;
+      }
+      case 'rotateEek': {
+        const table = resolveTable(
+          target.tableName ?? job.tableName ?? job.entityName,
+        );
+        scope.tableNames = new Set([table.meta.tableName, table.entity.name]);
+        scope.rowPk = targetString(target.pk, 'pk');
+        parseKeysetCheckpoint(scope.rowPk, table.keysetColumns);
+        scope.expectation = {
+          ...(target.eekId !== undefined
+            ? { eekId: targetString(target.eekId, 'eekId') }
+            : {}),
+          ...(target.eekVersion !== undefined
+            ? { eekVersion: targetString(target.eekVersion, 'eekVersion') }
+            : {}),
+        };
+        break;
+      }
+      case 'moveTenant': {
+        const table = resolveTable(
+          target.tableName ?? job.tableName ?? job.entityName,
+        );
+        if (!table.config.tenantBinding) {
+          stateInvalid(
+            `job "${job.jobId}" targets entity "${table.entity.name}" without a tenant binding`,
+          );
+        }
+        scope.tableNames = new Set([table.meta.tableName, table.entity.name]);
+        scope.keyspace = table.config.tenantBinding.descriptor.name;
+        break;
+      }
+      default:
+        stateInvalid(`job kind "${job.kind}" has no row verification target`);
+    }
+    return scope;
   }
 
-  private readJobJson(value: string | undefined): Record<string, unknown> {
-    if (value === undefined) return {};
+  private readJobTarget(job: YdbEncryptionJobRow): Record<string, unknown> {
+    if (job.targetRef === undefined) return {};
+    let parsed: unknown;
     try {
-      const parsed: unknown = JSON.parse(value);
-      return parsed !== null &&
-        typeof parsed === 'object' &&
-        !Array.isArray(parsed)
-        ? (parsed as Record<string, unknown>)
-        : {};
+      parsed = JSON.parse(job.targetRef);
     } catch {
-      return {};
+      return stateInvalid(`job "${job.jobId}" target_ref is not valid JSON`);
     }
+    if (
+      parsed === null ||
+      typeof parsed !== 'object' ||
+      Array.isArray(parsed)
+    ) {
+      return stateInvalid(`job "${job.jobId}" target_ref must be an object`);
+    }
+    return parsed as Record<string, unknown>;
+  }
+
+  private readTargetTenant(value: unknown, jobId: string): string {
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+      return stateInvalid(`job "${jobId}" target "tenant" must be an object`);
+    }
+    const record = value as Record<string, unknown>;
+    if (
+      typeof record.name !== 'string' ||
+      typeof record.primaryKeyValue !== 'string'
+    ) {
+      return stateInvalid(
+        `job "${jobId}" target "tenant" needs name and primaryKeyValue`,
+      );
+    }
+    const descriptor = this.resolveDescriptor(record.name);
+    parseKeysetCheckpoint(
+      record.primaryKeyValue,
+      this.keysetOfDescriptor(descriptor),
+    );
+    return record.primaryKeyValue;
   }
 
   // ───────────────────────────────────────────────────────────────────────────
@@ -1211,70 +1559,124 @@ export class YdbEncryptionManager {
   ): Promise<YdbEncryptionJobHandle> {
     const descriptor = this.resolveDescriptor(input.keyspace);
     const discovery = input.tenants === undefined;
-    if (discovery && !descriptor.localEntity) {
-      fail(
-        'ENCRYPTION_MODE_INVALID',
-        `tenant discovery for keyspace "${descriptor.name}" requires a local tenant ` +
-          'entity; pass explicit tenants for an extended keyspace',
-        { keyspace: descriptor.name },
+    let targetRef: Record<string, unknown>;
+    let dedupe: boolean;
+
+    if (discovery) {
+      if (!descriptor.localEntity) {
+        fail(
+          'ENCRYPTION_MODE_INVALID',
+          `tenant discovery for keyspace "${descriptor.name}" requires a local ` +
+            'tenant entity; pass explicit tenants for an extended keyspace',
+          { keyspace: descriptor.name },
+        );
+      }
+      targetRef = { keyspace: descriptor.name, tenantSource: 'discover' };
+      dedupe = true;
+    } else if (isAsyncTenants(input.tenants as never)) {
+      targetRef = { keyspace: descriptor.name, tenantSource: 'async' };
+      dedupe = false;
+    } else {
+      const list = input.tenants as readonly YdbTenantIdentityInput[];
+      const identities = list.map((tenant) =>
+        this.resolveTenantIdentity(descriptor, tenant),
       );
-    }
-    if (
-      !discovery &&
-      input.tenants !== undefined &&
-      !isAsyncTenants(input.tenants)
-    ) {
-      for (const tenant of input.tenants) {
-        const identity = this.resolveTenantIdentity(descriptor, tenant);
-        if (descriptor.source === 'local') {
-          await this.assertLocalTenantRowExists(descriptor, identity);
+      if (identities.length > MAX_PERSISTED_TENANTS) {
+        fail(
+          'ENCRYPTION_MODE_INVALID',
+          `explicit createMissingTek input is limited to ${MAX_PERSISTED_TENANTS} ` +
+            'tenants so it can be persisted for resume; use a local keyspace ' +
+            'discovery or an AsyncIterable',
+          { keyspace: descriptor.name, tenants: identities.length },
+        );
+      }
+      if (descriptor.source === 'local') {
+        for (const identity of identities) {
+          await assertLocalTenantRow(
+            this.executor,
+            descriptor,
+            identity,
+            this.signal,
+          );
         }
       }
+      targetRef = {
+        keyspace: descriptor.name,
+        tenantSource: 'explicit',
+        tenants: identities,
+      };
+      dedupe = false;
     }
-    const { row } = await this.jobStore.createJob({
+
+    const row = await this.jobStore.createJob({
       kind: 'createMissingTek',
       keyspace: descriptor.name,
-      targetRef: {
-        keyspace: descriptor.name,
-        tenants: discovery
-          ? 'discover'
-          : Array.isArray(input.tenants)
-            ? 'explicit'
-            : 'async',
-      },
+      targetRef,
+      dedupe,
       ...(input.signal !== undefined ? { signal: input.signal } : {}),
     });
-    return this.createHandle(row, input);
+    return this.createHandle(row.row, input);
   }
 
   /** Disables one TEK version; never promotes an older version. */
   async disableTek(input: YdbTekReferenceInput): Promise<void> {
-    const { descriptor, identity } = this.resolveTekReference(input);
-    await this.keyStore.disableTek({
-      descriptor,
-      tenantIdentity: identity,
-      tekId: input.tekId,
-      tekVersion: input.tekVersion,
-      actor: this.actor,
-    });
+    await this.applyTekStatus(input, 'disabled');
   }
 
   /** Re-enables an old TEK version; never makes it current. */
   async enableTek(input: YdbTekReferenceInput): Promise<void> {
+    await this.applyTekStatus(input, 'enabled');
+  }
+
+  private async applyTekStatus(
+    input: YdbTekReferenceInput,
+    status: 'enabled' | 'disabled',
+  ): Promise<void> {
     const { descriptor, identity } = this.resolveTekReference(input);
-    await this.keyStore.enableTek({
+    const row = await this.keyStore.getTekVersionRow(
       descriptor,
-      tenantIdentity: identity,
-      tekId: input.tekId,
-      tekVersion: input.tekVersion,
-      actor: this.actor,
-    });
+      identity,
+      input.tekVersion,
+    );
+    if (!row || row.tekId !== input.tekId) {
+      fail(
+        'ENCRYPTION_KEY_NOT_FOUND',
+        `TEK ${input.tekId}:${input.tekVersion} of tenant "${descriptor.name}" was not found`,
+        {
+          tenant: descriptor.name,
+          tekId: input.tekId,
+          tekVersion: input.tekVersion,
+        },
+      );
+    }
+    if (row.status === status) return;
+    const expectedStatus = row.status;
+    if (status === 'disabled') {
+      await this.keyStore.disableTek({
+        descriptor,
+        tenantIdentity: identity,
+        tekId: input.tekId,
+        tekVersion: input.tekVersion,
+        expectedStatus,
+        actor: this.actor,
+      });
+    } else {
+      await this.keyStore.enableTek({
+        descriptor,
+        tenantIdentity: identity,
+        tekId: input.tekId,
+        tekVersion: input.tekVersion,
+        expectedStatus,
+        actor: this.actor,
+      });
+    }
   }
 
   /**
    * Guarded destruction of a disabled, non-current TEK version. The reference
-   * scan and the unfinished-job scan run inside the store's preflight; any
-   * finding fails the operation closed (`ENCRYPTION_KEY_REFERENCED`).
+   * and unfinished-job proof runs inside the deleting serializable transaction,
+   * so a reference or job that appears after any preflight scan invalidates the
+   * delete instead of being missed.
    */
   async destroyTek(input: YdbDestroyTekInput): Promise<YdbDestroyTekResult> {
     const { descriptor, identity } = this.resolveTekReference(input);
@@ -1285,14 +1687,14 @@ export class YdbEncryptionManager {
       tekVersion: input.tekVersion,
       ...(input.force !== undefined ? { force: input.force } : {}),
       actor: this.actor,
-      assertNoReferences: async () => {
+      assertNoReferences: async (trx) => {
         const referencesScanned = await this.countTekReferences(
+          trx,
           descriptor,
-          identity,
           input.tekId,
           input.tekVersion,
         );
-        await this.assertNoUnfinishedJobs(descriptor);
+        await this.assertNoUnfinishedJobs(trx, descriptor);
         return referencesScanned;
       },
     });
@@ -1319,29 +1721,14 @@ export class YdbEncryptionManager {
   }
 
   /**
-   * A local tenant keyspace requires its business row to exist: key state is
-   * created only for known tenants, never alongside a fabricated row.
-   */
-  private async assertLocalTenantRowExists(
-    descriptor: YdbTenantDescriptor,
-    identity: YdbTenantIdentity,
-  ): Promise<void> {
-    await assertLocalTenantRow(
-      this.executor,
-      descriptor,
-      identity,
-      this.signal,
-    );
-  }
-
-  /**
-   * Bounded reference scan: reads `_ydb_envelope` of every registered table of
-   * the keyspace and parses it in-process. Any unparsable envelope aborts the
-   * scan (absence of references cannot be proven).
+   * Bounded reference scan inside the deleting transaction: reads
+   * `_ydb_envelope` of every registered table of the keyspace and parses it
+   * in-process. Any unparsable envelope aborts the scan (absence of references
+   * cannot be proven).
    */
   private async countTekReferences(
+    executor: YdbExecutor,
     descriptor: YdbTenantDescriptor,
-    _identity: YdbTenantIdentity,
     tekId: string,
     tekVersion: string,
   ): Promise<number> {
@@ -1355,19 +1742,12 @@ export class YdbEncryptionManager {
       let cursor: unknown[] | undefined;
       let done = false;
       while (!done) {
-        const sql = buildKeysetPageSql({
-          tableName: table.meta.tableName,
-          columns: table.keysetColumns,
-          projection: [ENVELOPE_SCHEME_COLUMN, ENVELOPE_COLUMN],
-          hasCursor: cursor !== undefined,
-          limit: MAX_TEK_SCAN_ROWS,
-        });
-        const query = this.executor([sql] as unknown as TemplateStringsArray);
-        if (cursor !== undefined) {
-          bindKeysetCursor(query, table.keysetColumns, cursor);
-        }
-        const result = (await query) as unknown as Record<string, unknown>[][];
-        const rows = result[0] ?? [];
+        const { rows } = await this.readEnvelopePage(
+          executor,
+          table,
+          cursor,
+          MAX_JOB_SCAN_ROWS,
+        );
         for (const row of rows) {
           scanned += 1;
           const pk = encodeKeysetCheckpoint(
@@ -1387,16 +1767,14 @@ export class YdbEncryptionManager {
             }
             continue;
           }
-          let envelope;
+          let envelope: YdbEnvelopeV1;
           try {
             envelope = decodeEnvelope(bytes);
-          } catch (error) {
-            const described = describeError(error);
+          } catch {
             fail(
               'ENCRYPTION_ENVELOPE_INVALID',
               `cannot prove absence of TEK ${tekId}:${tekVersion} references: ` +
-                `row ${pk} of table "${table.meta.tableName}" has an unreadable ` +
-                `envelope (${described.detail})`,
+                `row ${pk} of table "${table.meta.tableName}" has an unreadable envelope`,
               { table: table.meta.tableName },
             );
           }
@@ -1409,7 +1787,7 @@ export class YdbEncryptionManager {
             );
           }
         }
-        if (rows.length < MAX_TEK_SCAN_ROWS) {
+        if (rows.length < MAX_JOB_SCAN_ROWS) {
           done = true;
         } else {
           cursor = table.keysetColumns.map(
@@ -1419,6 +1797,31 @@ export class YdbEncryptionManager {
       }
     }
     return scanned;
+  }
+
+  private async readEnvelopePage(
+    executor: YdbExecutor,
+    table: EntityTableInfo,
+    cursor: readonly unknown[] | undefined,
+    limit: number,
+  ): Promise<{ rows: Record<string, unknown>[] }> {
+    const projection = [ENVELOPE_SCHEME_COLUMN, ENVELOPE_COLUMN];
+    const where =
+      cursor !== undefined
+        ? `WHERE (${buildKeysetWhereSql(table.keysetColumns)}) `
+        : '';
+    const sql =
+      `SELECT ${table.keysetColumns
+        .map((column) => quoteIdentifier(column.column))
+        .concat(projection.map(quoteIdentifier))
+        .join(', ')} FROM ${quoteIdentifier(table.meta.tableName)} ${where}` +
+      `ORDER BY ${buildKeysetOrderBySql(table.keysetColumns)} LIMIT ${limit}`;
+    const query = executor([sql] as unknown as TemplateStringsArray);
+    if (cursor !== undefined) {
+      bindKeysetCursor(query, table.keysetColumns, cursor);
+    }
+    const result = (await query) as unknown as Record<string, unknown>[][];
+    return { rows: result[0] ?? [] };
   }
 
   private envelopeReferencesTek(
@@ -1443,18 +1846,21 @@ export class YdbEncryptionManager {
   }
 
   /**
-   * Unfinished dependent jobs block destruction. `failed` stays resumable, so
-   * it is treated as unfinished as well; a truncated scan fails closed.
+   * Unfinished dependent jobs block destruction. Unscoped jobs (for example a
+   * `rewrapMek` job without a keyspace filter) may cover the keyspace and fail
+   * closed; a truncated scan also fails closed. The scan uses the deleting
+   * transaction so a concurrently registered job invalidates it.
    */
   private async assertNoUnfinishedJobs(
+    executor: YdbExecutor,
     descriptor: YdbTenantDescriptor,
   ): Promise<void> {
+    const tables = this.entityTables();
     for (const state of ['pending', 'running', 'failed'] as const) {
-      const rows = await this.jobStore.list({
-        state,
-        keyspace: descriptor.name,
-        limit: MAX_JOB_SCAN_ROWS,
-      });
+      const rows = await this.jobStore.list(
+        { state, limit: MAX_JOB_SCAN_ROWS },
+        { executor },
+      );
       if (rows.length >= MAX_JOB_SCAN_ROWS) {
         fail(
           'ENCRYPTION_KEY_REFERENCED',
@@ -1463,15 +1869,66 @@ export class YdbEncryptionManager {
           { keyspace: descriptor.name },
         );
       }
-      const dependent = rows.filter((row) => row.kind !== 'createMissingTek');
-      if (dependent.length > 0) {
-        fail(
-          'ENCRYPTION_KEY_REFERENCED',
-          `keyspace "${descriptor.name}" has ${dependent.length} unfinished ${state} ` +
-            `job(s); finish or wait for them before destroying a TEK`,
-          { keyspace: descriptor.name, jobs: dependent.length },
-        );
+      for (const row of rows) {
+        if (row.kind === 'createMissingTek') continue;
+        const touches = this.jobTouchesKeyspace(row, descriptor, tables);
+        if (touches !== false) {
+          fail(
+            'ENCRYPTION_KEY_REFERENCED',
+            `keyspace "${descriptor.name}" has an unfinished ${state} job ` +
+              `"${row.jobId}" that may reference its keys`,
+            { keyspace: descriptor.name, jobId: row.jobId },
+          );
+        }
       }
+    }
+  }
+
+  /**
+   * True/undefined when a job may touch the keyspace (`undefined` = scope
+   * cannot be proven), false only when it provably does not.
+   */
+  private jobTouchesKeyspace(
+    row: YdbEncryptionJobRow,
+    descriptor: YdbTenantDescriptor,
+    tables: EntityTableInfo[],
+  ): boolean | undefined {
+    if (row.keyspace === descriptor.name) return true;
+    if (row.keyspace !== undefined) return false;
+    let target: Record<string, unknown>;
+    try {
+      target = this.readJobTarget(row);
+    } catch {
+      return undefined;
+    }
+    switch (row.kind) {
+      case 'rewrapMek': {
+        const keyspaces = target.keyspaces;
+        if (keyspaces === undefined) return true;
+        if (!Array.isArray(keyspaces)) return undefined;
+        if (!keyspaces.every((name) => typeof name === 'string')) {
+          return undefined;
+        }
+        return keyspaces.includes(descriptor.name);
+      }
+      case 'rotateTek':
+        return typeof target.keyspace === 'string'
+          ? target.keyspace === descriptor.name
+          : undefined;
+      case 'rotateEek':
+      case 'moveTenant': {
+        const tableName =
+          row.tableName ??
+          (typeof target.tableName === 'string' ? target.tableName : undefined);
+        if (tableName === undefined) return undefined;
+        const table = tables.find(
+          (candidate) => candidate.meta.tableName === tableName,
+        );
+        if (!table) return undefined;
+        return table.config.tenantBinding?.descriptor.name === descriptor.name;
+      }
+      default:
+        return undefined;
     }
   }
 
@@ -1492,12 +1949,7 @@ export class YdbEncryptionManager {
     const identity = this.resolveTenantIdentity(descriptor, input.tenant);
     const mode = this.resolveKeyspaceMode(descriptor);
     assertRotationMode('rotateTek', input.strategy, mode);
-    const preparation =
-      (await strategy.prepareJob?.({
-        context: this.context,
-        input,
-      })) ?? {};
-    const { row } = await this.jobStore.createJob({
+    const row = await this.jobStore.createJob({
       kind: 'rotateTek',
       keyspace: descriptor.name,
       tenantPk: identity.primaryKeyValue,
@@ -1507,58 +1959,64 @@ export class YdbEncryptionManager {
         keyspace: descriptor.name,
         tenant: identity,
         strategy: input.strategy,
-        ...preparation.targetRef,
       },
       manifest: {
         keyspace: descriptor.name,
         strategy: input.strategy,
         escrow: this.escrowManifest(input.escrow),
-        ...preparation.manifest,
       },
+      prepare: this.prepareHook(strategy, input),
       ...(input.signal !== undefined ? { signal: input.signal } : {}),
     });
-    return this.createHandle(row, input);
+    return this.createHandle(row.row, input);
   }
 
   async rewrapMek(
     input: YdbRewrapMekInput = {},
   ): Promise<YdbEncryptionJobHandle> {
     const strategy = this.requireStrategy('rewrapMek', 'rewrapMek');
-    const preparation =
-      (await strategy.prepareJob?.({
-        context: this.context,
-        input,
-      })) ?? {};
-    const { row } = await this.jobStore.createJob({
+    const keyspaces = input.keyspaces?.map(
+      (ref) => this.resolveDescriptor(ref).name,
+    );
+    const entities = input.entities?.map((entity) =>
+      this.describeEntityRef(entity),
+    );
+    if (input.targetMasterProviderId !== undefined) {
+      if (!this.runtime.registry.master.has(input.targetMasterProviderId)) {
+        fail(
+          'ENCRYPTION_PROVIDER_NOT_REGISTERED',
+          `master provider "${input.targetMasterProviderId}" is not registered`,
+          { providerId: input.targetMasterProviderId },
+        );
+      }
+    }
+    const row = await this.jobStore.createJob({
       kind: 'rewrapMek',
-      // The rewrap filter set is not part of the dedupe identity, so two
-      // different filters must never collapse into one job.
+      // The filter set is not part of the dedupe identity.
       dedupe: false,
       targetRef: {
-        ...(input.keyspaces !== undefined
-          ? { keyspaces: this.describeKeyspaceRefs(input.keyspaces) }
-          : {}),
-        ...(input.entities !== undefined
+        ...(keyspaces !== undefined ? { keyspaces } : {}),
+        ...(entities !== undefined
           ? {
-              entities: input.entities.map((entity) =>
-                this.describeEntityRef(entity),
-              ),
+              entities: entities.map((entry) => ({
+                name: entry.name,
+                tableName: entry.tableName,
+              })),
             }
           : {}),
         ...(input.targetMasterProviderId !== undefined
           ? { mekProviderId: input.targetMasterProviderId }
           : {}),
-        ...preparation.targetRef,
       },
       manifest: {
         ...(input.targetMasterProviderId !== undefined
           ? { mekProviderId: input.targetMasterProviderId }
           : {}),
-        ...preparation.manifest,
       },
+      prepare: this.prepareHook(strategy, input),
       ...(input.signal !== undefined ? { signal: input.signal } : {}),
     });
-    return this.createHandle(row, input);
+    return this.createHandle(row.row, input);
   }
 
   async rotateEek(input: YdbRotateEekInput): Promise<YdbEncryptionJobHandle> {
@@ -1567,22 +2025,15 @@ export class YdbEncryptionManager {
     if (!table.enrolled || table.config.mode === 'legacy') {
       fail(
         'ENCRYPTION_MODE_INVALID',
-        `entity "${table.entity.name}" uses mode "${table.config.mode}" and has no ` +
-          'EEK to rotate',
+        `entity "${table.entity.name}" uses mode "${table.config.mode}" and has no EEK to rotate`,
         { entity: table.entity.name },
       );
     }
     const pk = this.resolveEntityPk(table, input.pk);
     const keyspace = table.config.tenantBinding?.descriptor.name;
-    const preparation =
-      (await strategy.prepareJob?.({
-        context: this.context,
-        input,
-      })) ?? {};
-    const { row } = await this.jobStore.createJob({
+    const row = await this.jobStore.createJob({
       kind: 'rotateEek',
-      // Per-row operation: the dedupe identity carries no row, so two rows must
-      // never collapse into one job.
+      // Per-row operation: the dedupe identity carries no row.
       dedupe: false,
       entityName: table.entity.name,
       tableName: table.meta.tableName,
@@ -1591,65 +2042,92 @@ export class YdbEncryptionManager {
         entity: table.entity.name,
         tableName: table.meta.tableName,
         pk,
-        ...preparation.targetRef,
       },
       manifest: {
         escrow: this.escrowManifest(input.escrow),
-        ...preparation.manifest,
       },
+      prepare: this.prepareHook(strategy, input),
       ...(input.signal !== undefined ? { signal: input.signal } : {}),
     });
-    return this.createHandle(row, input);
+    return this.createHandle(row.row, input);
   }
 
   async moveTenant(input: YdbMoveTenantInput): Promise<YdbEncryptionJobHandle> {
     const strategy = this.requireStrategy('moveTenant', 'moveTenant');
     const table = this.requireEntityTable(input.entity);
+    const binding = table.config.tenantBinding;
+    if (!binding) {
+      fail(
+        'ENCRYPTION_TENANT_REQUIRED',
+        `entity "${table.entity.name}" has no tenant binding; moveTenant requires a ` +
+          'tenant-bound (full or per-tenant) entity',
+        { entity: table.entity.name },
+      );
+    }
     const hasSingle = input.from !== undefined || input.to !== undefined;
     const hasPairs = input.pairs !== undefined;
     if (hasSingle === hasPairs) {
-      fail(
-        'ENCRYPTION_JOB_STATE_INVALID',
-        'moveTenant requires exactly one of (from + to) or pairs',
-      );
+      stateInvalid('moveTenant requires exactly one of (from + to) or pairs');
     }
     if (hasSingle && (input.from === undefined || input.to === undefined)) {
-      fail(
-        'ENCRYPTION_JOB_STATE_INVALID',
-        'moveTenant requires both from and to for a single move',
-      );
+      stateInvalid('moveTenant requires both from and to for a single move');
     }
-    if (input.from !== undefined) this.resolveTenantInput(table, input.from);
-    if (input.to !== undefined) this.resolveTenantInput(table, input.to);
-    const keyspace = table.config.tenantBinding?.descriptor.name;
-    const preparation =
-      (await strategy.prepareJob?.({
-        context: this.context,
-        input,
-      })) ?? {};
-    const { row } = await this.jobStore.createJob({
+    if (input.from !== undefined) {
+      this.resolveTenantInput(table, input.from);
+    }
+    if (input.to !== undefined) {
+      this.resolveTenantInput(table, input.to);
+    }
+    if (input.pairs !== undefined && !isAsyncPairs(input.pairs)) {
+      for (const pair of input.pairs) {
+        this.resolveTenantInput(table, pair.from);
+        this.resolveTenantInput(table, pair.to);
+      }
+    }
+    const keyspace = binding.descriptor.name;
+    const row = await this.jobStore.createJob({
       kind: 'moveTenant',
       entityName: table.entity.name,
       tableName: table.meta.tableName,
-      ...(keyspace !== undefined ? { keyspace } : {}),
+      keyspace,
       // Explicit pair lists are not part of the dedupe identity.
       dedupe: false,
       targetRef: {
         entity: table.entity.name,
         tableName: table.meta.tableName,
-        ...(hasPairs
+        keyspace,
+        ...(input.pairs !== undefined
           ? {
-              pairs: Array.isArray(input.pairs) ? input.pairs.length : 'stream',
+              pairs: isAsyncPairs(input.pairs) ? 'stream' : input.pairs.length,
             }
           : {}),
-        ...preparation.targetRef,
       },
-      manifest: {
-        ...preparation.manifest,
-      },
+      manifest: {},
+      prepare: this.prepareHook(strategy, input),
       ...(input.signal !== undefined ? { signal: input.signal } : {}),
     });
-    return this.createHandle(row, input);
+    return this.createHandle(row.row, input);
+  }
+
+  private prepareHook<Input>(
+    strategy: YdbEncryptionStrategy<Input>,
+    input: Input,
+  ):
+    | ((context: {
+        trx: YdbExecutor;
+        jobId: string;
+        row: YdbEncryptionJobRow;
+      }) => Promise<YdbEncryptionStrategyJobPreparation | undefined>)
+    | undefined {
+    if (!strategy.prepareJob) return undefined;
+    const prepare = strategy.prepareJob.bind(strategy);
+    return async (context) =>
+      prepare({
+        context: this.context,
+        input,
+        jobId: context.jobId,
+        trx: context.trx,
+      });
   }
 
   private escrowManifest(
@@ -1668,18 +2146,28 @@ export class YdbEncryptionManager {
     };
   }
 
-  private describeKeyspaceRefs(
-    keyspaces: readonly YdbTenantKeyspaceRef[],
-  ): string[] {
-    return keyspaces.map((ref) => this.resolveDescriptor(ref).name);
-  }
-
   private describeEntityRef(entity: typeof YdbBaseEntity | string): {
     entity?: string;
     tableName?: string;
     name: string;
   } {
-    if (typeof entity === 'string') return { name: entity };
+    if (typeof entity === 'string') {
+      const found = this.entityTables().find((table) =>
+        entityMatches(table, entity),
+      );
+      if (!found) {
+        fail(
+          'ENCRYPTION_MODE_INVALID',
+          `entity "${entity}" is not part of this encryption configuration`,
+          { entity },
+        );
+      }
+      return {
+        name: found.entity.name,
+        entity: found.entity.name,
+        tableName: found.meta.tableName,
+      };
+    }
     const meta = getYdbEntityMetadata(entity);
     if (!meta) {
       fail(
@@ -1775,15 +2263,19 @@ export class YdbEncryptionManager {
     return this.jobStore.status(jobId);
   }
 
-  /** @internal Best-effort result projection derived from the persisted row. */
+  /**
+   * Persisted result projection. Counters are committed under the job fence by
+   * every batch, so a reopened handle sees the committed totals; a never-run
+   * job reports zeros with its pending state.
+   */
   async jobResult(jobId: string): Promise<YdbEncryptionJobRunResult> {
     const row = await this.jobStore.requireJob(jobId);
     return {
       jobId: row.jobId,
       kind: row.kind,
       state: row.state,
-      batchesProcessed: 0,
-      rowsProcessed: 0,
+      batchesProcessed: row.batchesProcessed,
+      rowsProcessed: row.rowsProcessed,
       ...(row.checkpoint !== undefined ? { checkpoint: row.checkpoint } : {}),
       ...(row.errorCode !== undefined
         ? {
@@ -1824,46 +2316,101 @@ export class YdbEncryptionManager {
     job: YdbEncryptionJobRow,
     input: YdbCreateMissingTekInput | undefined,
   ): YdbEncryptionStrategyPlan {
-    const target = this.readJobJson(job.targetRef);
+    const target = this.readJobTarget(job);
     const keyspace =
       typeof target.keyspace === 'string' ? target.keyspace : job.keyspace;
     if (keyspace === undefined) {
-      fail(
-        'ENCRYPTION_JOB_STATE_INVALID',
-        `job "${job.jobId}" has no keyspace to create TEKs for`,
-      );
+      stateInvalid(`job "${job.jobId}" has no keyspace to create TEKs for`);
     }
     const descriptor = this.resolveDescriptor(keyspace);
-    const kind = target.tenants;
-    if (
-      kind !== 'discover' &&
-      (input === undefined || input.tenants === undefined)
-    ) {
-      fail(
-        'ENCRYPTION_JOB_STATE_INVALID',
-        `job "${job.jobId}" was created with an explicit tenant list; resuming by ` +
-          'job id requires re-supplying the tenants through createMissingTek',
-        { keyspace: descriptor.name },
+
+    if (input !== undefined) {
+      const source = input.tenants;
+      if (source === undefined) {
+        if (!descriptor.localEntity) {
+          fail(
+            'ENCRYPTION_MODE_INVALID',
+            `tenant discovery for keyspace "${descriptor.name}" requires a local tenant entity`,
+            { keyspace: descriptor.name },
+          );
+        }
+        return {
+          checkpointColumns: this.keysetOfDescriptor(descriptor),
+          handler: new CreateMissingTekHandler({
+            keyStore: this.keyStore,
+            descriptor,
+            source: 'discover',
+            ...(input.signal !== undefined ? { signal: input.signal } : {}),
+          }),
+        };
+      }
+      if (isAsyncTenants(source as never)) {
+        return {
+          checkpointColumns: this.keysetOfDescriptor(descriptor),
+          handler: new CreateMissingTekHandler({
+            keyStore: this.keyStore,
+            descriptor,
+            source: 'async',
+            iterable: source as AsyncIterable<YdbTenantIdentityInput>,
+            ...(input.signal !== undefined ? { signal: input.signal } : {}),
+          }),
+        };
+      }
+      const identities = (source as readonly YdbTenantIdentityInput[]).map(
+        (tenant) => this.resolveTenantIdentity(descriptor, tenant),
+      );
+      return {
+        checkpointColumns: this.keysetOfDescriptor(descriptor),
+        handler: new CreateMissingTekHandler({
+          keyStore: this.keyStore,
+          descriptor,
+          source: 'explicit',
+          identities,
+          ...(input.signal !== undefined ? { signal: input.signal } : {}),
+        }),
+      };
+    }
+
+    const tenantSource = target.tenantSource;
+    if (tenantSource === 'discover') {
+      return {
+        checkpointColumns: this.keysetOfDescriptor(descriptor),
+        handler: new CreateMissingTekHandler({
+          keyStore: this.keyStore,
+          descriptor,
+          source: 'discover',
+        }),
+      };
+    }
+    if (tenantSource === 'explicit') {
+      const persisted = target.tenants;
+      if (!Array.isArray(persisted) || persisted.length === 0) {
+        return stateInvalid(
+          `job "${job.jobId}" has no persisted explicit tenant list`,
+        );
+      }
+      const identities = persisted.map((entry) =>
+        this.resolveTenantIdentity(descriptor, entry as YdbTenantIdentityInput),
+      );
+      return {
+        checkpointColumns: this.keysetOfDescriptor(descriptor),
+        handler: new CreateMissingTekHandler({
+          keyStore: this.keyStore,
+          descriptor,
+          source: 'explicit',
+          identities,
+        }),
+      };
+    }
+    if (tenantSource === 'async') {
+      return stateInvalid(
+        `job "${job.jobId}" was created from an application AsyncIterable; ` +
+          're-supply the tenants through createMissingTek to resume it',
       );
     }
-    const handler = new CreateMissingTekHandler({
-      keyStore: this.keyStore,
-      descriptor,
-      executor: this.executor,
-      checkLocalRow:
-        descriptor.source === 'local' &&
-        input?.tenants !== undefined &&
-        isAsyncTenants(input.tenants),
-      tenants: input?.tenants,
-      ...(input?.signal !== undefined ? { signal: input.signal } : {}),
-    });
-    return {
-      checkpointColumns: descriptor.primaryKey.map((component) => ({
-        column: component.property,
-        type: component.type,
-      })),
-      handler,
-    };
+    return stateInvalid(
+      `job "${job.jobId}" has an unknown createMissingTek tenant source`,
+    );
   }
 
   // ───────────────────────────────────────────────────────────────────────────
@@ -2051,142 +2598,138 @@ export class YdbEncryptionManager {
   }
 }
 
-/** Opaque id factory guard for the internal handler. */
+type TenantSource = 'discover' | 'explicit' | 'async';
+
 interface CreateMissingTekHandlerDeps {
   keyStore: YdbTekStore;
   descriptor: YdbTenantDescriptor;
-  executor: YdbExecutor;
-  /** Verify the local tenant business row before creating its key state. */
-  checkLocalRow?: boolean;
-  tenants?:
-    readonly YdbTenantIdentityInput[] | AsyncIterable<YdbTenantIdentityInput>;
+  source: TenantSource;
+  identities?: readonly YdbTenantIdentity[];
+  iterable?: AsyncIterable<YdbTenantIdentityInput>;
   signal?: AbortSignal;
 }
 
 /**
- * Internal `createMissingTek` batch handler.
+ * `createMissingTek` batch handler.
  *
- * Key creation is crash-safe and idempotent (`ensureTenantKeyFamily` reads the
- * persisted winner on a primary-key race), so it intentionally runs outside the
- * batch transaction: the batch only advances the job checkpoint. A lost
- * checkpoint simply repeats an idempotent ensure.
+ * Every read of the tenant row and every key-family write uses the runner's
+ * fenced batch transaction: a stale worker cannot commit key state, a tenant
+ * deleted after enqueue cannot receive a family, and the checkpoint advances
+ * only from the committed cursor. A batch buffer is retried as-is when the
+ * previous transaction did not commit.
  */
 class CreateMissingTekHandler implements YdbJobRunHandler {
   private readonly keyStore: YdbTekStore;
   private readonly descriptor: YdbTenantDescriptor;
-  private readonly executor: YdbExecutor;
-  private readonly checkLocalRow: boolean;
-  private readonly tenants?: CreateMissingTekHandlerDeps['tenants'];
+  private readonly source: TenantSource;
+  private readonly identities?: readonly YdbTenantIdentity[];
+  private readonly iterable?: AsyncIterable<YdbTenantIdentityInput>;
   private readonly signal?: AbortSignal;
-  private arrayIndex = 0;
   private iterator?: AsyncIterator<YdbTenantIdentityInput>;
   private iteratorDone = false;
+  private iteratorCursorSatisfied = false;
+  private pending?: { identities: YdbTenantIdentity[]; done: boolean };
+  private lastProducedCheckpoint?: string;
 
   constructor(deps: CreateMissingTekHandlerDeps) {
     this.keyStore = deps.keyStore;
     this.descriptor = deps.descriptor;
-    this.executor = deps.executor;
-    this.checkLocalRow = deps.checkLocalRow === true;
-    this.tenants = deps.tenants;
+    this.source = deps.source;
+    this.identities = deps.identities;
+    this.iterable = deps.iterable;
     this.signal = deps.signal;
   }
 
   async runBatch(input: {
+    trx: YdbExecutor;
     checkpoint?: string;
     batchSize: number;
     signal?: AbortSignal;
   }): Promise<YdbJobBatchOutcome> {
     const signal = input.signal ?? this.signal;
-    const batch = await this.nextBatch(
+    const batch = await this.resolveBatch(
+      input.trx,
       input.batchSize,
       input.checkpoint,
       signal,
     );
-    signal?.throwIfAborted();
     for (const identity of batch.identities) {
       signal?.throwIfAborted();
-      if (this.checkLocalRow) {
+      if (this.descriptor.source === 'local') {
         await assertLocalTenantRow(
-          this.executor,
+          input.trx,
           this.descriptor,
           identity,
           signal,
         );
       }
-      await this.keyStore.ensureTenantKeyFamily(this.descriptor, identity, {
-        ...(signal !== undefined ? { signal } : {}),
-      });
+      const existing = await this.keyStore.getStateRow(
+        this.descriptor,
+        identity,
+        { executor: input.trx },
+      );
+      if (existing) continue;
+      const prepared = await this.keyStore.prepareTenantKeyFamily(
+        this.descriptor,
+        identity,
+        signal,
+      );
+      try {
+        await this.keyStore.insertPreparedKeyFamily(prepared, input.trx);
+      } finally {
+        prepared.material.fill(0);
+      }
     }
     const rowsProcessed = batch.identities.length;
-    const last = batch.identities[batch.identities.length - 1];
-    const checkpoint = last?.primaryKeyValue;
+    const produced =
+      batch.identities[batch.identities.length - 1]?.primaryKeyValue;
+    this.pending = batch;
+    this.lastProducedCheckpoint = produced;
     if (batch.done) {
       return {
         done: true,
         rowsProcessed,
-        ...(checkpoint !== undefined ? { checkpoint } : {}),
+        ...(produced !== undefined ? { checkpoint: produced } : {}),
       };
     }
-    if (checkpoint === undefined) {
-      fail(
-        'ENCRYPTION_JOB_STATE_INVALID',
-        'createMissingTek batch produced no tenant identity or checkpoint',
-      );
+    if (produced === undefined) {
+      stateInvalid('createMissingTek batch produced no tenant identity');
     }
-    return { done: false, checkpoint, rowsProcessed };
+    return { done: false, checkpoint: produced, rowsProcessed };
   }
 
-  private async nextBatch(
+  private async resolveBatch(
+    trx: YdbExecutor,
     batchSize: number,
     checkpoint: string | undefined,
     signal: AbortSignal | undefined,
   ): Promise<{ identities: YdbTenantIdentity[]; done: boolean }> {
-    if (this.tenants === undefined) {
-      return this.discoverBatch(batchSize, checkpoint);
-    }
-    if (!isAsyncTenants(this.tenants)) {
-      const slice = this.tenants.slice(
-        this.arrayIndex,
-        this.arrayIndex + batchSize,
-      );
-      this.arrayIndex += slice.length;
-      return {
-        identities: slice.map((tenant) => this.normalize(tenant)),
-        done: this.arrayIndex >= this.tenants.length,
-      };
-    }
-    return this.iterableBatch(this.tenants, batchSize, signal);
-  }
-
-  private async iterableBatch(
-    source: AsyncIterable<YdbTenantIdentityInput>,
-    batchSize: number,
-    signal: AbortSignal | undefined,
-  ): Promise<{ identities: YdbTenantIdentity[]; done: boolean }> {
-    this.iterator ??= source[Symbol.asyncIterator]();
-    const identities: YdbTenantIdentity[] = [];
-    while (!this.iteratorDone && identities.length < batchSize) {
-      signal?.throwIfAborted();
-      const next = await this.iterator.next();
-      if (next.done) {
-        this.iteratorDone = true;
-        break;
+    if (this.pending) {
+      if (checkpoint !== this.lastProducedCheckpoint) {
+        // The previous attempt did not commit: replay the exact same batch.
+        return this.pending;
       }
-      identities.push(this.normalize(next.value));
+      this.pending = undefined;
     }
-    return { identities, done: this.iteratorDone };
+    switch (this.source) {
+      case 'discover':
+        return this.discoverBatch(trx, batchSize, checkpoint);
+      case 'explicit':
+        return this.explicitBatch(batchSize, checkpoint);
+      case 'async':
+        return this.iterableBatch(batchSize, checkpoint, signal);
+    }
   }
 
   private async discoverBatch(
+    trx: YdbExecutor,
     batchSize: number,
     checkpoint: string | undefined,
   ): Promise<{ identities: YdbTenantIdentity[]; done: boolean }> {
-    const entity = this.descriptor.localEntity;
-    if (!entity || !this.descriptor.localTableName) {
+    if (!this.descriptor.localEntity || !this.descriptor.localTableName) {
       fail(
         'ENCRYPTION_MODE_INVALID',
-        `tenant discovery for keyspace "${this.descriptor.name}" requires a local ` +
-          'tenant entity',
+        `tenant discovery for keyspace "${this.descriptor.name}" requires a local tenant entity`,
         { keyspace: this.descriptor.name },
       );
     }
@@ -2198,13 +2741,13 @@ class CreateMissingTekHandler implements YdbJobRunHandler {
       checkpoint !== undefined
         ? parseKeysetCheckpoint(checkpoint, columns)
         : undefined;
-    const sql = buildKeysetPageSql({
-      tableName: this.descriptor.localTableName,
-      columns,
-      hasCursor: cursor !== undefined,
-      limit: batchSize,
-    });
-    const query = this.executor([sql] as unknown as TemplateStringsArray);
+    const where =
+      cursor !== undefined ? `WHERE (${buildKeysetWhereSql(columns)}) ` : '';
+    const sql =
+      `SELECT ${columns.map((column) => quoteIdentifier(column.column)).join(', ')} ` +
+      `FROM ${quoteIdentifier(this.descriptor.localTableName)} ${where}` +
+      `ORDER BY ${buildKeysetOrderBySql(columns)} LIMIT ${batchSize}`;
+    const query = trx([sql] as unknown as TemplateStringsArray);
     if (cursor !== undefined) {
       bindKeysetCursor(query, columns, cursor);
     }
@@ -2220,6 +2763,75 @@ class CreateMissingTekHandler implements YdbJobRunHandler {
       })),
       done: rows.length < batchSize,
     };
+  }
+
+  private explicitBatch(
+    batchSize: number,
+    checkpoint: string | undefined,
+  ): { identities: YdbTenantIdentity[]; done: boolean } {
+    const list = this.identities ?? [];
+    let start = 0;
+    if (checkpoint !== undefined) {
+      const index = list.findIndex(
+        (identity) => identity.primaryKeyValue === checkpoint,
+      );
+      if (index < 0) {
+        stateInvalid(
+          `createMissingTek checkpoint is not in the persisted tenant list of ` +
+            `"${this.descriptor.name}"`,
+        );
+      }
+      start = index + 1;
+    }
+    const slice = list.slice(start, start + batchSize);
+    return {
+      identities: [...slice],
+      done: start + slice.length >= list.length,
+    };
+  }
+
+  private async iterableBatch(
+    batchSize: number,
+    checkpoint: string | undefined,
+    signal: AbortSignal | undefined,
+  ): Promise<{ identities: YdbTenantIdentity[]; done: boolean }> {
+    if (!this.iterable) {
+      stateInvalid(
+        `createMissingTek job of keyspace "${this.descriptor.name}" has no tenant source`,
+      );
+    }
+    this.iterator ??= this.iterable[Symbol.asyncIterator]();
+    const identities: YdbTenantIdentity[] = [];
+    while (!this.iteratorDone && identities.length < batchSize) {
+      signal?.throwIfAborted();
+      const next = await this.iterator.next();
+      if (next.done) {
+        this.iteratorDone = true;
+        break;
+      }
+      const identity = this.normalize(next.value);
+      if (!this.iteratorCursorSatisfied) {
+        if (
+          checkpoint !== undefined &&
+          identity.primaryKeyValue !== checkpoint
+        ) {
+          continue;
+        }
+        this.iteratorCursorSatisfied = true;
+      }
+      identities.push(identity);
+    }
+    if (
+      checkpoint !== undefined &&
+      !this.iteratorCursorSatisfied &&
+      this.iteratorDone
+    ) {
+      stateInvalid(
+        `createMissingTek checkpoint is not in the re-supplied tenant stream of ` +
+          `"${this.descriptor.name}"`,
+      );
+    }
+    return { identities, done: this.iteratorDone };
   }
 
   private normalize(input: YdbTenantIdentityInput): YdbTenantIdentity {
@@ -2298,4 +2910,122 @@ class YdbManagerJobHandle implements YdbEncryptionJobHandle {
   result(): Promise<YdbEncryptionJobRunResult> {
     return this.manager.jobResult(this.jobId);
   }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Scope-owned construction (K.1 standalone path)
+// ─────────────────────────────────────────────────────────────────────────────
+
+const attachedManagers = new WeakMap<YdbOrmScope, YdbEncryptionManager>();
+
+export interface YdbEncryptionManagerFactoryOptions {
+  executor: YdbExecutor;
+  entities: readonly (typeof YdbBaseEntity)[];
+  /** ORM scope owning the runtime; default scope when omitted. */
+  scope?: YdbOrmScope;
+  /** Reuse an already built runtime (standalone configureEntities). */
+  runtime?: YdbEncryptionRuntime;
+  /** Required unless `runtime` is supplied. */
+  encryption?: YdbEncryptionOptions;
+  legacy?: LegacyEncryptionProviders;
+  strategies?: YdbEncryptionRotationStrategies;
+  schemaInspector?: YdbEncryptionSchemaInspector;
+  options?: YdbEncryptionManagerOptions;
+}
+
+/** Attaches a manager to an ORM scope (last attach wins). */
+export function attachEncryptionManager(
+  scope: YdbOrmScope,
+  manager: YdbEncryptionManager,
+): void {
+  attachedManagers.set(scope, manager);
+}
+
+/**
+ * Returns the manager attached to the scope, failing with actionable wiring
+ * instructions when none exists.
+ */
+export function getEncryptionManager(
+  scope: YdbOrmScope = getDefaultOrmScope(),
+): YdbEncryptionManager {
+  const found = attachedManagers.get(scope);
+  if (!found) {
+    throw new Error(
+      `No encryption manager is attached to ORM scope "${scope.name}". ` +
+        'Configure it with configureEntities(entities, { encryption }) or ' +
+        'createEncryptionManager({ executor, entities, encryption }); NestJS: ' +
+        'YdbCoreModule.forRootAsync({ encryption }).',
+    );
+  }
+  return found;
+}
+
+/**
+ * Builds a manager for one ORM scope, sharing its executor, runtime, provider
+ * registry, key cache and configured table names. Registers the manager on the
+ * scope for `getEncryptionManager()`.
+ */
+export function createEncryptionManager(
+  factory: YdbEncryptionManagerFactoryOptions,
+): { manager: YdbEncryptionManager; runtime: YdbEncryptionRuntime } {
+  const scope = factory.scope ?? getDefaultOrmScope();
+  const runtime =
+    factory.runtime ??
+    createEncryptionRuntime(scope, factory.encryption, factory.legacy ?? {});
+  const masterId = runtime.registry.masterWriteId;
+  const dataId = runtime.registry.dataWriteId;
+  const master = masterId ? runtime.registry.master.get(masterId) : undefined;
+  const data = dataId ? runtime.registry.data.get(dataId) : undefined;
+  if (!master || !data) {
+    fail(
+      'ENCRYPTION_MODE_INVALID',
+      'createEncryptionManager requires registered master and data write providers',
+      { scope: runtime.scopeName },
+    );
+  }
+  const keyStore = new YdbTekStoreImpl({
+    executor: factory.executor,
+    master,
+    data,
+    resolveDescriptor: (name) => runtime.getTenantDescriptor(name),
+    auditTableName: runtime.auditTableName,
+    keyCache: runtime.keyCache,
+  });
+  const keyService = new YdbKeyServiceImpl({
+    scopeName: runtime.scopeName,
+    store: keyStore,
+    cache: runtime.keyCache,
+    registry: runtime.registry,
+  });
+  const audit = new YdbAuditStoreImpl({
+    executor: factory.executor,
+    tableName: runtime.auditTableName,
+  });
+  const jobStore = new YdbJobStoreImpl({
+    executor: factory.executor,
+    tableName: runtime.jobTableName,
+    audit,
+  });
+  const jobRunner = new YdbJobRunnerImpl({ store: jobStore });
+  const verifier = new YdbEnvelopeVerifier({ executor: factory.executor });
+  const manager = new YdbEncryptionManager({
+    executor: factory.executor,
+    runtime,
+    entities: factory.entities,
+    keyStore,
+    keyService,
+    jobStore,
+    jobRunner,
+    verifier,
+    audit,
+    ...(factory.strategies !== undefined
+      ? { strategies: factory.strategies }
+      : {}),
+    ...(factory.schemaInspector !== undefined
+      ? { schemaInspector: factory.schemaInspector }
+      : {}),
+    ...(factory.options !== undefined ? { options: factory.options } : {}),
+  });
+  attachEncryptionManager(scope, manager);
+  return { manager, runtime };
 }

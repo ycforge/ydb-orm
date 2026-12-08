@@ -71,6 +71,19 @@ export class ManagerDocument extends YdbBaseEntity {
 
   @YdbEncrypted()
   declare secret: string;
+
+  @YdbEncrypted({ lazy: true })
+  declare lazySecret: string;
+}
+
+@YdbEncryption({ mode: 'per-entity' })
+@YdbEntity('mgr_devices')
+export class ManagerDevice extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  declare id: Uuid;
+
+  @YdbEncrypted()
+  declare secret: string;
 }
 
 export const ORG_ID = '0b6c2b0e-6d1c-4f07-9b2f-2f4b7a1c3d55';
@@ -112,6 +125,10 @@ export function documentEnvelopeBytes(
         providerId: DATA_PROVIDER_ID,
         key: { kind: 'eek', eekId: 'eek-1', eekVersion: '1' },
       },
+      lazySecret: {
+        providerId: DATA_PROVIDER_ID,
+        key: { kind: 'eek', eekId: 'eek-1', eekVersion: '1' },
+      },
     },
   });
 }
@@ -124,6 +141,7 @@ export function documentRow(
     id: DOC_ID,
     orgId: ORG_ID,
     secret: new Uint8Array([9, 8, 7]),
+    lazySecret: new Uint8Array([6, 5, 4]),
     _ydb_enc_scheme: 'full',
     _ydb_envelope: documentEnvelopeBytes(),
     ...overrides,
@@ -175,6 +193,7 @@ const silentTimers = {
 
 /** Job/audit/keys SQL shapes shared by the manager suites. */
 export const SELECT_JOB = /^SELECT `job_id`, `kind`, `state`,/;
+export const STATE_SELECT = /^SELECT tek_id, current_version, latest_version/;
 export const DEDUPE_SELECT =
   /^SELECT `job_id`, `kind`, .*WHERE dedupe_key = \$dedupe_key/;
 export const INSERT_JOB = /^INSERT INTO `ydb_encryption_jobs`/;
@@ -183,6 +202,10 @@ export const CLAIM_UPDATE =
   /^UPDATE `ydb_encryption_jobs` SET lease_owner = \$lease_owner, lease_expires_at/;
 export const TERMINAL_UPDATE =
   /^UPDATE `ydb_encryption_jobs` SET lease_expires_at = \$lease_expires_at/;
+export const FAIL_UPDATE =
+  /^UPDATE `ydb_encryption_jobs` SET state = \$state, error_code = \$error_code/;
+export const JOB_STATE_SCAN =
+  /^SELECT `job_id`, `kind`, .* FROM `ydb_encryption_jobs` WHERE state = \$state ORDER BY/;
 export const BATCH_UPDATE =
   /^UPDATE `ydb_encryption_jobs` SET checkpoint = \$checkpoint, lease_expires_at/;
 export const VERIFY_STATE_UPDATE =
@@ -216,6 +239,8 @@ export function jobRow(
     completed_at: null,
     manifest: null,
     verification_state: null,
+    rows_processed: 0n,
+    batches_processed: 0n,
     ...overrides,
   };
 }

@@ -31,6 +31,11 @@ import {
   attachEncryptionRuntime,
   createEncryptionRuntime,
 } from '../encryption/runtime/encryption-runtime.js';
+import {
+  createEncryptionManager,
+  type YdbEncryptionRotationStrategies,
+  type YdbEncryptionSchemaInspector,
+} from '../encryption/runtime/ydb-encryption-manager.js';
 import { validateEncryptionNamespaces } from '../encryption/config/bootstrap.js';
 
 /**
@@ -86,6 +91,10 @@ export function configureEntities(
      * entity is bound to the scope.
      */
     encryption?: YdbEncryptionOptions;
+    /** Rotation/move strategies attached to the scope's manager (WS4b2). */
+    encryptionStrategies?: YdbEncryptionRotationStrategies;
+    /** Authoritative schema inspector used by the manager's `init()`. */
+    encryptionSchemaInspector?: YdbEncryptionSchemaInspector;
     /**
      * Scope of an independent ORM configuration (#199), created via
      * createOrmScope(). Defaults to the process-wide 'default' scope
@@ -211,6 +220,32 @@ export function configureEntities(
     // Attach only after every entity was configured: a failed bootstrap leaves
     // the scope without a runtime attached (nothing to reuse or dispose).
     attachEncryptionRuntime(scope, encryptionRuntime);
+    if (options.encryption !== undefined) {
+      // Scope-owned manager (contract K.1): shares the executor, runtime,
+      // registry, key cache and configured table names built above. A
+      // legacy-only configuration has no envelope providers, so no manager is
+      // attached (there is no key hierarchy to manage).
+      const envelopeMode = encryptionRuntime.options?.mode;
+      const hasEnvelopeProviders =
+        envelopeMode !== undefined &&
+        envelopeMode !== 'legacy' &&
+        encryptionRuntime.registry.masterWriteId !== undefined &&
+        encryptionRuntime.registry.dataWriteId !== undefined;
+      if (hasEnvelopeProviders) {
+        createEncryptionManager({
+          executor: options.executor,
+          scope,
+          runtime: encryptionRuntime,
+          entities: entities as unknown as readonly (typeof YdbBaseEntity)[],
+          ...(options.encryptionStrategies !== undefined
+            ? { strategies: options.encryptionStrategies }
+            : {}),
+          ...(options.encryptionSchemaInspector !== undefined
+            ? { schemaInspector: options.encryptionSchemaInspector }
+            : {}),
+        });
+      }
+    }
   } catch (e) {
     for (const entity of entities) {
       const entityClass = entity as unknown as typeof YdbBaseEntity;

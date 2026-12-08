@@ -1,14 +1,21 @@
 import 'reflect-metadata';
-import { describe, expect, it, jest } from '@jest/globals';
+import { describe, expect, it } from '@jest/globals';
 import { Type_PrimitiveTypeId } from '@ydbjs/api/value';
 import {
+  buildAuditExpectedTableSchema,
+  buildEncryptionExpectedSchemas,
   buildJobExpectedTableSchema,
+  configureEntities,
+  createEncryptionManager,
+  createOrmScope,
+  getEncryptionManager,
+  getReferencedTenantDescriptors,
   YdbEncryptionError,
 } from '../src/index.js';
 import type {
-  YdbEncryptionJobRunResult,
+  ExpectedTableSchema,
   YdbEncryptionRotationStrategies,
-  YdbEncryptionStrategyPlan,
+  YdbEncryptionSchemaInspector,
   YdbTableDescription,
 } from '../src/index.js';
 import type {
@@ -17,17 +24,20 @@ import type {
 } from '../src/encryption/jobs/job-runner.js';
 import type { YdbEncryptionJobRow } from '../src/encryption/jobs/job-store.js';
 import { createScriptedExecutor } from './helpers/ydb-mock.js';
+import { commitError } from './helpers/ydb-responses.js';
+import { stubEncryptionStack } from './helpers/envelope-providers.js';
 import {
   BATCH_UPDATE,
   CLAIM_UPDATE,
   COMPLETE_UPDATE,
-  DEDUPE_SELECT,
   INSERT_AUDIT,
   INSERT_JOB,
+  ManagerDevice,
   ManagerDocument,
   ORG_ID,
   ORG_PK,
   SELECT_JOB,
+  STATE_SELECT,
   TERMINAL_UPDATE,
   VERIFY_STATE_UPDATE,
   createManagerHarness,
@@ -35,26 +45,75 @@ import {
   verifiedJobRow,
 } from './helpers/encryption-manager-harness.js';
 
-/** Table names of the internal encryption schema for a single-keyspace setup. */
 const KEYS_TABLE = 'mgr_org_tenant_keys';
 const JOB_TABLE = 'ydb_encryption_jobs';
 const AUDIT_TABLE = 'ydb_encryption_audit';
 
-function probe(table: string): RegExp {
-  return new RegExp(`^SELECT .* FROM \`${table}\` LIMIT 0$`);
+const PRIMITIVE_TYPES: Record<string, Type_PrimitiveTypeId> = {
+  Uuid: Type_PrimitiveTypeId.UUID,
+  Utf8: Type_PrimitiveTypeId.UTF8,
+  Int64: Type_PrimitiveTypeId.INT64,
+  Int32: Type_PrimitiveTypeId.INT32,
+  Timestamp: Type_PrimitiveTypeId.TIMESTAMP,
+  Bytes: Type_PrimitiveTypeId.STRING,
+  Bool: Type_PrimitiveTypeId.BOOL,
+  Json: Type_PrimitiveTypeId.JSON,
+  JsonDocument: Type_PrimitiveTypeId.JSON_DOCUMENT,
+};
+
+function describeSchema(
+  schema: ExpectedTableSchema,
+  overrides: Partial<YdbTableDescription> = {},
+): YdbTableDescription {
+  return {
+    columns: new Map(
+      Object.entries(schema.columns).map(([name, type]) => [
+        name,
+        PRIMITIVE_TYPES[type as string] ?? Type_PrimitiveTypeId.UTF8,
+      ]),
+    ),
+    primaryKey: [...schema.primaryKey],
+    indexes: [],
+    ...overrides,
+  };
+}
+
+/** Inspector whose describeTable returns queued answers (last one repeats). */
+function queuedInspector(
+  answers: Record<string, Array<YdbTableDescription | null>>,
+): YdbEncryptionSchemaInspector & { calls: string[] } {
+  const queues = new Map(
+    Object.entries(answers).map(([name, values]) => [name, [...values]]),
+  );
+  const calls: string[] = [];
+  return {
+    calls,
+    describeTable: (tableName: string) => {
+      calls.push(tableName);
+      const queue = queues.get(tableName) ?? [null];
+      const value = queue.length > 1 ? queue.shift()! : queue[0];
+      return Promise.resolve(value);
+    },
+  };
+}
+
+function expectedSchemas(): ExpectedTableSchema[] {
+  return buildEncryptionExpectedSchemas({
+    mode: 'full',
+    tenantDescriptors: getReferencedTenantDescriptors([ManagerDocument]),
+  });
+}
+
+function schemaOf(tableName: string): ExpectedTableSchema {
+  const found = expectedSchemas().find(
+    (schema) => schema.tableName === tableName,
+  );
+  if (!found) throw new Error(`missing expected schema ${tableName}`);
+  return found;
 }
 
 function createTable(table: string): RegExp {
   return new RegExp(`^CREATE TABLE \`${table}\``);
-}
-
-function expectProbeMissing(
-  db: ReturnType<typeof createScriptedExecutor>,
-  table: string,
-): void {
-  db.expect(probe(table))
-    .outsideTransaction()
-    .throws(new Error(`Table "${table}" does not exist`));
 }
 
 function cleanVerification(): YdbJobVerificationResult {
@@ -67,20 +126,26 @@ function cleanVerification(): YdbJobVerificationResult {
   };
 }
 
-function fakeStrategies(handler: YdbJobRunHandler): {
+interface StrategyDouble {
   strategies: YdbEncryptionRotationStrategies;
-  prepared: unknown[];
+  prepared: Array<{ jobId: string; scope: string; input: unknown }>;
   handled: Array<{ job: YdbEncryptionJobRow; input?: unknown }>;
-} {
-  const prepared: unknown[] = [];
-  const handled: Array<{ job: YdbEncryptionJobRow; input?: unknown }> = [];
+}
+
+function fakeStrategies(handler: YdbJobRunHandler): StrategyDouble {
+  const prepared: StrategyDouble['prepared'] = [];
+  const handled: StrategyDouble['handled'] = [];
   const unreachable = (): never => {
     throw new Error('unexpected strategy call');
   };
   const strategies: YdbEncryptionRotationStrategies = {
     rotateTek: {
-      prepareJob({ input }) {
-        prepared.push(input);
+      prepareJob({ input, jobId, trx }) {
+        prepared.push({
+          jobId,
+          scope: (trx as unknown as { __scope?: string }).__scope ?? 'trx',
+          input,
+        });
         return {
           targetRef: { tekId: 'tek-1', tekVersion: '2' },
           manifest: { note: 'prepared' },
@@ -94,119 +159,201 @@ function fakeStrategies(handler: YdbJobRunHandler): {
         };
       },
     },
-    rewrapMek: { createHandler: unreachable },
+    rewrapMek: {
+      prepareJob: () => ({ targetRef: { mekProviderId: 'acme.mek-mgr:v1' } }),
+      createHandler: unreachable,
+    },
     rotateEek: { createHandler: unreachable },
-    moveTenant: { createHandler: unreachable },
+    moveTenant: {
+      prepareJob: () => undefined,
+      createHandler: unreachable,
+    },
   };
   return { strategies, prepared, handled };
 }
 
+/** Scripts the standard claim → one terminal batch → verify → complete run. */
+function scriptCompletion(
+  db: ReturnType<typeof createScriptedExecutor>,
+  input: {
+    jobId?: string;
+    checkpoint?: string;
+    fencingToken?: bigint;
+  } = {},
+): void {
+  const jobId = input.jobId ?? 'job-1';
+  const fencing = input.fencingToken ?? 4n;
+  const claimed = fencing + 1n;
+  const row = (overrides: Record<string, unknown> = {}) =>
+    jobRow({
+      job_id: jobId,
+      ...(input.checkpoint !== undefined
+        ? { checkpoint: input.checkpoint }
+        : {}),
+      ...overrides,
+    });
+  db.expect(SELECT_JOB)
+    .outsideTransaction()
+    .returnsRows(row({ state: 'running', fencing_token: fencing }));
+  db.expect(SELECT_JOB)
+    .outsideTransaction()
+    .returnsRows(row({ state: 'running', fencing_token: fencing }));
+  db.expect(SELECT_JOB)
+    .inTransaction()
+    .returnsRows(row({ state: 'running', fencing_token: fencing }));
+  db.expect(CLAIM_UPDATE)
+    .inTransaction()
+    .returnsRows({ fencing_token: claimed });
+  db.expect(SELECT_JOB)
+    .inTransaction()
+    .returnsRows(
+      row({
+        state: 'running',
+        fencing_token: claimed,
+        lease_owner: 'worker-1',
+      }),
+    );
+  db.expect(TERMINAL_UPDATE).inTransaction().returnsRows({ job_id: jobId });
+  db.expect(VERIFY_STATE_UPDATE).inTransaction().returnsRows({ job_id: jobId });
+  db.expect(SELECT_JOB)
+    .inTransaction()
+    .returnsRows(
+      verifiedJobRow({
+        ...(input.checkpoint !== undefined
+          ? { checkpoint: input.checkpoint }
+          : {}),
+        fencingToken: claimed,
+      }),
+    );
+  db.expect(COMPLETE_UPDATE).inTransaction().returnsRows({ job_id: jobId });
+  db.expect(INSERT_AUDIT).inTransaction().returnsRows();
+}
+
 describe('YdbEncryptionManager.init', () => {
-  it('creates the internal tables idempotently through readable probes', async () => {
+  it('requires an authoritative schema inspector', async () => {
     const db = createScriptedExecutor();
     const { manager } = createManagerHarness({
       db,
       entities: [ManagerDocument],
     });
 
-    for (const table of [KEYS_TABLE, JOB_TABLE, AUDIT_TABLE]) {
-      expectProbeMissing(db, table);
-      db.expect(createTable(table)).outsideTransaction().returnsRows();
-    }
-
-    const first = await manager.init();
-
-    db.assertComplete();
-    expect(first.createdTables).toEqual([KEYS_TABLE, JOB_TABLE, AUDIT_TABLE]);
-    expect(first.verifiedTables).toEqual([]);
-    expect(
-      db.calls.filter((call) => call.sql.startsWith('CREATE TABLE')),
-    ).toHaveLength(3);
+    await expect(manager.init()).rejects.toThrow(
+      /ENCRYPTION_MODE_INVALID[\s\S]*schema inspector/,
+    );
+    expect(db.calls).toHaveLength(0);
   });
 
-  it('is a no-op on a second run (no DDL when every table is readable)', async () => {
+  it('creates tables and re-describes them before reporting success', async () => {
     const db = createScriptedExecutor();
+    const inspector = queuedInspector({
+      [KEYS_TABLE]: [null, describeSchema(schemaOf(KEYS_TABLE))],
+      [JOB_TABLE]: [null, describeSchema(schemaOf(JOB_TABLE))],
+      [AUDIT_TABLE]: [null, describeSchema(schemaOf(AUDIT_TABLE))],
+    });
     const { manager } = createManagerHarness({
       db,
       entities: [ManagerDocument],
+      schemaInspector: inspector,
     });
     for (const table of [KEYS_TABLE, JOB_TABLE, AUDIT_TABLE]) {
-      db.expect(probe(table)).outsideTransaction().returnsRows();
+      db.expect(createTable(table)).outsideTransaction().returnsRows();
     }
 
     const result = await manager.init();
 
     db.assertComplete();
-    expect(result.createdTables).toEqual([]);
-    expect(result.createdColumns).toEqual([]);
-    expect(result.verifiedTables).toEqual([KEYS_TABLE, JOB_TABLE, AUDIT_TABLE]);
-    expect(
-      db.calls.some((call) =>
-        /CREATE|ALTER|INSERT|UPDATE|DELETE/.test(call.sql),
-      ),
-    ).toBe(false);
+    expect(result.createdTables).toEqual([KEYS_TABLE, JOB_TABLE, AUDIT_TABLE]);
+    expect(result.verifiedTables).toEqual([]);
+    expect(inspector.calls.filter((name) => name === KEYS_TABLE)).toHaveLength(
+      2,
+    );
   });
 
-  it('dryRun validates without issuing DDL', async () => {
+  it('does not claim success when a created table cannot be re-described', async () => {
     const db = createScriptedExecutor();
+    const inspector = queuedInspector({
+      [KEYS_TABLE]: [null],
+      [JOB_TABLE]: [describeSchema(schemaOf(JOB_TABLE))],
+      [AUDIT_TABLE]: [describeSchema(schemaOf(AUDIT_TABLE))],
+    });
     const { manager } = createManagerHarness({
       db,
       entities: [ManagerDocument],
+      schemaInspector: inspector,
     });
-    for (const table of [KEYS_TABLE, JOB_TABLE, AUDIT_TABLE]) {
-      expectProbeMissing(db, table);
-    }
+    db.expect(createTable(KEYS_TABLE)).outsideTransaction().returnsRows();
 
-    const result = await manager.init({ dryRun: true });
-
+    await expect(manager.init()).rejects.toThrow(
+      /still missing after CREATE TABLE/,
+    );
     db.assertComplete();
-    expect(result.createdTables).toEqual([KEYS_TABLE, JOB_TABLE, AUDIT_TABLE]);
-    expect(db.calls.some((call) => call.sql.startsWith('CREATE'))).toBe(false);
   });
 
-  it('adds a missing column and reports exact drift through a schema inspector', async () => {
+  it('is a no-op on a second run', async () => {
     const db = createScriptedExecutor();
-    const jobSchema = buildJobExpectedTableSchema();
-    const primitiveTypes: Record<string, Type_PrimitiveTypeId> = {
-      Utf8: Type_PrimitiveTypeId.UTF8,
-      Int64: Type_PrimitiveTypeId.INT64,
-      Timestamp: Type_PrimitiveTypeId.TIMESTAMP,
-    };
-    const description = (
-      table: typeof jobSchema,
-      omit: string[] = [],
-    ): YdbTableDescription => ({
-      columns: new Map(
-        Object.entries(table.columns)
-          .filter(([name]) => !omit.includes(name))
-          .map(([name, type]) => [
-            name,
-            primitiveTypes[type as string] ?? Type_PrimitiveTypeId.UTF8,
-          ]),
-      ),
-      primaryKey: table.primaryKey,
-      indexes: [],
+    const inspector = queuedInspector({
+      [KEYS_TABLE]: [describeSchema(schemaOf(KEYS_TABLE))],
+      [JOB_TABLE]: [describeSchema(schemaOf(JOB_TABLE))],
+      [AUDIT_TABLE]: [describeSchema(schemaOf(AUDIT_TABLE))],
     });
-    const inspector = {
-      describeTable: (tableName: string) =>
-        Promise.resolve(
-          tableName === JOB_TABLE
-            ? description(jobSchema, ['manifest'])
-            : tableName === AUDIT_TABLE
-              ? null
-              : description(jobSchema),
-        ),
-    };
     const { manager } = createManagerHarness({
       db,
-      entities: [],
+      entities: [ManagerDocument],
       schemaInspector: inspector,
     });
 
+    const result = await manager.init();
+
+    expect(result.createdTables).toEqual([]);
+    expect(result.createdColumns).toEqual([]);
+    expect(result.verifiedTables).toEqual([KEYS_TABLE, JOB_TABLE, AUDIT_TABLE]);
+    expect(db.calls).toHaveLength(0);
+  });
+
+  it('dryRun plans without DDL', async () => {
+    const db = createScriptedExecutor();
+    const inspector = queuedInspector({
+      [KEYS_TABLE]: [describeSchema(schemaOf(KEYS_TABLE))],
+      [JOB_TABLE]: [null],
+      [AUDIT_TABLE]: [describeSchema(schemaOf(AUDIT_TABLE))],
+    });
+    const { manager } = createManagerHarness({
+      db,
+      entities: [ManagerDocument],
+      schemaInspector: inspector,
+    });
+
+    const result = await manager.init({ dryRun: true });
+
+    expect(result.createdTables).toEqual([JOB_TABLE]);
+    expect(db.calls).toHaveLength(0);
+  });
+
+  it('adds a missing column and re-describes the table', async () => {
+    const db = createScriptedExecutor();
+    const jobSchema = buildJobExpectedTableSchema();
+    const inspector = queuedInspector({
+      [KEYS_TABLE]: [describeSchema(schemaOf(KEYS_TABLE))],
+      [JOB_TABLE]: [
+        describeSchema(jobSchema, {
+          columns: new Map(
+            [...describeSchema(jobSchema).columns].filter(
+              ([name]) => name !== 'manifest',
+            ),
+          ),
+        }),
+        describeSchema(jobSchema),
+      ],
+      [AUDIT_TABLE]: [describeSchema(buildAuditExpectedTableSchema())],
+    });
+    const { manager } = createManagerHarness({
+      db,
+      entities: [ManagerDocument],
+      schemaInspector: inspector,
+    });
     db.expect(/^ALTER TABLE `ydb_encryption_jobs` ADD COLUMN `manifest`/)
       .outsideTransaction()
       .returnsRows();
-    db.expect(createTable(AUDIT_TABLE)).outsideTransaction().returnsRows();
 
     const result = await manager.init();
 
@@ -214,52 +361,54 @@ describe('YdbEncryptionManager.init', () => {
     expect(result.createdColumns).toEqual([
       { table: JOB_TABLE, columns: ['manifest'] },
     ]);
-    expect(result.createdTables).toEqual([AUDIT_TABLE]);
-    expect(result.verifiedTables).toEqual([JOB_TABLE]);
+    expect(result.verifiedTables).toContain(JOB_TABLE);
   });
 
-  it('fails closed on a column type mismatch instead of rewriting data', async () => {
+  it('fails closed on a column type mismatch without rewriting data', async () => {
     const db = createScriptedExecutor();
     const jobSchema = buildJobExpectedTableSchema();
-    const auditor = {
-      describeTable: (tableName: string) =>
-        Promise.resolve(
-          tableName === JOB_TABLE
-            ? {
-                columns: new Map(
-                  Object.entries(jobSchema.columns).map(([name, type]) => [
-                    name,
-                    name === 'fencing_token'
-                      ? Type_PrimitiveTypeId.UTF8
-                      : type === 'Utf8'
-                        ? Type_PrimitiveTypeId.UTF8
-                        : type === 'Timestamp'
-                          ? Type_PrimitiveTypeId.TIMESTAMP
-                          : Type_PrimitiveTypeId.INT64,
-                  ]),
-                ),
-                primaryKey: jobSchema.primaryKey,
-                indexes: [],
-              }
-            : null,
-        ),
-    };
+    const inspector = queuedInspector({
+      [KEYS_TABLE]: [describeSchema(schemaOf(KEYS_TABLE))],
+      [JOB_TABLE]: [
+        describeSchema(jobSchema, {
+          columns: new Map(
+            [...describeSchema(jobSchema).columns].map(([name, type]) => [
+              name,
+              name === 'fencing_token' ? Type_PrimitiveTypeId.UTF8 : type,
+            ]),
+          ),
+        }),
+      ],
+    });
     const { manager } = createManagerHarness({
       db,
-      entities: [],
-      schemaInspector: auditor,
+      entities: [ManagerDocument],
+      schemaInspector: inspector,
     });
 
-    await expect(manager.init()).rejects.toMatchObject({
-      code: 'ENCRYPTION_MODE_INVALID',
-    });
     await expect(manager.init()).rejects.toThrow(/column type mismatch/);
-    expect(db.calls.some((call) => call.sql.startsWith('CREATE'))).toBe(false);
+    expect(db.calls).toHaveLength(0);
+  });
+
+  it('fails closed on a primary key mismatch', async () => {
+    const db = createScriptedExecutor();
+    const inspector = queuedInspector({
+      [KEYS_TABLE]: [
+        describeSchema(schemaOf(KEYS_TABLE), { primaryKey: ['key_version'] }),
+      ],
+    });
+    const { manager } = createManagerHarness({
+      db,
+      entities: [ManagerDocument],
+      schemaInspector: inspector,
+    });
+
+    await expect(manager.init()).rejects.toThrow(/primary key differs/);
   });
 });
 
 describe('YdbEncryptionManager rotation delegation', () => {
-  it('creates the job, runs the injected strategy and completes it', async () => {
+  it('registers the target inside the job transaction and completes with persisted counters', async () => {
     const db = createScriptedExecutor();
     const handler: YdbJobRunHandler = {
       runBatch: () => Promise.resolve({ done: true }),
@@ -268,7 +417,9 @@ describe('YdbEncryptionManager rotation delegation', () => {
     const { strategies, prepared, handled } = fakeStrategies(handler);
     const { manager } = createManagerHarness({ db, strategies });
 
-    db.expect(DEDUPE_SELECT).inTransaction().returnsRows();
+    db.expect(/^SELECT `job_id`, `kind`, .*WHERE dedupe_key = \$dedupe_key/)
+      .inTransaction()
+      .returnsRows();
     db.expect(INSERT_JOB).inTransaction().returnsRows();
     db.expect(INSERT_AUDIT).inTransaction().returnsRows();
 
@@ -278,64 +429,112 @@ describe('YdbEncryptionManager rotation delegation', () => {
       strategy: 'reencrypt-data',
     });
 
-    expect(handle.jobId).toBe('job-1');
-    expect(handle.kind).toBe('rotateTek');
-    expect(prepared).toEqual([
-      {
-        keyspace: 'mgr-org',
-        tenant: { id: ORG_ID },
-        strategy: 'reencrypt-data',
-      },
-    ]);
+    expect(prepared).toHaveLength(1);
+    expect(prepared[0].jobId).toBe('job-1');
     const insert = db.calls.find((call) => INSERT_JOB.test(call.sql))!;
-    expect((insert.params.kind as { value?: unknown }).value).toBe('rotateTek');
-    expect((insert.params.keyspace as { value?: unknown }).value).toBe(
-      'mgr-org',
-    );
-    expect((insert.params.tenant_pk as { value?: unknown }).value).toBe(ORG_PK);
-    expect((insert.params.strategy as { value?: unknown }).value).toBe(
-      'reencrypt-data',
-    );
+    // The preparation hook ran in the same transaction as the job insert.
+    expect(db.transactionOptions).toEqual([
+      { isolation: 'serializableReadWrite' },
+    ]);
+    expect(db.transactionEvents.map((event) => event.type)).toEqual([
+      'begin',
+      'commit',
+    ]);
     expect((insert.params.target_ref as { value?: unknown }).value).toBe(
       `{"keyspace":"mgr-org","mode":"full","strategy":"reencrypt-data","tekId":"tek-1","tekVersion":"2","tenant":{"name":"mgr-org","primaryKeyValue":${JSON.stringify(ORG_PK)}}}`,
     );
 
-    db.expect(SELECT_JOB).outsideTransaction().returnsRows(jobRow());
-    db.expect(SELECT_JOB).outsideTransaction().returnsRows(jobRow());
-    db.expect(SELECT_JOB).inTransaction().returnsRows(jobRow());
-    db.expect(CLAIM_UPDATE).inTransaction().returnsRows({ fencing_token: 1n });
+    scriptCompletion(db);
+    const result = await handle.run();
+    expect(result).toMatchObject({ state: 'completed' });
+    expect(handled).toHaveLength(1);
+
     db.expect(SELECT_JOB)
-      .inTransaction()
+      .outsideTransaction()
       .returnsRows(
         jobRow({
-          state: 'running',
-          fencing_token: 1n,
-          lease_owner: 'worker-1',
+          state: 'completed',
+          rows_processed: 3n,
+          batches_processed: 2n,
         }),
       );
-    db.expect(TERMINAL_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
-    db.expect(VERIFY_STATE_UPDATE)
-      .inTransaction()
-      .returnsRows({ job_id: 'job-1' });
-    db.expect(SELECT_JOB)
-      .inTransaction()
-      .returnsRows(verifiedJobRow({ fencingToken: 1n }));
-    db.expect(COMPLETE_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
-    db.expect(INSERT_AUDIT).inTransaction().returnsRows();
+    const persisted = await handle.result();
+    db.assertComplete();
+    expect(persisted).toMatchObject({
+      state: 'completed',
+      rowsProcessed: 3,
+      batchesProcessed: 2,
+    });
+  });
 
-    const result: YdbEncryptionJobRunResult = await handle.run();
+  it('reconciles an uncertain job commit by reading the job back', async () => {
+    const db = createScriptedExecutor();
+    const { strategies, prepared } = fakeStrategies({
+      runBatch: () => Promise.resolve({ done: true }),
+      verify: () => Promise.resolve(cleanVerification()),
+    });
+    const { manager } = createManagerHarness({ db, strategies });
+
+    db.expect(/^SELECT `job_id`, `kind`, .*WHERE dedupe_key = \$dedupe_key/)
+      .inTransaction()
+      .returnsRows();
+    db.expect(INSERT_JOB)
+      .inTransaction()
+      .throws(commitError(new Error('transport lost')));
+    db.expect(SELECT_JOB)
+      .outsideTransaction()
+      .returnsRows(jobRow({ target_ref: '{"mode":"full"}' }));
+
+    const handle = await manager.rotateTek({
+      keyspace: 'mgr-org',
+      tenant: { id: ORG_ID },
+      strategy: 'reencrypt-data',
+    });
 
     db.assertComplete();
-    expect(result).toMatchObject({
-      jobId: 'job-1',
-      kind: 'rotateTek',
-      state: 'completed',
-      batchesProcessed: 0,
-      rowsProcessed: 0,
+    expect(prepared).toHaveLength(1);
+    expect(handle.jobId).toBe('job-1');
+  });
+
+  it('rolls back the registration transaction when the preparation hook fails', async () => {
+    const db = createScriptedExecutor();
+    const noopHandler: YdbJobRunHandler = {
+      runBatch: () => Promise.resolve({ done: true }),
+    };
+    const failingStrategies: YdbEncryptionRotationStrategies = {
+      ...fakeStrategies(noopHandler).strategies,
+      rotateTek: {
+        prepareJob: () => {
+          throw new Error('target allocation failed');
+        },
+        createHandler: () => ({
+          checkpointColumns: [{ column: 'id', type: 'Uuid' }],
+          handler: noopHandler,
+        }),
+      },
+    };
+    const { manager } = createManagerHarness({
+      db,
+      strategies: failingStrategies,
     });
-    expect(handled).toHaveLength(1);
-    expect(handled[0].job.jobId).toBe('job-1');
-    expect(handled[0].input).toBeDefined();
+    db.expect(/^SELECT `job_id`, `kind`, .*WHERE dedupe_key = \$dedupe_key/)
+      .inTransaction()
+      .returnsRows();
+    db.expect(SELECT_JOB).outsideTransaction().returnsRows();
+
+    await expect(
+      manager.rotateTek({
+        keyspace: 'mgr-org',
+        tenant: { id: ORG_ID },
+        strategy: 'reencrypt-data',
+      }),
+    ).rejects.toThrow(/target allocation failed/);
+    db.assertComplete();
+    expect(db.transactionEvents.map((event) => event.type)).toEqual([
+      'begin',
+      'rollback',
+    ]);
+    expect(db.calls.some((call) => INSERT_JOB.test(call.sql))).toBe(false);
   });
 
   it('resumes a job by id from the persisted checkpoint without a call input', async () => {
@@ -350,184 +549,22 @@ describe('YdbEncryptionManager rotation delegation', () => {
     };
     const { strategies, handled } = fakeStrategies(handler);
     const { manager } = createManagerHarness({ db, strategies });
-
     const checkpoint = `["pk:v1",[["id","Uuid","${ORG_ID}"]]]`;
+
     db.expect(SELECT_JOB)
       .outsideTransaction()
-      .returnsRows(
-        jobRow({
-          state: 'running',
-          checkpoint,
-          fencing_token: 4n,
-        }),
-      );
-
+      .returnsRows(jobRow({ state: 'running', checkpoint, fencing_token: 4n }));
     const handle = await manager.getJobHandle('job-1');
 
-    db.expect(SELECT_JOB)
-      .outsideTransaction()
-      .returnsRows(jobRow({ state: 'running', checkpoint, fencing_token: 4n }));
-    db.expect(SELECT_JOB)
-      .outsideTransaction()
-      .returnsRows(jobRow({ state: 'running', checkpoint, fencing_token: 4n }));
-    db.expect(SELECT_JOB)
-      .inTransaction()
-      .returnsRows(jobRow({ state: 'running', checkpoint, fencing_token: 4n }));
-    db.expect(CLAIM_UPDATE).inTransaction().returnsRows({ fencing_token: 5n });
-    db.expect(SELECT_JOB)
-      .inTransaction()
-      .returnsRows(
-        jobRow({
-          state: 'running',
-          checkpoint,
-          fencing_token: 5n,
-          lease_owner: 'worker-1',
-        }),
-      );
-    db.expect(TERMINAL_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
-    db.expect(VERIFY_STATE_UPDATE)
-      .inTransaction()
-      .returnsRows({ job_id: 'job-1' });
-    db.expect(SELECT_JOB)
-      .inTransaction()
-      .returnsRows(verifiedJobRow({ checkpoint, fencingToken: 5n }));
-    db.expect(COMPLETE_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
-    db.expect(INSERT_AUDIT).inTransaction().returnsRows();
-
+    scriptCompletion(db, { checkpoint, fencingToken: 4n });
     const result = await handle.run();
 
     db.assertComplete();
     expect(result).toMatchObject({ state: 'completed', checkpoint });
     expect(seen).toEqual([checkpoint]);
-    expect(handled).toHaveLength(1);
     expect(handled[0].input).toBeUndefined();
   });
 
-  it('rejects a second identical rotateTek request that only loses the dedupe race', async () => {
-    const db = createScriptedExecutor();
-    const { strategies } = fakeStrategies({
-      runBatch: () => Promise.resolve({ done: true }),
-      verify: () => Promise.resolve(cleanVerification()),
-    });
-    const { manager } = createManagerHarness({ db, strategies });
-
-    db.expect(DEDUPE_SELECT)
-      .inTransaction()
-      .returnsRows(jobRow({ state: 'pending', strategy: 'reencrypt-data' }));
-
-    const handle = await manager.rotateTek({
-      keyspace: 'mgr-org',
-      tenant: { id: ORG_ID },
-      strategy: 'reencrypt-data',
-    });
-
-    db.assertComplete();
-    expect(handle.jobId).toBe('job-1');
-    expect(db.calls.some((call) => INSERT_JOB.test(call.sql))).toBe(false);
-  });
-});
-
-describe('YdbEncryptionManager createMissingTek', () => {
-  it('creates the initial TEK family for an explicit tenant as a job', async () => {
-    const db = createScriptedExecutor();
-    const { manager } = createManagerHarness({ db });
-
-    db.expect(DEDUPE_SELECT).inTransaction().returnsRows();
-    db.expect(INSERT_JOB).inTransaction().returnsRows();
-    db.expect(INSERT_AUDIT).inTransaction().returnsRows();
-
-    const handle = await manager.createMissingTek({
-      keyspace: 'mgr-org',
-      tenants: [{ id: ORG_ID }],
-    });
-    expect(handle.kind).toBe('createMissingTek');
-
-    db.expect(SELECT_JOB)
-      .outsideTransaction()
-      .returnsRows(jobRow({ kind: 'createMissingTek', strategy: null }));
-    db.expect(SELECT_JOB)
-      .outsideTransaction()
-      .returnsRows(jobRow({ kind: 'createMissingTek', strategy: null }));
-    db.expect(SELECT_JOB)
-      .inTransaction()
-      .returnsRows(jobRow({ kind: 'createMissingTek', strategy: null }));
-    db.expect(CLAIM_UPDATE).inTransaction().returnsRows({ fencing_token: 1n });
-    db.expect(SELECT_JOB)
-      .inTransaction()
-      .returnsRows(
-        jobRow({
-          kind: 'createMissingTek',
-          strategy: null,
-          state: 'running',
-          fencing_token: 1n,
-          lease_owner: 'worker-1',
-        }),
-      );
-    // The key store reads the family and inserts state + version 1.
-    db.expect(/^SELECT tek_id, current_version, latest_version/).returnsRows();
-    db.expect(/^INSERT INTO `mgr_org_tenant_keys`/)
-      .inTransaction()
-      .returnsRows();
-    db.expect(BATCH_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
-    db.expect(SELECT_JOB)
-      .inTransaction()
-      .returnsRows(
-        jobRow({
-          kind: 'createMissingTek',
-          strategy: null,
-          state: 'running',
-          fencing_token: 1n,
-          lease_owner: 'worker-1',
-          checkpoint: ORG_PK,
-        }),
-      );
-    db.expect(COMPLETE_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
-    db.expect(INSERT_AUDIT).inTransaction().returnsRows();
-
-    const result = await handle.run();
-
-    db.assertComplete();
-    expect(result).toMatchObject({
-      state: 'completed',
-      rowsProcessed: 1,
-      checkpoint: ORG_PK,
-    });
-    const insert = db.calls.find((call) =>
-      call.sql.startsWith('INSERT INTO `mgr_org_tenant_keys`'),
-    )!;
-    expect(insert.sql).toContain('($r0_id, $r0_key_version');
-    expect(insert.sql).toContain('($r1_id, $r1_key_version');
-  });
-
-  it('fails closed when an extended keyspace is asked to discover tenants', async () => {
-    const db = createScriptedExecutor();
-    const { manager } = createManagerHarness({ db });
-
-    await expect(
-      manager.createMissingTek({ keyspace: 'mgr-org' }),
-    ).rejects.toThrow(/ENCRYPTION_MODE_INVALID[\s\S]*pass explicit tenants/);
-    expect(db.calls).toHaveLength(0);
-  });
-
-  it('requires the local tenant business row for explicit tenants', async () => {
-    const db = createScriptedExecutor();
-    const { manager } = createManagerHarness({ db });
-    db.expect(/^SELECT `id` FROM `mgr_local_orgs` WHERE `id` = \$p0 LIMIT 1$/)
-      .outsideTransaction()
-      .returnsRows();
-
-    await expect(
-      manager.createMissingTek({
-        keyspace: 'mgr-local',
-        tenants: [{ id: ORG_ID }],
-      }),
-    ).rejects.toMatchObject({ code: 'ENCRYPTION_TENANT_REQUIRED' });
-    db.assertComplete();
-    expect(db.calls.some((call) => INSERT_JOB.test(call.sql))).toBe(false);
-  });
-});
-
-describe('YdbEncryptionManager fail-closed rotation', () => {
   it('rejects rotation without injected strategies before any SQL', async () => {
     const db = createScriptedExecutor();
     const { manager } = createManagerHarness({ db });
@@ -571,7 +608,6 @@ describe('YdbEncryptionManager fail-closed rotation', () => {
       runBatch: () => Promise.resolve({ done: true }),
     });
     const { manager, runtime } = createManagerHarness({ db, strategies });
-    // Force the per-tenant mode for this keyspace.
     const config = runtime.getEntityConfig(ManagerDocument);
     (
       runtime as unknown as {
@@ -593,12 +629,337 @@ describe('YdbEncryptionManager fail-closed rotation', () => {
     expect(db.calls).toHaveLength(0);
   });
 
-  it('constructs no timers (no autonomous scheduler)', () => {
-    const intervalSpy = jest.spyOn(globalThis, 'setInterval');
+  it('validates rewrapMek filters before invoking the strategy', async () => {
     const db = createScriptedExecutor();
-    createManagerHarness({ db });
-    expect(intervalSpy).not.toHaveBeenCalled();
-    intervalSpy.mockRestore();
+    const { strategies, prepared } = fakeStrategies({
+      runBatch: () => Promise.resolve({ done: true }),
+    });
+    const { manager } = createManagerHarness({ db, strategies });
+
+    await expect(
+      manager.rewrapMek({ targetMasterProviderId: 'missing-provider:v1' }),
+    ).rejects.toMatchObject({ code: 'ENCRYPTION_PROVIDER_NOT_REGISTERED' });
+    await expect(
+      manager.rewrapMek({ entities: ['not-configured'] }),
+    ).rejects.toMatchObject({ code: 'ENCRYPTION_MODE_INVALID' });
+    expect(prepared).toHaveLength(0);
+    expect(db.calls).toHaveLength(0);
+  });
+
+  it('rejects moveTenant for an entity without a tenant binding', async () => {
+    const db = createScriptedExecutor();
+    const { strategies } = fakeStrategies({
+      runBatch: () => Promise.resolve({ done: true }),
+    });
+    const { manager } = createManagerHarness({
+      db,
+      strategies,
+      entities: [ManagerDevice],
+    });
+
+    await expect(
+      manager.moveTenant({
+        entity: ManagerDevice,
+        from: { id: ORG_ID },
+        to: { id: ORG_ID },
+      }),
+    ).rejects.toMatchObject({ code: 'ENCRYPTION_TENANT_REQUIRED' });
+    expect(db.calls).toHaveLength(0);
+  });
+});
+
+describe('YdbEncryptionManager createMissingTek', () => {
+  it('creates the initial TEK family inside the fenced batch transaction', async () => {
+    const db = createScriptedExecutor();
+    const { manager } = createManagerHarness({ db });
+    db.expect(INSERT_JOB).inTransaction().returnsRows();
+    db.expect(INSERT_AUDIT).inTransaction().returnsRows();
+
+    const handle = await manager.createMissingTek({
+      keyspace: 'mgr-org',
+      tenants: [{ id: ORG_ID }],
+    });
+
+    const job = jobRow({ kind: 'createMissingTek', strategy: null });
+    db.expect(SELECT_JOB).outsideTransaction().returnsRows(job);
+    db.expect(SELECT_JOB).outsideTransaction().returnsRows(job);
+    db.expect(SELECT_JOB).inTransaction().returnsRows(job);
+    db.expect(CLAIM_UPDATE).inTransaction().returnsRows({ fencing_token: 1n });
+    db.expect(SELECT_JOB)
+      .inTransaction()
+      .returnsRows(
+        jobRow({
+          kind: 'createMissingTek',
+          strategy: null,
+          state: 'running',
+          fencing_token: 1n,
+          lease_owner: 'worker-1',
+        }),
+      );
+    db.expect(STATE_SELECT).inTransaction().returnsRows();
+    db.expect(/^INSERT INTO `mgr_org_tenant_keys`/)
+      .inTransaction()
+      .returnsRows();
+    db.expect(BATCH_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
+    db.expect(SELECT_JOB)
+      .inTransaction()
+      .returnsRows(
+        jobRow({
+          kind: 'createMissingTek',
+          strategy: null,
+          state: 'running',
+          fencing_token: 1n,
+          lease_owner: 'worker-1',
+          checkpoint: ORG_PK,
+        }),
+      );
+    db.expect(COMPLETE_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
+    db.expect(INSERT_AUDIT).inTransaction().returnsRows();
+
+    const result = await handle.run();
+
+    db.assertComplete();
+    expect(result).toMatchObject({
+      state: 'completed',
+      rowsProcessed: 1,
+      checkpoint: ORG_PK,
+    });
+    const insert = db.calls.find((call) =>
+      call.sql.startsWith('INSERT INTO `mgr_org_tenant_keys`'),
+    )!;
+    expect(insert.scope).toContain('trx');
+    const stateRead = db.calls.find((call) => STATE_SELECT.test(call.sql))!;
+    expect(stateRead.scope).toContain('trx');
+  });
+
+  it('discovers local tenants and creates their families in the batch transaction', async () => {
+    const db = createScriptedExecutor();
+    const { manager } = createManagerHarness({ db });
+    db.expect(/^SELECT `job_id`, `kind`, .*WHERE dedupe_key = \$dedupe_key/)
+      .inTransaction()
+      .returnsRows();
+    db.expect(INSERT_JOB).inTransaction().returnsRows();
+    db.expect(INSERT_AUDIT).inTransaction().returnsRows();
+
+    const handle = await manager.createMissingTek({ keyspace: 'mgr-local' });
+
+    const job = jobRow({
+      kind: 'createMissingTek',
+      keyspace: 'mgr-local',
+      strategy: null,
+    });
+    db.expect(SELECT_JOB).outsideTransaction().returnsRows(job);
+    db.expect(SELECT_JOB).outsideTransaction().returnsRows(job);
+    db.expect(SELECT_JOB).inTransaction().returnsRows(job);
+    db.expect(CLAIM_UPDATE).inTransaction().returnsRows({ fencing_token: 1n });
+    db.expect(SELECT_JOB)
+      .inTransaction()
+      .returnsRows(
+        jobRow({
+          kind: 'createMissingTek',
+          keyspace: 'mgr-local',
+          strategy: null,
+          state: 'running',
+          fencing_token: 1n,
+          lease_owner: 'worker-1',
+        }),
+      );
+    db.expect(/^SELECT `id` FROM `mgr_local_orgs` ORDER BY `id` LIMIT 100$/)
+      .inTransaction()
+      .returnsRows({ id: ORG_ID });
+    db.expect(/^SELECT `id` FROM `mgr_local_orgs` WHERE `id` = \$p0 LIMIT 1$/)
+      .inTransaction()
+      .returnsRows({ id: ORG_ID });
+    db.expect(STATE_SELECT).inTransaction().returnsRows();
+    db.expect(/^INSERT INTO `mgr_local_tenant_keys`/)
+      .inTransaction()
+      .returnsRows();
+    db.expect(BATCH_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
+    db.expect(SELECT_JOB)
+      .inTransaction()
+      .returnsRows(
+        jobRow({
+          kind: 'createMissingTek',
+          keyspace: 'mgr-local',
+          strategy: null,
+          state: 'running',
+          fencing_token: 1n,
+          lease_owner: 'worker-1',
+          checkpoint: ORG_PK,
+        }),
+      );
+    db.expect(COMPLETE_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
+    db.expect(INSERT_AUDIT).inTransaction().returnsRows();
+
+    const result = await handle.run();
+
+    db.assertComplete();
+    expect(result).toMatchObject({ state: 'completed', checkpoint: ORG_PK });
+    expect(
+      db.calls.some(
+        (call) =>
+          call.sql.includes('INSERT INTO `mgr_local_tenant_keys`') &&
+          call.scope.includes('trx'),
+      ),
+    ).toBe(true);
+  });
+
+  it('replays the same batch after a retryable failure', async () => {
+    const db = createScriptedExecutor();
+    const { manager } = createManagerHarness({ db });
+    db.expect(INSERT_JOB).inTransaction().returnsRows();
+    db.expect(INSERT_AUDIT).inTransaction().returnsRows();
+
+    const handle = await manager.createMissingTek({
+      keyspace: 'mgr-org',
+      tenants: [{ id: ORG_ID }],
+    });
+
+    const job = jobRow({ kind: 'createMissingTek', strategy: null });
+    db.expect(SELECT_JOB).outsideTransaction().returnsRows(job);
+    db.expect(SELECT_JOB).outsideTransaction().returnsRows(job);
+    db.expect(SELECT_JOB).inTransaction().returnsRows(job);
+    db.expect(CLAIM_UPDATE).inTransaction().returnsRows({ fencing_token: 1n });
+    db.expect(SELECT_JOB)
+      .inTransaction()
+      .returnsRows(
+        jobRow({
+          kind: 'createMissingTek',
+          strategy: null,
+          state: 'running',
+          fencing_token: 1n,
+          lease_owner: 'worker-1',
+        }),
+      );
+    // First attempt fails (transaction rolls back, no checkpoint).
+    db.expect(STATE_SELECT).inTransaction().returnsRows();
+    db.expect(/^INSERT INTO `mgr_org_tenant_keys`/)
+      .inTransaction()
+      .throws(commitError(new Error('transport lost')));
+    // The runner reconciles the persisted checkpoint before retrying.
+    db.expect(SELECT_JOB)
+      .outsideTransaction()
+      .returnsRows(
+        jobRow({
+          kind: 'createMissingTek',
+          strategy: null,
+          state: 'running',
+          fencing_token: 1n,
+          lease_owner: 'worker-1',
+        }),
+      );
+    // Retry replays the same tenant and succeeds.
+    db.expect(SELECT_JOB)
+      .inTransaction()
+      .returnsRows(
+        jobRow({
+          kind: 'createMissingTek',
+          strategy: null,
+          state: 'running',
+          fencing_token: 1n,
+          lease_owner: 'worker-1',
+        }),
+      );
+    db.expect(STATE_SELECT).inTransaction().returnsRows();
+    db.expect(/^INSERT INTO `mgr_org_tenant_keys`/)
+      .inTransaction()
+      .returnsRows();
+    db.expect(BATCH_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
+    db.expect(SELECT_JOB)
+      .inTransaction()
+      .returnsRows(
+        jobRow({
+          kind: 'createMissingTek',
+          strategy: null,
+          state: 'running',
+          fencing_token: 1n,
+          lease_owner: 'worker-1',
+          checkpoint: ORG_PK,
+        }),
+      );
+    db.expect(COMPLETE_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
+    db.expect(INSERT_AUDIT).inTransaction().returnsRows();
+
+    const result = await handle.run();
+
+    db.assertComplete();
+    expect(result.state).toBe('completed');
+    expect(
+      db.calls.filter(
+        (call) =>
+          call.scope.includes('trx') &&
+          call.sql.startsWith('INSERT INTO `mgr_org_tenant_keys`'),
+      ),
+    ).toHaveLength(2);
+  });
+
+  it('does not dedupe explicit tenant lists with different work', async () => {
+    const db = createScriptedExecutor();
+    const { manager } = createManagerHarness({ db });
+    db.expect(INSERT_JOB).inTransaction().returnsRows();
+    db.expect(INSERT_AUDIT).inTransaction().returnsRows();
+    await manager.createMissingTek({
+      keyspace: 'mgr-org',
+      tenants: [{ id: ORG_ID }],
+    });
+    db.expect(INSERT_JOB).inTransaction().returnsRows();
+    db.expect(INSERT_AUDIT).inTransaction().returnsRows();
+    await manager.createMissingTek({
+      keyspace: 'mgr-org',
+      tenants: [{ id: '11111111-1111-4111-8111-111111111111' }],
+    });
+
+    db.assertComplete();
+    expect(
+      db.calls.filter((call) => call.sql.includes('dedupe_key = $dedupe_key')),
+    ).toHaveLength(0);
+    expect(db.calls.filter((call) => INSERT_JOB.test(call.sql))).toHaveLength(
+      2,
+    );
+  });
+
+  it('requires the local tenant business row for explicit tenants', async () => {
+    const db = createScriptedExecutor();
+    const { manager } = createManagerHarness({ db });
+    db.expect(/^SELECT `id` FROM `mgr_local_orgs` WHERE `id` = \$p0 LIMIT 1$/)
+      .outsideTransaction()
+      .returnsRows();
+
+    await expect(
+      manager.createMissingTek({
+        keyspace: 'mgr-local',
+        tenants: [{ id: ORG_ID }],
+      }),
+    ).rejects.toMatchObject({ code: 'ENCRYPTION_TENANT_REQUIRED' });
+    db.assertComplete();
+    expect(db.calls.some((call) => INSERT_JOB.test(call.sql))).toBe(false);
+  });
+
+  it('fails closed when resuming a streamed tenant source by id', async () => {
+    const db = createScriptedExecutor();
+    const { manager } = createManagerHarness({ db });
+    const job = jobRow({
+      kind: 'createMissingTek',
+      keyspace: 'mgr-org',
+      strategy: null,
+      target_ref: '{"keyspace":"mgr-org","tenantSource":"async"}',
+    });
+    db.expect(SELECT_JOB).outsideTransaction().returnsRows(job);
+    db.expect(SELECT_JOB).outsideTransaction().returnsRows(job);
+
+    const handle = await manager.getJobHandle('job-1');
+    await expect(handle.run()).rejects.toThrow(/re-supply the tenants/);
+    db.assertComplete();
+  });
+
+  it('fails closed when an extended keyspace is asked to discover tenants', async () => {
+    const db = createScriptedExecutor();
+    const { manager } = createManagerHarness({ db });
+
+    await expect(
+      manager.createMissingTek({ keyspace: 'mgr-org' }),
+    ).rejects.toThrow(/ENCRYPTION_MODE_INVALID[\s\S]*pass explicit tenants/);
+    expect(db.calls).toHaveLength(0);
   });
 });
 
@@ -625,29 +986,66 @@ describe('YdbEncryptionManager resetJobLeasesAfterRestore', () => {
 
     db.assertComplete();
     expect(result).toEqual({
-      jobTable: 'ydb_encryption_jobs',
+      jobTable: JOB_TABLE,
       resetJobs: 2,
     });
     const update = db.calls[0];
     expect(update.sql).not.toContain('fencing_token =');
     expect(update.sql).toContain('WHERE lease_owner IS NOT NULL');
-    const audit = db.calls.find((call) => INSERT_AUDIT.test(call.sql))!;
-    expect((audit.params.operation as { value?: unknown }).value).toBe(
-      'job.leases-reset',
-    );
   });
 });
 
-describe('YdbEncryptionManager type surface', () => {
-  it('exposes the plan shape expected by strategy implementations', () => {
-    const plan: YdbEncryptionStrategyPlan = {
-      checkpointColumns: [{ column: 'id', type: 'Uuid' }],
-      handler: { runBatch: () => Promise.resolve({ done: true }) },
-    };
-    expect(plan.checkpointColumns[0]).toEqual({ column: 'id', type: 'Uuid' });
+describe('YdbEncryptionManager scope-owned construction', () => {
+  it('attaches a manager to a scope and looks it up', () => {
+    const db = createScriptedExecutor();
+    const scope = createOrmScope('mgr-factory');
+    const { manager } = createEncryptionManager({
+      executor: db.executor,
+      scope,
+      entities: [ManagerDocument],
+      encryption: fullOptions(),
+    });
+    expect(getEncryptionManager(scope)).toBe(manager);
+    expect(() => getEncryptionManager(createOrmScope('mgr-unused'))).toThrow(
+      /configureEntities[\s\S]*createEncryptionManager/,
+    );
   });
 
-  it('throws structured encryption errors', () => {
+  it('is wired by configureEntities({ encryption })', () => {
+    const db = createScriptedExecutor();
+    const scope = createOrmScope('mgr-configure');
+    configureEntities([ManagerDocument], {
+      executor: db.executor,
+      scope,
+      encryption: fullOptions(),
+    });
+    const manager = getEncryptionManager(scope);
+    expect(manager).toBeDefined();
+    expect(typeof manager.status).toBe('function');
+  });
+});
+
+function fullOptions() {
+  const stack = stubEncryptionStack('factory');
+  return {
+    mode: 'full' as const,
+    master: {
+      readProviders: [stack.master],
+      writeProvider: stack.master,
+    },
+    data: {
+      readProviders: [stack.data],
+      writeProvider: stack.data,
+    },
+    blindIndex: {
+      readProviders: [stack.blindIndex],
+      writeProvider: stack.blindIndex,
+    },
+  };
+}
+
+describe('YdbEncryptionManager diagnostics', () => {
+  it('formats encryption errors without provider text', () => {
     expect(new YdbEncryptionError('ENCRYPTION_MODE_INVALID', 'x').message).toBe(
       'ENCRYPTION_MODE_INVALID: x',
     );

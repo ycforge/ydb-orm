@@ -410,12 +410,18 @@ export type {
   YdbTenantIdentityInput,
   YdbTenantKeyspaceRef,
 } from './encryption/jobs/job-types.js';
-export { YdbEncryptionManager } from './encryption/runtime/ydb-encryption-manager.js';
+export {
+  YdbEncryptionManager,
+  attachEncryptionManager,
+  createEncryptionManager,
+  getEncryptionManager,
+} from './encryption/runtime/ydb-encryption-manager.js';
 export type {
   YdbEncryptionEntityStatus,
   YdbEncryptionKeyVersionStatus,
   YdbEncryptionKeyspaceStatus,
   YdbEncryptionManagerDeps,
+  YdbEncryptionManagerFactoryOptions,
   YdbEncryptionManagerOptions,
   YdbEncryptionMigrationCount,
   YdbEncryptionRotationStrategies,
@@ -429,6 +435,7 @@ export type {
   YdbEncryptionStrategyPlan,
   YdbEncryptionStrategyRequest,
   YdbEncryptionVerifyQuery,
+  YdbEncryptionVerifyReport,
 } from './encryption/runtime/ydb-encryption-manager.js';
 
 // Test encryption stub moved to a separate package

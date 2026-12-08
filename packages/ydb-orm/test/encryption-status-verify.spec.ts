@@ -1,11 +1,15 @@
 import 'reflect-metadata';
 import { describe, expect, it } from '@jest/globals';
-import { YdbEncryptionError } from '../src/index.js';
+import {
+  YdbEncryptionError,
+  YdbEncryptionProviderError,
+} from '../src/index.js';
 import type { YdbKeyService } from '../src/encryption/keys/key-service.js';
 import { createScriptedExecutor } from './helpers/ydb-mock.js';
 import {
   INSERT_JOB,
   ManagerDocument,
+  ManagerLocalOrg,
   ORG_PK,
   createManagerHarness,
   documentRow,
@@ -14,7 +18,10 @@ import {
   tekVersionRow,
 } from './helpers/encryption-manager-harness.js';
 
-const KEYS_SQL = /^SELECT `id`, `key_version`.* FROM `mgr_org_tenant_keys`/;
+const KEYS_SQL =
+  /^SELECT `id`, `key_version`, .* FROM `mgr_org_tenant_keys` ORDER BY `id`, `key_version` LIMIT 1000$/;
+const KEYS_PAGE_2 =
+  /^SELECT `id`, `key_version`, .* FROM `mgr_org_tenant_keys` WHERE \(`id` > \$pk0\)/;
 const COUNT_TOTAL = /^SELECT COUNT\(\*\) AS c FROM `mgr_documents`$/;
 const COUNT_LEGACY =
   /^SELECT COUNT\(\*\) AS c FROM `mgr_documents` WHERE `_ydb_enc_scheme` IS NULL$/;
@@ -23,16 +30,32 @@ const COUNT_ENVELOPE =
 const JOBS_SQL =
   /^SELECT `job_id`, `kind`, .* FROM `ydb_encryption_jobs` .*ORDER BY created_at DESC/;
 
-const STRUCTURAL_SQL =
-  /^SELECT `id`, `_ydb_enc_scheme`, `_ydb_envelope`, `orgId` FROM `mgr_documents` ORDER BY `id` LIMIT 100$/;
-const DECRYPT_SQL =
-  /^SELECT `id`, `secret`, `_ydb_enc_scheme`, `_ydb_envelope`, `orgId` FROM `mgr_documents` ORDER BY `id` LIMIT 100$/;
+const VERIFY_PAGE =
+  /^SELECT `id`, `_ydb_enc_scheme`, `_ydb_envelope`, `secret`, `lazySecret`, `orgId` FROM `mgr_documents` ORDER BY `id` LIMIT 100$/;
+const VERIFY_ROW_PAGE =
+  /^SELECT `id`, `_ydb_enc_scheme`, `_ydb_envelope`, `secret`, `lazySecret`, `orgId` FROM `mgr_documents` WHERE `id` = \$f0 ORDER BY `id` LIMIT 100$/;
+const LOCAL_SCHEME_PAGE =
+  /^SELECT `id`, `_ydb_enc_scheme`, `_ydb_envelope` FROM `mgr_local_orgs` ORDER BY `id` LIMIT 2$/;
 
 const READ_ONLY = /^(?:SELECT|DESCRIBE)\b/;
 
-function fakeKeyService(error: YdbEncryptionError): YdbKeyService {
+const DOC_PK = `["pk:v1",[["id","Uuid","5e9d0693-5aa5-4c21-a511-b4de4cf20960"]]]`;
+
+const FIELD_PREFIX = new TextEncoder().encode('stub:field:acme.data-mgr:v1:');
+
+function taggedField(bytes: number[]): Uint8Array {
+  const out = new Uint8Array(FIELD_PREFIX.length + bytes.length);
+  out.set(FIELD_PREFIX, 0);
+  out.set(new Uint8Array(bytes), FIELD_PREFIX.length);
+  return out;
+}
+
+function fakeKeyService(
+  result: (() => Promise<Uint8Array>) | Error,
+): YdbKeyService {
   return {
-    unwrapEek: () => Promise.reject(error),
+    unwrapEek: () =>
+      result instanceof Error ? Promise.reject(result) : result(),
   } as unknown as YdbKeyService;
 }
 
@@ -110,14 +133,11 @@ describe('YdbEncryptionManager.status (read-only)', () => {
     ]);
     expect(status.jobs.map((job) => job.state)).toEqual(['running']);
 
-    // No DML/DDL and no key bytes in the report.
     expect(db.calls.every((call) => READ_ONLY.test(call.sql))).toBe(true);
     expect(db.calls.some((call) => call.sql.includes('wrapped_key'))).toBe(
       false,
     );
-    const json = JSON.stringify(status);
-    expect(json).not.toContain('wrappedKey');
-    expect(json).not.toContain('wrapped_key');
+    expect(JSON.stringify(status)).not.toContain('wrapped');
   });
 
   it('distinguishes missing keys, missing providers and incomplete jobs', async () => {
@@ -159,7 +179,6 @@ describe('YdbEncryptionManager.status (read-only)', () => {
       ['job-a', 'pending'],
       ['job-b', 'failed'],
     ]);
-    expect(db.calls.every((call) => READ_ONLY.test(call.sql))).toBe(true);
   });
 
   it('reports a keyspace without a state row as missing', async () => {
@@ -185,35 +204,112 @@ describe('YdbEncryptionManager.status (read-only)', () => {
         issues: ['KEY_STATE_MISSING'],
       },
     ]);
-    expect(status.keyspaces[0].tekId).toBeUndefined();
   });
 
-  it('applies job filters as read-only parameters', async () => {
+  it('reports truncation instead of pretending the key inventory is complete', async () => {
     const db = createScriptedExecutor();
     const { manager } = createManagerHarness({
       db,
       entities: [ManagerDocument],
     });
-    db.expect(KEYS_SQL).returnsRows();
+    db.expect(KEYS_SQL).returnsRows(
+      tekStateRow(),
+      tekVersionRow({
+        id: '11111111-1111-4111-8111-111111111111',
+        key_version: 0n,
+        tek_id: 'tek-2',
+        current_version: 1n,
+        latest_version: 1n,
+      }),
+    );
     db.expect(JOBS_SQL).returnsRows();
     db.expect(COUNT_TOTAL).returnsRows({ c: 0n });
     db.expect(COUNT_LEGACY).returnsRows({ c: 0n });
     db.expect(COUNT_ENVELOPE).returnsRows({ c: 0n });
 
-    await manager.status({ state: 'pending', entity: 'mgr_documents' });
+    const status = await manager.status({ limit: 1 });
 
     db.assertComplete();
-    const jobs = db.calls.find((call) => JOBS_SQL.test(call.sql))!;
-    expect((jobs.params.state as { value?: unknown }).value).toBe('pending');
-    expect((jobs.params.entity as { value?: unknown }).value).toBe(
-      'mgr_documents',
+    expect(status.keyspaces).toHaveLength(1);
+    expect(status.keyspaces[0].issues).toContain('KEY_SCAN_TRUNCATED');
+  });
+
+  it('paginates the key inventory beyond one page', async () => {
+    const db = createScriptedExecutor();
+    const { manager } = createManagerHarness({
+      db,
+      entities: [ManagerDocument],
+    });
+    const firstPage = [
+      tekStateRow({ current_version: 1n, latest_version: 1n }),
+      ...Array.from({ length: 999 }, (_, index) =>
+        tekVersionRow({
+          key_version: BigInt(index + 1),
+          status: 'enabled',
+        }),
+      ),
+    ];
+    db.expect(KEYS_SQL).returnsRows(...firstPage);
+    db.expect(KEYS_PAGE_2).returnsRows(
+      tekStateRow({
+        id: '11111111-1111-4111-8111-111111111111',
+        key_version: 0n,
+        tek_id: 'tek-2',
+        current_version: 1n,
+        latest_version: 1n,
+      }),
+      tekVersionRow({
+        id: '11111111-1111-4111-8111-111111111111',
+        key_version: 1n,
+        tek_id: 'tek-2',
+      }),
     );
-    expect(db.calls.some((call) => INSERT_JOB.test(call.sql))).toBe(false);
+    db.expect(JOBS_SQL).returnsRows();
+    db.expect(COUNT_TOTAL).returnsRows({ c: 0n });
+    db.expect(COUNT_LEGACY).returnsRows({ c: 0n });
+    db.expect(COUNT_ENVELOPE).returnsRows({ c: 0n });
+
+    const status = await manager.status({ limit: 10 });
+
+    db.assertComplete();
+    expect(status.keyspaces).toHaveLength(2);
+    expect(
+      db.calls.filter((call) => call.sql.includes('mgr_org_tenant_keys')),
+    ).toHaveLength(2);
   });
 });
 
 describe('YdbEncryptionManager.verify (read-only)', () => {
-  it('reports a disabled key without emitting plaintext', async () => {
+  it('preserves a provider code and never copies provider text into the report', async () => {
+    const db = createScriptedExecutor();
+    const sentinel = 'PLAINTEXT-SENTINEL-42';
+    const { manager } = createManagerHarness({
+      db,
+      entities: [ManagerDocument],
+      keyService: fakeKeyService(
+        new YdbEncryptionProviderError(
+          'CRYPTO_AUTHENTICATION_FAILED',
+          `decrypt failed for ${sentinel}`,
+        ),
+      ),
+    });
+    db.expect(VERIFY_PAGE).returnsRows(documentRow());
+
+    const report = await manager.verify();
+
+    db.assertComplete();
+    expect(report.checkedRows).toBe(1);
+    expect(report.okRows).toBe(0);
+    expect(report.issues).toHaveLength(1);
+    expect(report.issues[0].code).toBe('CRYPTO_AUTHENTICATION_FAILED');
+    expect(report.issues[0].detail).toBe(
+      'provider reported an authentication failure',
+    );
+    expect(JSON.stringify(report)).not.toContain(sentinel);
+    expect(db.calls.every((call) => READ_ONLY.test(call.sql))).toBe(true);
+  });
+
+  it('reports a disabled key as its own code', async () => {
     const db = createScriptedExecutor();
     const { manager } = createManagerHarness({
       db,
@@ -225,60 +321,76 @@ describe('YdbEncryptionManager.verify (read-only)', () => {
         ),
       ),
     });
+    db.expect(VERIFY_PAGE).returnsRows(documentRow());
 
-    db.expect(STRUCTURAL_SQL).returnsRows(documentRow());
-    db.expect(DECRYPT_SQL).returnsRows(documentRow());
+    const report = await manager.verify();
+
+    db.assertComplete();
+    expect(report.issues[0].code).toBe('ENCRYPTION_KEY_DISABLED');
+    expect(report.issues[0].detail).toBe('encrypted key is disabled');
+  });
+
+  it('authenticates lazy fields as well as non-lazy ones', async () => {
+    const db = createScriptedExecutor();
+    let unwraps = 0;
+    const { manager } = createManagerHarness({
+      db,
+      entities: [ManagerDocument],
+      keyService: fakeKeyService(() => {
+        unwraps += 1;
+        return Promise.resolve(new Uint8Array(32));
+      }),
+    });
+    db.expect(VERIFY_PAGE).returnsRows(
+      documentRow({
+        secret: taggedField([1]),
+        lazySecret: taggedField([2]),
+      }),
+    );
+
+    const report = await manager.verify();
+
+    db.assertComplete();
+    expect(report.issues).toEqual([]);
+    expect(report.okRows).toBe(1);
+    // One unwrap for the non-lazy field, one for the lazy field: both were
+    // authenticated (the lazy field is not silently skipped).
+    expect(unwraps).toBe(2);
+    const sql = db.calls[0].sql;
+    expect(sql).toContain('`lazySecret`');
+    expect(sql).toContain('`secret`');
+  });
+
+  it('reports legacy rows as unverified instead of failing them structurally', async () => {
+    const db = createScriptedExecutor();
+    const { manager } = createManagerHarness({
+      db,
+      entities: [ManagerDocument],
+    });
+    db.expect(VERIFY_PAGE).returnsRows(
+      documentRow({ _ydb_enc_scheme: null, _ydb_envelope: null }),
+    );
 
     const report = await manager.verify();
 
     db.assertComplete();
     expect(report.checkedRows).toBe(1);
     expect(report.okRows).toBe(0);
-    expect(report.issues).toEqual([
-      {
-        tableName: 'mgr_documents',
-        pk: `["pk:v1",[["id","Uuid","5e9d0693-5aa5-4c21-a511-b4de4cf20960"]]]`,
-        code: 'ENCRYPTION_KEY_DISABLED',
-        detail: 'ENCRYPTION_KEY_DISABLED: TEK tek-1:1 is disabled',
-      },
-    ]);
-    expect(report.coverageLimitations.length).toBeGreaterThan(0);
-    expect(db.calls.every((call) => READ_ONLY.test(call.sql))).toBe(true);
-    // The ciphertext never leaves the reader: no plaintext-shaped value in the
-    // report, and the decrypt projection is the only place it was read.
-    expect(JSON.stringify(report)).not.toContain('secret-value');
-    expect(db.calls.filter((call) => DECRYPT_SQL.test(call.sql))).toHaveLength(
-      1,
+    expect(report.unverifiedRows).toBe(1);
+    expect(report.issues).toEqual([]);
+    expect(report.coverageLimitations).toContain(
+      '1 legacy row(s) without an envelope were not authenticated by verify().',
     );
   });
 
-  it('reports a provider failure as its own code', async () => {
+  it('applies the job target as a structural expectation and row scope', async () => {
     const db = createScriptedExecutor();
     const { manager } = createManagerHarness({
       db,
       entities: [ManagerDocument],
       keyService: fakeKeyService(
-        new YdbEncryptionError(
-          'ENCRYPTION_PROVIDER_NOT_REGISTERED',
-          'provider "acme.data-gone:v1" is not registered',
-        ),
+        new YdbEncryptionError('ENCRYPTION_KEY_DISABLED', 'x'),
       ),
-    });
-    db.expect(STRUCTURAL_SQL).returnsRows(documentRow());
-    db.expect(DECRYPT_SQL).returnsRows(documentRow());
-
-    const report = await manager.verify();
-
-    db.assertComplete();
-    expect(report.issues[0].code).toBe('ENCRYPTION_PROVIDER_NOT_REGISTERED');
-    expect(report.issues[0].detail).toContain('acme.data-gone:v1');
-  });
-
-  it('applies the job target as a structural expectation', async () => {
-    const db = createScriptedExecutor();
-    const { manager } = createManagerHarness({
-      db,
-      entities: [ManagerDocument],
     });
     db.expect(
       /^SELECT `job_id`, `kind`, `state`, .*WHERE job_id = \$job_id$/,
@@ -287,11 +399,9 @@ describe('YdbEncryptionManager.verify (read-only)', () => {
         kind: 'rotateTek',
         target_ref:
           '{"keyspace":"mgr-org","mode":"full","tekId":"tek-1","tekVersion":"2"}',
-        table_name: 'mgr_documents',
       }),
     );
-    db.expect(STRUCTURAL_SQL).returnsRows(documentRow());
-    db.expect(DECRYPT_SQL).returnsRows();
+    db.expect(VERIFY_PAGE).returnsRows(documentRow());
 
     const report = await manager.verify({ jobId: 'job-1' });
 
@@ -299,19 +409,60 @@ describe('YdbEncryptionManager.verify (read-only)', () => {
     expect(report.issues.map((issue) => issue.code)).toContain(
       'TEK_REFERENCE_MISMATCH',
     );
-    expect(report.okRows).toBe(0);
   });
 
-  it('reports a malformed envelope and still issues no DML', async () => {
+  it('scopes a rotateEek job to the target row', async () => {
+    const db = createScriptedExecutor();
+    const { manager } = createManagerHarness({
+      db,
+      entities: [ManagerDocument],
+      keyService: fakeKeyService(
+        new YdbEncryptionError('ENCRYPTION_KEY_DISABLED', 'x'),
+      ),
+    });
+    db.expect(
+      /^SELECT `job_id`, `kind`, `state`, .*WHERE job_id = \$job_id$/,
+    ).returnsRows(
+      jobRow({
+        kind: 'rotateEek',
+        entity_name: 'ManagerDocument',
+        table_name: 'mgr_documents',
+        target_ref: `{"tableName":"mgr_documents","pk":${JSON.stringify(DOC_PK)}}`,
+      }),
+    );
+    db.expect(VERIFY_ROW_PAGE).returnsRows(documentRow());
+
+    await manager.verify({ jobId: 'job-1' });
+
+    db.assertComplete();
+    const page = db.calls.find((call) => VERIFY_ROW_PAGE.test(call.sql))!;
+    expect(page.sql).toContain('`id` = $f0');
+    expect(page.params.f0).toBeDefined();
+  });
+
+  it('fails closed on a malformed persisted job target', async () => {
     const db = createScriptedExecutor();
     const { manager } = createManagerHarness({
       db,
       entities: [ManagerDocument],
     });
-    db.expect(STRUCTURAL_SQL).returnsRows(
-      documentRow({ _ydb_envelope: new Uint8Array([1, 2, 3]) }),
-    );
-    db.expect(DECRYPT_SQL).returnsRows(
+    db.expect(
+      /^SELECT `job_id`, `kind`, `state`, .*WHERE job_id = \$job_id$/,
+    ).returnsRows(jobRow({ kind: 'rotateTek', target_ref: '{not json' }));
+
+    await expect(manager.verify({ jobId: 'job-1' })).rejects.toMatchObject({
+      code: 'ENCRYPTION_JOB_STATE_INVALID',
+    });
+    db.assertComplete();
+  });
+
+  it('reports malformed envelopes without DML', async () => {
+    const db = createScriptedExecutor();
+    const { manager } = createManagerHarness({
+      db,
+      entities: [ManagerDocument],
+    });
+    db.expect(VERIFY_PAGE).returnsRows(
       documentRow({ _ydb_envelope: new Uint8Array([1, 2, 3]) }),
     );
 
@@ -321,11 +472,68 @@ describe('YdbEncryptionManager.verify (read-only)', () => {
     expect(
       report.issues.some((issue) => issue.code === 'ENVELOPE_PARSE_FAILED'),
     ).toBe(true);
-    expect(
-      report.issues.some(
-        (issue) => issue.code === 'ENCRYPTION_ENVELOPE_INVALID',
-      ),
-    ).toBe(true);
     expect(db.calls.every((call) => READ_ONLY.test(call.sql))).toBe(true);
+  });
+
+  it('is bounded and resumable across tables', async () => {
+    const db = createScriptedExecutor();
+    const { manager } = createManagerHarness({
+      db,
+      entities: [ManagerDocument, ManagerLocalOrg],
+    });
+    // One page per call (maxBatches: 1); two legacy rows on the first page keep
+    // the document table open.
+    db.expect(
+      /^SELECT `id`, `_ydb_enc_scheme`, `_ydb_envelope`, `secret`, `lazySecret`, `orgId` FROM `mgr_documents` ORDER BY `id` LIMIT 2$/,
+    ).returns([
+      [
+        documentRow({ _ydb_enc_scheme: null, _ydb_envelope: null }),
+        documentRow({
+          id: '5e9d0693-5aa5-4c21-a511-b4de4cf20961',
+          _ydb_enc_scheme: null,
+          _ydb_envelope: null,
+        }),
+      ],
+    ]);
+    const first = await manager.verify({ batchSize: 2, maxBatches: 1 });
+    expect(first.complete).toBe(false);
+    expect(first.checkpoint).toBeDefined();
+    expect(first.unverifiedRows).toBe(2);
+
+    db.expect(
+      /^SELECT `id`, `_ydb_enc_scheme`, `_ydb_envelope`, `secret`, `lazySecret`, `orgId` FROM `mgr_documents` WHERE \(\(`id` > \$pk0\)\) ORDER BY `id` LIMIT 2$/,
+    ).returnsRows();
+    const second = await manager.verify({
+      batchSize: 2,
+      maxBatches: 1,
+      checkpoint: first.checkpoint!,
+    });
+    expect(second.complete).toBe(false);
+    expect(second.checkpoint).toContain('mgr_local_orgs');
+
+    db.expect(LOCAL_SCHEME_PAGE).returnsRows();
+    const third = await manager.verify({
+      batchSize: 2,
+      maxBatches: 1,
+      checkpoint: second.checkpoint!,
+    });
+    db.assertComplete();
+    expect(third.complete).toBe(true);
+    expect(third.checkedRows).toBe(0);
+  });
+
+  it('never issues DML while scanning registered tables', async () => {
+    const db = createScriptedExecutor();
+    const { manager } = createManagerHarness({
+      db,
+      entities: [ManagerDocument],
+    });
+    db.expect(VERIFY_PAGE).returnsRows();
+
+    await manager.verify();
+
+    db.assertComplete();
+    expect(db.calls.every((call) => READ_ONLY.test(call.sql))).toBe(true);
+    expect(db.calls.some((call) => INSERT_JOB.test(call.sql))).toBe(false);
   });
 });

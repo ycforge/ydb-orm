@@ -1,6 +1,6 @@
 import { v4 as uuidv4 } from 'uuid';
 import { StatusIds_StatusCode } from '@ydbjs/api/operation';
-import type { YdbExecutor } from '../../core/interfaces.js';
+import type { YdbExecutor, YdbQuery } from '../../core/interfaces.js';
 import { mapToYdb } from '../../core/mapper.js';
 import { quoteIdentifier } from '../../core/sql-utils.js';
 import { resolveRetrieveLimit } from '../../core/query-limits.js';
@@ -14,6 +14,14 @@ import { YdbEncryptionError } from '../errors.js';
 import { encodeTekWrapBinding } from '../envelope/binding.js';
 import { TEK_STATE_VERSION, TEK_VERSION_COLUMN } from './tek-schema.js';
 import type { YdbTekCachePurgeReference } from './key-cache.js';
+import {
+  bindKeysetCursor,
+  buildKeysetPageSql,
+  type YdbKeysetColumn,
+} from '../jobs/keyset.js';
+
+/** Hard page bound of one TEK inventory SELECT. */
+const MAX_TEK_SCAN_ROWS = 1000;
 
 /** Decoded state row (`key_version = 0`). */
 export interface TekStateRow {
@@ -401,6 +409,7 @@ export class YdbTekStore {
   async getStateRow(
     descriptor: YdbTenantDescriptor,
     identity: YdbTenantIdentity,
+    options: { executor?: YdbExecutor } = {},
   ): Promise<TekStateRow | null> {
     const values = this.readTenantValues(descriptor, identity);
     const where = this.tenantWhereSql(descriptor);
@@ -408,7 +417,8 @@ export class YdbTekStore {
       `SELECT tek_id, current_version, latest_version, created_at, updated_at ` +
       `FROM ${quoteIdentifier(descriptor.keysTable)} ` +
       `WHERE ${where} AND ${quoteIdentifier(TEK_VERSION_COLUMN)} = $key_version`;
-    const query = this.executor([sql] as unknown as TemplateStringsArray);
+    const executor = options.executor ?? this.executor;
+    const query = executor([sql] as unknown as TemplateStringsArray);
     descriptor.primaryKey.forEach((component, index) => {
       query.parameter(
         `p${index}`,
@@ -422,18 +432,21 @@ export class YdbTekStore {
   }
 
   /**
-   * Read-only listing of every TEK family of one keyspace (status reports).
+   * Read-only listing of TEK families of one keyspace (status reports).
    *
    * Selects metadata columns only — never `wrapped_key` — so the result cannot
-   * leak key bytes. The scan is bounded by `limit` physical rows (default
-   * 1000, capped by the shared LIMIT semantics); a truncation is reported by
-   * the caller via the returned row count, not silently assumed complete.
+   * leak key bytes. The scan is keyset-paginated; `limit` bounds the number of
+   * families (not rows) and `truncated` reports that more families exist, so a
+   * caller never mistakes a capped scan for the complete inventory.
    */
   async listTekFamilies(
     descriptor: YdbTenantDescriptor,
     options?: { limit?: number },
-  ): Promise<TekFamilyListing[]> {
-    const limit = resolveRetrieveLimit(options?.limit ?? 1000);
+  ): Promise<{ families: TekFamilyListing[]; truncated: boolean }> {
+    const familyLimit = Math.max(
+      1,
+      resolveRetrieveLimit(options?.limit ?? 1000),
+    );
     const columns = [
       ...descriptor.primaryKey.map((component) => component.property),
       TEK_VERSION_COLUMN,
@@ -451,66 +464,90 @@ export class YdbTekStore {
       'updated_at',
       'disabled_at',
     ];
-    const orderBy = [
-      ...descriptor.primaryKey.map((component) => component.property),
-      TEK_VERSION_COLUMN,
-    ]
-      .map(quoteIdentifier)
-      .join(', ');
-    const sql =
-      `SELECT ${columns.map(quoteIdentifier).join(', ')} ` +
-      `FROM ${quoteIdentifier(descriptor.keysTable)} ` +
-      `ORDER BY ${orderBy} LIMIT ${limit}`;
-    const result = (await this.executor([
-      sql,
-    ] as unknown as TemplateStringsArray)) as unknown as Record<
-      string,
-      unknown
-    >[][];
-    const rows = result[0] ?? [];
+    const keysetColumns: YdbKeysetColumn[] = [
+      ...descriptor.primaryKey.map((component) => ({
+        column: component.property,
+        type: component.type,
+      })),
+      { column: TEK_VERSION_COLUMN, type: 'Int64' },
+    ];
+    const projection = columns.filter(
+      (column) => !keysetColumns.some((item) => item.column === column),
+    );
 
     const families = new Map<
       string,
       { state?: TekStateRow; versions: TekFamilyVersionSummary[] }
     >();
-    for (const row of rows) {
-      const values = descriptor.primaryKey.map(
-        (component) => row[component.property],
-      );
-      const key = JSON.stringify([
-        'pk:v1',
-        descriptor.primaryKey.map((component, index) => [
-          component.property,
-          component.type,
-          canonicalStoredValue(component.type, values[index]),
-        ]),
-      ]);
-      let family = families.get(key);
-      if (!family) {
-        family = { versions: [] };
-        families.set(key, family);
-      }
-      const version = toVersionString(row[TEK_VERSION_COLUMN]);
-      if (version === String(TEK_STATE_VERSION)) {
-        family.state = this.mapState(row);
-        continue;
-      }
-      family.versions.push({
-        version,
-        status: row.status === 'disabled' ? 'disabled' : 'enabled',
-        mekProviderId: String(row.mek_provider_id),
-        mekId: String(row.mek_id),
-        mekVersion: String(row.mek_version),
-        dataProviderId: String(row.data_provider_id),
-        keyFormatId: String(row.key_format_id),
-        ...(optionalString(row.wrap_algorithm_id) !== undefined
-          ? { wrapAlgorithmId: optionalString(row.wrap_algorithm_id) }
-          : {}),
-        createdAt: toDate(row.created_at),
-        ...(optionalDate(row.disabled_at) !== undefined
-          ? { disabledAt: optionalDate(row.disabled_at) }
-          : {}),
+    let truncated = false;
+    let cursor: unknown[] | undefined;
+    let done = false;
+
+    while (!done && !truncated) {
+      const sql = buildKeysetPageSql({
+        tableName: descriptor.keysTable,
+        columns: keysetColumns,
+        projection,
+        hasCursor: cursor !== undefined,
+        limit: MAX_TEK_SCAN_ROWS,
       });
+      const query = this.executor([sql] as unknown as TemplateStringsArray);
+      if (cursor !== undefined) {
+        bindKeysetCursor(query, keysetColumns, cursor);
+      }
+      const result = (await query) as unknown as Record<string, unknown>[][];
+      const rows = result[0] ?? [];
+      if (rows.length === 0) break;
+
+      for (const row of rows) {
+        const values = descriptor.primaryKey.map(
+          (component) => row[component.property],
+        );
+        const key = JSON.stringify([
+          'pk:v1',
+          descriptor.primaryKey.map((component, index) => [
+            component.property,
+            component.type,
+            canonicalStoredValue(component.type, values[index]),
+          ]),
+        ]);
+        let family = families.get(key);
+        if (!family) {
+          if (families.size >= familyLimit) {
+            truncated = true;
+            break;
+          }
+          family = { versions: [] };
+          families.set(key, family);
+        }
+        const version = toVersionString(row[TEK_VERSION_COLUMN]);
+        if (version === String(TEK_STATE_VERSION)) {
+          family.state = this.mapState(row);
+          continue;
+        }
+        family.versions.push({
+          version,
+          status: row.status === 'disabled' ? 'disabled' : 'enabled',
+          mekProviderId: String(row.mek_provider_id),
+          mekId: String(row.mek_id),
+          mekVersion: String(row.mek_version),
+          dataProviderId: String(row.data_provider_id),
+          keyFormatId: String(row.key_format_id),
+          ...(optionalString(row.wrap_algorithm_id) !== undefined
+            ? { wrapAlgorithmId: optionalString(row.wrap_algorithm_id) }
+            : {}),
+          createdAt: toDate(row.created_at),
+          ...(optionalDate(row.disabled_at) !== undefined
+            ? { disabledAt: optionalDate(row.disabled_at) }
+            : {}),
+        });
+      }
+      if (rows.length < MAX_TEK_SCAN_ROWS) {
+        done = true;
+      } else {
+        const last = rows[rows.length - 1];
+        cursor = keysetColumns.map((column) => last[column.column]);
+      }
     }
 
     const listings: TekFamilyListing[] = [];
@@ -527,7 +564,7 @@ export class YdbTekStore {
         versions: family.versions,
       });
     }
-    return listings;
+    return { families: listings, truncated };
   }
 
   /** Reads one positive TEK version row without disabling checks. */
@@ -535,6 +572,7 @@ export class YdbTekStore {
     descriptor: YdbTenantDescriptor,
     identity: YdbTenantIdentity,
     version: string,
+    options: { executor?: YdbExecutor } = {},
   ): Promise<TekVersionRow | null> {
     const exactVersion = requirePositiveVersion(version);
     const values = this.readTenantValues(descriptor, identity);
@@ -545,7 +583,8 @@ export class YdbTekStore {
       `wrap_algorithm_id, created_at, disabled_at ` +
       `FROM ${quoteIdentifier(descriptor.keysTable)} ` +
       `WHERE ${where} AND ${quoteIdentifier(TEK_VERSION_COLUMN)} = $key_version`;
-    const query = this.executor([sql] as unknown as TemplateStringsArray);
+    const executor = options.executor ?? this.executor;
+    const query = executor([sql] as unknown as TemplateStringsArray);
     descriptor.primaryKey.forEach((component, index) => {
       query.parameter(
         `p${index}`,
@@ -1129,6 +1168,7 @@ export class YdbTekStore {
     tekVersion: string,
     status: 'enabled' | 'disabled',
     actor: string,
+    expectedStatus?: 'enabled' | 'disabled',
   ): Promise<void> {
     const exactVersion = requirePositiveVersion(tekVersion);
     const values = this.readTenantValues(descriptor, identity);
@@ -1137,22 +1177,28 @@ export class YdbTekStore {
         `${quoteIdentifier(component.property)} = $p${index}`,
     );
     const now = this.now();
+    let changed = false;
     await this.executor
       .transaction({ isolation: 'serializableReadWrite' })
       .execute(async (trx) => {
+        const bindIdentity = (query: YdbQuery) => {
+          descriptor.primaryKey.forEach((component, index) => {
+            query.parameter(
+              `p${index}`,
+              mapToYdb(component.type, values[index], component.property),
+            );
+          });
+        };
+        const expectedPredicate =
+          expectedStatus !== undefined ? ' AND status = $expected_status' : '';
         const sql =
           `UPDATE ${quoteIdentifier(descriptor.keysTable)} ` +
           `SET status = $status, disabled_at = $disabled_at WHERE ` +
           `${whereParts.join(' AND ')} AND ` +
           `${quoteIdentifier(TEK_VERSION_COLUMN)} = $key_version AND ` +
-          `tek_id = $tek_id RETURNING tek_id`;
+          `tek_id = $tek_id${expectedPredicate} RETURNING tek_id`;
         const query = trx([sql] as unknown as TemplateStringsArray);
-        descriptor.primaryKey.forEach((component, index) => {
-          query.parameter(
-            `p${index}`,
-            mapToYdb(component.type, values[index], component.property),
-          );
-        });
+        bindIdentity(query);
         query.parameter('status', mapToYdb('Utf8', status));
         query.parameter(
           'disabled_at',
@@ -1160,11 +1206,49 @@ export class YdbTekStore {
         );
         query.parameter('key_version', mapToYdb('Int64', exactVersion));
         query.parameter('tek_id', mapToYdb('Utf8', tekId));
+        if (expectedStatus !== undefined) {
+          query.parameter('expected_status', mapToYdb('Utf8', expectedStatus));
+        }
         const result = (await query) as unknown as Record<string, unknown>[][];
         if ((result[0] ?? []).length === 0) {
+          // No row matched the optional expected-status CAS: either the version
+          // is gone, another actor already reached the target state, or it
+          // changed to an unseen state. Classify inside the same transaction.
+          const currentSql =
+            `SELECT status FROM ${quoteIdentifier(descriptor.keysTable)} WHERE ` +
+            `${whereParts.join(' AND ')} AND ` +
+            `${quoteIdentifier(TEK_VERSION_COLUMN)} = $key_version AND ` +
+            `tek_id = $tek_id`;
+          const currentQuery = trx([
+            currentSql,
+          ] as unknown as TemplateStringsArray);
+          bindIdentity(currentQuery);
+          currentQuery.parameter(
+            'key_version',
+            mapToYdb('Int64', exactVersion),
+          );
+          currentQuery.parameter('tek_id', mapToYdb('Utf8', tekId));
+          const current = (await currentQuery) as unknown as Record<
+            string,
+            unknown
+          >[][];
+          const row = (current[0] ?? [])[0];
+          if (!row) {
+            fail(
+              'ENCRYPTION_KEY_NOT_FOUND',
+              `TEK ${tekId}:${tekVersion} of tenant "${descriptor.name}" was not found`,
+              { tenant: descriptor.name, tekId, tekVersion },
+            );
+          }
+          if (row.status === status) {
+            // Already in the requested state: an idempotent no-op, never an
+            // overwrite of state another actor changed.
+            return;
+          }
           fail(
-            'ENCRYPTION_KEY_NOT_FOUND',
-            `TEK ${tekId}:${tekVersion} of tenant "${descriptor.name}" was not found`,
+            'ENCRYPTION_ROTATION_CONFLICT',
+            `status of TEK ${tekId}:${tekVersion} of tenant "${descriptor.name}" ` +
+              'changed concurrently',
             { tenant: descriptor.name, tekId, tekVersion },
           );
         }
@@ -1180,7 +1264,9 @@ export class YdbTekStore {
             details: JSON.stringify({ status }),
           },
         );
+        changed = true;
       });
+    if (!changed) return;
     this.keyCache?.purge({
       tenantName: descriptor.name,
       tenantPkValue: identity.primaryKeyValue,
@@ -1195,6 +1281,8 @@ export class YdbTekStore {
     tenantIdentity: YdbTenantIdentity;
     tekId: string;
     tekVersion: string;
+    /** Expected current state; a mismatch fails ENCRYPTION_ROTATION_CONFLICT. */
+    expectedStatus?: 'enabled' | 'disabled';
     actor?: string;
   }): Promise<void> {
     await this.setStatus(
@@ -1204,6 +1292,7 @@ export class YdbTekStore {
       input.tekVersion,
       'disabled',
       input.actor ?? 'sdk:disableTek',
+      input.expectedStatus,
     );
   }
 
@@ -1213,6 +1302,8 @@ export class YdbTekStore {
     tenantIdentity: YdbTenantIdentity;
     tekId: string;
     tekVersion: string;
+    /** Expected current state; a mismatch fails ENCRYPTION_ROTATION_CONFLICT. */
+    expectedStatus?: 'enabled' | 'disabled';
     actor?: string;
   }): Promise<void> {
     await this.setStatus(
@@ -1222,13 +1313,15 @@ export class YdbTekStore {
       input.tekVersion,
       'enabled',
       input.actor ?? 'sdk:enableTek',
+      input.expectedStatus,
     );
   }
 
   /**
    * Guarded destruction: disabled + non-current only, never resets
-   * `latest_version`, writes an audit row. Reference/unfinished-job scanning is
-   * mandatory; WS4/WS5 supplies the real scanner via `assertNoReferences`.
+   * `latest_version`, writes an audit row. The mandatory reference/unfinished-
+   * job proof runs inside the deleting serializable transaction via
+   * `assertNoReferences(trx)`, so a stale proof can never authorize the delete.
    */
   async destroyTek(input: {
     descriptor: YdbTenantDescriptor;
@@ -1236,7 +1329,7 @@ export class YdbTekStore {
     tekId: string;
     tekVersion: string;
     force?: boolean;
-    assertNoReferences?: () => Promise<number>;
+    assertNoReferences?: (trx: YdbExecutor) => Promise<number>;
     actor?: string;
   }): Promise<{
     destroyed: true;
@@ -1296,7 +1389,6 @@ export class YdbTekStore {
         { tenant: input.descriptor.name, tekVersion: version },
       );
     }
-    const referencesScanned = await input.assertNoReferences();
 
     const values = this.readTenantValues(
       input.descriptor,
@@ -1307,6 +1399,8 @@ export class YdbTekStore {
         `${quoteIdentifier(component.property)} = $p${index}`,
     );
     let auditId = '';
+    let referencesScanned = 0;
+    const scanReferences = input.assertNoReferences;
     await this.executor
       .transaction({ isolation: 'serializableReadWrite' })
       .execute(async (trx) => {
@@ -1340,6 +1434,12 @@ export class YdbTekStore {
             { tenant: input.descriptor.name, tekVersion: version },
           );
         }
+
+        // The reference/job proof is collected as READS of the deleting
+        // serializable transaction: a reference or dependent job committed
+        // after a preflight scan would invalidate this transaction, so the
+        // delete can never commit on a stale proof.
+        referencesScanned = await scanReferences(trx);
 
         const sql =
           `DELETE FROM ${quoteIdentifier(input.descriptor.keysTable)} WHERE ` +
