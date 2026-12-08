@@ -15,6 +15,7 @@ import { TestOnlyEncryptionProvider } from '@ycforge/js-dev-tools';
 import { configureEntities } from '../src/core/standalone.js';
 import { getEntityRuntime } from '../src/entity/entity-runtime.js';
 import { createMockExecutor } from './helpers/mock-executor.js';
+import { createScriptedExecutor } from './helpers/ydb-mock.js';
 
 @YdbEntity('test_users')
 class TestUser extends YdbBaseEntity {
@@ -716,6 +717,33 @@ describe('configureEntities: envelope encryption wiring', () => {
         },
       }),
     ).not.toThrow();
+  });
+
+  it('uses encryption.legacy providers when no top-level providers are passed', async () => {
+    const scope = createOrmScope('sw-legacy-only-provider');
+    const db = createScriptedExecutor();
+    configureEntities([SwLegacySecret], {
+      executor: db.executor,
+      scope,
+      encryption: {
+        mode: 'legacy',
+        legacy: { encryptionProvider: swLegacyProvider },
+      } as never,
+    });
+
+    db.expect(/UPSERT INTO `sw_legacy_secret`/).returnsRows();
+    const instance = new SwLegacySecret();
+    instance.uuid = '11111111-1111-4111-8111-111111111111';
+    instance.secret = 's';
+    await SwLegacySecret.insertMany([instance]);
+
+    db.expect(/SELECT .* FROM `sw_legacy_secret`/).returnsRows({
+      uuid: instance.uuid,
+      secret: new Uint8Array([1]),
+    });
+    const found = await SwLegacySecret.find({ uuid: instance.uuid });
+    expect(found?.secret).toBe('legacy');
+    db.assertComplete();
   });
 
   it('fails before binding when the mode is missing', () => {

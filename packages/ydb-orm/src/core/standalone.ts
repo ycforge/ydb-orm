@@ -104,6 +104,18 @@ export function configureEntities(
 
   const scope = options.scope ?? getDefaultOrmScope();
 
+  // Effective Legacy providers may be supplied top-level or through
+  // `encryption.legacy`. The runtime normalizes/validates the sources, and the
+  // entity runtime must install the same resolved instances (otherwise a
+  // legacy-only configuration through `encryption.legacy` saves without a
+  // provider).
+  const legacyEncryptionProvider =
+    options.encryptionProvider ??
+    options.encryption?.legacy?.encryptionProvider;
+  const legacyBlindIndexProvider =
+    options.blindIndexProvider ??
+    options.encryption?.legacy?.blindIndexProvider;
+
   // 1. Validate all entities AND the encryption bootstrap BEFORE binding to
   // scope: an invalid entity does not receive the executor/providers and
   // leaves no ownership or attached runtime behind.
@@ -177,8 +189,8 @@ export function configureEntities(
       runtime.transactions = scope.transactions;
 
       entityClass.setExecutor(options.executor);
-      entityClass.setEncryptionProvider(options.encryptionProvider);
-      entityClass.setBlindIndexProvider(options.blindIndexProvider);
+      entityClass.setEncryptionProvider(legacyEncryptionProvider);
+      entityClass.setBlindIndexProvider(legacyBlindIndexProvider);
       entityClass.setValidationProvider(options.validationProvider);
       entityClass.setCacheProvider(
         options.cacheProvider ?? options.cache?.provider,
