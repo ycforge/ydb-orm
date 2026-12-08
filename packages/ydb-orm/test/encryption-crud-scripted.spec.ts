@@ -16,12 +16,26 @@ import {
   configureEntities,
   decodeEnvelope,
   encodeEnvelope,
+  getOrCreateRepository,
   InMemoryQueryCache,
+  YdbKeyService,
+  YdbTekKeyCache,
+  YdbTekStore,
+  buildEncryptionProviderRegistry,
   type Utf8,
   type Uuid,
 } from '../src/index.js';
+import {
+  createTransactionContext,
+  runWithTransactionContext,
+} from '../src/transaction/transaction-context.js';
+import { YdbEncryptionProviderError } from '../src/encryption/providers/provider-errors.js';
 import { createScriptedExecutor } from './helpers/ydb-mock.js';
-import { authenticatedStubEncryptionStack } from './helpers/envelope-providers.js';
+import {
+  AuthenticatedStubDataCryptoProvider,
+  authenticatedStubEncryptionStack,
+  StubMasterKeyProvider,
+} from './helpers/envelope-providers.js';
 
 @YdbTenantEntity({ name: 'ee-org', keysTable: 'ee_org_tenant_keys' })
 @YdbEntity('ee_orgs')
@@ -47,6 +61,12 @@ class EeFullOrder extends YdbBaseEntity {
   @YdbTenant(() => EeOrg)
   declare organization: EeOrg;
 
+  @YdbColumn('Utf8')
+  declare name: Utf8;
+
+  @YdbColumn('Int32')
+  declare counter: number;
+
   @YdbEncrypted()
   declare secret: string;
 
@@ -56,6 +76,16 @@ class EeFullOrder extends YdbBaseEntity {
   @YdbPrimaryColumn('Int32')
   @YdbSecurityAAD()
   declare revision: number;
+}
+
+@YdbTenantEntity({ name: 'ee-anchor', keysTable: 'ee_anchor_tenant_keys' })
+@YdbEntity('ee_plain_anchors')
+class EePlainAnchor extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  declare uuid: Uuid;
+
+  @YdbColumn('Utf8')
+  declare name: Utf8;
 }
 
 @YdbEntity('ee_tenant_orders')
@@ -124,6 +154,80 @@ class LegacyProvider {
       throw new Error('legacy provider: bad ciphertext');
     }
     return Promise.resolve(text.slice('legacy:'.length));
+  }
+}
+
+/** Master double without MEK identity that rotates its primary version per wrap. */
+class ShiftingMasterProvider {
+  readonly providerId = 'acme.mek-shift:v1';
+  calls = 0;
+
+  wrapKey(request: {
+    keyMaterial: Uint8Array;
+    purpose: 'tek' | 'eek';
+  }): Promise<{
+    wrappedKey: Uint8Array;
+    mek: { providerId: string; mekId: string; mekVersion: string };
+  }> {
+    this.calls += 1;
+    return Promise.resolve({
+      wrappedKey: new Uint8Array(request.keyMaterial),
+      mek: {
+        providerId: this.providerId,
+        mekId: 'shift-mek',
+        mekVersion: String(this.calls),
+      },
+    });
+  }
+
+  unwrapKey(): Promise<Uint8Array> {
+    return Promise.reject(new Error('unused'));
+  }
+}
+
+class LegacyBlindIndexProvider {
+  readonly preimages: string[] = [];
+
+  hash(plaintext: string): Promise<string> {
+    this.preimages.push(plaintext);
+    return Promise.resolve(`legacy-bi:${plaintext}`);
+  }
+}
+
+class CorruptingCache extends InMemoryQueryCache {
+  override set(
+    key: string,
+    value: unknown,
+    ttlMs: number,
+    tags?: string[],
+  ): Promise<void> {
+    const rows = value as Array<Record<string, unknown>> | undefined;
+    if (Array.isArray(rows) && rows[0]?.secret instanceof Uint8Array) {
+      rows[0].secret = 'plaintext-leak';
+    }
+    return super.set(key, value, ttlMs, tags);
+  }
+}
+
+class MissingMasterProvider extends StubMasterKeyProvider {
+  override unwrapKey(): Promise<Uint8Array> {
+    return Promise.reject(
+      new YdbEncryptionProviderError(
+        'CRYPTO_KEY_NOT_FOUND',
+        'stub master key missing',
+      ),
+    );
+  }
+}
+
+class DisabledMasterProvider extends StubMasterKeyProvider {
+  override unwrapKey(): Promise<Uint8Array> {
+    return Promise.reject(
+      new YdbEncryptionProviderError(
+        'CRYPTO_KEY_DISABLED',
+        'stub master key disabled',
+      ),
+    );
   }
 }
 
@@ -230,7 +334,7 @@ describe('WS3a scripted insert/read', () => {
     db.expect(/INSERT INTO `ee_org_tenant_keys`/)
       .inTransaction()
       .returnsRows();
-    db.expect(/UPSERT INTO `ee_full_orders`/)
+    db.expect(/INSERT INTO `ee_full_orders`/)
       .inTransaction()
       .returnsRows();
 
@@ -249,7 +353,7 @@ describe('WS3a scripted insert/read', () => {
       call.sql.includes('INSERT INTO `ee_org_tenant_keys`'),
     )!;
     const dataInsert = db.calls.find((call) =>
-      call.sql.includes('UPSERT INTO `ee_full_orders`'),
+      call.sql.includes('INSERT INTO `ee_full_orders`'),
     )!;
     const row: Record<string, any> = {
       ...rowFromInsert(dataInsert),
@@ -293,7 +397,7 @@ describe('WS3a scripted insert/read', () => {
     db.expect(/INSERT INTO `ee_org_tenant_keys`/)
       .inTransaction()
       .returnsRows();
-    db.expect(/UPSERT INTO `ee_tenant_orders`/)
+    db.expect(/INSERT INTO `ee_tenant_orders`/)
       .inTransaction()
       .returnsRows();
     const order = new EeTenantOrder();
@@ -306,7 +410,7 @@ describe('WS3a scripted insert/read', () => {
       call.sql.includes('INSERT INTO `ee_org_tenant_keys`'),
     )!;
     const dataInsert = db.calls.find((call) =>
-      call.sql.includes('UPSERT INTO `ee_tenant_orders`'),
+      call.sql.includes('INSERT INTO `ee_tenant_orders`'),
     )!;
     const row: Record<string, any> = {
       ...rowFromInsert(dataInsert),
@@ -330,7 +434,7 @@ describe('WS3a scripted insert/read', () => {
   it('inserts and reads a per-entity row without a tenant key', async () => {
     const db = createScriptedExecutor();
     configure(db, 'per-entity', [EeEntityOrder]);
-    db.expect(/UPSERT INTO `ee_entity_orders`/)
+    db.expect(/INSERT INTO `ee_entity_orders`/)
       .outsideTransaction()
       .returnsRows();
     const order = new EeEntityOrder();
@@ -344,7 +448,7 @@ describe('WS3a scripted insert/read', () => {
     const row: Record<string, any> = {
       ...rowFromInsert(
         db.calls.find((call) =>
-          call.sql.includes('UPSERT INTO `ee_entity_orders`'),
+          call.sql.includes('INSERT INTO `ee_entity_orders`'),
         )!,
       ),
       uuid: order.uuid,
@@ -367,7 +471,7 @@ describe('WS3a scripted insert/read', () => {
     db.expect(/INSERT INTO `ee_region_tenant_keys`/)
       .inTransaction()
       .returnsRows();
-    db.expect(/UPSERT INTO `ee_composite_orders`/)
+    db.expect(/INSERT INTO `ee_composite_orders`/)
       .inTransaction()
       .returnsRows();
     const order = new EeCompositeOrder();
@@ -383,7 +487,7 @@ describe('WS3a scripted insert/read', () => {
     const row: Record<string, any> = {
       ...rowFromInsert(
         db.calls.find((call) =>
-          call.sql.includes('UPSERT INTO `ee_composite_orders`'),
+          call.sql.includes('INSERT INTO `ee_composite_orders`'),
         )!,
       ),
       uuid: order.uuid,
@@ -421,7 +525,7 @@ describe('WS3a scripted insert/read', () => {
     configure(db, 'full', [EeFullOrder]);
     db.expect(/SELECT tek_id, current_version, latest_version/).returnsRows();
     db.expect(/INSERT INTO `ee_org_tenant_keys`/).returnsRows();
-    db.expect(/UPSERT INTO `ee_full_orders`/).returnsRows();
+    db.expect(/INSERT INTO `ee_full_orders`/).returnsRows();
     const order = new EeFullOrder();
     order.organization = { id: ORG_ID } as EeOrg;
     order.secret = 'tx-secret';
@@ -444,7 +548,7 @@ describe('WS3a scripted insert/read', () => {
     db.expect(/INSERT INTO `ee_org_tenant_keys`/)
       .inTransaction()
       .returnsRows();
-    db.expect(/UPSERT INTO `ee_full_orders`/)
+    db.expect(/INSERT INTO `ee_full_orders`/)
       .inTransaction()
       .returnsRows();
     const first = new EeFullOrder();
@@ -458,7 +562,7 @@ describe('WS3a scripted insert/read', () => {
     const firstRow: Record<string, any> = {
       ...rowFromInsert(
         db.calls.find((call) =>
-          call.sql.includes('UPSERT INTO `ee_full_orders`'),
+          call.sql.includes('INSERT INTO `ee_full_orders`'),
         )!,
       ),
       uuid: first.uuid,
@@ -471,7 +575,7 @@ describe('WS3a scripted insert/read', () => {
     db.expect(/INSERT INTO `ee_org_tenant_keys`/)
       .inTransaction()
       .returnsRows();
-    db.expect(/UPSERT INTO `ee_full_orders`/)
+    db.expect(/INSERT INTO `ee_full_orders`/)
       .inTransaction()
       .returnsRows();
     const second = new EeFullOrder();
@@ -483,7 +587,7 @@ describe('WS3a scripted insert/read', () => {
     db.assertComplete();
 
     const upserts = db.calls.filter((call) =>
-      call.sql.includes('UPSERT INTO `ee_full_orders`'),
+      call.sql.includes('INSERT INTO `ee_full_orders`'),
     );
     const secondRow: Record<string, any> = {
       ...rowFromInsert(upserts[1]),
@@ -503,7 +607,7 @@ describe('WS3a scripted insert/read', () => {
     db.expect(/INSERT INTO `ee_org_tenant_keys`/)
       .inTransaction()
       .returnsRows();
-    db.expect(/UPSERT INTO `ee_full_orders`/)
+    db.expect(/INSERT INTO `ee_full_orders`/)
       .inTransaction()
       .returnsRows();
     const order = new EeFullOrder();
@@ -516,7 +620,7 @@ describe('WS3a scripted insert/read', () => {
     const row: Record<string, any> = {
       ...rowFromInsert(
         db.calls.find((call) =>
-          call.sql.includes('UPSERT INTO `ee_full_orders`'),
+          call.sql.includes('INSERT INTO `ee_full_orders`'),
         )!,
       ),
       uuid: order.uuid,
@@ -524,9 +628,17 @@ describe('WS3a scripted insert/read', () => {
     };
 
     db.expect(/SELECT .* FROM `ee_full_orders`/).returnsRows(row);
-    await expect(EeFullOrder.find({ uuid: row.uuid } as any)).rejects.toThrow(
-      /ENCRYPTION_TENANT_BINDING_MISMATCH/,
-    );
+    let error: unknown;
+    try {
+      await EeFullOrder.find({ uuid: row.uuid } as any);
+    } catch (caught) {
+      error = caught;
+    }
+    expect(error).toBeInstanceOf(Error);
+    const message = (error as Error).message;
+    expect(message).toMatch(/ENCRYPTION_TENANT_BINDING_MISMATCH/);
+    expect(message).not.toContain(ORG_ID);
+    expect(message).not.toContain(ORG_ID_2);
     db.assertComplete();
   });
 
@@ -535,12 +647,13 @@ describe('WS3a scripted insert/read', () => {
     secret = 'seed-secret',
     hidden = 'seed-hidden',
     orgId = ORG_ID,
+    name = 'seed-name',
   ) {
     db.expect(/SELECT tek_id, current_version, latest_version/).returnsRows();
     db.expect(/INSERT INTO `ee_org_tenant_keys`/)
       .inTransaction()
       .returnsRows();
-    db.expect(/UPSERT INTO `ee_full_orders`/)
+    db.expect(/INSERT INTO `ee_full_orders`/)
       .inTransaction()
       .returnsRows();
     const order = new EeFullOrder();
@@ -548,6 +661,7 @@ describe('WS3a scripted insert/read', () => {
     order.secret = secret;
     order.hidden = hidden;
     order.revision = 1;
+    order.name = name;
     await EeFullOrder.save(order);
     db.assertComplete();
     const keyInsert = db.calls.find((call) =>
@@ -556,7 +670,7 @@ describe('WS3a scripted insert/read', () => {
     const row: Record<string, any> = {
       ...rowFromInsert(
         db.calls.find((call) =>
-          call.sql.includes('UPSERT INTO `ee_full_orders`'),
+          call.sql.includes('INSERT INTO `ee_full_orders`'),
         )!,
       ),
       uuid: order.uuid,
@@ -576,7 +690,7 @@ describe('WS3a scripted insert/read', () => {
     db.expect(/SELECT `key_version`, tek_id, status, wrapped_key/).returnsRows(
       versionRowFromKeyInsert(keyInsert),
     );
-    db.expect(/UPSERT INTO `ee_full_orders`/)
+    db.expect(/INSERT INTO `ee_full_orders`/)
       .outsideTransaction()
       .returnsRows();
     const next = new EeFullOrder();
@@ -725,7 +839,7 @@ describe('WS3a scripted insert/read', () => {
       .inTransaction()
       .returnsRows();
     tenantDb
-      .expect(/UPSERT INTO `ee_tenant_orders`/)
+      .expect(/INSERT INTO `ee_tenant_orders`/)
       .inTransaction()
       .returnsRows();
     const tenantOrder = new EeTenantOrder();
@@ -740,7 +854,7 @@ describe('WS3a scripted insert/read', () => {
     const tenantRow: Record<string, any> = {
       ...rowFromInsert(
         tenantDb.calls.find((call) =>
-          call.sql.includes('UPSERT INTO `ee_tenant_orders`'),
+          call.sql.includes('INSERT INTO `ee_tenant_orders`'),
         )!,
       ),
       uuid: tenantOrder.uuid,
@@ -763,7 +877,7 @@ describe('WS3a scripted insert/read', () => {
     const entityDb = createScriptedExecutor();
     configure(entityDb, 'per-entity', [EeEntityOrder]);
     entityDb
-      .expect(/UPSERT INTO `ee_entity_orders`/)
+      .expect(/INSERT INTO `ee_entity_orders`/)
       .outsideTransaction()
       .returnsRows();
     const entityOrder = new EeEntityOrder();
@@ -774,7 +888,7 @@ describe('WS3a scripted insert/read', () => {
     const entityRow: Record<string, any> = {
       ...rowFromInsert(
         entityDb.calls.find((call) =>
-          call.sql.includes('UPSERT INTO `ee_entity_orders`'),
+          call.sql.includes('INSERT INTO `ee_entity_orders`'),
         )!,
       ),
       uuid: entityOrder.uuid,
@@ -792,7 +906,7 @@ describe('WS3a scripted insert/read', () => {
     const db = createScriptedExecutor();
     configure(db, 'per-entity', [EeEntityOrder]);
     for (const _ of ['first', 'second']) {
-      db.expect(/UPSERT INTO `ee_entity_orders`/)
+      db.expect(/INSERT INTO `ee_entity_orders`/)
         .outsideTransaction()
         .returnsRows();
       const row = new EeEntityOrder();
@@ -801,7 +915,7 @@ describe('WS3a scripted insert/read', () => {
     }
     db.assertComplete();
     const upserts = db.calls.filter((call) =>
-      call.sql.includes('UPSERT INTO `ee_entity_orders`'),
+      call.sql.includes('INSERT INTO `ee_entity_orders`'),
     );
     const first = rawParam(upserts[0], 'secret_bi');
     const second = rawParam(upserts[1], 'secret_bi');
@@ -860,7 +974,7 @@ describe('WS3a scripted insert/read', () => {
     db.expect(/INSERT INTO `ee_org_tenant_keys`/)
       .inTransaction()
       .returnsRows();
-    db.expect(/UPSERT INTO `ee_cached_orders`/)
+    db.expect(/INSERT INTO `ee_cached_orders`/)
       .inTransaction()
       .returnsRows();
     const order = new EeCachedOrder();
@@ -874,7 +988,7 @@ describe('WS3a scripted insert/read', () => {
     const row: Record<string, any> = {
       ...rowFromInsert(
         db.calls.find((call) =>
-          call.sql.includes('UPSERT INTO `ee_cached_orders`'),
+          call.sql.includes('INSERT INTO `ee_cached_orders`'),
         )!,
       ),
       uuid: order.uuid,
@@ -900,5 +1014,506 @@ describe('WS3a scripted insert/read', () => {
     for (const call of decrypt.mock.calls) {
       expect(call[0].ciphertext).toBeInstanceOf(Uint8Array);
     }
+  });
+  it('rejects a duplicate envelope PK with INSERT instead of upserting partial ciphertext', async () => {
+    const db = createScriptedExecutor();
+    configure(db, 'full', [EeFullOrder]);
+    const { row, keyInsert } = await seedFullRow(db);
+
+    db.expect(/SELECT tek_id, current_version, latest_version/).returnsRows(
+      stateRowFromKeyInsert(keyInsert),
+    );
+    db.expect(/SELECT `key_version`, tek_id, status, wrapped_key/).returnsRows(
+      versionRowFromKeyInsert(keyInsert),
+    );
+    db.expect(/INSERT INTO `ee_full_orders`/)
+      .outsideTransaction()
+      .throws(new Error('duplicate primary key'));
+
+    const duplicate = new EeFullOrder();
+    duplicate.uuid = row.uuid;
+    duplicate.revision = row.revision;
+    duplicate.organization = { id: ORG_ID } as EeOrg;
+    duplicate.secret = 'replacement-secret';
+    // hidden is intentionally omitted: an UPSERT would keep the old ciphertext.
+    await expect(
+      (
+        getOrCreateRepository(EeFullOrder).persistence as unknown as {
+          insert(entity: EeFullOrder): Promise<EeFullOrder>;
+        }
+      ).insert(duplicate),
+    ).rejects.toThrow(/duplicate primary key/);
+    db.assertComplete();
+    expect(
+      db.calls.some((call) =>
+        call.sql.includes('UPSERT INTO `ee_full_orders`'),
+      ),
+    ).toBe(false);
+  });
+
+  it('opens an atomic transaction when an active context is not ambient and no {trx} was passed', async () => {
+    const db = createScriptedExecutor();
+    configure(db, 'full', [EeFullOrder]);
+    db.expect(/SELECT tek_id, current_version, latest_version/).returnsRows();
+    db.expect(/INSERT INTO `ee_org_tenant_keys`/)
+      .inTransaction()
+      .returnsRows();
+    db.expect(/INSERT INTO `ee_full_orders`/)
+      .inTransaction()
+      .returnsRows();
+
+    const order = new EeFullOrder();
+    order.organization = { id: ORG_ID } as EeOrg;
+    order.secret = 'detached-context';
+    order.revision = 1;
+    const context = createTransactionContext({
+      transactionId: Symbol('foreign-trx'),
+      trx: db.executor,
+      db: db.executor,
+      ambient: false,
+    });
+    await runWithTransactionContext(context, () => EeFullOrder.save(order));
+    db.assertComplete();
+    expect(db.transactionEvents.map((event) => event.type)).toEqual([
+      'begin',
+      'commit',
+    ]);
+  });
+
+  it('wraps full-mode EEKs with the TEK provider after the data write provider changes', async () => {
+    const db = createScriptedExecutor();
+    const first = authenticatedStubEncryptionStack('full');
+    const secondData = new AuthenticatedStubDataCryptoProvider(
+      'acme.data-full:v2',
+    );
+
+    const applyConfig = (writeData: AuthenticatedStubDataCryptoProvider) => {
+      configureEntities([EeOrg, EeFullOrder], {
+        executor: db.executor,
+        encryption: {
+          mode: 'full',
+          master: {
+            readProviders: [first.master],
+            writeProvider: first.master,
+          },
+          data: {
+            readProviders: [first.data, secondData],
+            writeProvider: writeData,
+          },
+          blindIndex: {
+            readProviders: [first.blindIndex],
+            writeProvider: first.blindIndex,
+          },
+        },
+      });
+    };
+
+    applyConfig(first.data);
+    const { keyInsert } = await seedFullRow(db);
+
+    applyConfig(secondData);
+    db.expect(/SELECT tek_id, current_version, latest_version/).returnsRows(
+      stateRowFromKeyInsert(keyInsert),
+    );
+    db.expect(/SELECT `key_version`, tek_id, status, wrapped_key/).returnsRows(
+      versionRowFromKeyInsert(keyInsert),
+    );
+    db.expect(/INSERT INTO `ee_full_orders`/)
+      .outsideTransaction()
+      .returnsRows();
+    const second = new EeFullOrder();
+    second.organization = { id: ORG_ID } as EeOrg;
+    second.secret = 'provider-switch';
+    second.hidden = 'provider-switch-hidden';
+    second.revision = 1;
+    await EeFullOrder.save(second);
+    db.assertComplete();
+
+    const row: Record<string, any> = {
+      ...rowFromInsert(
+        db.calls
+          .filter((call) => call.sql.includes('INSERT INTO `ee_full_orders`'))
+          .at(-1)!,
+      ),
+      uuid: second.uuid,
+      organizationId: ORG_ID,
+    };
+    const envelope = decodeEnvelope(row._ydb_envelope);
+    expect(envelope.fields.secret.providerId).toBe(secondData.providerId);
+    if (envelope.eek?.wrapping.kind === 'tek') {
+      expect(envelope.eek.wrapping.reference.providerId).toBe(
+        first.data.providerId,
+      );
+    }
+
+    db.expect(/SELECT .* FROM `ee_full_orders`/).returnsRows(row);
+    db.expect(/SELECT `key_version`, tek_id, status, wrapped_key/).returnsRows(
+      versionRowFromKeyInsert(keyInsert),
+    );
+    const found = await EeFullOrder.find({ uuid: row.uuid } as any);
+    db.assertComplete();
+    expect(found?.secret).toBe('provider-switch');
+  });
+
+  it('fails closed when the primary MEK version changes between per-entity wraps', async () => {
+    const db = createScriptedExecutor();
+    const data = authenticatedStubEncryptionStack('shift');
+    const master = new ShiftingMasterProvider();
+    configureEntities([EeEntityOrder], {
+      executor: db.executor,
+      encryption: {
+        mode: 'per-entity',
+        master: { readProviders: [master], writeProvider: master },
+        data: {
+          readProviders: [data.data],
+          writeProvider: data.data,
+        },
+        blindIndex: {
+          readProviders: [data.blindIndex],
+          writeProvider: data.blindIndex,
+        },
+      },
+    });
+    const order = new EeEntityOrder();
+    order.secret = 'shifted-mek';
+    await expect(EeEntityOrder.save(order)).rejects.toThrow(
+      /ENCRYPTION_PROVIDER_INCOMPATIBLE/,
+    );
+    db.assertComplete();
+    expect(db.calls).toHaveLength(0);
+    expect(master.calls).toBe(2);
+  });
+
+  it('decrypts projected encrypted fields and name-only projections', async () => {
+    const db = createScriptedExecutor();
+    configure(db, 'full', [EeFullOrder]);
+    const { row, keyInsert } = await seedFullRow(
+      db,
+      'projected',
+      'lazy-hidden',
+    );
+
+    const partial: Record<string, any> = {
+      uuid: row.uuid,
+      revision: row.revision,
+      organizationId: row.organizationId,
+      secret: row.secret,
+      _ydb_enc_scheme: row._ydb_enc_scheme,
+      _ydb_envelope: row._ydb_envelope,
+    };
+    db.expect(/SELECT .* FROM `ee_full_orders`/).returnsRows(partial);
+    db.expect(/SELECT `key_version`, tek_id, status, wrapped_key/).returnsRows(
+      versionRowFromKeyInsert(keyInsert),
+    );
+    const selected = await EeFullOrder.find({ uuid: row.uuid } as any, {
+      select: ['secret'],
+    });
+    db.assertComplete();
+    expect(selected?.secret).toBe('projected');
+    expect((selected as any)?.hidden).toBeUndefined();
+    const secretSql = db.calls.find((call) =>
+      call.sql.includes('FROM `ee_full_orders`'),
+    )!.sql;
+    for (const column of ['uuid', 'revision', 'organizationId']) {
+      expect(secretSql).toContain(`\`${column}\``);
+    }
+
+    const nameOnly: Record<string, any> = {
+      uuid: row.uuid,
+      revision: row.revision,
+      organizationId: row.organizationId,
+      name: 'projected-name',
+      _ydb_enc_scheme: row._ydb_enc_scheme,
+      _ydb_envelope: row._ydb_envelope,
+    };
+    db.expect(/SELECT .* FROM `ee_full_orders`/).returnsRows(nameOnly);
+    const callsBeforeName = db.calls.length;
+    const byName = await EeFullOrder.find({ uuid: row.uuid } as any, {
+      select: ['name'],
+    });
+    db.assertComplete();
+    expect(byName?.name).toBe('projected-name');
+    expect(
+      db.calls
+        .slice(callsBeforeName)
+        .some((call) => call.sql.includes('status, wrapped_key')),
+    ).toBe(false);
+    const nameSql = db.calls.at(-1)!.sql;
+    for (const column of ['uuid', 'revision', 'organizationId']) {
+      expect(nameSql).toContain(`\`${column}\``);
+    }
+  });
+
+  it('fails lazy decryption when the live primary key is removed', async () => {
+    const db = createScriptedExecutor();
+    configure(db, 'full', [EeFullOrder]);
+    const { row, keyInsert } = await seedFullRow(db);
+    db.expect(/SELECT .* FROM `ee_full_orders`/).returnsRows({ ...row });
+    db.expect(/SELECT `key_version`, tek_id, status, wrapped_key/).returnsRows(
+      versionRowFromKeyInsert(keyInsert),
+    );
+    const found = await EeFullOrder.find({ uuid: row.uuid } as any);
+    delete (found as any).uuid;
+    await expect(found!.decryptField('hidden')).rejects.toThrow(
+      /complete live primary key/,
+    );
+    db.assertComplete();
+  });
+
+  it('validates envelope cache rows without a legacy provider', async () => {
+    const db = createScriptedExecutor();
+    const cache = new CorruptingCache();
+    configure(db, 'full', [EeCachedOrder], { cacheProvider: cache });
+    db.expect(/SELECT tek_id, current_version, latest_version/).returnsRows();
+    db.expect(/INSERT INTO `ee_org_tenant_keys`/)
+      .inTransaction()
+      .returnsRows();
+    db.expect(/INSERT INTO `ee_cached_orders`/)
+      .inTransaction()
+      .returnsRows();
+    const order = new EeCachedOrder();
+    order.organization = { id: ORG_ID } as EeOrg;
+    order.secret = 'cache-secret';
+    await EeCachedOrder.save(order);
+    db.assertComplete();
+    const keyInsert = db.calls.find((call) =>
+      call.sql.includes('INSERT INTO `ee_org_tenant_keys`'),
+    )!;
+    const row: Record<string, any> = {
+      ...rowFromInsert(
+        db.calls.find((call) =>
+          call.sql.includes('INSERT INTO `ee_cached_orders`'),
+        )!,
+      ),
+      uuid: order.uuid,
+      organizationId: ORG_ID,
+    };
+
+    db.expect(/SELECT .* FROM `ee_cached_orders`/).returnsRows(row);
+    db.expect(/SELECT `key_version`, tek_id, status, wrapped_key/).returnsRows(
+      versionRowFromKeyInsert(keyInsert),
+    );
+    await EeCachedOrder.find({ uuid: order.uuid } as any);
+    db.assertComplete();
+
+    await expect(
+      EeCachedOrder.find({ uuid: order.uuid } as any),
+    ).rejects.toThrow(/ENCRYPTION_CACHE_INVALID/);
+    db.assertComplete();
+  });
+
+  it('binds data parameters before mutating a caller-owned transaction', async () => {
+    const db = createScriptedExecutor();
+    configure(db, 'full', [EeFullOrder]);
+    db.expect(/SELECT tek_id, current_version, latest_version/).returnsRows();
+    const order = new EeFullOrder();
+    order.organization = { id: ORG_ID } as EeOrg;
+    order.secret = 'bad-bind';
+    order.revision = 1;
+    (order as any).counter = {};
+    await expect(
+      EeFullOrder.save(order, { trx: db.executor }),
+    ).rejects.toThrow();
+    db.assertComplete();
+    expect(
+      db.calls.some((call) =>
+        call.sql.includes('INSERT INTO `ee_org_tenant_keys`'),
+      ),
+    ).toBe(false);
+  });
+
+  it('accepts the resolved legacy blind-index fallback and hashes the domain preimage', async () => {
+    const db = createScriptedExecutor();
+    const stack = authenticatedStubEncryptionStack('legacy-bi');
+    const blindIndex = new LegacyBlindIndexProvider();
+    configureEntities([EeOrg, EeFullOrder], {
+      executor: db.executor,
+      encryption: {
+        mode: 'full',
+        master: {
+          readProviders: [stack.master],
+          writeProvider: stack.master,
+        },
+        data: {
+          readProviders: [stack.data],
+          writeProvider: stack.data,
+        },
+        legacy: { blindIndexProvider: blindIndex },
+      },
+    });
+    db.expect(/SELECT tek_id, current_version, latest_version/).returnsRows();
+    db.expect(/INSERT INTO `ee_org_tenant_keys`/)
+      .inTransaction()
+      .returnsRows();
+    db.expect(/INSERT INTO `ee_full_orders`/)
+      .inTransaction()
+      .returnsRows();
+    const order = new EeFullOrder();
+    order.organization = { id: ORG_ID } as EeOrg;
+    order.secret = 'fallback-secret';
+    order.hidden = 'fallback-hidden';
+    order.revision = 1;
+    await EeFullOrder.save(order);
+    db.assertComplete();
+    expect(blindIndex.preimages.length).toBeGreaterThanOrEqual(2);
+    for (const preimage of blindIndex.preimages) {
+      expect(preimage).toMatch(/^bd1:6:ee-org:/);
+      expect(preimage).toContain('fallback-');
+    }
+  });
+
+  it('resolves per-entity EEK unwrap through the effective master read set and maps key errors', async () => {
+    const db = createScriptedExecutor();
+    const masterA = new StubMasterKeyProvider('acme.mek-read-a:v1');
+    const masterB = new StubMasterKeyProvider('acme.mek-read-b:v1');
+    const data = new AuthenticatedStubDataCryptoProvider('acme.data-read:v1');
+    const registry = buildEncryptionProviderRegistry({
+      mode: 'per-entity',
+      master: { readProviders: [masterA, masterB], writeProvider: masterB },
+      data: { readProviders: [data], writeProvider: data },
+    } as never);
+    const service = new YdbKeyService({
+      scopeName: 'narrow',
+      store: new YdbTekStore({
+        executor: db.executor,
+        master: masterB,
+        data,
+      }),
+      cache: new YdbTekKeyCache(),
+      registry,
+    });
+    const eekA = {
+      id: 'e1',
+      version: '1',
+      keyFormatId: data.keyFormatId,
+      wrappedKey: 'AA==',
+      wrapping: {
+        kind: 'mek' as const,
+        reference: {
+          providerId: masterA.providerId,
+          mekId: 'm',
+          mekVersion: '1',
+        },
+      },
+    };
+    await expect(
+      service.unwrapEek(
+        eekA,
+        {
+          entityName: 'X',
+          tableName: 'x',
+          primaryKeyValue: 'pk',
+          dataProviderId: data.providerId,
+        },
+        { masterProviders: [masterB] },
+      ),
+    ).rejects.toThrow(/ENCRYPTION_PROVIDER_NOT_REGISTERED/);
+
+    const missing = new MissingMasterProvider('acme.mek-missing:v1');
+    const missingRegistry = buildEncryptionProviderRegistry({
+      mode: 'per-entity',
+      master: { readProviders: [missing], writeProvider: missing },
+      data: { readProviders: [data], writeProvider: data },
+    } as never);
+    const missingService = new YdbKeyService({
+      scopeName: 'missing',
+      store: new YdbTekStore({
+        executor: db.executor,
+        master: missing,
+        data,
+      }),
+      cache: new YdbTekKeyCache(),
+      registry: missingRegistry,
+    });
+    const eekMissing = {
+      ...eekA,
+      wrapping: {
+        kind: 'mek' as const,
+        reference: {
+          providerId: missing.providerId,
+          mekId: 'm',
+          mekVersion: '1',
+        },
+      },
+    };
+    await expect(
+      missingService.unwrapEek(
+        eekMissing,
+        {
+          entityName: 'X',
+          tableName: 'x',
+          primaryKeyValue: 'pk',
+          dataProviderId: data.providerId,
+        },
+        { masterProviders: [missing] },
+      ),
+    ).rejects.toThrow(/ENCRYPTION_KEY_NOT_FOUND/);
+
+    const disabled = new DisabledMasterProvider('acme.mek-disabled:v1');
+    const disabledRegistry = buildEncryptionProviderRegistry({
+      mode: 'per-entity',
+      master: { readProviders: [disabled], writeProvider: disabled },
+      data: { readProviders: [data], writeProvider: data },
+    } as never);
+    const disabledService = new YdbKeyService({
+      scopeName: 'disabled',
+      store: new YdbTekStore({
+        executor: db.executor,
+        master: disabled,
+        data,
+      }),
+      cache: new YdbTekKeyCache(),
+      registry: disabledRegistry,
+    });
+    await expect(
+      disabledService.unwrapEek(
+        {
+          ...eekA,
+          wrapping: {
+            kind: 'mek' as const,
+            reference: {
+              providerId: disabled.providerId,
+              mekId: 'm',
+              mekVersion: '1',
+            },
+          },
+        },
+        {
+          entityName: 'X',
+          tableName: 'x',
+          primaryKeyValue: 'pk',
+          dataProviderId: data.providerId,
+        },
+        { masterProviders: [disabled] },
+      ),
+    ).rejects.toThrow(/ENCRYPTION_KEY_DISABLED/);
+    db.assertComplete();
+  });
+
+  it('keeps ordinary CRUD working for an envelope connection entity without encrypted fields', async () => {
+    const db = createScriptedExecutor();
+    configure(db, 'full', [EePlainAnchor]);
+    db.expect(/UPSERT INTO `ee_plain_anchors`/)
+      .outsideTransaction()
+      .returnsRows();
+    const anchor = new EePlainAnchor();
+    anchor.name = 'plain-anchor';
+    await EePlainAnchor.save(anchor);
+    db.assertComplete();
+    const insert = db.calls.find((call) =>
+      call.sql.includes('UPSERT INTO `ee_plain_anchors`'),
+    )!;
+    expect(insert.sql).not.toContain('_ydb_enc_scheme');
+
+    const row: Record<string, any> = {
+      uuid: anchor.uuid,
+      name: 'plain-anchor',
+      _ydb_enc_scheme: null,
+      _ydb_envelope: null,
+    };
+    db.expect(/SELECT .* FROM `ee_plain_anchors`/).returnsRows(row);
+    const found = await EePlainAnchor.find({ uuid: anchor.uuid } as any);
+    db.assertComplete();
+    expect(found?.name).toBe('plain-anchor');
   });
 });
