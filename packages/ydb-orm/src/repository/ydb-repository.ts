@@ -112,4 +112,16 @@ export class YdbRepository<T extends YdbBaseEntity> {
   ): Promise<void> {
     return this.relations.loadRelations(items, relationNames, options);
   }
+
+  /**
+   * @internal Bulk tenant-move row engine (contract H.2) for the explicit
+   * `moveTenant` job strategy. The job layer owns leases/checkpoints/resume.
+   */
+  createTenantMoveRows(options?: {
+    executor?: import('../core/interfaces.js').YdbExecutor;
+    trx?: import('../core/interfaces.js').YdbExecutor;
+    signal?: AbortSignal;
+  }): import('../encryption/move/tenant-move.js').YdbTenantMoveRows {
+    return this.persistence.createTenantMoveRows(options);
+  }
 }
