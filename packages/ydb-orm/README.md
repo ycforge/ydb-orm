@@ -617,7 +617,8 @@ class Order extends YdbBaseEntity {
   `RELATION_VALUE_REQUIRED`, `RELATION_STORED_VALUE_INCOMPLETE`,
   `RELATION_COMPOSITE_UNSUPPORTED` (класс `YdbRelationError`, `code`).
 - **Схема и dump** — shadow-колонки входят в schema sync, `migration:generate`,
-  `metadata:dump` (формат **version 2**, только декларативные метаданные) и
+  `metadata:dump` (текущий формат — **version 3**, только декларативные
+  метаданные; v2 был историческим форматом, добавившим shadow-колонки) и
   ER-диаграммы. Индексы по физическим shadow-именам разрешены.
 
 Прежняя явная форма (`@YdbColumn('Uuid') organizationId` +
@@ -626,10 +627,12 @@ class Order extends YdbBaseEntity {
 
 #### Обновление
 
-- Формат `metadata:dump` теперь **version 2**. Закоммиченные v1-дампы и
-  потребители старой формы нужно перегенерировать командой
-  `ydb-orm metadata:dump`; v1 и v2 не взаимозаменяемы. Новые опциональные ключи
-  получают только shadow-колонки; объявленные сущности сохраняют свой payload.
+- Формат `metadata:dump` в 2.0.0 — **version 3** (v2 — исторический формат
+  shadow-колонок; v3 добавил tenant-дескрипторы и блок `encryption`).
+  Закоммиченные v1/v2-дампы и потребители старой формы нужно перегенерировать
+  командой `ydb-orm metadata:dump`; версии не взаимозаменяемы. Для
+  shadow-колонок новые опциональные ключи появились ещё в v2; в v3 к ним
+  добавились encryption-поля.
 - Поведение rename-подсказок для таблиц, построенных из метаданных и **без**
   shadow-колонок, не изменилось (подсказки по-прежнему выдаются).
   Неоднозначность возможна только для удалённого shadow-источника, если
@@ -1178,9 +1181,12 @@ Enrollment: сущность включена, если у неё есть `@Ydb
 (`pending|running|completed|failed`), `entity_name`, `table_name`, `keyspace`,
 `tenant_pk`, `strategy`, `target_ref`, `checkpoint`, `lease_owner`,
 `lease_expires_at`, `fencing_token`, `dedupe_key`, `error_code`,
-`error_message`, `created_at`, `updated_at`, `completed_at`, `manifest`.
+`error_message`, `created_at`, `updated_at`, `completed_at`, `manifest`,
+`verification_state`, `rows_processed`, `batches_processed`.
 `checkpoint` — канонический `pk:v1` последней обработанной строки; `target_ref`
-и `manifest` — канонический JSON без ключевого материала.
+и `manifest` — канонический JSON без ключевого материала;
+`verification_state` — чекпоинт проверки завершения, `rows_processed` и
+`batches_processed` — счётчики job-а.
 
 `ydb_encryption_audit`: `audit_id` PK, `operation`, `keyspace`, `tenant_pk`,
 `tek_id`, `tek_version`, `actor`, `at`, `details` (санитизированный JSON).
@@ -1308,8 +1314,13 @@ length-prefix, без коллизий разделителей). Для `per-en
   иначе `ENCRYPTION_TENANT_UNRESOLVED`. Кросс-tenant `$or`/`$in` не
   поддерживается.
 - При `legacy.readFallback: true` равенство ищется по обоим кандидатам:
-  `field_bi IN ($legacy_hash, $tenant_domain_hash)`; при `false` Legacy-строки
-  не читаются и не находятся (явная ошибка, а не частичный результат).
+  `field_bi IN ($legacy_hash, $tenant_domain_hash)`.
+- При `legacy.readFallback: false` legacy-кандидат в поиск **не добавляется**:
+  Legacy-строка просто не совпадает по blind index и может отсутствовать в
+  результатах без ошибки. Это отличается от чтения конкретной Legacy-строки по
+  PK/полному ключу в enrolled-сущности с новым режимом — такое чтение падает
+  `ENCRYPTION_LEGACY_DISABLED`. Оба поведения — осознанная цена выключенного
+  fallback; включайте его на время миграции, пока Legacy-строки ещё нужны.
 - При миграции blind-index провайдера запись идёт только через write-провайдер,
   поиск — по кандидатам всех read-провайдеров и включённых доменов,
   дедуплицированных в параметризованный `IN`. `null` очищает `_bi`.
@@ -1345,18 +1356,23 @@ const job = await manager.rotateTek({
 await job.run({ signal });
 await job.status();
 
-await manager.rewrapMek({ keyspaces: ['org'] });
-await manager.rotateEek({
+// Каждый вызов создаёт job и возвращает handle: без run() работа не начнётся.
+const rewrap = await manager.rewrapMek({ keyspaces: ['org'] });
+await rewrap.run({ signal });
+
+const eekJob = await manager.rotateEek({
   entity: 'Order',
   pk: { id: orderId },
   escrow: { outputPath: './eek.jsonl' },
 });
+await eekJob.run({ signal });
+
 const move = await manager.moveTenant({
   entity: 'Order',
   from: { id: sourceOrganizationId },
   to: { id: targetOrganizationId },
 });
-await move.run();
+await move.run({ signal });
 
 const tenant = { id: organizationId };
 await manager.disableTek({ keyspace: 'org', tenant, tekId, tekVersion: '2' });
@@ -1364,17 +1380,19 @@ await manager.enableTek({ keyspace: 'org', tenant, tekId, tekVersion: '2' });
 await manager.destroyTek({ keyspace: 'org', tenant, tekId, tekVersion: '2', force: true });
 
 await manager.resetJobLeasesAfterRestore({ workersStopped: true });
-const restored = await manager.recoverWithExportedEek({ records, row, fields: ['secret'] });
 ```
 
 > **Ротация и стратегии.** Раздел описывает контракт релиза 2.0.0.
-> Построчное переписывание строк выполняет реализация
-> `YdbEncryptionRotationStrategies`, которая поставляется в составе релиза и
-> подключается через `configureEntities({ encryptionStrategies })`,
+> `rotateTek`, `rewrapMek`, `rotateEek` и `moveTenant` только регистрируют job и
+> возвращают `YdbEncryptionJobHandle`; выполнение запускает `handle.run()`.
+> Построчное переписывание строк выполняют штатные
+> `YdbEncryptionRotationStrategies`, которые входят в релиз и используются
+> менеджером по умолчанию (включая CLI). Собственную реализацию можно подставить
+> через `configureEntities({ encryptionStrategies })`,
 > `createEncryptionManager({ strategies })` или Nest-токен
-> `YDB_ENCRYPTION_STRATEGIES`. Без неё методы `rotateTek`, `rewrapMek`,
-> `rotateEek`, `moveTenant` завершаются `ENCRYPTION_MODE_INVALID` (fail closed),
-> а не выполняют частичную ротацию.
+> `YDB_ENCRYPTION_STRATEGIES` — например, обёртку над корпоративным
+> job-раннером. Менеджер, собранный вручную вообще без стратегий, работает
+> fail closed (`ENCRYPTION_MODE_INVALID`), а не выполняет частичную ротацию.
 
 #### Жизненный цикл TEK
 
@@ -1423,8 +1441,18 @@ const restored = await manager.recoverWithExportedEek({ records, row, fields: ['
   транзакций данных.
 - `kind`: `createMissingTek`, `rotateTek`, `rewrapMek`, `rotateEek`,
   `moveTenant`; `backfillLegacy` зарезервирован и отклоняется в 2.0.0.
-  Повторный `create*`/`rotate*` с тем же `dedupe_key` возвращает существующий
-  pending/running job.
+- Дедупликация зависит от вида и источника:
+  - `createMissingTek` переиспользует pending/running job для того же keyspace и
+    источника: discovery, точного набора явных tenant-ов (порядок не важен) или
+    стабильного `sourceId` потока. Повторный потоковый запрос с тем же
+    `sourceId` **отклоняется**, а не оборачивает новый iterable: продолжить
+    нужно через `reattach: { jobId, sourceId }` (CLI `encryption:job:run --job`
+    с тем же `--tenants-file`/`--from-entity`), чтобы не потерять чекпоинт.
+  - `rotateTek` переиспользует pending/running job для того же
+    keyspace/tenant/strategy.
+  - `rewrapMek`, `rotateEek` и `moveTenant` не дедуплицируются: каждый вызов
+    создаёт новый job (per-row/явные фильтры не входят в идентичность).
+  - `completed`/`failed` job-ы никогда не дедуплицируются.
 
 #### MEK rewrap и EEK rotation
 
@@ -1459,13 +1487,50 @@ wrapped EEK (base64), точную исходную родительскую с�
 
 #### Восстановление
 
-`recoverWithExportedEek()` принимает записи escrow (объекты или JSONL-строки) и
-сырую восстановленную строку с ciphertext/конвертом. EEK распаковывается
-указанным старым родителем (read-only доступ к таблице ключей) или archival
-провайдером; выбранные поля расшифровываются точным историческим
-провайдером/привязкой. Функция ничего не пишет в живые таблицы, не импортирует
-EEK, не делает старый TEK текущим и не обходит отключённый ключ
-(`ENCRYPTION_RECOVERY_INCOMPATIBLE` / `ENCRYPTION_KEY_DISABLED`).
+Восстановление — публичная свободная функция (не метод менеджера):
+
+```ts
+import {
+  buildEncryptionProviderRegistry,
+  recoverWithExportedEek,
+  YdbKeyService,
+  YdbTekKeyCache,
+  YdbTekStore,
+} from '@ycforge/ydb-orm';
+
+const registry = buildEncryptionProviderRegistry(encryption);
+const cache = new YdbTekKeyCache();
+const store = new YdbTekStore({
+  executor,
+  master: stack.master,
+  data: stack.data,
+  keyCache: cache,
+  resolveDescriptor, // (tenantName) => YdbTenantDescriptor
+});
+const keyService = new YdbKeyService({
+  scopeName: 'recovery',
+  store,
+  cache,
+  registry,
+});
+
+const restored = await recoverWithExportedEek(
+  { records, row, fields: ['secret'] },
+  { registry, keyService },
+);
+```
+
+`recoverWithExportedEek(input, deps)` принимает записи escrow (объекты или
+JSONL-строки) и сырую восстановленную строку с ciphertext/конвертом.
+`deps.registry` — реестр провайдеров (из тех же `YdbEncryptionOptions`);
+`deps.keyService` — read-only доступ к таблице ключей (структурно достаточно
+`unwrapEek`) и нужен только для записей, обёрнутых старым TEK: для
+archival-wrapped записей (`wrapping.kind = 'recipient'`) он не требуется.
+EEK распаковывается точным родителем или archival-провайдером; выбранные поля
+расшифровываются историческим провайдером/привязкой. Функция ничего не пишет в
+живые таблицы, не импортирует EEK, не делает старый TEK текущим и не обходит
+отключённый ключ (`ENCRYPTION_RECOVERY_INCOMPATIBLE` /
+`ENCRYPTION_KEY_DISABLED`).
 
 ### CLI
 
@@ -1475,7 +1540,7 @@ EEK, не делает старый TEK текущим и не обходит о
 | ----------------------------- | --------------------------------------------------------- | ------------ | ---- |
 | `encryption:init`             | — (`--dry-run` — план)                                    | DDL          | 0/1  |
 | `encryption:status`           | — (`--keyspace --entity --job --state --json`)            | ничего       | 0/1  |
-| `encryption:verify`           | — (`--entity --keyspace --job --batch-size --json`)       | ничего       | 0/1/2 |
+| `encryption:verify`           | — (`--entity --keyspace --job --batch-size --json`)       | ничего       | 0/1/2/3 |
 | `encryption:tek:create`       | `--keyspace` (+ `--tenant` / `--tenants-file` / `--from-entity`) | данные | 0/1/3/4 |
 | `encryption:tek:rotate`       | `--keyspace --tenant --strategy` (+ `--batch-size --output --rewrap-provider`) | данные | 0/2/3/4 |
 | `encryption:job:run`          | `--job`                                                   | данные       | 0/2/3/4 |
@@ -1498,7 +1563,8 @@ rewrap-eek|reencrypt-data`, `--output <path>`, `--rewrap-provider <id>`,
   канонический `pk:v1` tuple. Некорректный JSON — usage-ошибка (exit 1).
 - `--tenants-file` — UTF-8 JSON Lines, по одной идентичности на строку
   (для `tenant:move` — `{"from":{…},"to":{…}}`), потоково и с ограниченной
-  памятью. Идентификаторы tenant-ов не выводятся в логи.
+  памятью: не более **64 КиБ на строку** и **100 000 записей на поток**;
+  превышение — usage-ошибка. Идентификаторы tenant-ов не выводятся в логи.
 - `--from-entity` — best-effort перечисление tenant-ов по FK одной зависимой
   таблицы; набор заведомо неполный и не заменяет полный реестр внешних tenant-ов.
 - `encryption:job:run` для потокового `createMissingTek` требует тот же
@@ -1508,6 +1574,12 @@ rewrap-eek|reencrypt-data`, `--output <path>`, `--rewrap-provider <id>`,
 - `--dry-run` — только чтения/валидация и печать плана, без DML/DDL.
 - `status`/`verify` не делают DML/DDL; `--json` пишет весь отчёт в stdout,
   диагностика — в stderr; plaintext и ключевой материал не выводятся никогда.
+- `encryption:verify` сканирует страницами в пределах бюджета одного запуска.
+  Если бюджет закончился, а issues нет, отчёт помечен `complete: false`
+  (есть `checkpoint` и `unverifiedRows`), команда возвращает exit **3** и пишет
+  в stderr, что проверка неполная. Это не «чисто»: повторный запуск начинает
+  сканирование **с начала** (чекпоинт между запусками не сохраняется), поэтому
+  для больших таблиц увеличивайте `--batch-size`/запускайте на меньшем scope.
 - `encryption:tek:destroy` требует отключённую нетекущую версию, чистое
   bounded-сканирование зарегистрированных таблиц, отсутствие незавершённых
   job-ов, `--force` и точный токен
@@ -1565,12 +1637,22 @@ ydb-orm encryption:verify --entity Order --json
   версий — нормальное состояние.
 - После restore остановите старые worker-ы, затем выполните
   `encryption:job:reset-leases` / `resetJobLeasesAfterRestore({ workersStopped: true })`
-  (сбрасывает аренду, сохраняет fencing), проверьте `status`/`verify` и
-  возобновляйте только job-ы, чьё восстановленное состояние совпадает с целью.
+  (сбрасывает `lease_owner`/`lease_expires_at`, сохраняет fencing), проверьте
+  `status`/`verify` и возобновляйте только job-ы, чьё восстановленное состояние
+  совпадает с целью. Сброс аренды **не обнаруживает живых worker-ов** и не
+  пытается их фехтовать: остановка старых процессов — обязательное условие
+  оператора, иначе pre-restore worker может продолжить работу со своим
+  сохранённым fencing token.
 - Восстановление в другую БД с другим MEK: старый MEK должен оставаться
   доступным для unwrap до завершения `rewrapMek`.
 - Удаление живых ключей не доказывает стирание из уже созданных backup-ов;
   backup-safe crypto-shredding не обещается.
+
+**Проверяется только на реальном развёртывании (не в CI):** полный
+S3 export/import согласованного набора; restore backup-collection в сохранённую
+restore point (произвольный PITR не предполагается); гонки DDL при нескольких
+репликах. В CI покрыт семантический подмножественный сценарий на уровне таблиц
+и операторский runbook.
 
 #### Ограничения и эксплуатация
 
@@ -2425,12 +2507,16 @@ Read-only команда выгружает метаданные сущност�
 ydb-orm metadata:dump
 ```
 
-Формат версионируется (`format`/`version`); для каждой сущности выгружаются:
+Формат версионируется (`format`/`version`); в 2.0.0 это **version 3**:
+добавлены `tenantDescriptors` (имя, source, keysTable, PK) и блок `encryption`
+сущности (режим, `eekLifetime`, ID провайдеров, `legacy.readFallback`,
+tenant binding, envelope-колонки), а у зашифрованных полей — `domain`.
+Для каждой сущности выгружаются:
 
-- имя класса и таблицы; колонки с YDB-типами (включая synthetic `{field}_bi` blind-index-колонки) и PK с порядком колонок;
+- имя класса и таблицы; колонки с YDB-типами (включая synthetic `{field}_bi` blind-index-колонки, `_ydb_enc_scheme`/`_ydb_envelope` и их `synthetic`/`encryptionRole`) и PK с порядком колонок;
 - связи всех типов: тип, целевая сущность/таблица, join-колонка, обратное свойство (`inverseProperty`), для many-to-many — ссылка на join-таблицу; физические описания join-таблиц — отдельным списком `joinTables` (колонки, типы из фактических PK, владелец);
 - индексы (имя, колонки с учётом порядка, unique) и TTL (колонка, ISO 8601 interval, unit);
-- шифрование без секретов: только декларативные флаги полей (blind index + имя `_bi`-колонки, lazy, aadOverride) и AAD-поля PK; провайдеры, ключи и runtime-материал не экспортируются никогда;
+- шифрование без секретов: режим, `eekLifetime`, ID провайдеров (только строки), tenant binding, envelope-колонки и декларативные флаги полей (blind index + имя `_bi`-колонки, lazy, aadOverride) с AAD-полями PK; инстансы провайдеров, секреты, ключевой и runtime-материал не экспортируются никогда;
 - enum-метаданные (значения в семантическом порядке, storage), JSON-колонки и eager-связи.
 
 Детерминированность: стабильный порядок сущностей (по имени таблицы), колонок, индексов, связей и ключей JSON — повторный запуск даёт побайтово одинаковый вывод. Наследование следует правилам #92/#107: собственные `@YdbIndex`/`@YdbTtl` не наследуются, колонки/PK/шифрование/eager наследуются. Невалидные метаданные (класс без `@YdbEntity`, дубликат таблицы, отсутствие PK, конфликтующие join-таблицы #139, невалидный селектор join-колонки #87, несовместимый TTL) роняют команду с понятной ошибкой до какого-либо вывода.
