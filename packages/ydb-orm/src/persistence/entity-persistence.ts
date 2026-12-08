@@ -25,6 +25,7 @@ import {
 } from '../core/query-cache.js';
 import {
   getActiveTransaction,
+  getTransactionId,
   type ActiveTransactionContext,
 } from '../transaction/transaction-context.js';
 import { getNativeTransaction } from '../core/native-transaction.js';
@@ -392,8 +393,32 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     return this.getEnvelopeAttachment() !== undefined;
   }
 
+  /**
+   * True when `exec` is proven to be the caller's transaction executor:
+   * an explicit `{ trx }` or the active ambient transaction this operation
+   * auto-joined. A non-ambient active context without `{ trx }` leaves `exec`
+   * as the plain DB executor and must not be mistaken for a transaction.
+   */
+  private executorInCallerTransaction(
+    exec: YdbExecutor,
+    options?: QueryOptions,
+  ): boolean {
+    if (options?.trx !== undefined) return true;
+    const active = getActiveTransaction();
+    if (active === undefined || !active.ambient) return false;
+    const identity = getTransactionId(exec);
+    return (
+      identity === getTransactionId(active.trx) ||
+      identity === getTransactionId(active.db)
+    );
+  }
+
   private requireNotEnvelope(operation: string): void {
     if (!this.isEnvelopeEntity()) return;
+    const meta = this.getMeta();
+    // An entity with no encrypted fields has no envelope semantics: ordinary
+    // CRUD must keep working under an envelope-mode connection.
+    if (!meta.encryptedFields.length) return;
     throw new YdbEncryptionError(
       'ENCRYPTION_MODE_INVALID',
       `${operation}() for envelope-encrypted entity ${this.entityClass.name} is not ` +
@@ -842,9 +867,12 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       attached !== undefined &&
       attached.config.mode !== 'legacy'
     ) {
-      const pk =
-        this.pkValueForContext(meta, entity, physicalKey) ??
-        stored.entityPkValue;
+      const pk = this.pkValueForContext(meta, entity, physicalKey);
+      if (pk === undefined) {
+        throw new Error(
+          `Cannot use lazy encrypted field "${field.propertyKey}" without the complete live primary key. Restore the original key before decrypting or saving.`,
+        );
+      }
       const tenant = this.tenantTupleForGuard(entity);
       const entry = stored.envelope?.fields[field.propertyKey];
       return computeEnvelopeLazyFingerprint({
@@ -1098,6 +1126,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       : [result];
 
     const meta = this.getMeta();
+    if (!meta.encryptedFields.length) return;
     const envelope = this.getEnvelopeAttachment();
     const encryptionProvider = this.getEncryptionProvider();
     if (!envelope && !encryptionProvider) return;
@@ -2565,20 +2594,77 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
    * ENCRYPTION_CACHE_INVALID instead of decrypting a corrupted row.
    */
   private assertCachedRowsDecryptable(rows: Record<string, any>[]): void {
-    if (!this.getEncryptionProvider()) return;
     const meta = this.getMeta();
     if (!meta.encryptedFields.length) return;
 
+    const envelope = this.getEnvelopeAttachment();
+    // Legacy-only entities without a configured provider keep their historical
+    // behavior; envelope entities never depend on a legacy provider.
+    if (!this.getEncryptionProvider() && !envelope) return;
+
     const pkColumns = this.getPkFields(meta);
+    const binding = envelope
+      ? (envelope.config.tenantBinding ??
+        (() => {
+          try {
+            return resolveTenantBinding(this.entityClass);
+          } catch {
+            return undefined;
+          }
+        })())
+      : undefined;
+
     for (const row of rows) {
+      const hasScheme = Object.hasOwn(row, ENVELOPE_SCHEME_COLUMN);
+      const scheme = row[ENVELOPE_SCHEME_COLUMN];
+      if (hasScheme && scheme !== null && typeof scheme !== 'string') {
+        throw new YdbEncryptionError(
+          'ENCRYPTION_CACHE_INVALID',
+          `cached row for table "${meta.tableName}" has an invalid envelope scheme`,
+          { table: meta.tableName },
+        );
+      }
+      const envelopeRow = hasScheme && scheme !== null && scheme !== undefined;
+      if (envelopeRow) {
+        const bytes = row[ENVELOPE_COLUMN];
+        if (!(bytes instanceof Uint8Array) || bytes.length === 0) {
+          throw new YdbEncryptionError(
+            'ENCRYPTION_CACHE_INVALID',
+            `cached envelope row for table "${meta.tableName}" has no envelope bytes`,
+            { table: meta.tableName },
+          );
+        }
+        // Envelope rows always need complete record identity, even when the
+        // projection carries no ciphertext (e.g. a name-only projection).
+        for (const column of pkColumns) {
+          if (!Object.hasOwn(row, column)) {
+            throw new YdbEncryptionError(
+              'ENCRYPTION_CACHE_INVALID',
+              `cached row for table "${meta.tableName}" is missing the binding column "${column}"`,
+              { table: meta.tableName, column },
+            );
+          }
+        }
+        if (binding && scheme !== 'per-entity') {
+          for (const column of binding.columns) {
+            if (!Object.hasOwn(row, column.column)) {
+              throw new YdbEncryptionError(
+                'ENCRYPTION_CACHE_INVALID',
+                `cached row for table "${meta.tableName}" is missing the tenant binding column "${column.column}"`,
+                { table: meta.tableName, column: column.column },
+              );
+            }
+          }
+        }
+      }
+
       const present = meta.encryptedFields.filter(
         (ef) =>
           Object.hasOwn(row, ef.propertyKey) &&
           row[ef.propertyKey] !== null &&
           row[ef.propertyKey] !== undefined,
       );
-      // A projection with no encrypted value carries no binding and needs no
-      // identity columns (e.g. `select: ['name']` on an encrypted entity).
+      // A projection with no encrypted value carries no field binding.
       if (!present.length) continue;
 
       // Complete record identity is required for every cached row that does
@@ -3990,36 +4076,45 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       ]);
       const columns = keys.map(quoteIdentifier).join(', ');
       const values = keys.map((k) => `$${k}`).join(', ');
-      const sql = `UPSERT INTO ${quoteIdentifier(tableName)} (${columns}) VALUES (${values})`;
-      const run = async (db: YdbExecutor): Promise<void> => {
+      const sql = `INSERT INTO ${quoteIdentifier(tableName)} (${columns}) VALUES (${values})`;
+      const buildQuery = (db: YdbExecutor): YdbQuery => {
         const query = db([sql] as unknown as TemplateStringsArray);
         this.bindWriteParams(query, data, keys, relationValues, dbSchema);
-        await this.executeQuery(query, options);
+        return query;
       };
 
       const pending = writer.hasPendingKeyFamily(plan);
+      const callerOwned = this.executorInCallerTransaction(exec, options);
       try {
         if (!pending) {
-          await run(exec);
-        } else if (
-          options?.trx !== undefined ||
-          getActiveTransaction() !== undefined
-        ) {
-          // Never open a nested transaction: the caller's transaction owns
-          // atomicity of key state + data row.
+          await this.executeQuery(buildQuery(exec), options);
+        } else if (callerOwned) {
+          // Bind the data parameters BEFORE the first mutation: a binding
+          // failure must not leave committed TEK rows in a caller transaction
+          // that the caller later commits.
+          const query = buildQuery(exec);
+          options?.signal?.throwIfAborted();
           await writer.insertPendingKeyFamily(plan, exec);
-          await run(exec);
+          await this.executeQuery(query, options);
         } else {
           await exec
             .transaction({ isolation: 'serializableReadWrite' })
             .execute(async (trx) => {
+              options?.signal?.throwIfAborted();
               await writer.insertPendingKeyFamily(plan, trx);
-              await run(trx);
+              await this.executeQuery(buildQuery(trx), options);
             });
         }
       } catch (error) {
         writer.release(plan);
-        if (pending && isTekClaimConflict(error) && attempts < 2) {
+        if (
+          pending &&
+          !callerOwned &&
+          isTekClaimConflict(error) &&
+          attempts < 2
+        ) {
+          // A caller-owned transaction must surface the abort so the caller
+          // retries the whole operation in a fresh transaction.
           attempts += 1;
           writer = this.createEnvelopeWriter(exec);
           continue;

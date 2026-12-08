@@ -38,6 +38,12 @@ export function resolveReadProjection(
     for (const column of [ENVELOPE_SCHEME_COLUMN, ENVELOPE_COLUMN]) {
       if (!result.includes(column)) result.push(column);
     }
+    // The reader authenticates every envelope field against the complete
+    // entity PK and AAD binding, even when the projection carries no
+    // encrypted value at all (e.g. a name-only projection).
+    for (const column of [...meta.primaryKeys, ...meta.aadFields]) {
+      if (!result.includes(column)) result.push(column);
+    }
     let binding = attached?.config.tenantBinding;
     if (!binding) {
       try {

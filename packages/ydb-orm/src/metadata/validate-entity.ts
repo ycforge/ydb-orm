@@ -378,7 +378,8 @@ function validateEncryptionConfig(
     }
     if (
       meta.encryptedFields.some((ef) => ef.blindIndex) &&
-      !config.blindIndex
+      !config.blindIndex &&
+      !config.legacy?.blindIndexProvider
     ) {
       issues.push(
         entityIssue(
