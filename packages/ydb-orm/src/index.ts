@@ -410,6 +410,26 @@ export type {
   YdbTenantIdentityInput,
   YdbTenantKeyspaceRef,
 } from './encryption/jobs/job-types.js';
+export { YdbEncryptionManager } from './encryption/runtime/ydb-encryption-manager.js';
+export type {
+  YdbEncryptionEntityStatus,
+  YdbEncryptionKeyVersionStatus,
+  YdbEncryptionKeyspaceStatus,
+  YdbEncryptionManagerDeps,
+  YdbEncryptionManagerOptions,
+  YdbEncryptionMigrationCount,
+  YdbEncryptionRotationStrategies,
+  YdbEncryptionSchemaInspector,
+  YdbEncryptionStatus,
+  YdbEncryptionStatusQuery,
+  YdbEncryptionStrategy,
+  YdbEncryptionStrategyContext,
+  YdbEncryptionStrategyExecutionRequest,
+  YdbEncryptionStrategyJobPreparation,
+  YdbEncryptionStrategyPlan,
+  YdbEncryptionStrategyRequest,
+  YdbEncryptionVerifyQuery,
+} from './encryption/runtime/ydb-encryption-manager.js';
 
 // Test encryption stub moved to a separate package
 // @ycforge/js-dev-tools (see README). Ready-to-use KMS/HMAC providers —
