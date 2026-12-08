@@ -14,6 +14,7 @@ import {
   describeEnvelopeEntityTables,
 } from '../src/encryption/runtime/entity-envelope-access.js';
 import { createScriptedExecutor } from './helpers/ydb-mock.js';
+import { RETIRED_EEK_OWNER_SUFFIX } from '../src/encryption/escrow/jsonl-sink.js';
 import {
   ManagerDocument,
   ORG_PK,
@@ -326,7 +327,11 @@ describe('rotateEek', () => {
       await firstPlan.finalize!();
       db.assertComplete();
 
-      // Resume by manifest only: the persisted path is reopened for append.
+      // Resume by manifest only. Ownership is the durable sidecar, not job
+      // state: the job still has zero committed progress here.
+      await expect(
+        stat(`${path}${RETIRED_EEK_OWNER_SUFFIX}`),
+      ).resolves.toBeDefined();
       // A fresh fixture: the first run decrypted the row object in place.
       const resumedFixture = await fullRow({ data });
       const secondHarness = harness;
@@ -342,8 +347,6 @@ describe('rotateEek', () => {
         prepared: secondPrepared,
         manifest,
       });
-      // A job that already committed a batch reopens its export for append.
-      (resumedJob as { rowsProcessed: number }).rowsProcessed = 2;
       const resumedPlan = await harness.strategies.rotateEek.createHandler({
         context: harness.context,
         job: resumedJob,
@@ -689,8 +692,226 @@ describe('rotateEek', () => {
       ).rejects.toMatchObject({ code: 'ENCRYPTION_ESCROW_WRITE_FAILED' });
       db.assertComplete();
       expect(db.calls.some((call) => ROW_UPDATE.test(call.sql))).toBe(false);
-      // The unrelated file is untouched.
+      // The unrelated file is untouched and no ownership marker is left over.
       expect(await readFile(path, 'utf8')).toBe('{"foreign":true}\n');
+      await expect(
+        stat(`${path}${RETIRED_EEK_OWNER_SUFFIX}`),
+      ).rejects.toThrow();
+
+      // A failed-job retry must still fail closed: state is not ownership.
+      (job as unknown as { state: string }).state = 'failed';
+      const retryFixture = await fullRow({ data });
+      db.expect(ROW_SELECT).inTransaction().returnsRows(retryFixture.row);
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      await expect(
+        db.transaction({ isolation: 'serializableReadWrite' }).execute((trx) =>
+          plan.handler.runBatch({
+            trx,
+            job,
+            batchSize: 100,
+            signal: new AbortController().signal,
+          }),
+        ),
+      ).rejects.toMatchObject({ code: 'ENCRYPTION_ESCROW_WRITE_FAILED' });
+      db.assertComplete();
+      expect(db.calls.some((call) => ROW_UPDATE.test(call.sql))).toBe(false);
+      expect(await readFile(path, 'utf8')).toBe('{"foreign":true}\n');
+      await expect(
+        stat(`${path}${RETIRED_EEK_OWNER_SUFFIX}`),
+      ).rejects.toThrow();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('fails closed when a committed job lost its owned export file', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'rot-escrow-lost-'));
+    const path = join(dir, 'lost.jsonl');
+    try {
+      const db = createScriptedExecutor();
+      const harness = createRotationHarness({ db });
+      const { data, master } = providersOf(harness);
+      const firstFixture = await fullRow({ data });
+      db.expect(ROW_SELECT).inTransaction().returnsRows(firstFixture.row);
+      db.expect(STATE_SELECT)
+        .inTransaction()
+        .returnsRows(stateRow({ current_version: 1n, latest_version: 1n }));
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      const firstPrepared = await prepareRotateEek(harness, db);
+      const firstJob = rotateEekJob({
+        prepared: firstPrepared,
+        manifest: { escrow: { outputPath: path } },
+      });
+      const firstPlan = await harness.strategies.rotateEek.createHandler({
+        context: harness.context,
+        job: firstJob,
+      });
+      db.expect(ROW_SELECT).inTransaction().returnsRows(firstFixture.row);
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      db.expect(ROW_UPDATE).inTransaction().returnsRows({ id: DOC_A });
+      await db
+        .transaction({ isolation: 'serializableReadWrite' })
+        .execute((trx) =>
+          firstPlan.handler.runBatch({
+            trx,
+            job: firstJob,
+            batchSize: 100,
+            signal: new AbortController().signal,
+          }),
+        );
+      await firstPlan.finalize!();
+      db.assertComplete();
+      await expect(stat(path)).resolves.toBeDefined();
+      await rm(path);
+
+      // The job committed a batch: the owned export cannot be recreated.
+      const resumedFixture = await fullRow({ data });
+      db.expect(ROW_SELECT).inTransaction().returnsRows(resumedFixture.row);
+      db.expect(STATE_SELECT)
+        .inTransaction()
+        .returnsRows(stateRow({ current_version: 1n, latest_version: 1n }));
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      const resumedPrepared = await prepareRotateEek(harness, db);
+      const resumedJob = rotateEekJob({
+        prepared: resumedPrepared,
+        manifest: { escrow: { outputPath: path } },
+      });
+      (resumedJob as { rowsProcessed: number }).rowsProcessed = 1;
+      const resumedPlan = await harness.strategies.rotateEek.createHandler({
+        context: harness.context,
+        job: resumedJob,
+      });
+      const updatesBeforeResume = db.calls.filter((call) =>
+        ROW_UPDATE.test(call.sql),
+      ).length;
+      db.expect(ROW_SELECT).inTransaction().returnsRows(resumedFixture.row);
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      await expect(
+        db.transaction({ isolation: 'serializableReadWrite' }).execute((trx) =>
+          resumedPlan.handler.runBatch({
+            trx,
+            job: resumedJob,
+            batchSize: 100,
+            signal: new AbortController().signal,
+          }),
+        ),
+      ).rejects.toMatchObject({ code: 'ENCRYPTION_ESCROW_WRITE_FAILED' });
+      db.assertComplete();
+      expect(db.calls.filter((call) => ROW_UPDATE.test(call.sql))).toHaveLength(
+        updatesBeforeResume,
+      );
+      await expect(stat(path)).rejects.toThrow();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('fails closed when a committed job has no ownership marker', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'rot-escrow-unowned-'));
+    const path = join(dir, 'unowned.jsonl');
+    try {
+      const db = createScriptedExecutor();
+      const harness = createRotationHarness({ db });
+      const { data, master } = providersOf(harness);
+      const firstFixture = await fullRow({ data });
+      db.expect(ROW_SELECT).inTransaction().returnsRows(firstFixture.row);
+      db.expect(STATE_SELECT)
+        .inTransaction()
+        .returnsRows(stateRow({ current_version: 1n, latest_version: 1n }));
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      const firstPrepared = await prepareRotateEek(harness, db);
+      const firstJob = rotateEekJob({
+        prepared: firstPrepared,
+        manifest: { escrow: { outputPath: path } },
+      });
+      const firstPlan = await harness.strategies.rotateEek.createHandler({
+        context: harness.context,
+        job: firstJob,
+      });
+      db.expect(ROW_SELECT).inTransaction().returnsRows(firstFixture.row);
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      db.expect(ROW_UPDATE).inTransaction().returnsRows({ id: DOC_A });
+      await db
+        .transaction({ isolation: 'serializableReadWrite' })
+        .execute((trx) =>
+          firstPlan.handler.runBatch({
+            trx,
+            job: firstJob,
+            batchSize: 100,
+            signal: new AbortController().signal,
+          }),
+        );
+      await firstPlan.finalize!();
+      db.assertComplete();
+      await rm(path);
+      await rm(`${path}${RETIRED_EEK_OWNER_SUFFIX}`);
+
+      const resumedFixture = await fullRow({ data });
+      db.expect(ROW_SELECT).inTransaction().returnsRows(resumedFixture.row);
+      db.expect(STATE_SELECT)
+        .inTransaction()
+        .returnsRows(stateRow({ current_version: 1n, latest_version: 1n }));
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      const resumedPrepared = await prepareRotateEek(harness, db);
+      const resumedJob = rotateEekJob({
+        prepared: resumedPrepared,
+        manifest: { escrow: { outputPath: path } },
+      });
+      (resumedJob as { rowsProcessed: number }).rowsProcessed = 1;
+      const resumedPlan = await harness.strategies.rotateEek.createHandler({
+        context: harness.context,
+        job: resumedJob,
+      });
+      const updatesBeforeResume = db.calls.filter((call) =>
+        ROW_UPDATE.test(call.sql),
+      ).length;
+      db.expect(ROW_SELECT).inTransaction().returnsRows(resumedFixture.row);
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      await expect(
+        db.transaction({ isolation: 'serializableReadWrite' }).execute((trx) =>
+          resumedPlan.handler.runBatch({
+            trx,
+            job: resumedJob,
+            batchSize: 100,
+            signal: new AbortController().signal,
+          }),
+        ),
+      ).rejects.toMatchObject({ code: 'ENCRYPTION_ESCROW_WRITE_FAILED' });
+      db.assertComplete();
+      expect(db.calls.filter((call) => ROW_UPDATE.test(call.sql))).toHaveLength(
+        updatesBeforeResume,
+      );
+      await expect(stat(path)).rejects.toThrow();
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
