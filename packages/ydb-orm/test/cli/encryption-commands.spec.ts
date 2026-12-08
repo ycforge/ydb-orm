@@ -379,7 +379,7 @@ describe('encryption:status', () => {
     expect(text).toContain('the current key version is disabled');
     expect(text).toContain('an MEK provider is not registered');
     expect(text).toContain('a data crypto provider is not registered');
-    expect(text).toContain('job-1 rotateTek pending (not started; resumable)');
+    expect(text).toContain('job-1 rotateTek pending (not started)');
   });
 
   it('issues no DML/DDL (scripted executor)', async () => {
@@ -940,6 +940,55 @@ describe('encryption:tenant:move', () => {
     expect(report.moveSource.resumable).toBe(false);
     expect(captured.stdout.join('\n')).not.toContain('SENTINEL-MOVE-PK');
   });
+
+  it.each([
+    ['pending', 'pending (not started)'],
+    ['failed', 'failed (interrupted)'],
+  ] as const)(
+    'text mode %s heading makes no resumability claim',
+    async (state, label) => {
+      const dir = tempDir();
+      const file = join(dir, 'moves.jsonl');
+      writeFileSync(
+        file,
+        `${JSON.stringify({
+          from: { name: 'public', primaryKeyValue: PK },
+          to: { name: 'public', primaryKeyValue: PK },
+        })}\n`,
+      );
+      const manager = createMockManager({
+        moveTenant: jest.fn(async () =>
+          handle(
+            completedResult({
+              kind: 'moveTenant',
+              state,
+              checkpoint: '["pk:v1",[["id","Uuid","SENTINEL-MOVE-PK"]]]',
+            }),
+          ),
+        ),
+      });
+      const captured = capture();
+
+      await runEncryptionCommand(
+        parseArgs([
+          'encryption:tenant:move',
+          '--entity',
+          'order',
+          '--tenants-file',
+          file,
+        ]),
+        deps(manager, captured.io),
+      );
+
+      // The state label itself must stay neutral: only the explicit
+      // `resumable` field may carry the resumability claim.
+      const heading = captured.stdout[0];
+      expect(heading).toContain(label);
+      expect(heading).not.toMatch(/resumable/i);
+      expect(captured.stdout.join('\n')).toContain('resumable: no');
+      expect(captured.stdout.join('\n')).not.toContain('SENTINEL-MOVE-PK');
+    },
+  );
 });
 
 describe('encryption:job:run', () => {
@@ -1493,6 +1542,38 @@ describe('encryption:verify incomplete budget', () => {
     expect(report.verification.complete).toBe(false);
     expect(captured.stderr.join('\n')).toContain('Verification is incomplete');
     expect(captured.stderr.join('\n')).not.toContain('resume from');
+  });
+
+  it('makes no continuation claim in text stdout or stderr', async () => {
+    const verify = jest
+      .fn<() => Promise<YdbEncryptionVerifyReport>>()
+      .mockResolvedValueOnce({
+        ...cleanVerification(),
+        complete: false,
+        checkpoint: 'cp-1',
+      })
+      .mockResolvedValueOnce({
+        ...cleanVerification(),
+        complete: false,
+        checkpoint: 'cp-2',
+      });
+    const manager = createMockManager({ verify });
+    const captured = capture();
+
+    const code = await runEncryptionCommand(
+      parseArgs(['encryption:verify']),
+      deps(manager, captured.io, { maxVerifyCalls: 2 }),
+    );
+
+    expect(code).toBe(3);
+    const stdout = captured.stdout.join('\n');
+    const stderr = captured.stderr.join('\n');
+    expect(stdout).toContain('Checkpoint: present in this run only');
+    expect(stdout).toContain('a fresh invocation starts from the beginning');
+    expect(stdout).not.toMatch(/continue|rerun|resume|restart/i);
+    expect(stderr).toContain('this run is not clean');
+    expect(stderr).toContain('A fresh invocation starts from the beginning');
+    expect(stderr).not.toMatch(/continue|rerun|resume|restart/i);
   });
 });
 

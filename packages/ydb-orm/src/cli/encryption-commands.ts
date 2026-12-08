@@ -672,7 +672,7 @@ async function runStatus(
   return 0;
 }
 
-/** Scans every page of a bounded/resumable verification. */
+/** Scans every page of a bounded, paged verification. */
 async function runVerify(
   args: CliArgs,
   deps: EncryptionCommandDeps,
@@ -719,7 +719,8 @@ async function runVerify(
   if (!report.complete) {
     io.stderr(
       'Verification is incomplete: the scan budget ended before every table ' +
-        'was read; this run is not clean.',
+        'was read; this run is not clean. A fresh invocation starts from ' +
+        'the beginning.',
     );
   }
   emit(

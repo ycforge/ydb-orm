@@ -181,10 +181,10 @@ export function toCliStatusReport(
 }
 
 const JOB_STATE_LABELS: Record<YdbEncryptionJobState, string> = {
-  pending: 'pending (not started; resumable)',
+  pending: 'pending (not started)',
   running: 'running (lease held by a worker)',
   completed: 'completed',
-  failed: 'failed (interrupted; resumable from the checkpoint)',
+  failed: 'failed (interrupted)',
 };
 
 /** Stable labels of the manager's keyspace issue codes (read-only report). */
@@ -290,7 +290,7 @@ export function renderStatusText(status: YdbEncryptionStatus): string[] {
   return lines;
 }
 
-/** Appends one verification report to another (resumable scans). */
+/** Appends one verification report to another (paged scans). */
 export function mergeVerificationReports(
   target: YdbEncryptionVerification,
   next: YdbEncryptionVerification,
@@ -314,7 +314,8 @@ export function renderVerifyText(report: YdbEncryptionVerifyReport): string[] {
   ];
   if (report.checkpoint !== undefined) {
     lines.push(
-      'Resume checkpoint: present (rerun the same command to continue)',
+      'Checkpoint: present in this run only; a fresh invocation starts from ' +
+        'the beginning',
     );
   }
   for (const issue of report.issues) {
@@ -534,6 +535,10 @@ const ENCRYPTION_CODE_LABELS: ReadonlyMap<string, string> = new Map([
     'a cached raw value is invalid or has no binding column',
   ],
   [
+    'ENCRYPTION_TENANT_MOVE_REQUIRED',
+    'the row must be moved to the target tenant with an explicit move operation',
+  ],
+  [
     'CRYPTO_AUTHENTICATION_FAILED',
     'a provider reported an authentication failure',
   ],
@@ -581,7 +586,12 @@ function describeEncryptionError(error: unknown): string | undefined {
       return sanitizeErrorText(current.message);
     }
     if (current instanceof YdbEncryptionError) {
-      return encryptionCodeText(current.code);
+      // `code` is typed but a JS caller can pass an arbitrary string. Only a
+      // recognized code may be rendered; anything else falls back to the
+      // generic withheld message.
+      return isKnownEncryptionErrorCode(current.code)
+        ? encryptionCodeText(current.code)
+        : undefined;
     }
     const code = (current as Error & { code?: unknown }).code;
     if (typeof code === 'string' && isKnownEncryptionErrorCode(code)) {
