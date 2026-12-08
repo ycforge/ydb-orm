@@ -578,7 +578,14 @@ export class YdbKeyService {
       } else {
         // The exact MEK reference is part of the wrap AAD; rewrap with the
         // resolved reference so the persisted envelope can authenticate it.
-        const referenceOnce = wrappedOnce.mek;
+        // Snapshot the identity as strings first: a provider may return (and
+        // mutate) one shared object, so comparing the second result with the
+        // first call's object could compare that object with itself.
+        const referenceOnce: YdbMasterKeyReference = {
+          providerId: wrappedOnce.mek.providerId,
+          mekId: wrappedOnce.mek.mekId,
+          mekVersion: wrappedOnce.mek.mekVersion,
+        };
         wrapped = await doWrap(referenceOnce);
         if (!sameMasterReference(wrapped.mek, referenceOnce)) {
           generated.keyMaterial.fill(0);

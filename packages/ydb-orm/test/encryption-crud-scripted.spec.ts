@@ -185,6 +185,40 @@ class ShiftingMasterProvider {
   }
 }
 
+/**
+ * Master double without MEK identity that returns (and mutates) the SAME
+ * reference object on every wrap: comparing the second result against the
+ * first call's object would compare an object to itself.
+ */
+class ReusingReferenceMasterProvider {
+  readonly providerId = 'acme.mek-reuse:v1';
+  calls = 0;
+  private readonly reference = {
+    providerId: this.providerId,
+    mekId: 'reuse-mek',
+    mekVersion: '1',
+  };
+
+  wrapKey(request: {
+    keyMaterial: Uint8Array;
+    purpose: 'tek' | 'eek';
+  }): Promise<{
+    wrappedKey: Uint8Array;
+    mek: { providerId: string; mekId: string; mekVersion: string };
+  }> {
+    this.calls += 1;
+    if (this.calls > 1) this.reference.mekVersion = String(this.calls);
+    return Promise.resolve({
+      wrappedKey: new Uint8Array(request.keyMaterial),
+      mek: this.reference,
+    });
+  }
+
+  unwrapKey(): Promise<Uint8Array> {
+    return Promise.reject(new Error('unused'));
+  }
+}
+
 class LegacyBlindIndexProvider {
   readonly preimages: string[] = [];
 
@@ -385,6 +419,51 @@ function stateRowFromKeyInsert(call: {
     created_at: new Date('2026-01-01T00:00:00.000Z'),
     updated_at: new Date('2026-01-01T00:00:00.000Z'),
   };
+}
+
+/**
+ * Seeds one full-mode cached row whose entry is mutated by `mutate` on cache
+ * set, then reads it once (cache miss) so the next read is served from the
+ * corrupted cache entry.
+ */
+async function seedCorruptedCachedRow(
+  db: ReturnType<typeof createScriptedExecutor>,
+  mutate: (rows: Array<Record<string, unknown>>) => void,
+  secret: string,
+): Promise<Record<string, any>> {
+  const cache = new MutatingCache(mutate);
+  configure(db, 'full', [EeCachedOrder], { cacheProvider: cache });
+  db.expect(/SELECT tek_id, current_version, latest_version/).returnsRows();
+  db.expect(/INSERT INTO `ee_org_tenant_keys`/)
+    .inTransaction()
+    .returnsRows();
+  db.expect(/INSERT INTO `ee_cached_orders`/)
+    .inTransaction()
+    .returnsRows();
+  const order = new EeCachedOrder();
+  order.organization = { id: ORG_ID } as EeOrg;
+  order.secret = secret;
+  await EeCachedOrder.save(order);
+  db.assertComplete();
+  const keyInsert = db.calls.find((call) =>
+    call.sql.includes('INSERT INTO `ee_org_tenant_keys`'),
+  )!;
+  const row: Record<string, any> = {
+    ...rowFromInsert(
+      db.calls.find((call) =>
+        call.sql.includes('INSERT INTO `ee_cached_orders`'),
+      )!,
+    ),
+    uuid: order.uuid,
+    organizationId: ORG_ID,
+  };
+  db.expect(/SELECT .* FROM `ee_cached_orders`/).returnsRows(row);
+  db.expect(/SELECT `key_version`, tek_id, status, wrapped_key/).returnsRows(
+    versionRowFromKeyInsert(keyInsert),
+  );
+  await EeCachedOrder.find({ uuid: order.uuid } as any);
+  db.assertComplete();
+  return row;
 }
 
 const ORG_ID = '0b6c2b0e-6d1c-4f07-9b2f-2f4b7a1c3d55';
@@ -1248,6 +1327,38 @@ describe('WS3a scripted insert/read', () => {
     expect(master.calls).toBe(2);
   });
 
+  it('compares a reused MEK reference against a string snapshot between wraps', async () => {
+    const db = createScriptedExecutor();
+    const stack = authenticatedStubEncryptionStack('reuse');
+    const data = new CapturingDataProvider('acme.data-reuse:v1');
+    const master = new ReusingReferenceMasterProvider();
+    configureEntities([EeEntityOrder], {
+      executor: db.executor,
+      encryption: {
+        mode: 'per-entity',
+        master: { readProviders: [master], writeProvider: master },
+        data: {
+          readProviders: [data],
+          writeProvider: data,
+        },
+        blindIndex: {
+          readProviders: [stack.blindIndex],
+          writeProvider: stack.blindIndex,
+        },
+      },
+    });
+    const order = new EeEntityOrder();
+    order.secret = 'reused-mek';
+    await expect(EeEntityOrder.save(order)).rejects.toThrow(
+      /ENCRYPTION_PROVIDER_INCOMPATIBLE/,
+    );
+    db.assertComplete();
+    expect(db.calls).toHaveLength(0);
+    expect(master.calls).toBe(2);
+    expect(data.generated).toHaveLength(1);
+    expect(data.generated[0].every((byte) => byte === 0)).toBe(true);
+  });
+
   it('decrypts projected encrypted fields and name-only projections', async () => {
     const db = createScriptedExecutor();
     configure(db, 'full', [EeFullOrder]);
@@ -1686,6 +1797,46 @@ describe('WS3a scripted insert/read', () => {
     expect(db.transactionEvents.at(-1)?.type).toBe('rollback');
   });
 
+  it('dooms a caller-owned transaction when the post-key failure is undefined', async () => {
+    const db = createScriptedExecutor();
+    configure(db, 'full', [EeFullOrder]);
+    db.expect(/SELECT tek_id, current_version, latest_version/).returnsRows();
+    db.expect(/INSERT INTO `ee_org_tenant_keys`/)
+      .inTransaction()
+      .returnsRows();
+
+    const order = new EeFullOrder();
+    order.organization = { id: ORG_ID } as EeOrg;
+    order.secret = 'undefined-failure';
+    order.revision = 1;
+
+    let caught = false;
+    await expect(
+      db.transaction().execute(async (trx) => {
+        const original = (trx as any).getMockImplementation();
+        (trx as any).mockImplementation((strings: TemplateStringsArray) => {
+          const query = original(strings);
+          if (strings[0].includes('INSERT INTO `ee_full_orders`')) {
+            query.then = (
+              _resolve: unknown,
+              reject: (reason?: unknown) => void,
+            ) => reject(undefined);
+          }
+          return query;
+        });
+        try {
+          await EeFullOrder.save(order, { trx });
+        } catch (error) {
+          expect(error).toBeUndefined();
+          caught = true;
+        }
+      }),
+    ).rejects.toThrow(/failed after key rows/);
+    db.assertComplete();
+    expect(caught).toBe(true);
+    expect(db.transactionEvents.at(-1)?.type).toBe('rollback');
+  });
+
   it('rejects a master that returns a stable but foreign provider id', async () => {
     const db = createScriptedExecutor();
     const data = authenticatedStubEncryptionStack('foreign');
@@ -1820,6 +1971,56 @@ describe('WS3a scripted insert/read', () => {
     await expect(
       EeCachedOrder.find({ uuid: order.uuid } as any),
     ).rejects.toThrow(/ENCRYPTION_CACHE_INVALID/);
+    db.assertComplete();
+  });
+
+  it('rejects a cached scheme that does not match the envelope mode', async () => {
+    const db = createScriptedExecutor();
+    const row = await seedCorruptedCachedRow(
+      db,
+      (rows) => {
+        rows[0]._ydb_enc_scheme = 'per-tenant';
+      },
+      'cache-scheme-mismatch',
+    );
+
+    await expect(EeCachedOrder.find({ uuid: row.uuid } as any)).rejects.toThrow(
+      /ENCRYPTION_CACHE_INVALID/,
+    );
+    db.assertComplete();
+  });
+
+  it('rejects an unsupported cached envelope scheme', async () => {
+    const db = createScriptedExecutor();
+    const row = await seedCorruptedCachedRow(
+      db,
+      (rows) => {
+        rows[0]._ydb_enc_scheme = 'sealed';
+      },
+      'cache-scheme-unsupported',
+    );
+
+    await expect(EeCachedOrder.find({ uuid: row.uuid } as any)).rejects.toThrow(
+      /ENCRYPTION_CACHE_INVALID/,
+    );
+    db.assertComplete();
+  });
+
+  it('rejects a cached envelope that cannot be decoded', async () => {
+    const db = createScriptedExecutor();
+    const row = await seedCorruptedCachedRow(
+      db,
+      (rows) => {
+        rows[0]._ydb_envelope = new TextEncoder().encode(
+          '{"format":"ydb-orm.envelope/v9","mode":"full","fields":{}}',
+        );
+      },
+      'cache-envelope-undecodable',
+    );
+
+    await expect(EeCachedOrder.find({ uuid: row.uuid } as any)).rejects.toThrow(
+      /ENCRYPTION_CACHE_INVALID/,
+    );
     db.assertComplete();
   });
 });

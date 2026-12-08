@@ -2718,6 +2718,33 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
             `cached envelope row for table "${meta.tableName}" has no envelope bytes`,
             { table: meta.tableName },
           );
+        } else {
+          // The scheme column must name a supported mode AND agree with the
+          // decoded envelope; hydration applies the same check, but a corrupted
+          // cache entry has to fail at this boundary with its own code.
+          if (
+            scheme !== 'full' &&
+            scheme !== 'per-tenant' &&
+            scheme !== 'per-entity'
+          ) {
+            throw new YdbEncryptionError(
+              'ENCRYPTION_CACHE_INVALID',
+              `cached row for table "${meta.tableName}" has an unsupported envelope scheme`,
+              { table: meta.tableName },
+            );
+          }
+          const decoded = this.decodeCachedEnvelope(
+            rawEnvelope,
+            meta.tableName,
+          );
+          if (decoded.mode !== scheme) {
+            throw new YdbEncryptionError(
+              'ENCRYPTION_CACHE_INVALID',
+              `cached envelope for table "${meta.tableName}" has mode ` +
+                `"${decoded.mode}" but the scheme column says "${scheme}"`,
+              { table: meta.tableName },
+            );
+          }
         }
       } else if (hasScheme && scheme !== null && typeof scheme !== 'string') {
         throw new YdbEncryptionError(
@@ -2806,6 +2833,26 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
           }
         }
       }
+    }
+  }
+
+  /**
+   * Decodes a cached envelope at the cache boundary. Structural damage is a
+   * cache-integrity failure, so it must surface as ENCRYPTION_CACHE_INVALID
+   * rather than later as ENCRYPTION_ENVELOPE_INVALID during hydration.
+   */
+  private decodeCachedEnvelope(
+    bytes: Uint8Array,
+    tableName: string,
+  ): YdbEnvelopeV1 {
+    try {
+      return decodeEnvelope(bytes);
+    } catch {
+      throw new YdbEncryptionError(
+        'ENCRYPTION_CACHE_INVALID',
+        `cached envelope for table "${tableName}" is not a valid envelope`,
+        { table: tableName },
+      );
     }
   }
 
@@ -4271,6 +4318,9 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       const pending = writer.hasPendingKeyFamily(plan);
       const callerOwned = this.executorInCallerTransaction(exec, options);
       let keyRowsWritten = false;
+      // `doomedFailure` may itself be `undefined` (a rejection without a
+      // reason), so the doomed state is tracked by its own flag.
+      let doomed = false;
       let doomedFailure: unknown;
       if (pending && callerOwned) {
         // A caller-owned transaction can be committed by the caller after a
@@ -4279,7 +4329,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         // the SDK rolls it back instead of committing key rows alone.
         try {
           getNativeTransaction(exec).onCommit(() => {
-            if (doomedFailure !== undefined) {
+            if (doomed) {
               throw doomedFailure instanceof Error
                 ? doomedFailure
                 : new Error(
@@ -4319,6 +4369,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         }
       } catch (error) {
         if (pending && callerOwned && keyRowsWritten) {
+          doomed = true;
           doomedFailure = error;
         }
         writer.release(plan);
