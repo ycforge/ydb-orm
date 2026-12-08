@@ -9,6 +9,7 @@ import {
   encodeComponents,
   requireProviderId,
   requireRawKey,
+  requireWellFormedString,
 } from './crypto/bytes.js';
 import { promiseOf } from './crypto/promise.js';
 
@@ -69,13 +70,7 @@ export class LocalHmacBlindIndexProvider implements YdbEnvelopeBlindIndexProvide
   }
 
   private digest(plaintext: string, context: YdbEncryptionContext): string {
-    if (typeof plaintext !== 'string') {
-      throw new YdbEncryptionProviderError(
-        'CRYPTO_INVALID_KEY_REFERENCE',
-        'blind-index plaintext must be a string',
-        { providerId: this.providerId },
-      );
-    }
+    const text = requireWellFormedString(plaintext, 'blind-index plaintext');
     const domain = this.requireDomain(context);
     const digest = createHmac('sha256', this.#secret)
       .update(
@@ -84,7 +79,7 @@ export class LocalHmacBlindIndexProvider implements YdbEnvelopeBlindIndexProvide
           domain.entityName,
           domain.tableName,
           domain.fieldName,
-          plaintext,
+          text,
         ]),
       )
       .digest();

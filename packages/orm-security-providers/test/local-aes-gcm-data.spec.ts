@@ -148,6 +148,90 @@ describe('LocalAesGcmDataCryptoProvider', () => {
     ).toBe(false);
   });
 
+  it('rejects ill-formed plaintext and authenticated context strings', async () => {
+    const provider = createProvider();
+    const material = key();
+    const context = {
+      entityName: 'Order',
+      tableName: 'orders',
+      fieldName: 'secret',
+    };
+
+    // Unpaired surrogates would otherwise be replaced by U+FFFD: two distinct
+    // plaintexts would produce identical ciphertext bytes.
+    for (const plaintext of ['\uD800', '\uDC00', 'ok\uD800', '\uDC00ok']) {
+      await expect(
+        provider.encrypt(encryptRequest(plaintext, material)),
+      ).rejects.toMatchObject({ code: 'CRYPTO_INVALID_KEY_REFERENCE' });
+    }
+    for (const aad of ['\uD800', 'aad\uDC00', '\uD800suffix']) {
+      await expect(
+        provider.encrypt(encryptRequest('value', material, aad)),
+      ).rejects.toMatchObject({ code: 'CRYPTO_INVALID_KEY_REFERENCE' });
+    }
+
+    // Well-formed look-alikes are accepted, including a real surrogate pair.
+    for (const plaintext of ['\uFFFD', '\uD83D\uDD10 pair']) {
+      const encrypted = await provider.encrypt(
+        encryptRequest(plaintext, material),
+      );
+      await expect(
+        provider.decrypt({
+          ciphertext: encrypted.ciphertext,
+          keyMaterial: material,
+          key: encrypted.key,
+          aad: AAD,
+          context,
+        }),
+      ).resolves.toBe(plaintext);
+    }
+  });
+
+  it('rejects an empty or malformed key format id at construction', () => {
+    for (const keyFormatId of [
+      '',
+      ' ',
+      'with space',
+      '.leading',
+      'a/b',
+      'x'.repeat(129),
+      42,
+    ]) {
+      expect(
+        () =>
+          new LocalAesGcmDataCryptoProvider({
+            providerId: PROVIDER_ID,
+            keyFormatId: keyFormatId as never,
+          }),
+      ).toThrow(YdbEncryptionProviderError);
+    }
+
+    // The documented default still applies when the option is omitted.
+    expect(
+      new LocalAesGcmDataCryptoProvider({ providerId: PROVIDER_ID })
+        .keyFormatId,
+    ).toBe(DEFAULT_LOCAL_KEY_FORMAT_ID);
+  });
+
+  it('rejects a missing parent TEK reference instead of throwing TypeError', async () => {
+    const provider = createProvider();
+
+    for (const parentTek of [undefined, null]) {
+      const error = await provider
+        .unwrapKey({
+          wrappedKey: new Uint8Array(28),
+          parentTek: parentTek as never,
+          parentTekMaterial: key(),
+          aad: AAD,
+        })
+        .catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(YdbEncryptionProviderError);
+      expect((error as YdbEncryptionProviderError).code).toBe(
+        'CRYPTO_INVALID_KEY_REFERENCE',
+      );
+    }
+  });
+
   it('respects an aborted signal in generateKey and encrypt', async () => {
     const provider = createProvider();
     const controller = new AbortController();

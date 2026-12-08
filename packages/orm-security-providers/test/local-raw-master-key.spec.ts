@@ -239,6 +239,58 @@ describe('LocalRawMasterKeyProvider', () => {
     }
   });
 
+  it('rejects ill-formed authenticated context strings before UTF-8 encoding', async () => {
+    const { provider } = createProvider();
+
+    // Unpaired surrogates would otherwise be replaced by U+FFFD and collapse
+    // distinct bindings onto the same AAD bytes.
+    for (const aad of ['\uD800', '\uDC00', 'prefix\uD800', '\uD800suffix']) {
+      await expect(
+        provider.wrapKey(wrapRequest(key(), aad)),
+      ).rejects.toMatchObject({ code: 'CRYPTO_INVALID_KEY_REFERENCE' });
+    }
+
+    // Well-formed strings that look similar are accepted and round-trip.
+    for (const aad of ['\uFFFD', '\uD83D\uDD10']) {
+      const wrapped = await provider.wrapKey(wrapRequest(key(), aad));
+      const unwrapped = await provider.unwrapKey({
+        wrappedKey: wrapped.wrappedKey,
+        mek: wrapped.mek,
+        aad,
+      });
+      expect(unwrapped.byteLength).toBe(32);
+    }
+  });
+
+  it('rejects a missing or malformed MEK reference instead of throwing TypeError', async () => {
+    const { provider } = createProvider();
+    const wrapped = await provider.wrapKey(wrapRequest(key()));
+
+    const brokenReferences = [
+      undefined,
+      null,
+      {},
+      { providerId: '', mekId: 'mek-test', mekVersion: '1' },
+      { providerId: 'test.raw-master:v1', mekId: '', mekVersion: '1' },
+      { providerId: 'test.raw-master:v1', mekId: 'mek-test', mekVersion: '' },
+      { providerId: 42, mekId: 'mek-test', mekVersion: '1' },
+    ];
+
+    for (const mek of brokenReferences) {
+      const error = await provider
+        .unwrapKey({
+          wrappedKey: wrapped.wrappedKey,
+          mek: mek as never,
+          aad: AAD,
+        })
+        .catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(YdbEncryptionProviderError);
+      expect((error as YdbEncryptionProviderError).code).toBe(
+        'CRYPTO_INVALID_KEY_REFERENCE',
+      );
+    }
+  });
+
   it('respects an aborted signal', async () => {
     const { provider } = createProvider();
     const controller = new AbortController();

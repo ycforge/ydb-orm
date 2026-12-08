@@ -165,6 +165,36 @@ describe('LocalHmacBlindIndexProvider', () => {
     }
   });
 
+  it('rejects ill-formed blind-index inputs instead of collapsing them', async () => {
+    const provider = new LocalHmacBlindIndexProvider({
+      providerId: 'test.hmac:v1',
+      secret: secret(),
+    });
+
+    // Unpaired surrogates would otherwise encode to U+FFFD and collide.
+    for (const value of ['\uD800', '\uDC00', 'a\uD800b']) {
+      await expect(provider.hash(value, context())).rejects.toMatchObject({
+        code: 'CRYPTO_INVALID_KEY_REFERENCE',
+      });
+    }
+    await expect(
+      provider.hash('value', context({ tableName: 'x\uD800' })),
+    ).rejects.toMatchObject({ code: 'CRYPTO_INVALID_KEY_REFERENCE' });
+    await expect(
+      provider.hash('value', context({ entityName: '\uDC00' })),
+    ).rejects.toMatchObject({ code: 'CRYPTO_INVALID_KEY_REFERENCE' });
+    await expect(
+      provider.hash('value', context({ fieldName: '\uD800' })),
+    ).rejects.toMatchObject({ code: 'CRYPTO_INVALID_KEY_REFERENCE' });
+
+    // Well-formed look-alikes stay distinct and usable.
+    const replacement = await provider.hash('\uFFFD', context());
+    const emoji = await provider.hash('\uD83D\uDD10', context());
+    expect(replacement).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(emoji).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(emoji).not.toBe(replacement);
+  });
+
   it('never leaks the secret or plaintext through errors', async () => {
     const hmacSecret = secret();
     const provider = new LocalHmacBlindIndexProvider({

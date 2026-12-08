@@ -15,6 +15,8 @@ import {
   randomBytes,
   requireProviderId,
   requireRawKey,
+  requireStableId,
+  requireWellFormedString,
   zeroize,
 } from './crypto/bytes.js';
 import { promiseOf } from './crypto/promise.js';
@@ -49,7 +51,10 @@ export class LocalAesGcmDataCryptoProvider implements YdbDataCryptoProvider {
 
   constructor(options: LocalAesGcmDataCryptoProviderOptions) {
     this.providerId = requireProviderId(options.providerId, 'providerId');
-    this.keyFormatId = options.keyFormatId ?? DEFAULT_LOCAL_KEY_FORMAT_ID;
+    this.keyFormatId = requireStableId(
+      options.keyFormatId ?? DEFAULT_LOCAL_KEY_FORMAT_ID,
+      'keyFormatId',
+    );
   }
 
   generateKey(request: {
@@ -127,7 +132,10 @@ export class LocalAesGcmDataCryptoProvider implements YdbDataCryptoProvider {
         request.keyMaterial,
         'data key material',
       );
-      const plaintext = Buffer.from(request.plaintext, 'utf8');
+      const plaintext = Buffer.from(
+        requireWellFormedString(request.plaintext, 'field plaintext'),
+        'utf8',
+      );
       try {
         return {
           ciphertext: sealAesGcm(plaintext, keyMaterial, request.aad),
@@ -188,9 +196,12 @@ export class LocalAesGcmDataCryptoProvider implements YdbDataCryptoProvider {
    * that keeps the same `keyFormatId`. The canonical wrap AAD (which embeds the
    * exact parent reference) is what authenticates the binding.
    */
-  private assertParentReference(parentTek: YdbTenantKeyReference): void {
+  private assertParentReference(
+    parentTek: YdbTenantKeyReference | undefined | null,
+  ): void {
     if (
       parentTek === undefined ||
+      parentTek === null ||
       typeof parentTek.providerId !== 'string' ||
       parentTek.providerId.length === 0 ||
       typeof parentTek.tekId !== 'string' ||

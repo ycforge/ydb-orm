@@ -11,11 +11,12 @@ export const GCM_IV_BYTES = 12;
 export const GCM_TAG_BYTES = 16;
 
 /**
- * Provider ID shape from the ORM contract (ENC-ID-01). The core registry
- * re-validates the ID at bootstrap; checking it here surfaces typos at
- * construction time instead of at first use.
+ * Stable non-secret identifier shape shared by provider and key-format IDs.
+ *
+ * The core registry re-validates provider IDs at bootstrap; checking the shape
+ * here surfaces typos at construction time instead of at first use.
  */
-const PROVIDER_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const STABLE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
 /** True when the value is a byte array (Buffer included). */
 export function isBytes(value: unknown): value is Uint8Array {
@@ -34,15 +35,20 @@ export function requireRawKey(value: unknown, label: string): Uint8Array {
   return value;
 }
 
-/** Validates a stable provider ID option. */
-export function requireProviderId(value: unknown, label: string): string {
-  if (typeof value !== 'string' || !PROVIDER_ID_PATTERN.test(value)) {
+/** Validates a stable, non-secret identifier (provider ID, key-format ID). */
+export function requireStableId(value: unknown, label: string): string {
+  if (typeof value !== 'string' || !STABLE_ID_PATTERN.test(value)) {
     throw new YdbEncryptionProviderError(
       'CRYPTO_INVALID_KEY_REFERENCE',
-      `${label} must be a stable provider id matching ${String(PROVIDER_ID_PATTERN)}`,
+      `${label} must be a stable id matching ${String(STABLE_ID_PATTERN)}`,
     );
   }
   return value;
+}
+
+/** Validates a stable provider ID option. */
+export function requireProviderId(value: unknown, label: string): string {
+  return requireStableId(value, label);
 }
 
 /** Validates a non-empty opaque identifier (MEK id, version). */
@@ -74,14 +80,55 @@ export function randomBytes(length: number): Uint8Array {
 }
 
 /**
+ * Rejects strings whose UTF-8 encoding would be lossy.
+ *
+ * `Buffer.from(text, 'utf8')` replaces every unpaired UTF-16 surrogate with
+ * U+FFFD. Without this guard, distinct AAD strings, field plaintexts or
+ * blind-index inputs could be encoded to identical bytes and therefore
+ * authenticate/hash as the same value.
+ */
+export function requireWellFormedString(value: unknown, label: string): string {
+  if (typeof value !== 'string') {
+    throw new YdbEncryptionProviderError(
+      'CRYPTO_INVALID_KEY_REFERENCE',
+      `${label} must be a string`,
+    );
+  }
+  for (let index = 0; index < value.length; index += 1) {
+    const unit = value.charCodeAt(index);
+    if (unit >= 0xd800 && unit <= 0xdbff) {
+      const next = value.charCodeAt(index + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) {
+        throw illFormedString(label);
+      }
+      index += 1;
+      continue;
+    }
+    if (unit >= 0xdc00 && unit <= 0xdfff) {
+      throw illFormedString(label);
+    }
+  }
+  return value;
+}
+
+function illFormedString(label: string): YdbEncryptionProviderError {
+  return new YdbEncryptionProviderError(
+    'CRYPTO_INVALID_KEY_REFERENCE',
+    `${label} must be a well-formed UTF-16 string without unpaired surrogates`,
+  );
+}
+
+/**
  * Length-prefixed UTF-8 encoding (`u32be(length) || bytes`) of a component
  * sequence. The prefix removes delimiter ambiguity between components, which
- * matters for blind-index domain separation.
+ * matters for blind-index domain separation; components must be well formed so
+ * the encoding stays injective.
  */
 export function encodeComponents(components: readonly string[]): Buffer {
   const chunks: Buffer[] = [];
   for (const component of components) {
-    const bytes = Buffer.from(component, 'utf8');
+    const text = requireWellFormedString(component, 'encoded component');
+    const bytes = Buffer.from(text, 'utf8');
     const length = Buffer.alloc(4);
     length.writeUInt32BE(bytes.byteLength, 0);
     chunks.push(length, bytes);
@@ -93,16 +140,15 @@ export function encodeComponents(components: readonly string[]): Buffer {
  * AAD bytes of the canonical ORM binding string.
  *
  * The core hands providers one opaque string that may hold arbitrary bytes
- * (the binding encoder emits a latin1 string). UTF-8 is injective on strings,
- * so the mapping stays lossless and deterministic: the ORM passes the identical
- * string on wrap and unwrap, and any difference fails authentication.
+ * (the binding encoder emits a latin1 string). UTF-8 is injective on
+ * well-formed strings, so the mapping stays lossless and deterministic: the ORM
+ * passes the identical string on wrap and unwrap, and any difference fails
+ * authentication. Ill-formed strings are rejected instead of being silently
+ * collapsed to U+FFFD.
  */
 export function encodeAad(aad: string): Buffer {
-  if (typeof aad !== 'string') {
-    throw new YdbEncryptionProviderError(
-      'CRYPTO_INVALID_KEY_REFERENCE',
-      'authenticated context must be a string',
-    );
-  }
-  return Buffer.from(aad, 'utf8');
+  return Buffer.from(
+    requireWellFormedString(aad, 'authenticated context'),
+    'utf8',
+  );
 }

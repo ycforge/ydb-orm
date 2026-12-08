@@ -134,7 +134,25 @@ export class LocalRawMasterKeyProvider implements YdbMasterKeyProvider {
    * foreign provider/MEK/version is a hard failure — never a "current version"
    * fallback (ENC-PROV-01).
    */
-  private assertReference(reference: YdbMasterKeyReference): void {
+  private assertReference(
+    reference: YdbMasterKeyReference | undefined | null,
+  ): void {
+    if (
+      reference === undefined ||
+      reference === null ||
+      typeof reference.providerId !== 'string' ||
+      reference.providerId.length === 0 ||
+      typeof reference.mekId !== 'string' ||
+      reference.mekId.length === 0 ||
+      typeof reference.mekVersion !== 'string' ||
+      reference.mekVersion.length === 0
+    ) {
+      throw new YdbEncryptionProviderError(
+        'CRYPTO_INVALID_KEY_REFERENCE',
+        `MEK reference must carry providerId, mekId and mekVersion (provider "${this.providerId}")`,
+        { providerId: this.providerId },
+      );
+    }
     if (reference.providerId !== this.providerId) {
       throw new YdbEncryptionProviderError(
         'CRYPTO_INVALID_KEY_REFERENCE',
