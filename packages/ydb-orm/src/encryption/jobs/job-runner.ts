@@ -21,6 +21,11 @@ import {
   type YdbJobBatchOutcome,
 } from './job-store.js';
 import { assertKeysetColumns, resolveKeysetPageSize } from './keyset.js';
+import {
+  encodeVerificationProgress,
+  parseVerificationProgress,
+  type YdbVerificationProgress,
+} from './verification-state.js';
 
 /**
  * Job runner (spec §16.1–16.4, contract I.2–I.4).
@@ -247,6 +252,9 @@ export class YdbJobRunner {
       });
     }
 
+    // Progress of an earlier, interrupted verification scan (bound to the data
+    // checkpoint collected below; loaded from the claimed row).
+    let verificationProgress: YdbVerificationProgress | undefined;
     const workerId = this.generateWorkerId();
     const lease = await this.store.claim({
       jobId: options.jobId,
@@ -255,6 +263,12 @@ export class YdbJobRunner {
       ...(options.signal !== undefined ? { signal: options.signal } : {}),
     });
 
+    if (lease.row.verificationState !== undefined) {
+      // A corrupt resume state is fail-closed, before any timer exists.
+      verificationProgress = parseVerificationProgress(
+        lease.row.verificationState,
+      );
+    }
     const leaseController = new AbortController();
     const combined =
       options.signal !== undefined
@@ -339,17 +353,24 @@ export class YdbJobRunner {
 
       if (options.handler.verify !== undefined) {
         const verified = await this.runVerification({
-          job,
+          job: lease.row,
           handler: options.handler,
           ...(checkpoint !== undefined ? { checkpoint } : {}),
           signal: combined,
           maxPages: maxVerificationPages,
-          batchesProcessed,
-          rowsProcessed,
+          progress: verificationProgress,
+          persist: (progress) =>
+            this.store.saveVerificationState({
+              jobId: options.jobId,
+              owner: workerId,
+              fencingToken: lease.fencingToken,
+              state: encodeVerificationProgress(progress),
+            }),
         });
         verification = verified.report;
         if (!verified.complete) {
-          // Verification pages remain: never complete on a partial scan.
+          // Verification pages remain: never complete on a partial scan; the
+          // persisted progress lets the next run() continue the scan.
           return this.summarize(job, {
             batchesProcessed,
             rowsProcessed,
@@ -365,19 +386,27 @@ export class YdbJobRunner {
               `job stays resumable and is not marked completed`,
             { issues: verification.issues.length },
           );
-          const sanitized = sanitizeJobError(error);
-          await this.store.fail({
+          const outcome = await this.recordFailure({
             jobId: options.jobId,
             owner: workerId,
             fencingToken: lease.fencingToken,
             error,
           });
+          if (outcome.state === 'completed') {
+            return this.summarize(job, {
+              batchesProcessed,
+              rowsProcessed,
+              ...(checkpoint !== undefined ? { checkpoint } : {}),
+              state: 'completed',
+              ...(verification !== undefined ? { verification } : {}),
+            });
+          }
           return this.summarize(job, {
             batchesProcessed,
             rowsProcessed,
             ...(checkpoint !== undefined ? { checkpoint } : {}),
             state: 'failed',
-            error: sanitized,
+            error: outcome.error,
             verification,
           });
         }
@@ -409,11 +438,21 @@ export class YdbJobRunner {
           state: 'running',
         });
       }
-      // Reconcile the persisted terminal state before recording anything: a
-      // completion whose response was lost must not be replayed as a failure.
-      const persisted = await this.store.get(options.jobId);
-      if (persisted?.state === 'completed') {
-        return this.summarize(persisted, {
+      // A lease/state violation is terminal for this worker. It is propagated
+      // directly: a read-back must never mask it (nor replace it with a
+      // transport error) — a job completed by another worker is still a lost
+      // lease for this one.
+      if (isLeaseOrStateError(target)) {
+        throw target instanceof Error ? target : new Error(String(target));
+      }
+      const outcome = await this.recordFailure({
+        jobId: options.jobId,
+        owner: workerId,
+        fencingToken: lease.fencingToken,
+        error: target,
+      });
+      if (outcome.state === 'completed') {
+        return this.summarize(job, {
           batchesProcessed,
           rowsProcessed,
           ...(checkpoint !== undefined ? { checkpoint } : {}),
@@ -421,43 +460,14 @@ export class YdbJobRunner {
           ...(verification !== undefined ? { verification } : {}),
         });
       }
-      if (!isLeaseOrStateError(target)) {
-        if (persisted?.state === 'failed') {
-          // The failure transition already committed (e.g. lost response).
-          return this.summarize(job, {
-            batchesProcessed,
-            rowsProcessed,
-            ...(checkpoint !== undefined ? { checkpoint } : {}),
-            state: 'failed',
-            error:
-              persisted.errorCode !== undefined
-                ? {
-                    code: persisted.errorCode,
-                    message: persisted.errorMessage ?? persisted.errorCode,
-                  }
-                : sanitizeJobError(target),
-            ...(verification !== undefined ? { verification } : {}),
-          });
-        }
-        // Record the sanitized failure under the fenced transition; if the
-        // lease was lost meanwhile, the transition itself rejects.
-        const sanitized = sanitizeJobError(target);
-        await this.store.fail({
-          jobId: options.jobId,
-          owner: workerId,
-          fencingToken: lease.fencingToken,
-          error: target,
-        });
-        return this.summarize(job, {
-          batchesProcessed,
-          rowsProcessed,
-          ...(checkpoint !== undefined ? { checkpoint } : {}),
-          state: 'failed',
-          error: sanitized,
-          ...(verification !== undefined ? { verification } : {}),
-        });
-      }
-      throw target instanceof Error ? target : new Error(String(target));
+      return this.summarize(job, {
+        batchesProcessed,
+        rowsProcessed,
+        ...(checkpoint !== undefined ? { checkpoint } : {}),
+        state: 'failed',
+        error: outcome.error,
+        ...(verification !== undefined ? { verification } : {}),
+      });
     } finally {
       finished = true;
       if (heartbeatHandle !== undefined) {
@@ -509,8 +519,8 @@ export class YdbJobRunner {
         lastError = error;
         if (input.signal.aborted) throw error;
         if (isLeaseOrStateError(error)) {
-          const reconciled = await this.store.get(input.jobId);
-          if (reconciled?.state === 'completed') return { done: true };
+          // Terminal for this worker: propagate directly, never reconciled
+          // against another worker's state.
           throw error;
         }
         const persisted = await this.store.get(input.jobId);
@@ -549,8 +559,10 @@ export class YdbJobRunner {
 
   /**
    * Runs verification pages until the handler reports a complete scan or the
-   * per-run page budget is exhausted. Page results are disjoint, so counters
-   * are summed and issues appended; coverage limitations are deduplicated.
+   * per-run page budget is exhausted. Progress (cursor, counters, findings) is
+   * persisted under the job fence after every page that does not immediately
+   * complete cleanly, so a later `run()` continues the scan instead of
+   * restarting at page one.
    */
   private async runVerification(input: {
     job: YdbEncryptionJobRow;
@@ -558,8 +570,8 @@ export class YdbJobRunner {
     checkpoint?: string;
     signal: AbortSignal;
     maxPages: number;
-    batchesProcessed: number;
-    rowsProcessed: number;
+    progress?: YdbVerificationProgress;
+    persist: (progress: YdbVerificationProgress) => Promise<void>;
   }): Promise<{ report: YdbEncryptionVerification; complete: boolean }> {
     if (input.handler.verify === undefined) {
       return fail(
@@ -568,19 +580,37 @@ export class YdbJobRunner {
       );
     }
     const verify = input.handler.verify.bind(input.handler);
-    let checkedRows = 0;
-    let okRows = 0;
-    const issues: YdbEncryptionVerification['issues'] = [];
-    const coverageLimitations: string[] = [];
-    let verificationCheckpoint: string | undefined;
-    let truncated = false;
+    const fresh = (): YdbVerificationProgress => ({
+      ...(input.checkpoint !== undefined
+        ? { checkpoint: input.checkpoint }
+        : {}),
+      complete: false,
+      clean: true,
+      checkedRows: 0,
+      okRows: 0,
+      issues: [],
+      coverageLimitations: [],
+    });
+    // Verification progress is only valid for the data position it was
+    // collected at; anything else is stale and restarts from scratch.
+    let progress: YdbVerificationProgress =
+      input.progress !== undefined &&
+      input.progress.checkpoint === input.checkpoint
+        ? input.progress
+        : fresh();
 
     const report = (): YdbEncryptionVerification => ({
-      checkedRows,
-      okRows,
-      issues,
-      coverageLimitations,
+      checkedRows: progress.checkedRows,
+      okRows: progress.okRows,
+      issues: progress.issues,
+      coverageLimitations: progress.coverageLimitations,
     });
+
+    if (progress.complete) {
+      // A previous run finished the scan (clean or dirty) but did not record
+      // the terminal transition.
+      return { report: report(), complete: true };
+    }
 
     for (let page = 0; page < input.maxPages; page += 1) {
       if (input.signal.aborted) {
@@ -591,8 +621,8 @@ export class YdbJobRunner {
         ...(input.checkpoint !== undefined
           ? { checkpoint: input.checkpoint }
           : {}),
-        ...(verificationCheckpoint !== undefined
-          ? { verificationCheckpoint }
+        ...(progress.cursor !== undefined
+          ? { verificationCheckpoint: progress.cursor }
           : {}),
         signal: input.signal,
       });
@@ -610,39 +640,111 @@ export class YdbJobRunner {
           'verification handler returned an invalid page result',
         );
       }
-      checkedRows += result.checkedRows;
-      okRows += result.okRows;
-      const room = MAX_VERIFICATION_ISSUES - issues.length;
-      if (result.issues.length > Math.max(room, 0)) truncated = true;
-      if (room > 0) issues.push(...result.issues.slice(0, room));
+
+      const mergedIssues = [...progress.issues, ...result.issues];
+      let truncated = false;
+      if (mergedIssues.length > MAX_VERIFICATION_ISSUES) {
+        mergedIssues.length = MAX_VERIFICATION_ISSUES;
+        truncated = true;
+      }
+      const coverageLimitations = [...progress.coverageLimitations];
       for (const limitation of result.coverageLimitations) {
         if (!coverageLimitations.includes(limitation)) {
           coverageLimitations.push(limitation);
         }
       }
-      if (result.complete) {
-        if (truncated) {
-          coverageLimitations.push(
-            `Verification stopped recording issues after ${MAX_VERIFICATION_ISSUES}.`,
-          );
-        }
-        return { report: report(), complete: true };
+      if (truncated) {
+        const note = `Verification stopped recording issues after ${MAX_VERIFICATION_ISSUES}.`;
+        if (!coverageLimitations.includes(note)) coverageLimitations.push(note);
       }
-      if (result.checkpoint === undefined) {
+      if (!result.complete && result.checkpoint === undefined) {
         return fail(
           'ENCRYPTION_JOB_STATE_INVALID',
           'verification page is incomplete but returned no resume checkpoint',
         );
       }
-      verificationCheckpoint = result.checkpoint;
+
+      progress = {
+        ...(input.checkpoint !== undefined
+          ? { checkpoint: input.checkpoint }
+          : {}),
+        ...(result.complete
+          ? progress.cursor !== undefined
+            ? { cursor: progress.cursor }
+            : {}
+          : { cursor: result.checkpoint }),
+        complete: result.complete,
+        clean: mergedIssues.length === 0,
+        checkedRows: progress.checkedRows + result.checkedRows,
+        okRows: progress.okRows + result.okRows,
+        issues: mergedIssues,
+        coverageLimitations,
+      };
+
+      if (progress.complete && progress.clean) {
+        // Nothing left to remember: completion follows immediately.
+        return { report: report(), complete: true };
+      }
+      await input.persist(progress);
+      if (progress.complete) {
+        return { report: report(), complete: true };
+      }
     }
-    // Bounded page budget reached: pages remain, so the job stays resumable.
-    if (truncated) {
-      coverageLimitations.push(
-        `Verification stopped recording issues after ${MAX_VERIFICATION_ISSUES}.`,
-      );
-    }
+    // Bounded page budget reached: pages remain, so the job stays resumable
+    // from the persisted progress.
     return { report: report(), complete: false };
+  }
+
+  /**
+   * Shared failure path of batch and verification failures: `fail()` under the
+   * fence, with read-back reconciliation when its response is lost. A
+   * transition recorded under a different fencing token means this worker is
+   * stale and is reported as a lost lease.
+   */
+  private async recordFailure(input: {
+    jobId: string;
+    owner: string;
+    fencingToken: string;
+    error: unknown;
+  }): Promise<
+    | { state: 'failed'; error: { code: string; message: string } }
+    | { state: 'completed' }
+  > {
+    const sanitized = sanitizeJobError(input.error, { jobId: input.jobId });
+    try {
+      await this.store.fail(input);
+      return { state: 'failed', error: sanitized };
+    } catch (error) {
+      let persisted: YdbEncryptionJobRow | null;
+      try {
+        persisted = await this.store.get(input.jobId);
+      } catch {
+        // A read-back failure must not mask the failure-write error.
+        throw error;
+      }
+      if (persisted?.state === 'failed') {
+        if (persisted.fencingToken !== input.fencingToken) {
+          return fail(
+            'ENCRYPTION_JOB_LEASE_LOST',
+            `job "${input.jobId}" failed under another fencing token`,
+          );
+        }
+        return {
+          state: 'failed',
+          error:
+            persisted.errorCode !== undefined
+              ? {
+                  code: persisted.errorCode,
+                  message: persisted.errorMessage ?? persisted.errorCode,
+                }
+              : sanitized,
+        };
+      }
+      if (persisted?.state === 'completed') {
+        return { state: 'completed' };
+      }
+      throw error;
+    }
   }
 
   /**
