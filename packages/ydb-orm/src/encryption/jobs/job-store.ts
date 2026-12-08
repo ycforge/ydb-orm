@@ -79,6 +79,13 @@ export const RUNNABLE_JOB_KINDS: readonly YdbEncryptionJobKind[] = [
   'moveTenant',
 ];
 
+/**
+ * Job kinds whose completion requires the I.7 verification scan: every kind
+ * that rewrites entity rows. `createMissingTek` only creates key state.
+ */
+export const VERIFICATION_REQUIRED_JOB_KINDS: readonly YdbEncryptionJobKind[] =
+  ['rotateTek', 'rewrapMek', 'rotateEek', 'moveTenant'];
+
 /** Physical column order of the job table (contract E.2). */
 const JOB_COLUMNS = [
   'job_id',

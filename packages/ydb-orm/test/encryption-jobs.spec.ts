@@ -8,10 +8,14 @@ import {
 } from '../src/encryption/jobs/job-store.js';
 import { YdbAuditStore } from '../src/encryption/keys/audit-store.js';
 import { YdbJobRunner } from '../src/encryption/jobs/job-runner.js';
-import type { YdbJobRunHandler } from '../src/encryption/jobs/job-runner.js';
+import type {
+  YdbJobRunHandler,
+  YdbJobVerificationResult,
+} from '../src/encryption/jobs/job-runner.js';
 import { createScriptedExecutor } from './helpers/ydb-mock.js';
 import {
   abortedTransactionError,
+  commitError,
   unavailableError,
 } from './helpers/ydb-responses.js';
 
@@ -83,6 +87,20 @@ function createStore(db = createScriptedExecutor()) {
     now: () => NOW,
   });
   return { db, store };
+}
+
+/** Clean, complete verification page used by runner tests. */
+function cleanVerification(
+  overrides: Partial<YdbJobVerificationResult> = {},
+): YdbJobVerificationResult {
+  return {
+    checkedRows: 0,
+    okRows: 0,
+    issues: [],
+    coverageLimitations: [],
+    complete: true,
+    ...overrides,
+  };
 }
 
 describe('YdbJobStore.createJob', () => {
@@ -610,6 +628,7 @@ describe('YdbJobRunner', () => {
         }
         return Promise.resolve({ done: true });
       },
+      verify: () => Promise.resolve(cleanVerification()),
     };
     const runner = new YdbJobRunner({
       store,
@@ -635,6 +654,348 @@ describe('YdbJobRunner', () => {
     });
     const complete = db.calls.find((call) => COMPLETE_UPDATE.test(call.sql))!;
     expect(value(complete.params.checkpoint)).toBe(CHECKPOINT);
+  });
+
+  it('rejects a verification-required job without a verifier before claiming it', async () => {
+    const { db, store } = createStore();
+    db.expect(SELECT_JOB).outsideTransaction().returnsRows(jobRow());
+    const runner = new YdbJobRunner({ store, timers: silentTimers });
+    await expect(
+      runner.run({
+        jobId: 'job-1',
+        checkpointColumns: CHECKPOINT_COLUMNS,
+        handler: { runBatch: () => Promise.resolve({ done: true }) },
+      }),
+    ).rejects.toMatchObject({ code: 'ENCRYPTION_JOB_STATE_INVALID' });
+    db.assertComplete();
+    // Fails before the claim: no lease, no data writes.
+    expect(db.calls).toHaveLength(1);
+  });
+
+  it('starts from the claimed checkpoint, not the pre-claim read', async () => {
+    const { db, store } = createStore();
+    const seen: Array<string | undefined> = [];
+
+    // Pre-claim read has no checkpoint; another worker advances it before the
+    // claim, so the claim result is the authoritative resume position.
+    db.expect(SELECT_JOB).outsideTransaction().returnsRows(jobRow());
+    db.expect(SELECT_JOB)
+      .inTransaction()
+      .returnsRows(jobRow({ checkpoint: CHECKPOINT }));
+    db.expect(CLAIM_UPDATE).inTransaction().returnsRows({ fencing_token: 1n });
+    db.expect(SELECT_JOB)
+      .inTransaction()
+      .returnsRows(
+        jobRow({
+          state: 'running',
+          checkpoint: CHECKPOINT,
+          fencing_token: 1n,
+          lease_owner: 'worker-1',
+        }),
+      );
+    db.expect(TERMINAL_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
+    db.expect(COMPLETE_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
+
+    const handler: YdbJobRunHandler = {
+      runBatch(input) {
+        seen.push(input.checkpoint);
+        return Promise.resolve({ done: true });
+      },
+      verify: () => Promise.resolve(cleanVerification()),
+    };
+    const runner = new YdbJobRunner({
+      store,
+      timers: silentTimers,
+      generateWorkerId: () => 'worker-1',
+    });
+    const result = await runner.run({
+      jobId: 'job-1',
+      checkpointColumns: CHECKPOINT_COLUMNS,
+      handler,
+    });
+
+    db.assertComplete();
+    expect(seen).toEqual([CHECKPOINT]);
+    expect(result.state).toBe('completed');
+  });
+
+  it('keeps the job resumable while verification pages remain', async () => {
+    const { db, store } = createStore();
+    db.expect(SELECT_JOB).outsideTransaction().returnsRows(jobRow());
+    db.expect(SELECT_JOB).inTransaction().returnsRows(jobRow());
+    db.expect(CLAIM_UPDATE).inTransaction().returnsRows({ fencing_token: 1n });
+    db.expect(SELECT_JOB)
+      .inTransaction()
+      .returnsRows(
+        jobRow({
+          state: 'running',
+          fencing_token: 1n,
+          lease_owner: 'worker-1',
+        }),
+      );
+    db.expect(TERMINAL_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
+
+    const handler: YdbJobRunHandler = {
+      runBatch: () => Promise.resolve({ done: true }),
+      verify: () =>
+        Promise.resolve(
+          cleanVerification({
+            checkedRows: 40,
+            okRows: 40,
+            complete: false,
+            checkpoint: 'verification-page-2',
+          }),
+        ),
+    };
+    const runner = new YdbJobRunner({
+      store,
+      timers: silentTimers,
+      generateWorkerId: () => 'worker-1',
+    });
+    const result = await runner.run({
+      jobId: 'job-1',
+      checkpointColumns: CHECKPOINT_COLUMNS,
+      handler,
+      maxVerificationPages: 1,
+    });
+
+    db.assertComplete();
+    // No issues, but the scan is incomplete: the job must not complete.
+    expect(result.state).toBe('running');
+    expect(result.verification?.checkedRows).toBe(40);
+    expect(db.calls.some((call) => COMPLETE_UPDATE.test(call.sql))).toBe(false);
+  });
+
+  it('completes only after a full paginated verification', async () => {
+    const { db, store } = createStore();
+    const checkpoints: Array<string | undefined> = [];
+    let pages = 0;
+
+    db.expect(SELECT_JOB).outsideTransaction().returnsRows(jobRow());
+    db.expect(SELECT_JOB).inTransaction().returnsRows(jobRow());
+    db.expect(CLAIM_UPDATE).inTransaction().returnsRows({ fencing_token: 1n });
+    db.expect(SELECT_JOB)
+      .inTransaction()
+      .returnsRows(
+        jobRow({
+          state: 'running',
+          fencing_token: 1n,
+          lease_owner: 'worker-1',
+        }),
+      );
+    db.expect(TERMINAL_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
+    db.expect(COMPLETE_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
+
+    const handler: YdbJobRunHandler = {
+      runBatch: () => Promise.resolve({ done: true }),
+      verify: (input) => {
+        checkpoints.push(input.verificationCheckpoint);
+        pages += 1;
+        if (pages === 1) {
+          return Promise.resolve(
+            cleanVerification({
+              checkedRows: 5,
+              okRows: 5,
+              complete: false,
+              checkpoint: 'page-2',
+              coverageLimitations: ['raw SQL rows are outside this proof'],
+            }),
+          );
+        }
+        return Promise.resolve(
+          cleanVerification({
+            checkedRows: 7,
+            okRows: 7,
+            complete: true,
+            coverageLimitations: ['raw SQL rows are outside this proof'],
+          }),
+        );
+      },
+    };
+    const runner = new YdbJobRunner({
+      store,
+      timers: silentTimers,
+      generateWorkerId: () => 'worker-1',
+    });
+    const result = await runner.run({
+      jobId: 'job-1',
+      checkpointColumns: CHECKPOINT_COLUMNS,
+      handler,
+      maxVerificationPages: 5,
+    });
+
+    db.assertComplete();
+    expect(checkpoints).toEqual([undefined, 'page-2']);
+    expect(result.state).toBe('completed');
+    expect(result.verification).toEqual({
+      checkedRows: 12,
+      okRows: 12,
+      issues: [],
+      coverageLimitations: ['raw SQL rows are outside this proof'],
+    });
+  });
+
+  it('reconciles a completion whose response was lost', async () => {
+    const { db, store } = createStore();
+    db.expect(SELECT_JOB).outsideTransaction().returnsRows(jobRow());
+    db.expect(SELECT_JOB).inTransaction().returnsRows(jobRow());
+    db.expect(CLAIM_UPDATE).inTransaction().returnsRows({ fencing_token: 1n });
+    db.expect(SELECT_JOB)
+      .inTransaction()
+      .returnsRows(
+        jobRow({
+          state: 'running',
+          fencing_token: 1n,
+          lease_owner: 'worker-1',
+        }),
+      );
+    db.expect(TERMINAL_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
+    db.expect(COMPLETE_UPDATE).inTransaction().throws(unavailableError());
+    // Reconciliation read: the completion actually committed.
+    db.expect(SELECT_JOB)
+      .outsideTransaction()
+      .returnsRows(jobRow({ state: 'completed', fencing_token: 1n }));
+
+    const handler: YdbJobRunHandler = {
+      runBatch: () => Promise.resolve({ done: true }),
+      verify: () => Promise.resolve(cleanVerification()),
+    };
+    const runner = new YdbJobRunner({
+      store,
+      timers: silentTimers,
+      generateWorkerId: () => 'worker-1',
+    });
+    const result = await runner.run({
+      jobId: 'job-1',
+      checkpointColumns: CHECKPOINT_COLUMNS,
+      handler,
+    });
+
+    db.assertComplete();
+    expect(result.state).toBe('completed');
+    // A lost response must never produce a failure transition.
+    expect(db.calls.some((call) => FAIL_UPDATE.test(call.sql))).toBe(false);
+  });
+
+  it('does not replay a failure transition that already committed', async () => {
+    const { db, store } = createStore();
+    db.expect(SELECT_JOB).outsideTransaction().returnsRows(jobRow());
+    db.expect(SELECT_JOB).inTransaction().returnsRows(jobRow());
+    db.expect(CLAIM_UPDATE).inTransaction().returnsRows({ fencing_token: 1n });
+    db.expect(SELECT_JOB)
+      .inTransaction()
+      .returnsRows(
+        jobRow({
+          state: 'running',
+          fencing_token: 1n,
+          lease_owner: 'worker-1',
+        }),
+      );
+    db.expect(BATCH_UPDATE).inTransaction().throws(unavailableError());
+    // Batch reconciliation, then the failure path both read the persisted
+    // failed state: the transition already committed.
+    const failedRow = jobRow({
+      state: 'failed',
+      fencing_token: 1n,
+      lease_owner: null,
+      error_code: 'ENCRYPTION_PROVIDER_MIGRATION_INCOMPLETE',
+      error_message: 'ENCRYPTION_PROVIDER_MIGRATION_INCOMPLETE: issues=1',
+    });
+    db.expect(SELECT_JOB).outsideTransaction().returnsRows(failedRow);
+    db.expect(SELECT_JOB).outsideTransaction().returnsRows(failedRow);
+
+    const handler: YdbJobRunHandler = {
+      runBatch: () =>
+        Promise.resolve({
+          done: false,
+          checkpoint: CHECKPOINT,
+          rowsProcessed: 1,
+        }),
+      verify: () => Promise.resolve(cleanVerification()),
+    };
+    const runner = new YdbJobRunner({
+      store,
+      timers: silentTimers,
+      generateWorkerId: () => 'worker-1',
+      maxBatchAttempts: 1,
+    });
+    const result = await runner.run({
+      jobId: 'job-1',
+      checkpointColumns: CHECKPOINT_COLUMNS,
+      handler,
+    });
+
+    db.assertComplete();
+    expect(result.state).toBe('failed');
+    expect(result.error).toEqual({
+      code: 'ENCRYPTION_PROVIDER_MIGRATION_INCOMPLETE',
+      message: 'ENCRYPTION_PROVIDER_MIGRATION_INCOMPLETE: issues=1',
+    });
+    expect(db.calls.some((call) => FAIL_UPDATE.test(call.sql))).toBe(false);
+  });
+
+  it('terminates on an SDK-wrapped lease loss without recording a failure', async () => {
+    const { db, store } = createStore();
+    let batches = 0;
+
+    db.expect(SELECT_JOB).outsideTransaction().returnsRows(jobRow());
+    db.expect(SELECT_JOB).inTransaction().returnsRows(jobRow());
+    db.expect(CLAIM_UPDATE).inTransaction().returnsRows({ fencing_token: 1n });
+    db.expect(SELECT_JOB)
+      .inTransaction()
+      .returnsRows(
+        jobRow({
+          state: 'running',
+          fencing_token: 1n,
+          lease_owner: 'worker-1',
+        }),
+      );
+    db.expect(BATCH_UPDATE)
+      .inTransaction()
+      .throws(
+        commitError(
+          new YdbEncryptionError(
+            'ENCRYPTION_JOB_LEASE_LOST',
+            'job "job-1" lease lost during batch',
+          ),
+        ),
+      );
+    // Batch reconciliation and the failure path both see a live job.
+    const liveRow = jobRow({
+      state: 'running',
+      fencing_token: 1n,
+      lease_owner: 'worker-1',
+    });
+    db.expect(SELECT_JOB).outsideTransaction().returnsRows(liveRow);
+    db.expect(SELECT_JOB).outsideTransaction().returnsRows(liveRow);
+
+    const handler: YdbJobRunHandler = {
+      runBatch() {
+        batches += 1;
+        return Promise.resolve({
+          done: false,
+          checkpoint: CHECKPOINT,
+          rowsProcessed: 1,
+        });
+      },
+      verify: () => Promise.resolve(cleanVerification()),
+    };
+    const runner = new YdbJobRunner({
+      store,
+      timers: silentTimers,
+      generateWorkerId: () => 'worker-1',
+    });
+    await expect(
+      runner.run({
+        jobId: 'job-1',
+        checkpointColumns: CHECKPOINT_COLUMNS,
+        handler,
+      }),
+    ).rejects.toMatchObject({ code: 'ENCRYPTION_JOB_LEASE_LOST' });
+
+    db.assertComplete();
+    expect(batches).toBe(1);
+    expect(db.calls.some((call) => FAIL_UPDATE.test(call.sql))).toBe(false);
   });
 
   it('reconciles an unknown commit outcome by adopting the persisted checkpoint', async () => {
@@ -693,11 +1054,13 @@ describe('YdbJobRunner', () => {
         }
         return Promise.resolve({ done: true });
       },
+      verify: () => Promise.resolve(cleanVerification()),
     };
     const runner = new YdbJobRunner({
       store,
       timers: silentTimers,
       generateWorkerId: () => 'worker-1',
+      maxBatchAttempts: 1,
     });
     const result = await runner.run({
       jobId: 'job-1',
@@ -739,6 +1102,16 @@ describe('YdbJobRunner', () => {
           }),
         );
     }
+    // The failure path reconciles the persisted state before recording.
+    db.expect(SELECT_JOB)
+      .outsideTransaction()
+      .returnsRows(
+        jobRow({
+          state: 'running',
+          fencing_token: 1n,
+          lease_owner: 'worker-1',
+        }),
+      );
     db.expect(FAIL_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
 
     const handler: YdbJobRunHandler = {
@@ -748,6 +1121,7 @@ describe('YdbJobRunner', () => {
           checkpoint: CHECKPOINT,
           rowsProcessed: 1,
         }),
+      verify: () => Promise.resolve(cleanVerification()),
     };
     const runner = new YdbJobRunner({
       store,
@@ -807,6 +1181,7 @@ describe('YdbJobRunner', () => {
           rowsProcessed: 2,
         });
       },
+      verify: () => Promise.resolve(cleanVerification()),
     };
     const runner = new YdbJobRunner({
       store,
@@ -865,6 +1240,7 @@ describe('YdbJobRunner', () => {
             },
           ],
           coverageLimitations: [],
+          complete: true,
         }),
     };
     const runner = new YdbJobRunner({

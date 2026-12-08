@@ -13,13 +13,14 @@ import type {
 } from './job-types.js';
 import {
   RUNNABLE_JOB_KINDS,
+  VERIFICATION_REQUIRED_JOB_KINDS,
   YdbJobStore,
   sanitizeJobError,
   type JobCheckpointColumns,
   type YdbEncryptionJobRow,
   type YdbJobBatchOutcome,
 } from './job-store.js';
-import { resolveKeysetPageSize } from './keyset.js';
+import { assertKeysetColumns, resolveKeysetPageSize } from './keyset.js';
 
 /**
  * Job runner (spec §16.1–16.4, contract I.2–I.4).
@@ -41,6 +42,8 @@ import { resolveKeysetPageSize } from './keyset.js';
  */
 
 const MAX_BATCH_ATTEMPTS = 3;
+const MAX_VERIFICATION_PAGES = 10;
+const MAX_VERIFICATION_ISSUES = 1000;
 
 /** Batch work of one strategy implementation (deferred workstreams). */
 export interface YdbJobBatchRunInput {
@@ -53,18 +56,37 @@ export interface YdbJobBatchRunInput {
   signal?: AbortSignal;
 }
 
+/** One bounded verification page request (contract I.7). */
+export interface YdbJobVerificationInput {
+  job: YdbEncryptionJobRow;
+  /** Data checkpoint after the last batch. */
+  checkpoint?: string;
+  /** Resume pointer returned by the previous verification page. */
+  verificationCheckpoint?: string;
+  signal?: AbortSignal;
+}
+
+/**
+ * Result of one verification page. Counters cover that page only; the runner
+ * accumulates pages, so a verifier may stop at a bounded page budget and
+ * continue from `checkpoint`.
+ */
+export interface YdbJobVerificationResult extends YdbEncryptionVerification {
+  /** True only when every registered table was scanned to the end. */
+  complete: boolean;
+  /** Resume pointer while `complete` is false. */
+  checkpoint?: string;
+}
+
 export interface YdbJobRunHandler {
   /** Processes at most `batchSize` rows; `done: true` ends the job. */
   runBatch(input: YdbJobBatchRunInput): Promise<YdbJobBatchOutcome>;
   /**
-   * Completion verification (contract I.7). When present and any issue is
-   * found, the job is failed instead of completed (spec §16.4 step 5).
+   * Completion verification (contract I.7). Mandatory for every kind in
+   * VERIFICATION_REQUIRED_JOB_KINDS; returning `complete: false` keeps the job
+   * resumable instead of completing it.
    */
-  verify?(input: {
-    job: YdbEncryptionJobRow;
-    checkpoint?: string;
-    signal?: AbortSignal;
-  }): Promise<YdbEncryptionVerification>;
+  verify?(input: YdbJobVerificationInput): Promise<YdbJobVerificationResult>;
 }
 
 /** Injectable timer API: tests drive heartbeats without real waiting. */
@@ -105,9 +127,9 @@ export interface YdbJobRunOptions {
   leaseMs?: number;
   /** Default 30_000 ms; must be strictly below `leaseMs`. */
   heartbeatMs?: number;
+  /** Verification pages per run (default 10); remaining pages stay resumable. */
+  maxVerificationPages?: number;
   signal?: AbortSignal;
-  /** Completion verification switch (default: whenever `handler.verify` exists). */
-  verify?: boolean;
 }
 
 function fail(
@@ -184,6 +206,15 @@ export class YdbJobRunner {
         `heartbeat interval (${heartbeatMs} ms) must be below the lease duration (${leaseMs} ms)`,
       );
     }
+    assertKeysetColumns(options.checkpointColumns);
+    const maxVerificationPages =
+      options.maxVerificationPages ?? MAX_VERIFICATION_PAGES;
+    if (!Number.isInteger(maxVerificationPages) || maxVerificationPages < 1) {
+      return fail(
+        'ENCRYPTION_JOB_STATE_INVALID',
+        `maxVerificationPages must be a positive integer (got ${JSON.stringify(options.maxVerificationPages)})`,
+      );
+    }
 
     const job = await this.store.get(options.jobId);
     if (!job) {
@@ -196,6 +227,16 @@ export class YdbJobRunner {
       return fail(
         'ENCRYPTION_JOB_STATE_INVALID',
         `job kind "${job.kind}" cannot be run in 2.0.0`,
+      );
+    }
+    if (
+      VERIFICATION_REQUIRED_JOB_KINDS.includes(job.kind) &&
+      options.handler.verify === undefined
+    ) {
+      // I.7 verification is not optional for row-rewriting jobs.
+      return fail(
+        'ENCRYPTION_JOB_STATE_INVALID',
+        `job kind "${job.kind}" requires a verification handler; refusing to run without one`,
       );
     }
     if (job.state === 'completed') {
@@ -244,7 +285,9 @@ export class YdbJobRunner {
         });
     }, heartbeatMs);
 
-    let checkpoint = job.checkpoint;
+    // Start from the CLAIMED row: another worker may have advanced the
+    // checkpoint between the pre-claim read and the claim itself.
+    let checkpoint = lease.row.checkpoint;
     let batchesProcessed = 0;
     let rowsProcessed = 0;
     let verification: YdbEncryptionVerification | undefined;
@@ -294,12 +337,27 @@ export class YdbJobRunner {
         });
       }
 
-      if (options.handler.verify !== undefined && options.verify !== false) {
-        verification = await options.handler.verify({
+      if (options.handler.verify !== undefined) {
+        const verified = await this.runVerification({
           job,
+          handler: options.handler,
           ...(checkpoint !== undefined ? { checkpoint } : {}),
           signal: combined,
+          maxPages: maxVerificationPages,
+          batchesProcessed,
+          rowsProcessed,
         });
+        verification = verified.report;
+        if (!verified.complete) {
+          // Verification pages remain: never complete on a partial scan.
+          return this.summarize(job, {
+            batchesProcessed,
+            rowsProcessed,
+            ...(checkpoint !== undefined ? { checkpoint } : {}),
+            state: 'running',
+            verification,
+          });
+        }
         if (verification.issues.length > 0) {
           const error = new YdbEncryptionError(
             'ENCRYPTION_PROVIDER_MIGRATION_INCOMPLETE',
@@ -325,7 +383,7 @@ export class YdbJobRunner {
         }
       }
 
-      await this.store.complete({
+      await this.completeWithReconciliation({
         jobId: options.jobId,
         owner: workerId,
         fencingToken: lease.fencingToken,
@@ -351,7 +409,36 @@ export class YdbJobRunner {
           state: 'running',
         });
       }
+      // Reconcile the persisted terminal state before recording anything: a
+      // completion whose response was lost must not be replayed as a failure.
+      const persisted = await this.store.get(options.jobId);
+      if (persisted?.state === 'completed') {
+        return this.summarize(persisted, {
+          batchesProcessed,
+          rowsProcessed,
+          ...(checkpoint !== undefined ? { checkpoint } : {}),
+          state: 'completed',
+          ...(verification !== undefined ? { verification } : {}),
+        });
+      }
       if (!isLeaseOrStateError(target)) {
+        if (persisted?.state === 'failed') {
+          // The failure transition already committed (e.g. lost response).
+          return this.summarize(job, {
+            batchesProcessed,
+            rowsProcessed,
+            ...(checkpoint !== undefined ? { checkpoint } : {}),
+            state: 'failed',
+            error:
+              persisted.errorCode !== undefined
+                ? {
+                    code: persisted.errorCode,
+                    message: persisted.errorMessage ?? persisted.errorCode,
+                  }
+                : sanitizeJobError(target),
+            ...(verification !== undefined ? { verification } : {}),
+          });
+        }
         // Record the sanitized failure under the fenced transition; if the
         // lease was lost meanwhile, the transition itself rejects.
         const sanitized = sanitizeJobError(target);
@@ -399,6 +486,7 @@ export class YdbJobRunner {
   }): Promise<YdbJobBatchOutcome> {
     let lastError: unknown;
     for (let attempt = 1; attempt <= this.maxBatchAttempts; attempt += 1) {
+      const startCheckpoint = input.checkpoint;
       try {
         return await this.store.commitBatch({
           jobId: input.jobId,
@@ -436,6 +524,18 @@ export class YdbJobRunner {
         }
         input.onCheckpointAdopted(persisted.checkpoint);
         input.checkpoint = persisted.checkpoint;
+        if (
+          persisted.checkpoint !== undefined &&
+          persisted.checkpoint !== startCheckpoint
+        ) {
+          // The batch committed but the response was lost: confirmed
+          // checkpoint advancement is progress, not a failed attempt.
+          return {
+            done: false,
+            checkpoint: persisted.checkpoint,
+            rowsProcessed: 0,
+          };
+        }
       }
     }
     throw lastError instanceof Error
@@ -445,6 +545,124 @@ export class YdbJobRunner {
             ? 'encryption job batch failed'
             : `encryption job batch failed: ${typeof lastError}`,
         );
+  }
+
+  /**
+   * Runs verification pages until the handler reports a complete scan or the
+   * per-run page budget is exhausted. Page results are disjoint, so counters
+   * are summed and issues appended; coverage limitations are deduplicated.
+   */
+  private async runVerification(input: {
+    job: YdbEncryptionJobRow;
+    handler: YdbJobRunHandler;
+    checkpoint?: string;
+    signal: AbortSignal;
+    maxPages: number;
+    batchesProcessed: number;
+    rowsProcessed: number;
+  }): Promise<{ report: YdbEncryptionVerification; complete: boolean }> {
+    if (input.handler.verify === undefined) {
+      return fail(
+        'ENCRYPTION_JOB_STATE_INVALID',
+        `job "${input.job.jobId}" requires a verification handler`,
+      );
+    }
+    const verify = input.handler.verify.bind(input.handler);
+    let checkedRows = 0;
+    let okRows = 0;
+    const issues: YdbEncryptionVerification['issues'] = [];
+    const coverageLimitations: string[] = [];
+    let verificationCheckpoint: string | undefined;
+    let truncated = false;
+
+    const report = (): YdbEncryptionVerification => ({
+      checkedRows,
+      okRows,
+      issues,
+      coverageLimitations,
+    });
+
+    for (let page = 0; page < input.maxPages; page += 1) {
+      if (input.signal.aborted) {
+        return { report: report(), complete: false };
+      }
+      const result = await verify({
+        job: input.job,
+        ...(input.checkpoint !== undefined
+          ? { checkpoint: input.checkpoint }
+          : {}),
+        ...(verificationCheckpoint !== undefined
+          ? { verificationCheckpoint }
+          : {}),
+        signal: input.signal,
+      });
+      if (
+        typeof result?.complete !== 'boolean' ||
+        !Number.isInteger(result.checkedRows) ||
+        result.checkedRows < 0 ||
+        !Number.isInteger(result.okRows) ||
+        result.okRows < 0 ||
+        !Array.isArray(result.issues) ||
+        !Array.isArray(result.coverageLimitations)
+      ) {
+        return fail(
+          'ENCRYPTION_JOB_STATE_INVALID',
+          'verification handler returned an invalid page result',
+        );
+      }
+      checkedRows += result.checkedRows;
+      okRows += result.okRows;
+      const room = MAX_VERIFICATION_ISSUES - issues.length;
+      if (result.issues.length > Math.max(room, 0)) truncated = true;
+      if (room > 0) issues.push(...result.issues.slice(0, room));
+      for (const limitation of result.coverageLimitations) {
+        if (!coverageLimitations.includes(limitation)) {
+          coverageLimitations.push(limitation);
+        }
+      }
+      if (result.complete) {
+        if (truncated) {
+          coverageLimitations.push(
+            `Verification stopped recording issues after ${MAX_VERIFICATION_ISSUES}.`,
+          );
+        }
+        return { report: report(), complete: true };
+      }
+      if (result.checkpoint === undefined) {
+        return fail(
+          'ENCRYPTION_JOB_STATE_INVALID',
+          'verification page is incomplete but returned no resume checkpoint',
+        );
+      }
+      verificationCheckpoint = result.checkpoint;
+    }
+    // Bounded page budget reached: pages remain, so the job stays resumable.
+    if (truncated) {
+      coverageLimitations.push(
+        `Verification stopped recording issues after ${MAX_VERIFICATION_ISSUES}.`,
+      );
+    }
+    return { report: report(), complete: false };
+  }
+
+  /**
+   * `complete()` with unknown-outcome reconciliation: a completion that
+   * committed while the response was lost must not be reported as a failure.
+   */
+  private async completeWithReconciliation(input: {
+    jobId: string;
+    owner: string;
+    fencingToken: string;
+    checkpoint?: string;
+    checkpointColumns: JobCheckpointColumns;
+  }): Promise<void> {
+    try {
+      await this.store.complete(input);
+    } catch (error) {
+      const persisted = await this.store.get(input.jobId);
+      if (persisted?.state === 'completed') return;
+      throw error;
+    }
   }
 
   private summarize(
