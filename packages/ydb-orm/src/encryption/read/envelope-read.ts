@@ -83,8 +83,12 @@ function invalid(detail: string): never {
   throw new YdbEncryptionError('ENCRYPTION_ENVELOPE_INVALID', detail);
 }
 
-function mismatch(detail: string): never {
-  throw new YdbEncryptionError('ENCRYPTION_TENANT_BINDING_MISMATCH', detail);
+function mismatch(entityName: string, category: string): never {
+  throw new YdbEncryptionError(
+    'ENCRYPTION_TENANT_BINDING_MISMATCH',
+    `tenant binding mismatch for ${entityName} (${category})`,
+    { entity: entityName },
+  );
 }
 
 function zeroize(material: Uint8Array): void {
@@ -176,9 +180,7 @@ export class YdbEnvelopeReader {
     }
     const raw = rawTenantIdentity(binding, row);
     if (!raw) {
-      return mismatch(
-        `row of ${this.entityClass.name} is missing its complete tenant foreign-key tuple`,
-      );
+      return mismatch(this.entityClass.name, 'incomplete raw tenant tuple');
     }
     return raw;
   }
@@ -188,18 +190,13 @@ export class YdbEnvelopeReader {
     raw: RawTenantIdentity,
   ): { name: string; primaryKeyValue: string } {
     if (!envelope.tenant) {
-      return mismatch(
-        `envelope of ${this.entityClass.name} has no tenant binding`,
-      );
+      return mismatch(this.entityClass.name, 'missing envelope tenant');
     }
     if (
       envelope.tenant.name !== raw.name ||
       envelope.tenant.primaryKeyValue !== raw.primaryKeyValue
     ) {
-      return mismatch(
-        `raw tenant (${raw.name}, ${raw.primaryKeyValue}) does not match envelope tenant ` +
-          `(${envelope.tenant.name}, ${envelope.tenant.primaryKeyValue})`,
-      );
+      return mismatch(this.entityClass.name, 'raw row does not match envelope');
     }
     return envelope.tenant;
   }
@@ -229,6 +226,23 @@ export class YdbEnvelopeReader {
     options?: { signal?: AbortSignal },
   ): Promise<void> {
     const envelope = this.decodeRowEnvelope(row);
+
+    // A projection may carry the envelope while omitting other ciphertext
+    // columns. Only projected fields are decrypted; an envelope entry whose
+    // column is present must still hold bytes in a DB-fidelity row.
+    const projected: string[] = [];
+    for (const name of Object.keys(envelope.fields)) {
+      if (!Object.hasOwn(row, name)) continue;
+      if (!(row[name] instanceof Uint8Array)) {
+        return invalid(
+          `envelope defines field "${name}" but the stored ciphertext is not bytes`,
+        );
+      }
+      projected.push(name);
+    }
+    const decryptable = projected.filter((name) => !this.fieldMeta(name).lazy);
+    if (!decryptable.length) return;
+
     const pk = entityPkTuple(this.entityClass, row);
     if (!pk) {
       return invalid(
@@ -241,33 +255,22 @@ export class YdbEnvelopeReader {
       tenant = this.verifyEnvelopeTenant(envelope, raw);
     }
 
-    const names = Object.keys(envelope.fields);
-    const decryptable = names.filter((name) => !this.fieldMeta(name).lazy);
-    if (!decryptable.length) return;
     const material = await this.resolveRowMaterial(
       row,
       envelope,
-      names,
+      projected,
       pk,
       tenant,
       options,
     );
     try {
-      for (const name of names) {
-        const ef = this.fieldMeta(name);
-        if (ef.lazy) continue;
-        const ciphertext = row[name];
-        if (!(ciphertext instanceof Uint8Array)) {
-          return invalid(
-            `envelope defines field "${name}" but the stored ciphertext is not bytes`,
-          );
-        }
+      for (const name of decryptable) {
         row[name] = await this.decryptEntry({
           source: row,
           envelope,
           entry: envelope.fields[name],
           name,
-          ciphertext,
+          ciphertext: row[name] as Uint8Array,
           pk,
           tenant,
           material,
@@ -277,6 +280,9 @@ export class YdbEnvelopeReader {
       }
     } finally {
       zeroize(material.eek);
+      for (const resolved of material.tek.values()) {
+        zeroize(resolved.material);
+      }
     }
   }
 
@@ -311,7 +317,8 @@ export class YdbEnvelopeReader {
       tenant = this.instanceTenant(instance);
       if (!tenant) {
         return mismatch(
-          `lazy field "${field.propertyKey}" of ${this.entityClass.name} lost its tenant tuple`,
+          this.entityClass.name,
+          `lazy field "${field.propertyKey}" lost its tenant tuple`,
         );
       }
       if (
@@ -320,7 +327,8 @@ export class YdbEnvelopeReader {
         envelope.tenant.primaryKeyValue !== tenant.primaryKeyValue
       ) {
         return mismatch(
-          `lazy field "${field.propertyKey}" tenant tuple does not match its envelope`,
+          this.entityClass.name,
+          `lazy field "${field.propertyKey}" tenant tuple differs from the envelope`,
         );
       }
     }
@@ -347,6 +355,9 @@ export class YdbEnvelopeReader {
       });
     } finally {
       zeroize(material.eek);
+      for (const resolved of material.tek.values()) {
+        zeroize(resolved.material);
+      }
     }
   }
 
@@ -376,7 +387,12 @@ export class YdbEnvelopeReader {
           primaryKeyValue: pk,
           ...(dataProviderId !== undefined ? { dataProviderId } : {}),
         },
-        options,
+        {
+          ...options,
+          ...(this.config.master?.read !== undefined
+            ? { masterProviders: this.config.master.read }
+            : {}),
+        },
       );
       return { eek: unwrapped, tek };
     }
@@ -393,7 +409,8 @@ export class YdbEnvelopeReader {
         parent.tenantPrimaryKeyValue !== tenant.primaryKeyValue
       ) {
         return mismatch(
-          `EEK parent TEK tenant does not match the row tenant of ${this.entityClass.name}`,
+          this.entityClass.name,
+          'EEK parent TEK tenant differs from the row tenant',
         );
       }
       const unwrapped = await this.keyService.unwrapEek(
@@ -404,7 +421,12 @@ export class YdbEnvelopeReader {
           primaryKeyValue: pk,
           ...(tenant !== undefined ? { tenant } : {}),
         },
-        options,
+        {
+          ...options,
+          ...(this.config.data?.read !== undefined
+            ? { dataProviders: this.config.data.read }
+            : {}),
+        },
       );
       return { eek: unwrapped, tek };
     }
@@ -440,7 +462,8 @@ export class YdbEnvelopeReader {
         reference.tenantPrimaryKeyValue !== tenant.primaryKeyValue
       ) {
         return mismatch(
-          `field TEK reference tenant does not match the row tenant of ${this.entityClass.name}`,
+          this.entityClass.name,
+          'field TEK reference tenant differs from the row tenant',
         );
       }
       const cacheKey = `${reference.tekId}:${reference.tekVersion}`;

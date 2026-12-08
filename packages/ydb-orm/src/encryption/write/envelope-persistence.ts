@@ -65,16 +65,10 @@ export interface YdbEnvelopeWriterDeps {
   buildAadFields(source: Record<string, unknown>): Record<string, string>;
 }
 
-interface PlanSecrets {
-  eekMaterial?: Uint8Array;
-  pendingTekMaterial?: Uint8Array;
-}
-
 interface PendingKeyFamily {
   prepared: PreparedTenantKeyFamily;
 }
 
-const planSecrets = new WeakMap<object, PlanSecrets>();
 const planKeyFamilies = new WeakMap<object, PendingKeyFamily>();
 
 function fail(
@@ -200,6 +194,19 @@ export class YdbEnvelopeWriter {
     instance: Record<string, unknown>,
     options: YdbEnvelopeInsertOptions,
   ): Promise<YdbEnvelopeWritePlan> {
+    const owned: Uint8Array[] = [];
+    try {
+      return await this.buildInsertPlan(instance, options, owned);
+    } finally {
+      for (const material of owned) zeroize(material);
+    }
+  }
+
+  private async buildInsertPlan(
+    instance: Record<string, unknown>,
+    options: YdbEnvelopeInsertOptions,
+    owned: Uint8Array[],
+  ): Promise<YdbEnvelopeWritePlan> {
     const mode = this.config.mode;
     if (mode !== 'full' && mode !== 'per-tenant' && mode !== 'per-entity') {
       return fail(
@@ -265,6 +272,7 @@ export class YdbEnvelopeWriter {
         material: resolved.material,
         keyFormatId: resolved.row.keyFormatId,
       };
+      owned.push(resolved.material);
       pendingKeyFamily = resolved.pending;
     }
 
@@ -304,6 +312,7 @@ export class YdbEnvelopeWriter {
           { entity: this.entityClass.name },
         );
       }
+      owned.push(eek.material);
     }
 
     const aadSource = options.aadSource ?? instance;
@@ -477,12 +486,6 @@ export class YdbEnvelopeWriter {
       ciphertext,
       blindIndex,
     };
-    planSecrets.set(plan, {
-      ...(eek !== undefined ? { eekMaterial: eek.material } : {}),
-      ...(pendingKeyFamily !== undefined
-        ? { pendingTekMaterial: pendingKeyFamily.material }
-        : {}),
-    });
     if (pendingKeyFamily !== undefined) {
       planKeyFamilies.set(plan, { prepared: pendingKeyFamily });
     }
@@ -582,13 +585,8 @@ export class YdbEnvelopeWriter {
     await this.keyService.insertPreparedKeyFamily(pending.prepared, executor);
   }
 
-  /** Zeroizes plaintext key material held by the plan (best effort). */
+  /** Releases the plan's pending key-family reference. */
   release(plan: YdbEnvelopeWritePlan): void {
-    const secrets = planSecrets.get(plan);
-    if (!secrets) return;
-    zeroize(secrets.eekMaterial);
-    zeroize(secrets.pendingTekMaterial);
-    planSecrets.delete(plan);
     planKeyFamilies.delete(plan);
   }
 }

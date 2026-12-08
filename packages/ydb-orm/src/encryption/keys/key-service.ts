@@ -89,6 +89,15 @@ export interface YdbEekRowContext {
   dataProviderId?: string;
 }
 
+/** Effective read providers used for one EEK unwrap. */
+export interface YdbEekUnwrapOptions {
+  signal?: AbortSignal;
+  /** Narrows data-provider resolution for a TEK-wrapped EEK. */
+  dataProviders?: readonly YdbDataCryptoProvider[];
+  /** Narrows master-provider resolution for a MEK-wrapped EEK. */
+  masterProviders?: readonly YdbMasterKeyProvider[];
+}
+
 function invalidProvider(detail: string, providerId?: string): never {
   throw new YdbEncryptionError(
     'ENCRYPTION_PROVIDER_INCOMPATIBLE',
@@ -322,9 +331,28 @@ export class YdbKeyService {
           data.providerId,
         );
       }
+      const wrapper = input.config.data?.read.find(
+        (provider) => provider.providerId === input.tek!.reference.providerId,
+      );
+      if (!wrapper) {
+        throw new YdbEncryptionError(
+          'ENCRYPTION_PROVIDER_NOT_REGISTERED',
+          `data provider "${input.tek.reference.providerId}" of the current TEK is not ` +
+            `registered for ${input.entityName}`,
+          { providerId: input.tek.reference.providerId },
+        );
+      }
+      if (wrapper.keyFormatId !== input.tek.keyFormatId) {
+        return invalidProvider(
+          `data provider "${wrapper.providerId}" (${wrapper.keyFormatId}) cannot wrap an ` +
+            `EEK under TEK format "${input.tek.keyFormatId}"`,
+          wrapper.providerId,
+        );
+      }
       return this.createTekWrappedEek(
         input,
         data,
+        wrapper,
         reference,
         eekId,
         eekVersion,
@@ -351,24 +379,24 @@ export class YdbKeyService {
   private async createTekWrappedEek(
     input: YdbCreateEekInput,
     data: YdbDataCryptoProvider,
+    wrapper: YdbDataCryptoProvider,
     reference: YdbEntityKeyReference,
     eekId: string,
     eekVersion: string,
   ): Promise<YdbCreatedEek> {
     const tenant = input.tenant!;
     const tek = input.tek!;
-    const generated = await data.generateKey({
+    const generated = await wrapper.generateKey({
       purpose: 'eek',
       ...(input.signal ? { signal: input.signal } : {}),
     });
     const keyFormatId = generated.keyFormatId;
-    if (keyFormatId !== data.keyFormatId) {
-      const zeroize = generated.keyMaterial;
-      zeroize.fill(0);
+    if (keyFormatId !== wrapper.keyFormatId) {
+      generated.keyMaterial.fill(0);
       return invalidProvider(
-        `data provider "${data.providerId}" generated EEK format "${keyFormatId}" ` +
-          `instead of its declared "${data.keyFormatId}"`,
-        data.providerId,
+        `data provider "${wrapper.providerId}" generated EEK format "${keyFormatId}" ` +
+          `instead of its declared "${wrapper.keyFormatId}"`,
+        wrapper.providerId,
       );
     }
     const aad = encodeEekWrapBinding({
@@ -379,30 +407,45 @@ export class YdbKeyService {
       eekVersion,
       parent: { kind: 'tek', reference: tek.reference },
       tenant,
-      dataProviderId: data.providerId,
+      dataProviderId: wrapper.providerId,
       keyFormatId,
     });
-    const wrapped = await data.wrapKey({
-      keyMaterial: generated.keyMaterial,
-      purpose: 'eek',
-      eek: { eekId, eekVersion },
-      parentTek: tek.reference,
-      parentTekMaterial: tek.material,
-      tenant,
-      entity: {
-        entityName: input.entityName,
-        tableName: input.tableName,
-        primaryKeyValue: input.entityPk,
-      },
-      keyFormatId,
-      aad,
-      ...(input.signal ? { signal: input.signal } : {}),
-    });
+    let wrapped;
+    try {
+      wrapped = await wrapper.wrapKey({
+        keyMaterial: generated.keyMaterial,
+        purpose: 'eek',
+        eek: { eekId, eekVersion },
+        parentTek: tek.reference,
+        parentTekMaterial: tek.material,
+        tenant,
+        entity: {
+          entityName: input.entityName,
+          tableName: input.tableName,
+          primaryKeyValue: input.entityPk,
+        },
+        keyFormatId,
+        aad,
+        ...(input.signal ? { signal: input.signal } : {}),
+      });
+    } catch (error) {
+      generated.keyMaterial.fill(0);
+      throw error;
+    }
     if (!equalReference(wrapped.parentTek, tek.reference)) {
+      generated.keyMaterial.fill(0);
       return invalidProvider(
-        `data provider "${data.providerId}" wrapped the EEK with a different parent TEK ` +
+        `data provider "${wrapper.providerId}" wrapped the EEK with a different parent TEK ` +
           `(${wrapped.parentTek.tekId}:${wrapped.parentTek.tekVersion}) than requested ` +
           `(${tek.reference.tekId}:${tek.reference.tekVersion})`,
+        wrapper.providerId,
+      );
+    }
+    if (keyFormatId !== data.keyFormatId) {
+      generated.keyMaterial.fill(0);
+      return invalidProvider(
+        `data provider "${data.providerId}" (${data.keyFormatId}) cannot encrypt fields ` +
+          `with EEK format "${keyFormatId}"`,
         data.providerId,
       );
     }
@@ -486,20 +529,36 @@ export class YdbKeyService {
         ...(input.signal ? { signal: input.signal } : {}),
       });
 
-    let wrapped = await doWrap(provisional);
-    if (known !== undefined) {
-      if (!sameMasterReference(wrapped.mek, known)) {
-        generated.keyMaterial.fill(0);
-        return invalidProvider(
-          `master provider "${master.providerId}" wrapped the EEK with MEK version ` +
-            `"${wrapped.mek.mekVersion}" instead of the configured "${known.mekVersion}"`,
-          master.providerId,
-        );
+    let wrapped;
+    try {
+      const wrappedOnce = await doWrap(provisional);
+      if (known !== undefined) {
+        if (!sameMasterReference(wrappedOnce.mek, known)) {
+          generated.keyMaterial.fill(0);
+          return invalidProvider(
+            `master provider "${master.providerId}" wrapped the EEK with a different ` +
+              `exact MEK reference than configured`,
+            master.providerId,
+          );
+        }
+        wrapped = wrappedOnce;
+      } else {
+        // The exact MEK reference is part of the wrap AAD; rewrap with the
+        // resolved reference so the persisted envelope can authenticate it.
+        const referenceOnce = wrappedOnce.mek;
+        wrapped = await doWrap(referenceOnce);
+        if (!sameMasterReference(wrapped.mek, referenceOnce)) {
+          generated.keyMaterial.fill(0);
+          return invalidProvider(
+            `master provider "${master.providerId}" changed the primary MEK version ` +
+              `between wrap calls; the envelope reference would not match its AAD`,
+            master.providerId,
+          );
+        }
       }
-    } else {
-      // The exact MEK reference is part of the wrap AAD; rewrap with the
-      // resolved reference so the persisted envelope can authenticate it.
-      wrapped = await doWrap(wrapped.mek);
+    } catch (error) {
+      generated.keyMaterial.fill(0);
+      throw error;
     }
     return {
       reference,
@@ -526,56 +585,62 @@ export class YdbKeyService {
   async unwrapEek(
     eek: YdbEnvelopeEek,
     rowContext: YdbEekRowContext,
-    options?: { signal?: AbortSignal },
+    options?: YdbEekUnwrapOptions,
   ): Promise<Uint8Array> {
     const wrappedKey = decodeBase64(eek.wrappedKey, 'envelope.eek.wrappedKey');
     if (eek.wrapping.kind === 'tek') {
       const parent = eek.wrapping.reference;
       const resolved = await this.resolveTekExact(parent, options);
-      if (resolved.row.keyFormatId !== eek.keyFormatId) {
-        return invalidProvider(
-          `EEK ${eek.id}:${eek.version} declares key format "${eek.keyFormatId}" but ` +
-            `TEK ${parent.tekId}:${parent.tekVersion} was generated as ` +
-            `"${resolved.row.keyFormatId}"`,
-          parent.providerId,
-        );
+      try {
+        if (resolved.row.keyFormatId !== eek.keyFormatId) {
+          return invalidProvider(
+            `EEK ${eek.id}:${eek.version} declares key format "${eek.keyFormatId}" but ` +
+              `TEK ${parent.tekId}:${parent.tekVersion} was generated as ` +
+              `"${resolved.row.keyFormatId}"`,
+            parent.providerId,
+          );
+        }
+        const provider = (
+          options?.dataProviders ?? [...this.registry.data.values()]
+        ).find((candidate) => candidate.providerId === parent.providerId);
+        if (!provider) {
+          throw new YdbEncryptionError(
+            'ENCRYPTION_PROVIDER_NOT_REGISTERED',
+            `data provider "${parent.providerId}" referenced by EEK ${eek.id}:${eek.version} ` +
+              `is not registered`,
+            { providerId: parent.providerId },
+          );
+        }
+        if (provider.keyFormatId !== eek.keyFormatId) {
+          return invalidProvider(
+            `data provider "${provider.providerId}" (${provider.keyFormatId}) cannot unwrap ` +
+              `EEK format "${eek.keyFormatId}"`,
+            provider.providerId,
+          );
+        }
+        const aad = encodeEekWrapBinding({
+          tableName: rowContext.tableName,
+          entityName: rowContext.entityName,
+          primaryKeyValue: rowContext.primaryKeyValue,
+          eekId: eek.id,
+          eekVersion: eek.version,
+          parent: { kind: 'tek', reference: parent },
+          ...(rowContext.tenant !== undefined
+            ? { tenant: rowContext.tenant }
+            : {}),
+          dataProviderId: parent.providerId,
+          keyFormatId: eek.keyFormatId,
+        });
+        return await provider.unwrapKey({
+          wrappedKey,
+          parentTek: parent,
+          parentTekMaterial: resolved.material,
+          aad,
+          ...(options?.signal ? { signal: options.signal } : {}),
+        });
+      } finally {
+        resolved.material.fill(0);
       }
-      const provider = this.registry.data.get(parent.providerId);
-      if (!provider) {
-        throw new YdbEncryptionError(
-          'ENCRYPTION_PROVIDER_NOT_REGISTERED',
-          `data provider "${parent.providerId}" referenced by EEK ${eek.id}:${eek.version} ` +
-            `is not registered`,
-          { providerId: parent.providerId },
-        );
-      }
-      if (provider.keyFormatId !== eek.keyFormatId) {
-        return invalidProvider(
-          `data provider "${provider.providerId}" (${provider.keyFormatId}) cannot unwrap ` +
-            `EEK format "${eek.keyFormatId}"`,
-          provider.providerId,
-        );
-      }
-      const aad = encodeEekWrapBinding({
-        tableName: rowContext.tableName,
-        entityName: rowContext.entityName,
-        primaryKeyValue: rowContext.primaryKeyValue,
-        eekId: eek.id,
-        eekVersion: eek.version,
-        parent: { kind: 'tek', reference: parent },
-        ...(rowContext.tenant !== undefined
-          ? { tenant: rowContext.tenant }
-          : {}),
-        dataProviderId: parent.providerId,
-        keyFormatId: eek.keyFormatId,
-      });
-      return provider.unwrapKey({
-        wrappedKey,
-        parentTek: parent,
-        parentTekMaterial: resolved.material,
-        aad,
-        ...(options?.signal ? { signal: options.signal } : {}),
-      });
     }
 
     const parent = eek.wrapping.reference;
@@ -592,7 +657,9 @@ export class YdbKeyService {
           `creating data provider id`,
       );
     }
-    const provider = this.registry.master.get(parent.providerId);
+    const provider = (
+      options?.masterProviders ?? [...this.registry.master.values()]
+    ).find((candidate) => candidate.providerId === parent.providerId);
     if (!provider) {
       throw new YdbEncryptionError(
         'ENCRYPTION_PROVIDER_NOT_REGISTERED',
@@ -611,12 +678,33 @@ export class YdbKeyService {
       dataProviderId: rowContext.dataProviderId,
       keyFormatId: eek.keyFormatId,
     });
-    return provider.unwrapKey({
-      wrappedKey,
-      mek: parent,
-      aad,
-      ...(options?.signal ? { signal: options.signal } : {}),
-    });
+    try {
+      return await provider.unwrapKey({
+        wrappedKey,
+        mek: parent,
+        aad,
+        ...(options?.signal ? { signal: options.signal } : {}),
+      });
+    } catch (error) {
+      if (error instanceof YdbEncryptionProviderError) {
+        if (error.code === 'CRYPTO_KEY_NOT_FOUND') {
+          throw new YdbEncryptionError(
+            'ENCRYPTION_KEY_NOT_FOUND',
+            `EEK ${eek.id}:${eek.version} has no available MEK version ` +
+              `${parent.providerId}/${parent.mekId}/${parent.mekVersion}`,
+            { providerId: parent.providerId, eekId: eek.id },
+          );
+        }
+        if (error.code === 'CRYPTO_KEY_DISABLED') {
+          throw new YdbEncryptionError(
+            'ENCRYPTION_KEY_DISABLED',
+            `EEK ${eek.id}:${eek.version} is disabled at the MEK provider`,
+            { providerId: parent.providerId, eekId: eek.id },
+          );
+        }
+      }
+      throw error;
+    }
   }
 
   /** Inserts prepared initial key rows on the caller's executor/transaction. */
