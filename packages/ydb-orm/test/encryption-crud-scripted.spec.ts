@@ -421,6 +421,51 @@ function stateRowFromKeyInsert(call: {
   };
 }
 
+/**
+ * Seeds one full-mode cached row whose entry is mutated by `mutate` on cache
+ * set, then reads it once (cache miss) so the next read is served from the
+ * corrupted cache entry.
+ */
+async function seedCorruptedCachedRow(
+  db: ReturnType<typeof createScriptedExecutor>,
+  mutate: (rows: Array<Record<string, unknown>>) => void,
+  secret: string,
+): Promise<Record<string, any>> {
+  const cache = new MutatingCache(mutate);
+  configure(db, 'full', [EeCachedOrder], { cacheProvider: cache });
+  db.expect(/SELECT tek_id, current_version, latest_version/).returnsRows();
+  db.expect(/INSERT INTO `ee_org_tenant_keys`/)
+    .inTransaction()
+    .returnsRows();
+  db.expect(/INSERT INTO `ee_cached_orders`/)
+    .inTransaction()
+    .returnsRows();
+  const order = new EeCachedOrder();
+  order.organization = { id: ORG_ID } as EeOrg;
+  order.secret = secret;
+  await EeCachedOrder.save(order);
+  db.assertComplete();
+  const keyInsert = db.calls.find((call) =>
+    call.sql.includes('INSERT INTO `ee_org_tenant_keys`'),
+  )!;
+  const row: Record<string, any> = {
+    ...rowFromInsert(
+      db.calls.find((call) =>
+        call.sql.includes('INSERT INTO `ee_cached_orders`'),
+      )!,
+    ),
+    uuid: order.uuid,
+    organizationId: ORG_ID,
+  };
+  db.expect(/SELECT .* FROM `ee_cached_orders`/).returnsRows(row);
+  db.expect(/SELECT `key_version`, tek_id, status, wrapped_key/).returnsRows(
+    versionRowFromKeyInsert(keyInsert),
+  );
+  await EeCachedOrder.find({ uuid: order.uuid } as any);
+  db.assertComplete();
+  return row;
+}
+
 const ORG_ID = '0b6c2b0e-6d1c-4f07-9b2f-2f4b7a1c3d55';
 const ORG_ID_2 = '7d5c2b0e-6d1c-4f07-9b2f-2f4b7a1c3d66';
 
@@ -1886,6 +1931,56 @@ describe('WS3a scripted insert/read', () => {
     await expect(
       EeCachedOrder.find({ uuid: order.uuid } as any),
     ).rejects.toThrow(/ENCRYPTION_CACHE_INVALID/);
+    db.assertComplete();
+  });
+
+  it('rejects a cached scheme that does not match the envelope mode', async () => {
+    const db = createScriptedExecutor();
+    const row = await seedCorruptedCachedRow(
+      db,
+      (rows) => {
+        rows[0]._ydb_enc_scheme = 'per-tenant';
+      },
+      'cache-scheme-mismatch',
+    );
+
+    await expect(EeCachedOrder.find({ uuid: row.uuid } as any)).rejects.toThrow(
+      /ENCRYPTION_CACHE_INVALID/,
+    );
+    db.assertComplete();
+  });
+
+  it('rejects an unsupported cached envelope scheme', async () => {
+    const db = createScriptedExecutor();
+    const row = await seedCorruptedCachedRow(
+      db,
+      (rows) => {
+        rows[0]._ydb_enc_scheme = 'sealed';
+      },
+      'cache-scheme-unsupported',
+    );
+
+    await expect(EeCachedOrder.find({ uuid: row.uuid } as any)).rejects.toThrow(
+      /ENCRYPTION_CACHE_INVALID/,
+    );
+    db.assertComplete();
+  });
+
+  it('rejects a cached envelope that cannot be decoded', async () => {
+    const db = createScriptedExecutor();
+    const row = await seedCorruptedCachedRow(
+      db,
+      (rows) => {
+        rows[0]._ydb_envelope = new TextEncoder().encode(
+          '{"format":"ydb-orm.envelope/v9","mode":"full","fields":{}}',
+        );
+      },
+      'cache-envelope-undecodable',
+    );
+
+    await expect(EeCachedOrder.find({ uuid: row.uuid } as any)).rejects.toThrow(
+      /ENCRYPTION_CACHE_INVALID/,
+    );
     db.assertComplete();
   });
 });
