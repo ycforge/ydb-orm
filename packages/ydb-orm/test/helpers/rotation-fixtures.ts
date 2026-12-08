@@ -66,6 +66,8 @@ export const DOC_B = '6f1e9a44-1bb6-4f2e-8c7a-0c2d3e4f5a6b';
 export const STATE_SELECT = /SELECT tek_id, current_version, latest_version/;
 export const VERSION_SELECT =
   /SELECT `key_version`, tek_id, status, wrapped_key/;
+export const VERSION_META_SELECT =
+  /SELECT `key_version`, tek_id, status, data_provider_id, key_format_id/;
 export const KEYS_INSERT = /INSERT INTO `mgr_org_tenant_keys`/;
 export const STATE_UPDATE =
   /UPDATE `mgr_org_tenant_keys` SET current_version = \$new_version/;
@@ -79,12 +81,16 @@ export function createRotationHarness(options: {
   db: ScriptedMockExecutor;
   entities?: readonly (typeof YdbBaseEntity)[];
   additionalMasters?: readonly import('../../src/index.js').YdbMasterKeyProvider[];
+  managerOptions?: import('../../src/index.js').YdbEncryptionManagerOptions;
 }): RotationHarness {
   const harness = createManagerHarness({
     db: options.db,
     entities: options.entities ?? [ManagerDocument, ManagerLocalOrg],
     ...(options.additionalMasters !== undefined
       ? { additionalMasters: options.additionalMasters }
+      : {}),
+    ...(options.managerOptions !== undefined
+      ? { managerOptions: options.managerOptions }
       : {}),
   });
   return {
@@ -97,6 +103,9 @@ export function createRotationHarness(options: {
       keyStore: harness.keyStore,
       keyService: harness.keyService,
       jobStore: harness.jobStore,
+      ...(options.managerOptions?.escrow !== undefined
+        ? { defaultEscrow: options.managerOptions.escrow }
+        : {}),
     },
   };
 }
@@ -634,6 +643,8 @@ export function rewrapMekJob(input: {
   keyspaces?: string[];
   entities?: { name: string; tableName: string }[];
   mekProviderId: string;
+  mekId?: string;
+  mekVersion?: string;
 }): import('../../src/encryption/jobs/job-store.js').YdbEncryptionJobRow {
   return decodedJob({
     kind: 'rewrapMek',
@@ -642,7 +653,17 @@ export function rewrapMekJob(input: {
       ...(input.keyspaces !== undefined ? { keyspaces: input.keyspaces } : {}),
       ...(input.entities !== undefined ? { entities: input.entities } : {}),
       mekProviderId: input.mekProviderId,
+      ...(input.mekId !== undefined ? { mekId: input.mekId } : {}),
+      ...(input.mekVersion !== undefined
+        ? { mekVersion: input.mekVersion }
+        : {}),
     },
-    manifest: { mekProviderId: input.mekProviderId },
+    manifest: {
+      mekProviderId: input.mekProviderId,
+      ...(input.mekId !== undefined ? { mekId: input.mekId } : {}),
+      ...(input.mekVersion !== undefined
+        ? { mekVersion: input.mekVersion }
+        : {}),
+    },
   });
 }

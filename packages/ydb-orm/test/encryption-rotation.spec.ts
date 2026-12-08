@@ -13,6 +13,7 @@ import {
   describeEnvelopeEntityTables,
 } from '../src/encryption/runtime/entity-envelope-access.js';
 import type { YdbEncryptionJobRow } from '../src/encryption/jobs/job-store.js';
+import { REWRAP_EEK_WARNING } from '../src/encryption/jobs/job-store.js';
 import { createEncryptionRotationStrategies } from '../src/encryption/rotate/rotation-strategies.js';
 import { createScriptedExecutor } from './helpers/ydb-mock.js';
 import { stubEncryptionStack } from './helpers/envelope-providers.js';
@@ -20,6 +21,8 @@ import {
   ManagerDocument,
   ManagerLocalOrg,
   ORG_ID,
+  SELECT_JOB,
+  jobRow,
 } from './helpers/encryption-manager-harness.js';
 import {
   DOC_A,
@@ -27,6 +30,7 @@ import {
   ManagerTenantDocument,
   STATE_SELECT,
   STATE_UPDATE,
+  VERSION_META_SELECT,
   VERSION_SELECT,
   createRotationHarness,
   decodedJob,
@@ -53,6 +57,10 @@ const PAGE_SELECT =
   /^SELECT `id`, `_ydb_enc_scheme`, `_ydb_envelope`, `secret`, `lazySecret`, `orgId` FROM `mgr_documents` WHERE \(`orgId` = \$t0\) ORDER BY `id` LIMIT \d+$/;
 const TENANT_PAGE_SELECT =
   /^SELECT `id`, `_ydb_enc_scheme`, `_ydb_envelope`, `secret`, `lazySecret`, `orgId` FROM `mgr_tenant_documents` WHERE \(`orgId` = \$t0\) ORDER BY `id` LIMIT \d+$/;
+const VERIFY_PAGE_SELECT =
+  /^SELECT `id`, `_ydb_enc_scheme`, `_ydb_envelope`, `orgId` FROM `mgr_documents` WHERE \(`orgId` = \$t0\) ORDER BY `id` LIMIT \d+$/;
+const TENANT_VERIFY_PAGE_SELECT =
+  /^SELECT `id`, `_ydb_enc_scheme`, `_ydb_envelope`, `orgId` FROM `mgr_tenant_documents` WHERE \(`orgId` = \$t0\) ORDER BY `id` LIMIT \d+$/;
 const ROW_UPDATE =
   /^UPDATE `mgr_documents` SET `_ydb_enc_scheme` = \$scheme, `_ydb_envelope` = \$envelope/;
 const TENANT_ROW_UPDATE =
@@ -139,10 +147,11 @@ describe('rotateTek full rewrap-eek', () => {
       job,
     });
 
-    db.expect(PAGE_SELECT).inTransaction().returnsRows(fixture.row);
     db.expect(STATE_SELECT)
       .inTransaction()
       .returnsRows(stateRow({ current_version: 2n, latest_version: 2n }));
+    db.expect(VERSION_META_SELECT).inTransaction().returnsRows(versionRow);
+    db.expect(PAGE_SELECT).inTransaction().returnsRows(fixture.row);
     db.expect(VERSION_SELECT).inTransaction().returnsRows(versionRow);
     db.expect(VERSION_SELECT)
       .inTransaction()
@@ -194,7 +203,11 @@ describe('rotateTek full rewrap-eek', () => {
       ...fixture.row,
       _ydb_envelope: rawParam<Uint8Array>(updateCall, 'envelope'),
     };
-    db.expect(PAGE_SELECT).returnsRows(updatedRow);
+    db.expect(STATE_SELECT).returnsRows(
+      stateRow({ current_version: 2n, latest_version: 2n }),
+    );
+    db.expect(VERSION_META_SELECT).returnsRows(versionRow);
+    db.expect(VERIFY_PAGE_SELECT).returnsRows(updatedRow);
     const verified = await plan.handler.verify!({
       job,
       signal: new AbortController().signal,
@@ -206,12 +219,18 @@ describe('rotateTek full rewrap-eek', () => {
       okRows: 1,
       issues: [],
     });
+    // I.7: the completion scan never fetches encrypted/AAD columns.
+    const verifyPage = db.calls.find((call) =>
+      VERIFY_PAGE_SELECT.test(call.sql),
+    )!;
+    expect(verifyPage.sql).not.toContain('`secret`');
+    expect(verifyPage.sql).not.toContain('`lazySecret`');
   });
 
   it('fails verification when a row still references the old TEK generation', async () => {
     const db = createScriptedExecutor();
     const harness = createRotationHarness({ db });
-    const { data } = providersOf(harness);
+    const { data, master } = providersOf(harness);
     const fixture = await fullRow({ data });
     const job = runningJob({
       strategy: 'rewrap-eek',
@@ -223,7 +242,13 @@ describe('rotateTek full rewrap-eek', () => {
       job,
     });
 
-    db.expect(PAGE_SELECT).returnsRows(fixture.row);
+    db.expect(STATE_SELECT).returnsRows(
+      stateRow({ current_version: 2n, latest_version: 2n }),
+    );
+    db.expect(VERSION_META_SELECT).returnsRows(
+      tekVersionRow({ master, version: '2' }).row,
+    );
+    db.expect(VERIFY_PAGE_SELECT).returnsRows(fixture.row);
     const verified = await plan.handler.verify!({
       job,
       signal: new AbortController().signal,
@@ -270,15 +295,16 @@ describe('rotateTek full reencrypt-data', () => {
     });
 
     const signal = new AbortController().signal;
+    db.expect(STATE_SELECT)
+      .inTransaction()
+      .returnsRows(stateRow({ current_version: 2n, latest_version: 2n }));
+    db.expect(VERSION_META_SELECT).inTransaction().returnsRows(versionRow);
     db.expect(PAGE_SELECT).inTransaction().returnsRows(fixture.row);
     // Reader unwraps the old EEK under TEK v1.
     db.expect(VERSION_SELECT)
       .inTransaction()
       .returnsRows(tekVersionRow({ master, version: '1' }).row);
-    // Writer resolves the current TEK v2.
-    db.expect(STATE_SELECT)
-      .inTransaction()
-      .returnsRows(stateRow({ current_version: 2n, latest_version: 2n }));
+    // The writer binds the pinned target generation v2.
     db.expect(VERSION_SELECT).inTransaction().returnsRows(versionRow);
     db.expect(ROW_UPDATE).inTransaction().returnsRows({ id: DOC_A });
 
@@ -368,13 +394,14 @@ describe('rotateTek per-tenant reencrypt-data', () => {
     });
     const signal = new AbortController().signal;
 
+    db.expect(STATE_SELECT)
+      .inTransaction()
+      .returnsRows(stateRow({ current_version: 2n, latest_version: 2n }));
+    db.expect(VERSION_META_SELECT).inTransaction().returnsRows(versionRow);
     db.expect(TENANT_PAGE_SELECT).inTransaction().returnsRows(fixture.row);
     db.expect(VERSION_SELECT)
       .inTransaction()
       .returnsRows(tekVersionRow({ master, version: '1' }).row);
-    db.expect(STATE_SELECT)
-      .inTransaction()
-      .returnsRows(stateRow({ current_version: 2n, latest_version: 2n }));
     db.expect(VERSION_SELECT).inTransaction().returnsRows(versionRow);
     db.expect(TENANT_ROW_UPDATE).inTransaction().returnsRows({ id: DOC_A });
 
@@ -403,6 +430,31 @@ describe('rotateTek per-tenant reencrypt-data', () => {
       .filter((name) => name.startsWith('cipher_'))
       .map((name) => rawParam<Uint8Array>(updateCall, name));
     expect(cipherParams).toHaveLength(2);
+
+    // Per-tenant completion verification is metadata-only too.
+    const updatedRow = {
+      ...fixture.row,
+      _ydb_enc_scheme: 'per-tenant',
+      _ydb_envelope: rawParam<Uint8Array>(updateCall, 'envelope'),
+    };
+    db.expect(STATE_SELECT).returnsRows(
+      stateRow({ current_version: 2n, latest_version: 2n }),
+    );
+    db.expect(VERSION_META_SELECT).returnsRows(versionRow);
+    db.expect(TENANT_VERIFY_PAGE_SELECT).returnsRows(updatedRow);
+    const verified = await plan.handler.verify!({ job, signal });
+    db.assertComplete();
+    expect(verified).toMatchObject({
+      complete: true,
+      checkedRows: 1,
+      okRows: 1,
+      issues: [],
+    });
+    const verifyPage = db.calls.find((call) =>
+      TENANT_VERIFY_PAGE_SELECT.test(call.sql),
+    )!;
+    expect(verifyPage.sql).not.toContain('`secret`');
+    expect(verifyPage.sql).not.toContain('`lazySecret`');
   });
 
   it('rejects rewrap-eek before any key state is written', async () => {
@@ -427,6 +479,179 @@ describe('rotateTek per-tenant reencrypt-data', () => {
       ),
     ).rejects.toMatchObject({ code: 'ENCRYPTION_MODE_INVALID' });
     expect(db.calls).toHaveLength(0);
+  });
+});
+
+describe('rotateTek target pinning and completion gate', () => {
+  it('refuses to rewrite when the current TEK pointer changed after registration', async () => {
+    const db = createScriptedExecutor();
+    const harness = createRotationHarness({ db });
+    const { data } = providersOf(harness);
+    await fullRow({ data });
+    const job = runningJob({
+      strategy: 'rewrap-eek',
+      mode: 'full',
+      tekVersion: '2',
+    });
+    const plan = await harness.strategies.rotateTek.createHandler({
+      context: harness.context,
+      job,
+    });
+
+    db.expect(STATE_SELECT)
+      .inTransaction()
+      .returnsRows(stateRow({ current_version: 3n, latest_version: 3n }));
+    await expect(
+      db.transaction({ isolation: 'serializableReadWrite' }).execute((trx) =>
+        plan.handler.runBatch({
+          trx,
+          job,
+          batchSize: 100,
+          signal: new AbortController().signal,
+        }),
+      ),
+    ).rejects.toMatchObject({ code: 'ENCRYPTION_ROTATION_CONFLICT' });
+    db.assertComplete();
+    expect(db.calls.some((call) => PAGE_SELECT.test(call.sql))).toBe(false);
+    expect(db.calls.some((call) => ROW_UPDATE.test(call.sql))).toBe(false);
+    expect(db.transactionEvents.map((event) => event.type)).toEqual([
+      'begin',
+      'rollback',
+    ]);
+  });
+
+  it('refuses a batch when the target TEK version row is missing or disabled', async () => {
+    const db = createScriptedExecutor();
+    const harness = createRotationHarness({ db });
+    const { data, master } = providersOf(harness);
+    await fullRow({ data });
+    const job = runningJob({
+      strategy: 'rewrap-eek',
+      mode: 'full',
+      tekVersion: '2',
+    });
+    const plan = await harness.strategies.rotateTek.createHandler({
+      context: harness.context,
+      job,
+    });
+    const run = () =>
+      db.transaction({ isolation: 'serializableReadWrite' }).execute((trx) =>
+        plan.handler.runBatch({
+          trx,
+          job,
+          batchSize: 100,
+          signal: new AbortController().signal,
+        }),
+      );
+
+    db.expect(STATE_SELECT)
+      .inTransaction()
+      .returnsRows(stateRow({ current_version: 2n, latest_version: 2n }));
+    db.expect(VERSION_META_SELECT).inTransaction().returnsRows();
+    await expect(run()).rejects.toMatchObject({
+      code: 'ENCRYPTION_KEY_NOT_FOUND',
+    });
+    db.assertComplete();
+    expect(db.calls.some((call) => PAGE_SELECT.test(call.sql))).toBe(false);
+
+    db.expect(STATE_SELECT)
+      .inTransaction()
+      .returnsRows(stateRow({ current_version: 2n, latest_version: 2n }));
+    db.expect(VERSION_META_SELECT)
+      .inTransaction()
+      .returnsRows(
+        tekVersionRow({ master, version: '2', status: 'disabled' }).row,
+      );
+    await expect(run()).rejects.toMatchObject({
+      code: 'ENCRYPTION_KEY_DISABLED',
+    });
+    db.assertComplete();
+    expect(db.calls.some((call) => ROW_UPDATE.test(call.sql))).toBe(false);
+  });
+
+  it('reports a missing or changed target key at completion', async () => {
+    const db = createScriptedExecutor();
+    const harness = createRotationHarness({ db });
+    const { data, master } = providersOf(harness);
+    await fullRow({ data });
+    const job = runningJob({
+      strategy: 'rewrap-eek',
+      mode: 'full',
+      tekVersion: '2',
+    });
+    const plan = await harness.strategies.rotateTek.createHandler({
+      context: harness.context,
+      job,
+    });
+    const signal = new AbortController().signal;
+
+    db.expect(STATE_SELECT).returnsRows(
+      stateRow({ current_version: 2n, latest_version: 2n }),
+    );
+    db.expect(VERSION_META_SELECT).returnsRows();
+    db.expect(VERIFY_PAGE_SELECT).returnsRows();
+    const missing = await plan.handler.verify!({ job, signal });
+    db.assertComplete();
+    expect(missing.complete).toBe(true);
+    expect(missing.issues.map((issue) => issue.code)).toContain(
+      'TARGET_KEY_MISSING',
+    );
+
+    db.expect(STATE_SELECT).returnsRows(
+      stateRow({ current_version: 3n, latest_version: 3n }),
+    );
+    db.expect(VERIFY_PAGE_SELECT).returnsRows();
+    const changed = await plan.handler.verify!({ job, signal });
+    db.assertComplete();
+    expect(changed.issues.map((issue) => issue.code)).toContain(
+      'TARGET_TEK_MISMATCH',
+    );
+
+    db.expect(STATE_SELECT).returnsRows(
+      stateRow({ current_version: 2n, latest_version: 2n }),
+    );
+    db.expect(VERSION_META_SELECT).returnsRows(
+      tekVersionRow({ master, version: '2', status: 'disabled' }).row,
+    );
+    db.expect(VERIFY_PAGE_SELECT).returnsRows();
+    const disabled = await plan.handler.verify!({ job, signal });
+    db.assertComplete();
+    expect(disabled.issues.map((issue) => issue.code)).toContain(
+      'TARGET_KEY_DISABLED',
+    );
+  });
+});
+
+describe('rotation warnings', () => {
+  it('surfaces the rewrap-eek operator warning in result and status', async () => {
+    const db = createScriptedExecutor();
+    const harness = createRotationHarness({ db });
+    const rewrapRow = jobRow({
+      job_id: 'job-1',
+      strategy: 'rewrap-eek',
+      target_ref: '{"mode":"full"}',
+    });
+    const reencryptRow = jobRow({
+      job_id: 'job-2',
+      strategy: 'reencrypt-data',
+      target_ref: '{"mode":"full"}',
+    });
+
+    db.expect(SELECT_JOB).outsideTransaction().returnsRows(rewrapRow);
+    const handle = await harness.manager.getJobHandle('job-1');
+    db.expect(SELECT_JOB).outsideTransaction().returnsRows(rewrapRow);
+    const result = await handle.result();
+    expect(result.warnings).toEqual([REWRAP_EEK_WARNING]);
+    db.expect(SELECT_JOB).outsideTransaction().returnsRows(rewrapRow);
+    const status = await handle.status();
+    expect(status.warnings).toEqual([REWRAP_EEK_WARNING]);
+    db.assertComplete();
+
+    db.expect(SELECT_JOB).outsideTransaction().returnsRows(reencryptRow);
+    const plain = await harness.manager.getJobHandle('job-2');
+    db.expect(SELECT_JOB).outsideTransaction().returnsRows(reencryptRow);
+    expect((await plain.result()).warnings).toBeUndefined();
+    db.assertComplete();
   });
 });
 

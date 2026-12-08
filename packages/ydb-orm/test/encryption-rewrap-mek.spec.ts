@@ -1,6 +1,12 @@
 import 'reflect-metadata';
 import { describe, expect, it } from '@jest/globals';
 import { decodeEnvelope } from '../src/index.js';
+import type {
+  YdbMasterKeyProvider,
+  YdbMasterUnwrapKeyRequest,
+  YdbMasterWrapKeyRequest,
+  YdbMasterWrapKeyResult,
+} from '../src/index.js';
 import { StubMasterKeyProvider } from './helpers/envelope-providers.js';
 import { createScriptedExecutor } from './helpers/ydb-mock.js';
 import {
@@ -28,6 +34,8 @@ const TEK_PAGE =
   /^SELECT `id`, `key_version`, tek_id, status, wrapped_key, mek_provider_id, mek_id, mek_version, data_provider_id, key_format_id, wrap_algorithm_id FROM `mgr_org_tenant_keys` WHERE `key_version` > 0/;
 const ENTITY_PAGE =
   /^SELECT `id`, `_ydb_envelope`, `_ydb_enc_scheme` FROM `mgr_devices`/;
+const TEK_VERIFY_PAGE =
+  /^SELECT `id`, `key_version`, tek_id, status, mek_provider_id, mek_id, mek_version FROM `mgr_org_tenant_keys` WHERE `key_version` > 0/;
 const TEK_UPDATE =
   /^UPDATE `mgr_org_tenant_keys` SET wrapped_key = \$wrapped_key, mek_provider_id = \$mek_provider_id, mek_id = \$mek_id, mek_version = \$mek_version/;
 const ENTITY_UPDATE =
@@ -42,6 +50,8 @@ function job(keyspaces: string[] = ['mgr-org']) {
     keyspaces,
     entities: [{ name: 'ManagerDevice', tableName: 'mgr_devices' }],
     mekProviderId: NEW_MASTER.providerId,
+    mekId: NEW_MASTER.mekId,
+    mekVersion: NEW_MASTER.mekVersion,
   });
 }
 
@@ -80,15 +90,23 @@ describe('rewrapMek', () => {
       mekVersion: oldMaster.mekVersion,
     });
     const target = job();
-    const preparation = harness.strategies.rewrapMek.prepareJob!({
+    const preparation = await harness.strategies.rewrapMek.prepareJob!({
       context: harness.context,
       input: { targetMasterProviderId: NEW_MASTER.providerId },
       jobId: 'job-1',
       trx: db.executor,
     });
     expect(preparation).toMatchObject({
-      targetRef: { mekProviderId: NEW_MASTER.providerId },
-      manifest: { mekProviderId: NEW_MASTER.providerId },
+      targetRef: {
+        mekProviderId: NEW_MASTER.providerId,
+        mekId: NEW_MASTER.mekId,
+        mekVersion: NEW_MASTER.mekVersion,
+      },
+      manifest: {
+        mekProviderId: NEW_MASTER.providerId,
+        mekId: NEW_MASTER.mekId,
+        mekVersion: NEW_MASTER.mekVersion,
+      },
     });
     const handler = await handlerFor(harness, target);
     const signal = new AbortController().signal;
@@ -231,7 +249,7 @@ describe('rewrapMek', () => {
     const handler = await handlerFor(harness, target);
     const signal = new AbortController().signal;
 
-    db.expect(TEK_PAGE).returnsRows(rewrappedTek);
+    db.expect(TEK_VERIFY_PAGE).returnsRows(rewrappedTek);
     db.expect(ENTITY_PAGE).returnsRows(rewrappedDevice.row);
     const clean = await handler.verify!({ job: target, signal });
     db.assertComplete();
@@ -241,6 +259,11 @@ describe('rewrapMek', () => {
       okRows: 2,
       issues: [],
     });
+    // I.7: the key scan never fetches wrapped key bytes.
+    const tekVerify = db.calls.find((call) => TEK_VERIFY_PAGE.test(call.sql))!;
+    expect(tekVerify.sql).not.toContain('wrapped_key');
+    const entityVerify = db.calls.find((call) => ENTITY_PAGE.test(call.sql))!;
+    expect(entityVerify.sql).not.toContain('`secret`');
 
     const staleTek = tekVersionRow({
       master: oldMaster,
@@ -252,7 +275,7 @@ describe('rewrapMek', () => {
       data,
       providerId: ROTATION_MEK_PROVIDER_ID,
     });
-    db.expect(TEK_PAGE).returnsRows(staleTek);
+    db.expect(TEK_VERIFY_PAGE).returnsRows(staleTek);
     db.expect(ENTITY_PAGE).returnsRows(staleDevice.row);
     const dirty = await handler.verify!({ job: target, signal });
     db.assertComplete();
@@ -260,6 +283,144 @@ describe('rewrapMek', () => {
     expect(dirty.issues.map((issue) => issue.code)).toEqual(
       expect.arrayContaining(['MEK_REFERENCE_MISMATCH']),
     );
+  });
+
+  it('rewraps an older version of the same provider (exact reference is compared)', async () => {
+    const db = createScriptedExecutor();
+    const harness = createRotationHarness({ db, entities: ENTITIES });
+    const master = harness.stack.master;
+    const mutable = master as unknown as { mekVersion: string };
+    const original = mutable.mekVersion;
+    mutable.mekVersion = '3';
+    try {
+      const preparation = await harness.strategies.rewrapMek.prepareJob!({
+        context: harness.context,
+        input: { targetMasterProviderId: master.providerId },
+        jobId: 'job-1',
+        trx: db.executor,
+      });
+      expect(preparation!.targetRef).toMatchObject({
+        mekProviderId: master.providerId,
+        mekId: master.mekId,
+        mekVersion: '3',
+      });
+      const target = rewrapMekJob({
+        keyspaces: ['mgr-org'],
+        entities: [{ name: 'ManagerDevice', tableName: 'mgr_devices' }],
+        mekProviderId: master.providerId,
+        mekId: master.mekId,
+        mekVersion: '3',
+      });
+      const handler = await handlerFor(harness, target);
+      const signal = new AbortController().signal;
+
+      db.expect(TEK_PAGE)
+        .inTransaction()
+        .returnsRows(
+          tekVersionRow({
+            master,
+            version: '1',
+            mekProviderId: master.providerId,
+            mekId: master.mekId,
+            mekVersion: '1',
+          }).row,
+        );
+      db.expect(TEK_UPDATE).inTransaction().returnsRows({ key_version: 1n });
+      const outcome = await db
+        .transaction({ isolation: 'serializableReadWrite' })
+        .execute((trx) =>
+          handler.runBatch({ trx, job: target, batchSize: 100, signal }),
+        );
+      db.assertComplete();
+      expect(outcome).toMatchObject({ done: false, rowsProcessed: 1 });
+      const update = db.calls.find((call) => TEK_UPDATE.test(call.sql))!;
+      expect(rawParam(update, 'mek_provider_id')).toBe(master.providerId);
+      expect(rawParam(update, 'mek_version')).toBe('3');
+
+      // A row still on version 1 is dirty for the exact-reference target.
+      db.expect(TEK_VERIFY_PAGE).returnsRows(
+        tekVersionRow({
+          master,
+          version: '1',
+          mekProviderId: master.providerId,
+          mekId: master.mekId,
+          mekVersion: '1',
+        }).row,
+      );
+      db.expect(ENTITY_PAGE).returnsRows();
+      const dirty = await handler.verify!({ job: target, signal });
+      db.assertComplete();
+      expect(dirty.issues.map((issue) => issue.code)).toContain(
+        'MEK_REFERENCE_MISMATCH',
+      );
+    } finally {
+      mutable.mekVersion = original;
+    }
+  });
+
+  it('aborts before writing when the provider returns a different reference than pinned', async () => {
+    const db = createScriptedExecutor();
+    class DriftingMasterProvider implements YdbMasterKeyProvider {
+      readonly providerId = 'acme.mek-drift:v1';
+      readonly mekId = 'mek-A';
+      readonly mekVersion = '1';
+      wrapKey(
+        _request: YdbMasterWrapKeyRequest,
+      ): Promise<YdbMasterWrapKeyResult> {
+        return Promise.resolve({
+          wrappedKey: new Uint8Array([9, 9, 9]),
+          mek: {
+            providerId: this.providerId,
+            mekId: 'mek-B',
+            mekVersion: '9',
+          },
+          algorithmId: 'drift',
+        });
+      }
+      unwrapKey(_request: YdbMasterUnwrapKeyRequest): Promise<Uint8Array> {
+        return Promise.resolve(new Uint8Array(32));
+      }
+    }
+    const drifting = new DriftingMasterProvider();
+    const harness = createRotationHarness({
+      db,
+      entities: ENTITIES,
+      additionalMasters: [drifting],
+    });
+    const { data, master: oldMaster } = providersOf(harness);
+    const device = await perEntityRow({
+      master: oldMaster,
+      data,
+      providerId: ROTATION_MEK_PROVIDER_ID,
+      mekId: oldMaster.mekId,
+      mekVersion: oldMaster.mekVersion,
+    });
+    const target = rewrapMekJob({
+      keyspaces: [],
+      entities: [{ name: 'ManagerDevice', tableName: 'mgr_devices' }],
+      mekProviderId: drifting.providerId,
+      mekId: drifting.mekId,
+      mekVersion: drifting.mekVersion,
+    });
+    const handler = await handlerFor(harness, target);
+
+    db.expect(ENTITY_PAGE).inTransaction().returnsRows(device.row);
+    await expect(
+      db.transaction({ isolation: 'serializableReadWrite' }).execute((trx) =>
+        handler.runBatch({
+          trx,
+          job: target,
+          batchSize: 100,
+          signal: new AbortController().signal,
+        }),
+      ),
+    ).rejects.toMatchObject({ code: 'ENCRYPTION_ROTATION_CONFLICT' });
+    db.assertComplete();
+    expect(db.calls.some((call) => ENTITY_UPDATE.test(call.sql))).toBe(false);
+    expect(db.transactionEvents.map((event) => event.type)).toEqual([
+      'begin',
+      'rollback',
+    ]);
   });
 
   it('rejects an unregistered target provider before the job runs', async () => {

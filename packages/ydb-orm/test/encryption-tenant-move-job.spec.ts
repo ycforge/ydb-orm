@@ -499,7 +499,7 @@ describe('moveTenant job strategy', () => {
       ),
     };
     const PAGE =
-      /^SELECT `id`, `_ydb_enc_scheme`, `_ydb_envelope`, `secret`, `orgId` FROM `mvj_orders` WHERE \(`orgId` = \$t0\) ORDER BY `id` LIMIT 1000$/;
+      /^SELECT `id`, `_ydb_enc_scheme`, `_ydb_envelope`, `orgId` FROM `mvj_orders` WHERE \(`orgId` = \$t0\) ORDER BY `id` LIMIT 1000$/;
     db.expect(PAGE).returnsRows(movedRow);
     const clean = await plan.handler.verify!({
       job,
@@ -512,6 +512,9 @@ describe('moveTenant job strategy', () => {
       okRows: 1,
       issues: [],
     });
+    // I.7: destination verification never fetches ciphertext columns.
+    const verifyPage = db.calls.find((call) => PAGE.test(call.sql))!;
+    expect(verifyPage.sql).not.toContain('`secret`');
 
     db.expect(PAGE).returnsRows(staleRow);
     const dirty = await plan.handler.verify!({

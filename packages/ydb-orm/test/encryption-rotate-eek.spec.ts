@@ -1,8 +1,11 @@
 import 'reflect-metadata';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it, jest } from '@jest/globals';
 import {
-  YdbEncryptionError,
   decodeEnvelope,
+  parseRetiredEekRecordLine,
   type YdbRetiredEekRecord,
   type YdbRetiredEekSink,
 } from '../src/index.js';
@@ -40,9 +43,12 @@ const ROW_SELECT =
   /^SELECT `id`, `_ydb_enc_scheme`, `_ydb_envelope`, `secret`, `lazySecret`, `orgId` FROM `mgr_documents` WHERE `id` = \$k0 LIMIT 1$/;
 const ROW_UPDATE =
   /^UPDATE `mgr_documents` SET `_ydb_enc_scheme` = \$scheme, `_ydb_envelope` = \$envelope/;
+const ROW_VERIFY_SELECT =
+  /^SELECT `id`, `_ydb_enc_scheme`, `_ydb_envelope`, `orgId` FROM `mgr_documents` WHERE `id` = \$k0 LIMIT 1$/;
 
 function rotateEekJob(input: {
   prepared?: { targetRef?: Record<string, unknown> };
+  manifest?: Record<string, unknown>;
 }) {
   const targetRef: Record<string, unknown> = {
     entity: 'ManagerDocument',
@@ -55,6 +61,7 @@ function rotateEekJob(input: {
     tableName: 'mgr_documents',
     entityName: 'ManagerDocument',
     targetRef,
+    ...(input.manifest !== undefined ? { manifest: input.manifest } : {}),
   });
 }
 
@@ -118,9 +125,6 @@ describe('rotateEek', () => {
       .inTransaction()
       .returnsRows(tekVersionRow({ master, version: '1' }).row);
     // The writer resolves the current TEK for the field binding.
-    db.expect(STATE_SELECT)
-      .inTransaction()
-      .returnsRows(stateRow({ current_version: 1n, latest_version: 1n }));
     db.expect(VERSION_SELECT)
       .inTransaction()
       .returnsRows(tekVersionRow({ master, version: '1' }).row);
@@ -178,6 +182,267 @@ describe('rotateEek', () => {
     db.assertComplete();
     expect(updated.secret).toBe(fixture.plaintext.secret);
     expect(updated.lazySecret).toBe(fixture.plaintext.lazySecret);
+
+    // Completion verification is metadata-only (contract I.7).
+    db.expect(ROW_VERIFY_SELECT).returnsRows(updated);
+    const verified = await plan.handler.verify!({
+      job,
+      signal,
+    });
+    db.assertComplete();
+    expect(verified).toMatchObject({
+      complete: true,
+      checkedRows: 1,
+      okRows: 1,
+    });
+    const verifyCall = db.calls.find((call) =>
+      ROW_VERIFY_SELECT.test(call.sql),
+    )!;
+    expect(verifyCall.sql).not.toContain('`secret`');
+    expect(verifyCall.sql).not.toContain('`lazySecret`');
+  });
+
+  it('flushes and closes a caller sink in the run finalize path', async () => {
+    const db = createScriptedExecutor();
+    const harness = createRotationHarness({ db });
+    const { data, master } = providersOf(harness);
+    const fixture = await fullRow({ data });
+    let flushes = 0;
+    let closed = false;
+    const sink: YdbRetiredEekSink = {
+      write: () => Promise.resolve(),
+      flush: () => {
+        flushes += 1;
+        return Promise.resolve();
+      },
+      close: () => {
+        closed = true;
+        return Promise.resolve();
+      },
+    };
+
+    db.expect(ROW_SELECT).inTransaction().returnsRows(fixture.row);
+    db.expect(STATE_SELECT)
+      .inTransaction()
+      .returnsRows(stateRow({ current_version: 1n, latest_version: 1n }));
+    db.expect(VERSION_SELECT)
+      .inTransaction()
+      .returnsRows(tekVersionRow({ master, version: '1' }).row);
+    const prepared = await prepareRotateEek(harness, db);
+    const job = rotateEekJob({ prepared });
+    const plan = await harness.strategies.rotateEek.createHandler({
+      context: harness.context,
+      job,
+      input: {
+        entity: ManagerDocument,
+        pk: { id: DOC_A },
+        escrow: { sink },
+      },
+    });
+
+    db.expect(ROW_SELECT).inTransaction().returnsRows(fixture.row);
+    db.expect(VERSION_SELECT)
+      .inTransaction()
+      .returnsRows(tekVersionRow({ master, version: '1' }).row);
+    db.expect(VERSION_SELECT)
+      .inTransaction()
+      .returnsRows(tekVersionRow({ master, version: '1' }).row);
+    db.expect(VERSION_SELECT)
+      .inTransaction()
+      .returnsRows(tekVersionRow({ master, version: '1' }).row);
+    db.expect(ROW_UPDATE).inTransaction().returnsRows({ id: DOC_A });
+    await db
+      .transaction({ isolation: 'serializableReadWrite' })
+      .execute((trx) =>
+        plan.handler.runBatch({
+          trx,
+          job,
+          batchSize: 100,
+          signal: new AbortController().signal,
+        }),
+      );
+    await plan.finalize!();
+    db.assertComplete();
+    expect(flushes).toBeGreaterThanOrEqual(2);
+    expect(closed).toBe(true);
+  });
+
+  it('appends to the persisted output path when the job resumes without input', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'rot-escrow-'));
+    const path = join(dir, 'retired.jsonl');
+    try {
+      const db = createScriptedExecutor();
+      const harness = createRotationHarness({ db });
+      const { data, master } = providersOf(harness);
+      const fixture = await fullRow({ data });
+      const manifest = { escrow: { outputPath: path } };
+
+      // First run creates the export file.
+      db.expect(ROW_SELECT).inTransaction().returnsRows(fixture.row);
+      db.expect(STATE_SELECT)
+        .inTransaction()
+        .returnsRows(stateRow({ current_version: 1n, latest_version: 1n }));
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      const firstPrepared = await prepareRotateEek(harness, db);
+      const firstJob = rotateEekJob({ prepared: firstPrepared, manifest });
+      const firstPlan = await harness.strategies.rotateEek.createHandler({
+        context: harness.context,
+        job: firstJob,
+        input: {
+          entity: ManagerDocument,
+          pk: { id: DOC_A },
+          escrow: { outputPath: path },
+        },
+      });
+      db.expect(ROW_SELECT).inTransaction().returnsRows(fixture.row);
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      db.expect(ROW_UPDATE).inTransaction().returnsRows({ id: DOC_A });
+      await db
+        .transaction({ isolation: 'serializableReadWrite' })
+        .execute((trx) =>
+          firstPlan.handler.runBatch({
+            trx,
+            job: firstJob,
+            batchSize: 100,
+            signal: new AbortController().signal,
+          }),
+        );
+      await firstPlan.finalize!();
+      db.assertComplete();
+
+      // Resume by manifest only: the persisted path is reopened for append.
+      // A fresh fixture: the first run decrypted the row object in place.
+      const resumedFixture = await fullRow({ data });
+      const secondHarness = harness;
+      db.expect(ROW_SELECT).inTransaction().returnsRows(resumedFixture.row);
+      db.expect(STATE_SELECT)
+        .inTransaction()
+        .returnsRows(stateRow({ current_version: 1n, latest_version: 1n }));
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      const secondPrepared = await prepareRotateEek(secondHarness, db);
+      const resumedJob = rotateEekJob({
+        prepared: secondPrepared,
+        manifest,
+      });
+      const resumedPlan = await harness.strategies.rotateEek.createHandler({
+        context: harness.context,
+        job: resumedJob,
+      });
+      db.expect(ROW_SELECT).inTransaction().returnsRows(resumedFixture.row);
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      db.expect(ROW_UPDATE).inTransaction().returnsRows({ id: DOC_A });
+      await db
+        .transaction({ isolation: 'serializableReadWrite' })
+        .execute((trx) =>
+          resumedPlan.handler.runBatch({
+            trx,
+            job: resumedJob,
+            batchSize: 100,
+            signal: new AbortController().signal,
+          }),
+        );
+      await resumedPlan.finalize!();
+      db.assertComplete();
+
+      const lines = (await readFile(path, 'utf8'))
+        .split('\n')
+        .filter((line) => line.length > 0);
+      expect(lines).toHaveLength(2);
+      for (const line of lines) {
+        expect(parseRetiredEekRecordLine(line).format).toBe(
+          'ycforge.ydb-orm.retired-eek/v1',
+        );
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('attaches a custom sink from manager options when resuming by id', async () => {
+    const db = createScriptedExecutor();
+    const records: YdbRetiredEekRecord[] = [];
+    let closed = false;
+    const sink: YdbRetiredEekSink = {
+      write: (record) => {
+        records.push(record);
+        return Promise.resolve();
+      },
+      flush: () => Promise.resolve(),
+      close: () => {
+        closed = true;
+        return Promise.resolve();
+      },
+    };
+    const harness = createRotationHarness({
+      db,
+      managerOptions: { escrow: { sink } },
+    });
+    const { data, master } = providersOf(harness);
+    const fixture = await fullRow({ data });
+
+    db.expect(ROW_SELECT).inTransaction().returnsRows(fixture.row);
+    db.expect(STATE_SELECT)
+      .inTransaction()
+      .returnsRows(stateRow({ current_version: 1n, latest_version: 1n }));
+    db.expect(VERSION_SELECT)
+      .inTransaction()
+      .returnsRows(tekVersionRow({ master, version: '1' }).row);
+    const prepared = await prepareRotateEek(harness, db);
+    const job = rotateEekJob({
+      prepared,
+      manifest: { escrow: { sink: true } },
+    });
+    // No `input`: the process attaches the custom sink through manager options.
+    const plan = await harness.strategies.rotateEek.createHandler({
+      context: harness.context,
+      job,
+    });
+
+    db.expect(ROW_SELECT).inTransaction().returnsRows(fixture.row);
+    db.expect(VERSION_SELECT)
+      .inTransaction()
+      .returnsRows(tekVersionRow({ master, version: '1' }).row);
+    db.expect(VERSION_SELECT)
+      .inTransaction()
+      .returnsRows(tekVersionRow({ master, version: '1' }).row);
+    db.expect(VERSION_SELECT)
+      .inTransaction()
+      .returnsRows(tekVersionRow({ master, version: '1' }).row);
+    db.expect(ROW_UPDATE).inTransaction().returnsRows({ id: DOC_A });
+    await db
+      .transaction({ isolation: 'serializableReadWrite' })
+      .execute((trx) =>
+        plan.handler.runBatch({
+          trx,
+          job,
+          batchSize: 100,
+          signal: new AbortController().signal,
+        }),
+      );
+    await plan.finalize!();
+    db.assertComplete();
+    expect(records).toHaveLength(1);
+    expect(closed).toBe(true);
   });
 
   it('is idempotent when the row already carries the prepared EEK', async () => {
@@ -280,9 +545,6 @@ describe('rotateEek', () => {
     db.expect(VERSION_SELECT)
       .inTransaction()
       .returnsRows(tekVersionRow({ master, version: '1' }).row);
-    db.expect(STATE_SELECT)
-      .inTransaction()
-      .returnsRows(stateRow({ current_version: 1n, latest_version: 1n }));
     db.expect(VERSION_SELECT)
       .inTransaction()
       .returnsRows(tekVersionRow({ master, version: '1' }).row);
@@ -314,10 +576,9 @@ describe('rotateEek', () => {
     const { data, master } = providersOf(harness);
     const fixture = await fullRow({ data });
     const sink: YdbRetiredEekSink = {
-      write: () =>
-        Promise.reject(
-          new YdbEncryptionError('ENCRYPTION_ESCROW_WRITE_FAILED', 'disk full'),
-        ),
+      // A custom sink may reject with an arbitrary error; the job normalizes
+      // it to the escrow code before the batch can commit.
+      write: () => Promise.reject(new Error('disk full')),
       flush: () => Promise.resolve(),
       close: () => Promise.resolve(),
     };
@@ -386,9 +647,6 @@ describe('rotateEek', () => {
     db.expect(VERSION_SELECT)
       .inTransaction()
       .returnsRows(tekVersionRow({ master, version: '1' }).row);
-    db.expect(STATE_SELECT)
-      .inTransaction()
-      .returnsRows(stateRow({ current_version: 1n, latest_version: 1n }));
     db.expect(VERSION_SELECT)
       .inTransaction()
       .returnsRows(tekVersionRow({ master, version: '1' }).row);

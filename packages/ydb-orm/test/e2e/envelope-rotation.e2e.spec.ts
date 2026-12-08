@@ -11,10 +11,13 @@ import {
   YdbTenantEntity,
   YdbTenantKey,
   configureEntities,
+  decodeEnvelope,
   getEncryptionManager,
   getEntityOrmScope,
+  mapToYdb,
   releaseEntitiesFromScope,
   type Uuid,
+  type YdbEnvelopeV1,
 } from '../../src/index.js';
 import {
   StubMasterKeyProvider,
@@ -41,6 +44,16 @@ class E2eRotOrg extends YdbBaseEntity {
   declare id: Uuid;
 }
 
+@YdbEncryption({ mode: 'per-entity' })
+@YdbEntity('e2e_rot_devices')
+class E2eRotDevice extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  declare id: Uuid;
+
+  @YdbEncrypted()
+  declare secret: string;
+}
+
 @YdbEncryption({ mode: 'full' })
 @YdbEntity('e2e_rot_documents')
 class E2eRotDocument extends YdbBaseEntity {
@@ -60,7 +73,8 @@ class E2eRotDocument extends YdbBaseEntity {
 
 const ORG_ID = '11111111-1111-4111-8111-111111111111';
 const DOC_ID = '22222222-2222-4222-8222-222222222222';
-const ENTITIES = [E2eRotOrg, E2eRotDocument] as const;
+const DEVICE_ID = '77777777-7777-4777-8777-777777777777';
+const ENTITIES = [E2eRotOrg, E2eRotDocument, E2eRotDevice] as const;
 const NEW_MASTER = new StubMasterKeyProvider(
   'acme.mek-rot-new:v1',
   'mek-new',
@@ -94,6 +108,7 @@ beforeAll(async () => {
   await getEncryptionManager().init();
   await createTableForEntity(ctx.executor, E2eRotOrg);
   await createTableForEntity(ctx.executor, E2eRotDocument);
+  await createTableForEntity(ctx.executor, E2eRotDevice);
 
   const org = new E2eRotOrg();
   org.id = ORG_ID;
@@ -105,10 +120,16 @@ beforeAll(async () => {
   document.secret = 'rotation-secret';
   document.lazySecret = 'rotation-lazy';
   await E2eRotDocument.save(document);
+
+  const device = new E2eRotDevice();
+  device.id = DEVICE_ID;
+  device.secret = 'device-secret';
+  await E2eRotDevice.save(device);
 });
 
 afterAll(async () => {
   if (!ctx) return;
+  await dropTableForEntity(ctx.executor, E2eRotDevice);
   await dropTableForEntity(ctx.executor, E2eRotDocument);
   await dropTableForEntity(ctx.executor, E2eRotOrg);
   for (const table of [
@@ -130,6 +151,18 @@ afterAll(async () => {
 });
 
 const describeE2e = () => (hasYdbCredentials() ? describe : describe.skip);
+
+/** Reads the raw envelope of one row (rotation assertions only). */
+async function readEnvelope(table: string, id: string): Promise<YdbEnvelopeV1> {
+  const sql = `SELECT _ydb_envelope, _ydb_enc_scheme FROM \`${table}\` WHERE id = $id`;
+  const query = ctx!.executor([sql] as unknown as TemplateStringsArray);
+  query.parameter('id', mapToYdb('Uuid', id));
+  const result = (await query) as unknown as Record<string, unknown>[][];
+  const row = (result[0] ?? [])[0];
+  expect(row).toBeDefined();
+  expect(row._ydb_enc_scheme).toBeDefined();
+  return decodeEnvelope(row._ydb_envelope as Uint8Array);
+}
 
 async function expectReadable(): Promise<void> {
   const loaded = await E2eRotDocument.find({ id: DOC_ID });
@@ -166,6 +199,8 @@ describeE2e()('Envelope rotation e2e', () => {
 
   it('rotates the TEK with reencrypt-data and creates a new EEK generation', async () => {
     const manager = getEncryptionManager();
+    const before = await readEnvelope('e2e_rot_documents', DOC_ID);
+    expect(before.eek).toBeDefined();
     const job = await manager.rotateTek({
       keyspace: 'e2e-rot-org',
       tenant: { id: ORG_ID },
@@ -173,11 +208,16 @@ describeE2e()('Envelope rotation e2e', () => {
     });
     const result = await job.run({ signal: AbortSignal.timeout(120_000) });
     expect(result.state).toBe('completed');
+    const after = await readEnvelope('e2e_rot_documents', DOC_ID);
+    expect(after.eek?.id).not.toBe(before.eek?.id);
+    expect(after.eek?.version).toBe('1');
     await expectReadable();
   });
 
   it('rewraps TEK/EEK material under the new MEK while keeping data readable', async () => {
     const manager = getEncryptionManager();
+    const before = await readEnvelope('e2e_rot_devices', DEVICE_ID);
+    expect(before.eek?.wrapping.kind).toBe('mek');
     const job = await manager.rewrapMek({
       keyspaces: ['e2e-rot-org'],
       targetMasterProviderId: NEW_MASTER.providerId,
@@ -185,6 +225,17 @@ describeE2e()('Envelope rotation e2e', () => {
     const result = await job.run({ signal: AbortSignal.timeout(120_000) });
     expect(result.state).toBe('completed');
     await expectReadable();
+    const after = await readEnvelope('e2e_rot_devices', DEVICE_ID);
+    expect(after.eek?.wrapping.kind).toBe('mek');
+    if (after.eek?.wrapping.kind === 'mek') {
+      expect(after.eek.wrapping.reference.providerId).toBe(
+        NEW_MASTER.providerId,
+      );
+      expect(after.eek.wrapping.reference.mekId).toBe(NEW_MASTER.mekId);
+      expect(after.eek.wrapping.reference.mekVersion).toBe('2');
+    }
+    const device = await E2eRotDevice.find({ id: DEVICE_ID });
+    expect(device?.secret).toBe('device-secret');
     const status = await manager.status({ keyspace: 'e2e-rot-org' });
     expect(
       status.keyspaces[0].versions.every(
