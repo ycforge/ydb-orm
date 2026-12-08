@@ -1,4 +1,4 @@
-import { open } from 'node:fs/promises';
+import { open, type FileHandle } from 'node:fs/promises';
 import { YdbEncryptionError } from '../errors.js';
 import type {
   YdbMasterKeyProvider,
@@ -659,6 +659,11 @@ export interface YdbRetiredEekFileHandle {
 /** Exclusive file creation port; the default writes a `0600` file. */
 export interface YdbRetiredEekFilePort {
   openExclusive(path: string, mode: number): Promise<YdbRetiredEekFileHandle>;
+  /**
+   * Resume port: opens an existing export for append. Required only when a job
+   * resumes with a persisted output path; a port without it fails closed.
+   */
+  openAppend?(path: string, mode: number): Promise<YdbRetiredEekFileHandle>;
 }
 
 /**
@@ -701,6 +706,21 @@ export async function writeAllBytes(
   }
 }
 
+function fileHandle(handle: FileHandle): YdbRetiredEekFileHandle {
+  return {
+    write: (chunk) => writeAllBytes(handle, chunk),
+    sync: async () => {
+      await handle.sync();
+    },
+    chmod: async (next) => {
+      await handle.chmod(next);
+    },
+    close: async () => {
+      await handle.close();
+    },
+  };
+}
+
 /** Default port: `open(path, 'wx', 0o600)`; never overwrites an existing file. */
 export const nodeRetiredEekFilePort: YdbRetiredEekFilePort = {
   async openExclusive(path, mode) {
@@ -712,18 +732,16 @@ export const nodeRetiredEekFilePort: YdbRetiredEekFilePort = {
     } catch {
       // Best effort: not every platform/filesystem supports chmod.
     }
-    return {
-      write: (chunk) => writeAllBytes(handle, chunk),
-      sync: async () => {
-        await handle.sync();
-      },
-      chmod: async (next) => {
-        await handle.chmod(next);
-      },
-      close: async () => {
-        await handle.close();
-      },
-    };
+    return fileHandle(handle);
+  },
+  async openAppend(path, mode) {
+    const handle = await open(path, 'a', mode);
+    try {
+      await handle.chmod(mode);
+    } catch {
+      // Best effort: not every platform/filesystem supports chmod.
+    }
+    return fileHandle(handle);
   },
 };
 
@@ -853,6 +871,61 @@ export class YdbJsonlRetiredEekSink implements YdbRetiredEekSink {
       return fail(
         'ENCRYPTION_ESCROW_WRITE_FAILED',
         `escrow output file could not be created: ${describeError(error)}`,
+        { path: options.path },
+      );
+    }
+    return new YdbJsonlRetiredEekSink(
+      options.path,
+      handle,
+      options.syncOnWrite ?? false,
+      retryCacheEntries,
+    );
+  }
+
+  /**
+   * Opens a job-owned export: creates it exclusively on the first run and
+   * appends on a resume/retry (the file already exists then). Only the
+   * job-persisted path reaches this method; the CLI keeps using `open` with its
+   * strict no-overwrite rule.
+   */
+  static async openOrAppend(
+    options: YdbJsonlRetiredEekSinkOptions,
+  ): Promise<YdbJsonlRetiredEekSink> {
+    try {
+      return await YdbJsonlRetiredEekSink.open(options);
+    } catch {
+      // An existing export is the resume case; append keeps completed records.
+      return YdbJsonlRetiredEekSink.openAppend(options);
+    }
+  }
+
+  /**
+   * Reopens an existing export for append (job resume, contract J.3). The
+   * at-least-once contract allows duplicate records on a retry; consumers
+   * deduplicate by `exportId`, and the file stays `0600`.
+   */
+  static async openAppend(
+    options: YdbJsonlRetiredEekSinkOptions,
+  ): Promise<YdbJsonlRetiredEekSink> {
+    const retryCacheEntries = resolveRetryCacheEntries(
+      options.retryCacheEntries,
+      'YdbJsonlRetiredEekSink',
+    );
+    const port = options.port ?? nodeRetiredEekFilePort;
+    if (port.openAppend === undefined) {
+      return fail(
+        'ENCRYPTION_ESCROW_WRITE_FAILED',
+        'the escrow file port cannot resume an existing export (openAppend is missing)',
+        { path: options.path },
+      );
+    }
+    let handle: YdbRetiredEekFileHandle;
+    try {
+      handle = await port.openAppend(options.path, RETIRED_EEK_FILE_MODE);
+    } catch (error) {
+      return fail(
+        'ENCRYPTION_ESCROW_WRITE_FAILED',
+        `escrow output file could not be reopened: ${describeError(error)}`,
         { path: options.path },
       );
     }

@@ -20,6 +20,7 @@ import {
 } from '../envelope/columns.js';
 import { encodeEnvelope, encodeBase64 } from '../envelope/codec.js';
 import { encodeFieldBinding } from '../envelope/binding.js';
+import type { YdbTenantKeyReference } from '../envelope/references.js';
 import { blindIndexColumnName } from '../../decorators/encryption.decorator.js';
 import {
   readTenantBindingComponents,
@@ -150,6 +151,12 @@ export interface YdbEnvelopeRotationOptions {
    * job target, so the retry of the same job reuses the exact generation.
    */
   eek?: { entry: YdbEnvelopeEek; material: Uint8Array };
+  /**
+   * Exact persisted TEK generation the plan must bind (job target). Rotation
+   * never follows the current pointer: a switch after registration would bind
+   * ciphertext to another generation than the job's verification target.
+   */
+  tek?: YdbTenantKeyReference;
   signal?: AbortSignal;
 }
 
@@ -229,22 +236,6 @@ function zeroize(material: Uint8Array | undefined): void {
 }
 
 /** Encrypted values are scalars; objects must never stringify to `[object Object]`. */
-/**
- * Rotation must rewrap under a TEK that is already persisted: the pending
- * initial family is only ever inserted by an ordinary write plan, so using it
- * here would bind ciphertext to material that is never stored.
- */
-function assertPersistedTek(tek: { pending?: unknown }, entity: string): void {
-  if (tek.pending !== undefined) {
-    fail(
-      'ENCRYPTION_KEY_NOT_FOUND',
-      `rotation of ${entity} requires an existing persisted TEK; the tenant has no ` +
-        'key state row yet',
-      { entity },
-    );
-  }
-}
-
 function plaintextOf(value: unknown, field: string, entity: string): string {
   switch (typeof value) {
     case 'string':
@@ -1248,6 +1239,34 @@ export class YdbEnvelopeWriter {
     return this.buildReencryptPlan(options, mode, owned);
   }
 
+  /**
+   * Resolves the exact persisted TEK generation supplied by the caller. The
+   * pending initial family is never used: rotation rewrap/re-encryption must
+   * bind the generation the job target names and verifies.
+   */
+  private async resolveRotationTek(
+    options: YdbEnvelopeRotationOptions,
+    owned: Uint8Array[],
+  ): Promise<ResolvedTek> {
+    const reference = options.tek;
+    if (reference === undefined) {
+      return fail(
+        'ENCRYPTION_MODE_INVALID',
+        `rotation of ${this.entityClass.name} requires the persisted target TEK reference`,
+        { entity: this.entityClass.name },
+      );
+    }
+    const resolved = await this.keyService.resolveTekExact(reference, {
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
+    owned.push(resolved.material);
+    return {
+      reference: resolved.reference,
+      material: resolved.material,
+      keyFormatId: resolved.row.keyFormatId,
+    };
+  }
+
   /** `rewrap-eek`: same EEK identity/material, new parent TEK wrap only. */
   private async buildEekRewrapPlan(
     options: YdbEnvelopeRotationOptions,
@@ -1280,13 +1299,7 @@ export class YdbEnvelopeWriter {
         { entity: this.entityClass.name },
       );
     }
-    const tek = await this.lookupTek(
-      binding,
-      tenant,
-      { ...(options.signal ? { signal: options.signal } : {}) },
-      owned,
-    );
-    assertPersistedTek(tek, this.entityClass.name);
+    const tek = await this.resolveRotationTek(options, owned);
     try {
       const rewrapped = await this.keyService.rewrapEekForWrite({
         eek,
@@ -1357,13 +1370,7 @@ export class YdbEnvelopeWriter {
           { entity: this.entityClass.name, mode },
         );
       }
-      tek = await this.lookupTek(
-        binding,
-        tenant,
-        { ...(options.signal ? { signal: options.signal } : {}) },
-        owned,
-      );
-      assertPersistedTek(tek, this.entityClass.name);
+      tek = await this.resolveRotationTek(options, owned);
     }
 
     let eekEntry: YdbEnvelopeEek | undefined;

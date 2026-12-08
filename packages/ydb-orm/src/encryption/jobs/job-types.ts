@@ -164,6 +164,8 @@ export interface YdbEncryptionJobRunResult {
   checkpoint?: string;
   error?: { code: string; message: string };
   verification?: YdbEncryptionVerification;
+  /** Operator-facing warnings of the job (no key material). */
+  warnings?: string[];
 }
 
 export interface YdbEncryptionJobHandle {
@@ -192,4 +194,6 @@ export interface YdbEncryptionJobStatus {
   createdAt: string;
   updatedAt: string;
   completedAt?: string;
+  /** Operator-facing warnings of the job (no key material). */
+  warnings?: string[];
 }

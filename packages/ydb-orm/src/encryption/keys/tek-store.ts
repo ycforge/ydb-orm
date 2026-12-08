@@ -597,6 +597,51 @@ export class YdbTekStore {
     return rows.length ? this.mapVersion(rows[0]) : null;
   }
 
+  /**
+   * Reads one positive TEK version without key bytes (metadata-only checks:
+   * target state validation and verification).
+   */
+  async getTekVersionMeta(
+    descriptor: YdbTenantDescriptor,
+    identity: YdbTenantIdentity,
+    version: string,
+    options: { executor?: YdbExecutor } = {},
+  ): Promise<{
+    tekId: string;
+    version: string;
+    status: 'enabled' | 'disabled';
+    dataProviderId: string;
+    keyFormatId: string;
+  } | null> {
+    const exactVersion = requirePositiveVersion(version);
+    const values = this.readTenantValues(descriptor, identity);
+    const where = this.tenantWhereSql(descriptor);
+    const sql =
+      `SELECT ${quoteIdentifier(TEK_VERSION_COLUMN)}, tek_id, status, ` +
+      `data_provider_id, key_format_id ` +
+      `FROM ${quoteIdentifier(descriptor.keysTable)} ` +
+      `WHERE ${where} AND ${quoteIdentifier(TEK_VERSION_COLUMN)} = $key_version`;
+    const executor = options.executor ?? this.executor;
+    const query = executor([sql] as unknown as TemplateStringsArray);
+    descriptor.primaryKey.forEach((component, index) => {
+      query.parameter(
+        `p${index}`,
+        mapToYdb(component.type, values[index], component.property),
+      );
+    });
+    query.parameter('key_version', mapToYdb('Int64', exactVersion));
+    const result = (await query) as unknown as Record<string, unknown>[][];
+    const row = (result[0] ?? [])[0];
+    if (!row) return null;
+    return {
+      tekId: String(row.tek_id),
+      version: toVersionString(row[TEK_VERSION_COLUMN]),
+      status: row.status === 'disabled' ? 'disabled' : 'enabled',
+      dataProviderId: String(row.data_provider_id),
+      keyFormatId: String(row.key_format_id),
+    };
+  }
+
   /** Reads an exact TEK version, failing on missing/disabled keys. */
   async getTekExact(reference: {
     tenantName: string;

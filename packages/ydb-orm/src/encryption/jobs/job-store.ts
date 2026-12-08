@@ -705,8 +705,24 @@ export function sanitizeJobError(
   };
 }
 
+/** Operator warning of a `rewrap-eek` rotation (spec §16.4). */
+export const REWRAP_EEK_WARNING =
+  'rewrap-eek preserves the existing EEK material and every field ciphertext; ' +
+  'it does not replace exposed key material or ciphertext';
+
+/** Fixed operator warnings of a job row (no key material). */
+export function jobWarnings(row: {
+  kind: YdbEncryptionJobKind;
+  strategy?: string;
+}): string[] {
+  return row.kind === 'rotateTek' && row.strategy === 'rewrap-eek'
+    ? [REWRAP_EEK_WARNING]
+    : [];
+}
+
 /** Maps a persisted row onto the public status projection (contract A.14). */
 export function toJobStatus(row: YdbEncryptionJobRow): YdbEncryptionJobStatus {
+  const warnings = jobWarnings(row);
   const token = BigInt(row.fencingToken);
   if (token > BigInt(Number.MAX_SAFE_INTEGER)) {
     // The public projection is a `number`; never truncate silently.
@@ -738,6 +754,7 @@ export function toJobStatus(row: YdbEncryptionJobRow): YdbEncryptionJobStatus {
     ...(row.completedAt !== undefined
       ? { completedAt: row.completedAt.toISOString() }
       : {}),
+    ...(warnings.length > 0 ? { warnings } : {}),
   };
 }
 

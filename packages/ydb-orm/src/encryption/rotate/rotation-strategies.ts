@@ -29,6 +29,10 @@ import type {
   YdbEnvelopeFieldKeyEek,
   YdbEnvelopeV1,
 } from '../envelope/types.js';
+import type {
+  YdbMasterKeyReference,
+  YdbTenantKeyReference,
+} from '../envelope/references.js';
 import type { YdbMasterKeyProvider } from '../providers/master-key-provider.interface.js';
 import {
   bindKeysetCursor,
@@ -453,14 +457,10 @@ function createCursorCodec(resources: readonly CursorResource[]): CursorCodec {
 // Page reads / CAS writes
 // ─────────────────────────────────────────────────────────────────────────────
 
-function rotationProjection(table: RotationTable): string[] {
-  const columns = [
-    ENVELOPE_SCHEME_COLUMN,
-    ENVELOPE_COLUMN,
-    ...table.encryptedFields,
-    ...(table.meta.aadFields ?? []),
-    ...table.tenantColumns.map((column) => column.column),
-  ];
+function dedupeProjection(
+  table: RotationTable,
+  columns: readonly string[],
+): string[] {
   const seen = new Set(table.keysetColumns.map((column) => column.column));
   const projection: string[] = [];
   for (const column of columns) {
@@ -469,6 +469,30 @@ function rotationProjection(table: RotationTable): string[] {
     projection.push(column);
   }
   return projection;
+}
+
+/** Mutation projection: every encrypted/AAD column the rewrite needs. */
+function rotationProjection(table: RotationTable): string[] {
+  return dedupeProjection(table, [
+    ENVELOPE_SCHEME_COLUMN,
+    ENVELOPE_COLUMN,
+    ...table.encryptedFields,
+    ...(table.meta.aadFields ?? []),
+    ...table.tenantColumns.map((column) => column.column),
+  ]);
+}
+
+/**
+ * Verification projection (contract I.7): metadata only — PK, scheme,
+ * envelope and tenant columns. Ciphertext and ordinary AAD columns are never
+ * fetched by a completion scan.
+ */
+function verificationProjection(table: RotationTable): string[] {
+  return dedupeProjection(table, [
+    ENVELOPE_SCHEME_COLUMN,
+    ENVELOPE_COLUMN,
+    ...table.tenantColumns.map((column) => column.column),
+  ]);
 }
 
 function tenantPredicate(table: RotationTable): string {
@@ -497,9 +521,10 @@ function bindTenant(
   });
 }
 
-async function selectRotationPage(
+async function selectPage(
   executor: YdbExecutor,
   table: RotationTable,
+  projection: readonly string[],
   options: {
     tenantValues?: readonly unknown[];
     cursor?: readonly unknown[];
@@ -507,7 +532,6 @@ async function selectRotationPage(
     signal?: AbortSignal;
   },
 ): Promise<Record<string, unknown>[]> {
-  const projection = rotationProjection(table);
   const select = [
     ...table.keysetColumns.map((column) => quoteIdentifier(column.column)),
     ...projection.map(quoteIdentifier),
@@ -536,6 +560,34 @@ async function selectRotationPage(
   }
   const result = (await query) as unknown as Record<string, unknown>[][];
   return result[0] ?? [];
+}
+
+/** Mutation page: full ciphertext/AAD projection for a rewrite. */
+function selectRotationPage(
+  executor: YdbExecutor,
+  table: RotationTable,
+  options: {
+    tenantValues?: readonly unknown[];
+    cursor?: readonly unknown[];
+    limit: number;
+    signal?: AbortSignal;
+  },
+): Promise<Record<string, unknown>[]> {
+  return selectPage(executor, table, rotationProjection(table), options);
+}
+
+/** Verification page: metadata-only projection (contract I.7). */
+function selectVerificationPage(
+  executor: YdbExecutor,
+  table: RotationTable,
+  options: {
+    tenantValues?: readonly unknown[];
+    cursor?: readonly unknown[];
+    limit: number;
+    signal?: AbortSignal;
+  },
+): Promise<Record<string, unknown>[]> {
+  return selectPage(executor, table, verificationProjection(table), options);
 }
 
 interface RotationWritePlan {
@@ -720,14 +772,17 @@ function buildStoredState(
 
 interface EscrowRuntime {
   sink: YdbRetiredEekSink;
-  ownsSink: boolean;
   rewrapWith?: string;
 }
 
-function manifestEscrow(manifest: Record<string, unknown>): {
+interface ManifestEscrow {
+  /** True when the job exported retired EEKs (custom sink or file path). */
   sink: boolean;
+  outputPath?: string;
   rewrapWith?: string;
-} {
+}
+
+function manifestEscrow(manifest: Record<string, unknown>): ManifestEscrow {
   const escrow = manifest.escrow;
   if (escrow === null || typeof escrow !== 'object' || Array.isArray(escrow)) {
     return { sink: false };
@@ -739,43 +794,71 @@ function manifestEscrow(manifest: Record<string, unknown>): {
   };
   return {
     sink: record.sink === true || typeof record.outputPath === 'string',
+    ...(typeof record.outputPath === 'string'
+      ? { outputPath: record.outputPath }
+      : {}),
     ...(typeof record.rewrapWith === 'string'
       ? { rewrapWith: record.rewrapWith }
       : {}),
   };
 }
 
+/** Normalizes any sink failure to the J.3 at-least-once error code. */
+function escrowWriteFailed(
+  operation: 'write' | 'flush' | 'close',
+): YdbEncryptionError {
+  return new YdbEncryptionError(
+    'ENCRYPTION_ESCROW_WRITE_FAILED',
+    `retired-EEK sink ${operation} failed before the batch commit`,
+  );
+}
+
+/**
+ * Resolves the escrow sink of one run.
+ *
+ * A job can be resumed by id without the original call input: a persisted
+ * output path is reopened for append, and a custom sink is attached through
+ * `YdbEncryptionManagerOptions.escrow.sink`. Without either attachment the run
+ * fails closed rather than silently skipping the promised export.
+ */
 async function resolveEscrow(
   job: YdbEncryptionJobRow,
   input: YdbEscrowOptions | undefined,
+  defaultEscrow: YdbEscrowOptions | undefined,
 ): Promise<EscrowRuntime | undefined> {
   const manifest = manifestEscrow(readJobManifest(job));
-  if (input === undefined) {
+  const effective =
+    input ??
+    defaultEscrow ??
+    (manifest.outputPath !== undefined
+      ? { outputPath: manifest.outputPath }
+      : undefined);
+  if (effective === undefined) {
     if (manifest.sink) {
-      // A resumed process cannot honour the persisted export intent without
-      // the sink; failing closed is the only at-least-once guarantee.
       return fail(
         'ENCRYPTION_ESCROW_WRITE_FAILED',
-        `job "${job.jobId}" was registered with a retired-EEK sink; resume it in the ` +
-          'process that owns the sink (the export is flushed before each commit)',
+        `job "${job.jobId}" was registered with a retired-EEK sink; resume it in a ` +
+          'process that attaches the sink (YdbEncryptionManagerOptions.escrow.sink) ' +
+          'or pass the original escrow options',
         { jobId: job.jobId },
       );
     }
     return undefined;
   }
-  const rewrapWith = input.rewrapWith ?? manifest.rewrapWith;
-  if (input.sink !== undefined) {
+  const rewrapWith = effective.rewrapWith ?? manifest.rewrapWith;
+  if (effective.sink !== undefined) {
     return {
-      sink: input.sink,
-      ownsSink: false,
+      sink: effective.sink,
       ...(rewrapWith !== undefined ? { rewrapWith } : {}),
     };
   }
-  if (input.outputPath !== undefined) {
-    const sink = await YdbJsonlRetiredEekSink.open({ path: input.outputPath });
+  if (effective.outputPath !== undefined) {
+    // The path is job-owned: create it on the first run, append on a resume.
+    const sink = await YdbJsonlRetiredEekSink.openOrAppend({
+      path: effective.outputPath,
+    });
     return {
       sink,
-      ownsSink: true,
       ...(rewrapWith !== undefined ? { rewrapWith } : {}),
     };
   }
@@ -852,7 +935,31 @@ async function writeEscrowRecord(
           ...(signal !== undefined ? { signal } : {}),
         })
       : record;
-  await escrow.sink.write(final);
+  try {
+    await escrow.sink.write(final);
+  } catch (error) {
+    if (error instanceof YdbEncryptionError) throw error;
+    throw escrowWriteFailed('write');
+  }
+}
+
+/** Durability barrier before the batch commit (contract J.3). */
+async function flushEscrowSink(sink: YdbRetiredEekSink): Promise<void> {
+  try {
+    await sink.flush();
+  } catch (error) {
+    if (error instanceof YdbEncryptionError) throw error;
+    throw escrowWriteFailed('flush');
+  }
+}
+
+/**
+ * Closes the sink in the run's `finally` path (J.3). A caller-owned sink is
+ * closed too: an escrow export is owned by the job, and a caller that wants to
+ * reuse one must reopen/re-attach it for the next job.
+ */
+async function closeEscrowSink(sink: YdbRetiredEekSink): Promise<void> {
+  await sink.close();
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -965,6 +1072,7 @@ class TekRotationStrategy implements YdbEncryptionStrategy<YdbRotateTekInput> {
     const handler = new TekRotationHandler({
       context,
       job,
+      descriptor,
       tables,
       tenant,
       mode,
@@ -986,6 +1094,7 @@ class TekRotationStrategy implements YdbEncryptionStrategy<YdbRotateTekInput> {
 class TekRotationHandler implements YdbJobRunHandler {
   private readonly context: RotationContext;
   private readonly job: YdbEncryptionJobRow;
+  private readonly descriptor: YdbTenantDescriptor;
   private readonly tables: RotationTable[];
   private readonly tenant: {
     name: string;
@@ -1003,6 +1112,7 @@ class TekRotationHandler implements YdbJobRunHandler {
   constructor(input: {
     context: RotationContext;
     job: YdbEncryptionJobRow;
+    descriptor: YdbTenantDescriptor;
     tables: RotationTable[];
     tenant: { name: string; primaryKeyValue: string; values: unknown[] };
     mode: 'full' | 'per-tenant';
@@ -1013,6 +1123,7 @@ class TekRotationHandler implements YdbJobRunHandler {
   }) {
     this.context = input.context;
     this.job = input.job;
+    this.descriptor = input.descriptor;
     this.tables = input.tables;
     this.tenant = input.tenant;
     this.mode = input.mode;
@@ -1034,6 +1145,10 @@ class TekRotationHandler implements YdbJobRunHandler {
 
   async runBatch(input: YdbJobBatchRunInput): Promise<YdbJobBatchOutcome> {
     const escrow = await this.escrowRuntime();
+    // Never rewrite under a generation other than the persisted target: a
+    // changed current pointer or a missing/disabled target key fails closed
+    // before the first row write.
+    const target = await this.requireTargetState(input.trx);
     const cursor = this.codec.decode(input.checkpoint);
     let resource = cursor?.resource ?? 0;
     let values = cursor?.values;
@@ -1065,6 +1180,7 @@ class TekRotationHandler implements YdbJobRunHandler {
           input.trx,
           table,
           row,
+          target.reference,
           input.signal,
         );
         if (outcome.rotated) {
@@ -1090,7 +1206,7 @@ class TekRotationHandler implements YdbJobRunHandler {
 
     if (escrow !== undefined && escrowWritten) {
       // Durability barrier before the batch commit (contract J.3).
-      await escrow.sink.flush();
+      await flushEscrowSink(escrow.sink);
     }
     if (done && rowsProcessed === 0 && checkpoint === input.checkpoint) {
       return { done: true };
@@ -1110,6 +1226,7 @@ class TekRotationHandler implements YdbJobRunHandler {
     trx: YdbExecutor,
     table: RotationTable,
     row: Record<string, unknown>,
+    tekReference: YdbTenantKeyReference,
     signal: AbortSignal | undefined,
   ): Promise<{ rotated: boolean; escrow: boolean }> {
     const stored = readEnvelopeRow(table, row);
@@ -1187,6 +1304,7 @@ class TekRotationHandler implements YdbJobRunHandler {
         rawTenant.primaryKeyValue,
       ),
       ...(fullPlaintext !== undefined ? { fullPlaintext } : {}),
+      tek: tekReference,
       ...(signal !== undefined ? { signal } : {}),
     });
 
@@ -1206,9 +1324,81 @@ class TekRotationHandler implements YdbJobRunHandler {
     return { rotated: true, escrow: escrowRecord !== undefined };
   }
 
+  /**
+   * Resolves and validates the persisted job target: the TEK family, the
+   * current pointer and the exact version row must all still name the job's
+   * generation and the row must be enabled.
+   */
+  private async requireTargetState(
+    executor: YdbExecutor,
+  ): Promise<{ reference: YdbTenantKeyReference }> {
+    const state = await this.context.keyStore.getStateRow(
+      this.descriptor,
+      this.tenant,
+      { executor },
+    );
+    if (!state) {
+      return fail(
+        'ENCRYPTION_KEY_NOT_FOUND',
+        `target TEK family of tenant "${this.descriptor.name}" has no state row`,
+        { keyspace: this.descriptor.name },
+      );
+    }
+    if (state.tekId !== this.tekId) {
+      return fail(
+        'ENCRYPTION_ROTATION_CONFLICT',
+        `target TEK family of tenant "${this.descriptor.name}" changed; the job target is stale`,
+        { keyspace: this.descriptor.name },
+      );
+    }
+    if (state.currentVersion !== this.tekVersion) {
+      return fail(
+        'ENCRYPTION_ROTATION_CONFLICT',
+        `current TEK version of tenant "${this.descriptor.name}" changed from the job ` +
+          `target ${this.tekVersion}; refusing to rewrite under another generation`,
+        { keyspace: this.descriptor.name },
+      );
+    }
+    const row = await this.context.keyStore.getTekVersionMeta(
+      this.descriptor,
+      this.tenant,
+      this.tekVersion,
+      { executor },
+    );
+    if (!row || row.tekId !== this.tekId) {
+      return fail(
+        'ENCRYPTION_KEY_NOT_FOUND',
+        `target TEK ${this.tekId}:${this.tekVersion} of tenant ` +
+          `"${this.descriptor.name}" was not found`,
+        { keyspace: this.descriptor.name },
+      );
+    }
+    if (row.status === 'disabled') {
+      return fail(
+        'ENCRYPTION_KEY_DISABLED',
+        `target TEK ${this.tekId}:${this.tekVersion} of tenant ` +
+          `"${this.descriptor.name}" is disabled`,
+        { keyspace: this.descriptor.name },
+      );
+    }
+    return {
+      reference: {
+        providerId: row.dataProviderId,
+        tenantName: this.descriptor.name,
+        tenantPrimaryKeyValue: this.tenant.primaryKeyValue,
+        tekId: row.tekId,
+        tekVersion: row.version,
+      },
+    };
+  }
+
   private async escrowRuntime(): Promise<EscrowRuntime | undefined> {
     if (this.escrow === undefined) {
-      const escrow = await resolveEscrow(this.job, this.escrowInput);
+      const escrow = await resolveEscrow(
+        this.job,
+        this.escrowInput,
+        this.context.defaultEscrow,
+      );
       if (escrow?.rewrapWith !== undefined) {
         resolveArchivalProvider(this.context, escrow.rewrapWith);
       }
@@ -1221,9 +1411,34 @@ class TekRotationHandler implements YdbJobRunHandler {
     const escrow = this.escrow;
     if (escrow === undefined) return;
     try {
-      await escrow.sink.flush();
+      await flushEscrowSink(escrow.sink);
     } finally {
-      if (escrow.ownsSink) await escrow.sink.close();
+      await closeEscrowSink(escrow.sink);
+    }
+  }
+
+  /** Completion gate: the target key family/version must still be usable. */
+  private async targetStateIssues(): Promise<YdbEnvelopeVerificationIssue[]> {
+    try {
+      await this.requireTargetState(this.context.executor);
+      return [];
+    } catch (error) {
+      const code =
+        error instanceof YdbEncryptionError
+          ? error.code === 'ENCRYPTION_KEY_DISABLED'
+            ? 'TARGET_KEY_DISABLED'
+            : error.code === 'ENCRYPTION_KEY_NOT_FOUND'
+              ? 'TARGET_KEY_MISSING'
+              : 'TARGET_TEK_MISMATCH'
+          : 'TARGET_KEY_MISSING';
+      return [
+        {
+          tableName: `keyspace:${this.descriptor.name}`,
+          pk: this.tenant.primaryKeyValue,
+          code,
+          detail: 'job target key state is missing, disabled or changed',
+        },
+      ];
     }
   }
 
@@ -1236,6 +1451,7 @@ class TekRotationHandler implements YdbJobRunHandler {
       tekVersion: this.tekVersion,
       requireEnvelope: false,
     };
+    const keyIssues = await this.targetStateIssues();
     const resume = parseVerificationCursor(
       input.verificationCheckpoint,
       this.tables.map((table) => table.meta.tableName),
@@ -1248,12 +1464,13 @@ class TekRotationHandler implements YdbJobRunHandler {
     let checkedRows = 0;
     let okRows = 0;
     const issues: YdbEnvelopeVerificationIssue[] = [];
+    for (const issue of keyIssues) pushIssue(issues, issue);
     let legacyRows = 0;
     let pages = 0;
 
     while (index < this.tables.length && pages < VERIFY_PAGE_BUDGET) {
       const table = this.tables[index];
-      const rows = await selectRotationPage(this.context.executor, table, {
+      const rows = await selectVerificationPage(this.context.executor, table, {
         tenantValues: this.tenant.values,
         ...(cursor !== undefined ? { cursor } : {}),
         limit: VERIFY_PAGE_SIZE,
@@ -1342,14 +1559,74 @@ class TekRotationHandler implements YdbJobRunHandler {
 // ─────────────────────────────────────────────────────────────────────────────
 
 interface MekTarget {
-  providerId: string;
+  /** Exact destination reference bound into every wrap AAD and persisted. */
+  reference: YdbMasterKeyReference;
   provider: YdbMasterKeyProvider;
 }
 
-function resolveMekTarget(
+/** Dedicated AAD of the exact-reference discovery wrap (no data is bound). */
+const MEK_REFERENCE_PROBE_AAD = 'ycforge.ydb-orm.mek-rewrap-probe/v1';
+
+/** Exact reference exposed by a provider configuration, when it has one. */
+function configuredMasterReference(
+  provider: YdbMasterKeyProvider,
+): YdbMasterKeyReference | undefined {
+  const candidate = provider as unknown as {
+    mekId?: unknown;
+    mekVersion?: unknown;
+    currentMekReference?: unknown;
+  };
+  if (
+    typeof candidate.mekId === 'string' &&
+    typeof candidate.mekVersion === 'string'
+  ) {
+    return {
+      providerId: provider.providerId,
+      mekId: candidate.mekId,
+      mekVersion: candidate.mekVersion,
+    };
+  }
+  const current = candidate.currentMekReference;
+  if (current !== null && typeof current === 'object') {
+    const reference = current as Partial<YdbMasterKeyReference>;
+    if (
+      typeof reference.mekId === 'string' &&
+      typeof reference.mekVersion === 'string'
+    ) {
+      return {
+        providerId: provider.providerId,
+        mekId: reference.mekId,
+        mekVersion: reference.mekVersion,
+      };
+    }
+  }
+  return undefined;
+}
+
+function sameMekReference(
+  left: YdbMasterKeyReference,
+  right: YdbMasterKeyReference,
+): boolean {
+  return (
+    left.providerId === right.providerId &&
+    left.mekId === right.mekId &&
+    left.mekVersion === right.mekVersion
+  );
+}
+
+/**
+ * Discovers and pins the exact destination MEK reference at registration.
+ *
+ * Providers that expose their primary version answer directly; otherwise one
+ * throwaway wrap resolves it (the reference is part of the wrap AAD, so it can
+ * never be "discovered" after the fact). Every batch then wraps against this
+ * pinned reference and rejects a changed primary before writing.
+ */
+async function resolveMekTarget(
   context: RotationContext,
   providerId: string | undefined,
-): MekTarget {
+  signal?: AbortSignal,
+): Promise<MekTarget> {
   const id = providerId ?? context.runtime.registry.masterWriteId;
   if (!id) {
     return fail(
@@ -1365,7 +1642,88 @@ function resolveMekTarget(
       { providerId: id },
     );
   }
-  return { providerId: id, provider };
+  const known = configuredMasterReference(provider);
+  if (known !== undefined) return { provider, reference: known };
+
+  const dataId = context.runtime.registry.dataWriteId;
+  const dataProvider =
+    dataId.length > 0 ? context.runtime.registry.data.get(dataId) : undefined;
+  let probe;
+  try {
+    probe = await provider.wrapKey({
+      keyMaterial: new Uint8Array(32),
+      purpose: 'tek',
+      child: { purpose: 'tek', tekId: 'mek-rewrap-probe', tekVersion: '1' },
+      tenant: { name: 'mek-rewrap-probe', primaryKeyValue: 'pk:v1' },
+      dataProviderId: dataId,
+      keyFormatId: dataProvider?.keyFormatId ?? 'ycforge.probe-256:v1',
+      aad: MEK_REFERENCE_PROBE_AAD,
+      ...(signal !== undefined ? { signal } : {}),
+    });
+  } catch {
+    return fail(
+      'ENCRYPTION_PROVIDER_INCOMPATIBLE',
+      `master provider "${id}" could not resolve its primary MEK version; ` +
+        'configure an explicit mekId/mekVersion on the provider',
+      { providerId: id },
+    );
+  }
+  if (probe.mek.providerId !== id) {
+    return fail(
+      'ENCRYPTION_PROVIDER_INCOMPATIBLE',
+      `master provider "${id}" returned a reference for another provider ` +
+        `"${probe.mek.providerId}"`,
+      { providerId: id },
+    );
+  }
+  if (probe.mek.mekId.length === 0 || probe.mek.mekVersion.length === 0) {
+    return fail(
+      'ENCRYPTION_PROVIDER_INCOMPATIBLE',
+      `master provider "${id}" returned an incomplete MEK reference`,
+      { providerId: id },
+    );
+  }
+  return {
+    provider,
+    reference: {
+      providerId: id,
+      mekId: probe.mek.mekId,
+      mekVersion: probe.mek.mekVersion,
+    },
+  };
+}
+
+/** Resolves the registered provider of the persisted exact destination. */
+function resolveMekTargetExact(
+  context: RotationContext,
+  jobTarget: Record<string, unknown>,
+  job: YdbEncryptionJobRow,
+): MekTarget {
+  const providerId =
+    typeof jobTarget.mekProviderId === 'string'
+      ? jobTarget.mekProviderId
+      : context.runtime.registry.masterWriteId;
+  const mekId =
+    typeof jobTarget.mekId === 'string' ? jobTarget.mekId : undefined;
+  const mekVersion =
+    typeof jobTarget.mekVersion === 'string' ? jobTarget.mekVersion : undefined;
+  if (!providerId || mekId === undefined || mekVersion === undefined) {
+    return stateInvalid(
+      `job "${job.jobId}" target lacks the exact destination MEK reference`,
+    );
+  }
+  const provider = context.runtime.registry.master.get(providerId);
+  if (!provider) {
+    return fail(
+      'ENCRYPTION_PROVIDER_NOT_REGISTERED',
+      `target master provider "${providerId}" is not registered`,
+      { providerId },
+    );
+  }
+  return {
+    provider,
+    reference: { providerId, mekId, mekVersion },
+  };
 }
 
 function tekResourceColumns(
@@ -1381,14 +1739,15 @@ function tekResourceColumns(
 }
 
 class MekRewrapStrategy implements YdbEncryptionStrategy<YdbRewrapMekInput> {
-  prepareJob(
+  async prepareJob(
     request: YdbEncryptionStrategyRequest<YdbRewrapMekInput>,
-  ): YdbEncryptionStrategyJobPreparation {
+  ): Promise<YdbEncryptionStrategyJobPreparation> {
     const context = request.context;
     const env = new RotationEnvironment(context);
-    const target = resolveMekTarget(
+    const target = await resolveMekTarget(
       context,
       request.input.targetMasterProviderId,
+      request.input.signal,
     );
     for (const ref of request.input.keyspaces ?? []) {
       env.descriptorRef(ref);
@@ -1397,8 +1756,16 @@ class MekRewrapStrategy implements YdbEncryptionStrategy<YdbRewrapMekInput> {
       env.tableFor(entity);
     }
     return {
-      targetRef: { mekProviderId: target.providerId },
-      manifest: { mekProviderId: target.providerId },
+      targetRef: {
+        mekProviderId: target.reference.providerId,
+        mekId: target.reference.mekId,
+        mekVersion: target.reference.mekVersion,
+      },
+      manifest: {
+        mekProviderId: target.reference.providerId,
+        mekId: target.reference.mekId,
+        mekVersion: target.reference.mekVersion,
+      },
     };
   }
 
@@ -1409,20 +1776,7 @@ class MekRewrapStrategy implements YdbEncryptionStrategy<YdbRewrapMekInput> {
     const env = new RotationEnvironment(context);
     const job = request.job;
     const jobTarget = readJobTarget(job);
-    const providerId =
-      typeof jobTarget.mekProviderId === 'string'
-        ? jobTarget.mekProviderId
-        : context.runtime.registry.masterWriteId;
-    if (!providerId) {
-      return Promise.resolve(
-        fail(
-          'ENCRYPTION_MODE_INVALID',
-          `job "${job.jobId}" has no target MEK provider and the configuration has no ` +
-            'master write provider',
-        ),
-      );
-    }
-    const target = resolveMekTarget(context, providerId);
+    const target = resolveMekTargetExact(context, jobTarget, job);
     const keyspaceNames = resolveMekKeyspaces(env, jobTarget);
     const entityTables = resolveMekEntityTables(env, jobTarget);
     if (keyspaceNames.length === 0 && entityTables.length === 0) {
@@ -1651,6 +2005,47 @@ class MekRewrapHandler implements YdbJobRunHandler {
     return result[0] ?? [];
   }
 
+  /** Metadata-only verification page (contract I.7): no wrapped key bytes. */
+  private async readVerificationPage(
+    executor: YdbExecutor,
+    resource: CursorResource,
+    cursor: readonly unknown[] | undefined,
+    limit: number,
+    signal: AbortSignal | undefined,
+  ): Promise<Record<string, unknown>[]> {
+    if (!resource.id.startsWith('tek:')) {
+      return this.readPage(executor, resource, cursor, limit, signal);
+    }
+    const descriptor = this.keyspaces.find(
+      (candidate) => resource.id === `tek:${candidate.name}`,
+    );
+    if (!descriptor) return stateInvalid('unknown TEK resource');
+    const columns = tekResourceColumns(descriptor);
+    const conditions = [`${quoteIdentifier(TEK_VERSION_COLUMN)} > 0`];
+    if (cursor !== undefined) {
+      conditions.push(`(${buildKeysetWhereSql(columns)})`);
+    }
+    const sql =
+      `SELECT ${columns
+        .map((column) => quoteIdentifier(column.column))
+        .concat([
+          'tek_id',
+          'status',
+          'mek_provider_id',
+          'mek_id',
+          'mek_version',
+        ])
+        .join(', ')} ` +
+      `FROM ${quoteIdentifier(descriptor.keysTable)} ` +
+      `WHERE ${conditions.join(' AND ')} ` +
+      `ORDER BY ${buildKeysetOrderBySql(columns)} LIMIT ${limit}`;
+    const query = executor([sql] as unknown as TemplateStringsArray);
+    if (cursor !== undefined) bindKeysetCursor(query, columns, cursor);
+    if (signal !== undefined) query.signal(signal);
+    const result = (await query) as unknown as Record<string, unknown>[][];
+    return result[0] ?? [];
+  }
+
   private async rewrapTekRow(
     trx: YdbExecutor,
     resource: CursorResource,
@@ -1661,8 +2056,15 @@ class MekRewrapHandler implements YdbJobRunHandler {
       (candidate) => resource.id === `tek:${candidate.name}`,
     );
     if (!descriptor) return stateInvalid('unknown TEK resource');
-    if (row.mek_provider_id === this.target.providerId) return false;
-    const oldProviderId = String(row.mek_provider_id);
+    const currentReference: YdbMasterKeyReference = {
+      providerId: textOf(row.mek_provider_id),
+      mekId: textOf(row.mek_id),
+      mekVersion: textOf(row.mek_version),
+    };
+    if (sameMekReference(currentReference, this.target.reference)) {
+      return false;
+    }
+    const oldProviderId = currentReference.providerId;
     const oldProvider = this.context.runtime.registry.master.get(oldProviderId);
     if (!oldProvider) {
       return fail(
@@ -1695,11 +2097,7 @@ class MekRewrapHandler implements YdbJobRunHandler {
     });
     const material = await oldProvider.unwrapKey({
       wrappedKey: toBytes(row.wrapped_key) ?? new Uint8Array(),
-      mek: {
-        providerId: oldProviderId,
-        mekId: textOf(row.mek_id),
-        mekVersion: textOf(row.mek_version),
-      },
+      mek: currentReference,
       aad,
       ...(signal !== undefined ? { signal } : {}),
     });
@@ -1714,6 +2112,7 @@ class MekRewrapHandler implements YdbJobRunHandler {
         aad,
         ...(signal !== undefined ? { signal } : {}),
       });
+      assertWrappedReference(wrapped, this.target.reference, descriptor.name);
       await this.updateTekRow(trx, descriptor, row, wrapped, signal);
     } finally {
       zeroize(material);
@@ -1808,7 +2207,7 @@ class MekRewrapHandler implements YdbJobRunHandler {
         { table: table.meta.tableName },
       );
     }
-    if (eek.wrapping.reference.providerId === this.target.providerId) {
+    if (sameMekReference(eek.wrapping.reference, this.target.reference)) {
       return false;
     }
     const pk = encodeKeysetCheckpoint(
@@ -1844,9 +2243,15 @@ class MekRewrapHandler implements YdbJobRunHandler {
         eek,
         material,
         target: this.target.provider,
+        reference: this.target.reference,
         dataProviderId,
         ...(signal !== undefined ? { signal } : {}),
       });
+      assertWrappedReference(
+        wrapped,
+        this.target.reference,
+        table.meta.tableName,
+      );
       const envelope: YdbEnvelopeV1 = {
         ...stored.envelope,
         eek: {
@@ -1898,7 +2303,7 @@ class MekRewrapHandler implements YdbJobRunHandler {
 
     while (index < resources.length && pages < VERIFY_PAGE_BUDGET) {
       const resource = resources[index];
-      const rows = await this.readPage(
+      const rows = await this.readVerificationPage(
         this.context.executor,
         resource,
         cursor,
@@ -1913,14 +2318,20 @@ class MekRewrapHandler implements YdbJobRunHandler {
             resource.columns,
             resource.columns.map((column) => row[column.column]),
           );
-          if (row.mek_provider_id === this.target.providerId) {
+          const current: YdbMasterKeyReference = {
+            providerId: textOf(row.mek_provider_id),
+            mekId: textOf(row.mek_id),
+            mekVersion: textOf(row.mek_version),
+          };
+          if (sameMekReference(current, this.target.reference)) {
             okRows += 1;
           } else {
             pushIssue(issues, {
               tableName: resource.id,
               pk,
               code: 'MEK_REFERENCE_MISMATCH',
-              detail: 'TEK row still references another MEK provider',
+              detail:
+                'TEK row still references another MEK reference than the job target',
             });
           }
         }
@@ -1951,7 +2362,7 @@ class MekRewrapHandler implements YdbJobRunHandler {
             envelopeBytes: bytes,
             expectation: {
               mode: 'per-entity',
-              masterProviderId: this.target.providerId,
+              mek: this.target.reference,
               requireEnvelope: false,
             },
             encryptedFields: table.encryptedFields,
@@ -2017,6 +2428,8 @@ async function wrapEekUnderTargetMek(input: {
   eek: YdbEnvelopeEek;
   material: Uint8Array;
   target: YdbMasterKeyProvider;
+  /** Exact destination reference bound into the wrap AAD. */
+  reference: YdbMasterKeyReference;
   dataProviderId: string | undefined;
   signal?: AbortSignal;
 }): Promise<MasterWrapResult> {
@@ -2026,68 +2439,61 @@ async function wrapEekUnderTargetMek(input: {
       `per-entity EEK of "${input.table.meta.tableName}" has no field provider to rebuild its binding`,
     );
   }
-  const build = async (reference: {
-    providerId: string;
-    mekId: string;
-    mekVersion: string;
-  }) =>
-    input.target.wrapKey({
-      keyMaterial: input.material,
+  if (input.target.providerId !== input.reference.providerId) {
+    return fail(
+      'ENCRYPTION_PROVIDER_INCOMPATIBLE',
+      `target master provider does not match the pinned destination reference`,
+      { providerId: input.reference.providerId },
+    );
+  }
+  return input.target.wrapKey({
+    keyMaterial: input.material,
+    purpose: 'eek',
+    child: {
       purpose: 'eek',
-      child: {
-        purpose: 'eek',
-        eekId: input.eek.id,
-        eekVersion: input.eek.version,
-      },
-      entity: {
-        entityName: input.table.entity.name,
-        tableName: input.table.meta.tableName,
-        primaryKeyValue: input.pk,
-      },
-      dataProviderId: input.dataProviderId!,
-      keyFormatId: input.eek.keyFormatId,
-      aad: encodeEekWrapBinding({
-        tableName: input.table.meta.tableName,
-        entityName: input.table.entity.name,
-        primaryKeyValue: input.pk,
-        eekId: input.eek.id,
-        eekVersion: input.eek.version,
-        parent: { kind: 'mek', reference },
-        dataProviderId: input.dataProviderId!,
-        keyFormatId: input.eek.keyFormatId,
-      }),
-      ...(input.signal !== undefined ? { signal: input.signal } : {}),
-    });
-  const known = configuredMekReference(input.target);
-  const first = await build(
-    known ?? {
-      providerId: input.target.providerId,
-      mekId: '',
-      mekVersion: '',
+      eekId: input.eek.id,
+      eekVersion: input.eek.version,
     },
-  );
-  if (known !== undefined || first.mek.mekId === '') return first;
-  return build(first.mek);
+    entity: {
+      entityName: input.table.entity.name,
+      tableName: input.table.meta.tableName,
+      primaryKeyValue: input.pk,
+    },
+    dataProviderId: input.dataProviderId,
+    keyFormatId: input.eek.keyFormatId,
+    aad: encodeEekWrapBinding({
+      tableName: input.table.meta.tableName,
+      entityName: input.table.entity.name,
+      primaryKeyValue: input.pk,
+      eekId: input.eek.id,
+      eekVersion: input.eek.version,
+      parent: { kind: 'mek', reference: input.reference },
+      dataProviderId: input.dataProviderId,
+      keyFormatId: input.eek.keyFormatId,
+    }),
+    ...(input.signal !== undefined ? { signal: input.signal } : {}),
+  });
 }
 
-function configuredMekReference(
-  provider: YdbMasterKeyProvider,
-): { providerId: string; mekId: string; mekVersion: string } | undefined {
-  const candidate = provider as unknown as {
-    mekId?: unknown;
-    mekVersion?: unknown;
-  };
-  if (
-    typeof candidate.mekId === 'string' &&
-    typeof candidate.mekVersion === 'string'
-  ) {
-    return {
-      providerId: provider.providerId,
-      mekId: candidate.mekId,
-      mekVersion: candidate.mekVersion,
-    };
+/**
+ * Rejects a wrap whose returned MEK reference differs from the one bound into
+ * its AAD: such bytes would be unreadable after commit (the exact version is
+ * an AAD component), so the batch aborts before writing.
+ */
+function assertWrappedReference(
+  wrapped: { mek: YdbMasterKeyReference },
+  expected: YdbMasterKeyReference,
+  resource: string,
+): void {
+  if (!sameMekReference(wrapped.mek, expected)) {
+    fail(
+      'ENCRYPTION_ROTATION_CONFLICT',
+      `wrapped key of "${resource}" does not match the pinned destination MEK ` +
+        'reference; the provider changed its primary version between discovery and ' +
+        'the batch, so the bytes would not match their AAD',
+      { resource },
+    );
   }
-  return undefined;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2330,7 +2736,7 @@ class EekRotationHandler implements YdbJobRunHandler {
       if (record !== undefined) {
         await writeEscrowRecord(this.context, escrow, record, input.signal);
         // The retired EEK must be durable before the replacement commits.
-        await escrow.sink.flush();
+        await flushEscrowSink(escrow.sink);
       }
     }
 
@@ -2377,6 +2783,9 @@ class EekRotationHandler implements YdbJobRunHandler {
         ),
         fullPlaintext,
         eek: { entry: this.persisted.entry, material: eekMaterial },
+        ...(this.persisted.entry.wrapping.kind === 'tek'
+          ? { tek: this.persisted.entry.wrapping.reference }
+          : {}),
         ...(input.signal !== undefined ? { signal: input.signal } : {}),
       });
       await updateRotatedRow(input.trx, this.table, {
@@ -2407,7 +2816,11 @@ class EekRotationHandler implements YdbJobRunHandler {
 
   private async escrowRuntime(): Promise<EscrowRuntime | undefined> {
     if (this.escrow === undefined) {
-      const escrow = await resolveEscrow(this.job, this.escrowInput);
+      const escrow = await resolveEscrow(
+        this.job,
+        this.escrowInput,
+        this.context.defaultEscrow,
+      );
       if (escrow?.rewrapWith !== undefined) {
         resolveArchivalProvider(this.context, escrow.rewrapWith);
       }
@@ -2420,16 +2833,20 @@ class EekRotationHandler implements YdbJobRunHandler {
     const escrow = this.escrow;
     if (escrow === undefined) return;
     try {
-      await escrow.sink.flush();
+      await flushEscrowSink(escrow.sink);
     } finally {
-      if (escrow.ownsSink) await escrow.sink.close();
+      await closeEscrowSink(escrow.sink);
     }
   }
 
   async verify(
     input: YdbJobVerificationInput,
   ): Promise<YdbJobVerificationResult> {
-    const row = await loadRowByPk(this.context.executor, this.table, this.pk);
+    const row = await loadVerificationRowByPk(
+      this.context.executor,
+      this.table,
+      this.pk,
+    );
     const issues: YdbEnvelopeVerificationIssue[] = [];
     let checkedRows = 0;
     let okRows = 0;
@@ -2708,12 +3125,16 @@ class TenantMoveJobHandler implements YdbJobRunHandler {
           type: column.type,
         })),
       );
-      const rows = await selectRotationPage(this.context.executor, this.table, {
-        tenantValues: destination,
-        ...(cursor !== undefined ? { cursor } : {}),
-        limit: VERIFY_PAGE_SIZE,
-        ...(input.signal !== undefined ? { signal: input.signal } : {}),
-      });
+      const rows = await selectVerificationPage(
+        this.context.executor,
+        this.table,
+        {
+          tenantValues: destination,
+          ...(cursor !== undefined ? { cursor } : {}),
+          limit: VERIFY_PAGE_SIZE,
+          ...(input.signal !== undefined ? { signal: input.signal } : {}),
+        },
+      );
       pages += 1;
       for (const row of rows) {
         const pk = encodeKeysetCheckpoint(
@@ -2898,6 +3319,34 @@ async function loadRowByPk(
 ): Promise<Record<string, unknown> | null> {
   const values = parseKeysetCheckpoint(pk, table.keysetColumns);
   const projection = rotationProjection(table);
+  const where = table.keysetColumns
+    .map((column, index) => `${quoteIdentifier(column.column)} = $k${index}`)
+    .join(' AND ');
+  const sql =
+    `SELECT ${table.keysetColumns
+      .map((column) => quoteIdentifier(column.column))
+      .concat(projection.map(quoteIdentifier))
+      .join(', ')} FROM ${quoteIdentifier(table.meta.tableName)} ` +
+    `WHERE ${where} LIMIT 1`;
+  const query = executor([sql] as unknown as TemplateStringsArray);
+  table.keysetColumns.forEach((column, index) => {
+    query.parameter(
+      `k${index}`,
+      mapToYdb(column.type, values[index], column.column),
+    );
+  });
+  const result = (await query) as unknown as Record<string, unknown>[][];
+  return (result[0] ?? [])[0] ?? null;
+}
+
+/** Metadata-only single-row read used by rotateEek completion verification. */
+async function loadVerificationRowByPk(
+  executor: YdbExecutor,
+  table: RotationTable,
+  pk: string,
+): Promise<Record<string, unknown> | null> {
+  const values = parseKeysetCheckpoint(pk, table.keysetColumns);
+  const projection = verificationProjection(table);
   const where = table.keysetColumns
     .map((column, index) => `${quoteIdentifier(column.column)} = $k${index}`)
     .join(' AND ');

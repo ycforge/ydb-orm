@@ -75,6 +75,7 @@ import type {
   YdbEncryptionJobState,
   YdbEncryptionJobStatus,
   YdbEncryptionVerification,
+  YdbEscrowOptions,
   YdbMoveTenantInput,
   YdbResetJobLeasesInput,
   YdbResetJobLeasesResult,
@@ -88,6 +89,7 @@ import type {
 } from '../jobs/job-types.js';
 import {
   assertRotationMode,
+  jobWarnings,
   toJobStatus,
   type YdbEncryptionJobRow,
   type YdbJobBatchOutcome,
@@ -258,6 +260,11 @@ export interface YdbEncryptionStrategyContext {
   keyService: YdbKeyService;
   /** Job table access (progress/destination persistence helpers). */
   jobStore: YdbJobStore;
+  /**
+   * Sink attached to escrowed jobs (J.3). Resumed jobs have no call input, so
+   * this is the resume-time attachment for a custom retired-EEK sink.
+   */
+  defaultEscrow?: YdbEscrowOptions;
 }
 
 /**
@@ -341,6 +348,12 @@ export interface YdbEncryptionManagerOptions {
   heartbeatMs?: number;
   /** Verification pages per `run()` (runner bound). */
   maxVerificationPages?: number;
+  /**
+   * Default escrow configuration for rotation jobs (J.3). A resumed job can
+   * attach its custom sink here; a persisted output path is reopened
+   * automatically. The sink is closed in the run's `finally` path.
+   */
+  escrow?: YdbEscrowOptions;
 }
 
 /** Explicit manager wiring (contract K.1). */
@@ -480,6 +493,15 @@ function describeError(error: unknown): { code: string; detail: string } {
     ? (DIAGNOSTIC_LABELS[code] ?? `encryption failure ${code}`)
     : 'unrecognized encryption failure; provider details withheld';
   return { code, detail: detail.slice(0, MAX_ISSUE_DETAIL_LENGTH) };
+}
+
+/** Attaches the fixed operator warnings of a job to a public result. */
+function withJobWarnings(
+  result: YdbEncryptionJobRunResult,
+  row: Pick<YdbEncryptionJobRow, 'kind' | 'strategy'>,
+): YdbEncryptionJobRunResult {
+  const warnings = jobWarnings(row);
+  return warnings.length > 0 ? { ...result, warnings } : result;
 }
 
 function toBytes(value: unknown): Uint8Array | null {
@@ -630,6 +652,9 @@ export class YdbEncryptionManager {
       keyStore: this.keyStore,
       keyService: this.keyService,
       jobStore: this.jobStore,
+      ...(this.options.escrow !== undefined
+        ? { defaultEscrow: this.options.escrow }
+        : {}),
     };
   }
 
@@ -2581,25 +2606,27 @@ export class YdbEncryptionManager {
       });
     }
     try {
-      return await this.jobRunner.run({
-        jobId,
-        handler: plan.handler,
-        checkpointColumns: plan.checkpointColumns,
-        ...(input !== undefined &&
-        typeof (input as { batchSize?: unknown }).batchSize === 'number'
-          ? { batchSize: (input as { batchSize: number }).batchSize }
-          : {}),
-        ...(this.options.leaseMs !== undefined
-          ? { leaseMs: this.options.leaseMs }
-          : {}),
-        ...(this.options.heartbeatMs !== undefined
-          ? { heartbeatMs: this.options.heartbeatMs }
-          : {}),
-        ...(this.options.maxVerificationPages !== undefined
-          ? { maxVerificationPages: this.options.maxVerificationPages }
-          : {}),
-        ...(effectiveSignal !== undefined ? { signal: effectiveSignal } : {}),
-      });
+      return await this.jobRunner
+        .run({
+          jobId,
+          handler: plan.handler,
+          checkpointColumns: plan.checkpointColumns,
+          ...(input !== undefined &&
+          typeof (input as { batchSize?: unknown }).batchSize === 'number'
+            ? { batchSize: (input as { batchSize: number }).batchSize }
+            : {}),
+          ...(this.options.leaseMs !== undefined
+            ? { leaseMs: this.options.leaseMs }
+            : {}),
+          ...(this.options.heartbeatMs !== undefined
+            ? { heartbeatMs: this.options.heartbeatMs }
+            : {}),
+          ...(this.options.maxVerificationPages !== undefined
+            ? { maxVerificationPages: this.options.maxVerificationPages }
+            : {}),
+          ...(effectiveSignal !== undefined ? { signal: effectiveSignal } : {}),
+        })
+        .then((result) => withJobWarnings(result, job));
     } finally {
       // Escrow sinks are owned by the run, not by the caller's handle
       // (contract J.3); a finalize failure must not mask the job outcome.
@@ -2637,23 +2664,26 @@ export class YdbEncryptionManager {
         coverageLimitations: progress.coverageLimitations,
       };
     }
-    return {
-      jobId: row.jobId,
-      kind: row.kind,
-      state: row.state,
-      batchesProcessed: row.batchesProcessed,
-      rowsProcessed: row.rowsProcessed,
-      ...(row.checkpoint !== undefined ? { checkpoint: row.checkpoint } : {}),
-      ...(verification !== undefined ? { verification } : {}),
-      ...(row.errorCode !== undefined
-        ? {
-            error: {
-              code: row.errorCode,
-              message: row.errorMessage ?? '',
-            },
-          }
-        : {}),
-    };
+    return withJobWarnings(
+      {
+        jobId: row.jobId,
+        kind: row.kind,
+        state: row.state,
+        batchesProcessed: row.batchesProcessed,
+        rowsProcessed: row.rowsProcessed,
+        ...(row.checkpoint !== undefined ? { checkpoint: row.checkpoint } : {}),
+        ...(verification !== undefined ? { verification } : {}),
+        ...(row.errorCode !== undefined
+          ? {
+              error: {
+                code: row.errorCode,
+                message: row.errorMessage ?? '',
+              },
+            }
+          : {}),
+      },
+      row,
+    );
   }
 
   private strategyForKind(
