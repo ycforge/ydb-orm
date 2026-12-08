@@ -87,6 +87,64 @@ function readString(
   return value;
 }
 
+/** Safe entity-property shape; property names are used in diagnostics. */
+const RETIRED_EEK_FIELD_NAME = /^[A-Za-z_$][A-Za-z0-9_$]{0,255}$/;
+
+/**
+ * Validates an optional `algorithmId` at one schema level.
+ *
+ * A.16 declares it as a string. Any object/array/buffer here would be an
+ * untrusted value that could smuggle plaintext into the JSONL record.
+ */
+function readOptionalAlgorithmId(
+  object: Record<string, unknown>,
+  where: string,
+  code: RetiredEekErrorCode,
+): void {
+  if (object.algorithmId === undefined) return;
+  readString(object, 'algorithmId', where, code);
+}
+
+/**
+ * Canonical identity-bearing form of one export record.
+ *
+ * A retry may legitimately differ in `exportedAt` (a fresh attempt stamps a new
+ * time) and, for an archival record, in the randomized wrapped bytes. The
+ * recipient reference is preserved: a different archival recipient is an
+ * alternative wrap variant, not a conflict.
+ */
+export function retiredEekRepresentation(record: YdbRetiredEekRecord): string {
+  const { exportedAt: _exportedAt, ...rest } = record;
+  const representation =
+    rest.wrapping.kind === 'recipient' ? { ...rest, wrappedKey: '' } : rest;
+  return canonicalJson(representation as unknown as CanonicalJsonValue);
+}
+
+/**
+ * Canonical conflict key: the representation with the recipient version erased.
+ *
+ * Two records with one `exportId` are alternatives only when they differ in
+ * nothing but their (randomized) recipient wrap; any other divergence is a
+ * corrupt or forged duplicate.
+ */
+export function retiredEekConflictKey(record: YdbRetiredEekRecord): string {
+  const { exportedAt: _exportedAt, ...rest } = record;
+  const representation =
+    rest.wrapping.kind === 'recipient'
+      ? {
+          ...rest,
+          wrappedKey: '',
+          wrapping: {
+            kind: 'recipient',
+            ...(rest.wrapping.algorithmId !== undefined
+              ? { algorithmId: rest.wrapping.algorithmId }
+              : {}),
+          },
+        }
+      : rest;
+  return canonicalJson(representation as unknown as CanonicalJsonValue);
+}
+
 /** Input of the deterministic export id (contract J.2). */
 export interface YdbRetiredEekExportIdInput {
   /** Tenant keyspace name; empty for per-entity rows. */
@@ -179,6 +237,7 @@ function assertWrapping(
       'retired EEK record.wrapping',
       code,
     );
+    readOptionalAlgorithmId(wrapping, 'record.wrapping', code);
     const reference = wrapping.reference;
     if (!isRecord(reference)) {
       return fail(
@@ -230,6 +289,7 @@ function assertWrapping(
       'retired EEK record.wrapping',
       code,
     );
+    readOptionalAlgorithmId(wrapping, 'record.wrapping', code);
     const reference = wrapping.reference;
     if (!isRecord(reference)) {
       return fail(
@@ -262,12 +322,17 @@ function assertFields(
   }
   const eek = record.eek as Record<string, unknown>;
   for (const [name, entry] of Object.entries(fields)) {
+    if (!RETIRED_EEK_FIELD_NAME.test(name)) {
+      // Property names appear in diagnostics; an arbitrary name could carry
+      // plaintext, so invalid names are rejected without echoing them.
+      return fail(code, 'retired EEK record.fields has an invalid field name');
+    }
     if (!isRecord(entry)) {
       return fail(code, `retired EEK record.fields.${name} must be an object`);
     }
     assertExactKeys(
       entry,
-      ['providerId', 'algorithmId', 'key'],
+      ['providerId', 'key'],
       ['providerId', 'key'],
       `record.fields.${name}`,
       code,
@@ -651,17 +716,49 @@ export const nodeRetiredEekFilePort: YdbRetiredEekFilePort = {
 };
 
 /**
- * Sanitized failure token for sink diagnostics: a recognized encryption code or
- * the error class name. Downstream messages are never copied into public
- * errors, so untrusted values cannot leak through a wrapped failure.
+ * Sanitized failure token for sink diagnostics.
+ *
+ * Only recognized encryption codes and an allowlist of POSIX filesystem codes
+ * are forwarded; an arbitrary `name`/`code` supplied by a port, filesystem
+ * shim or delegate can never reach a public error message.
  */
+const SAFE_FILE_ERROR_CODES = new Set([
+  'EACCES',
+  'EEXIST',
+  'EIO',
+  'EISDIR',
+  'EMFILE',
+  'ENFILE',
+  'ENOENT',
+  'ENOSPC',
+  'EPERM',
+  'EROFS',
+]);
+
 function describeError(error: unknown): string {
   if (error instanceof YdbEncryptionError) return error.code;
   if (error instanceof Error) {
     const code = (error as { code?: unknown }).code;
-    return typeof code === 'string' ? `${error.name} (${code})` : error.name;
+    return typeof code === 'string' && SAFE_FILE_ERROR_CODES.has(code)
+      ? `filesystem error (${code})`
+      : 'escrow file operation failed';
   }
   return 'unknown error';
+}
+
+/** Validates a bounded retry-cache size: a finite nonnegative integer. */
+function resolveRetryCacheEntries(
+  value: number | undefined,
+  what: string,
+): number {
+  if (value === undefined) return 1024;
+  if (!Number.isFinite(value) || !Number.isInteger(value) || value < 0) {
+    throw new YdbEncryptionError(
+      'ENCRYPTION_ESCROW_WRITE_FAILED',
+      `${what} retryCacheEntries must be a finite nonnegative integer`,
+    );
+  }
+  return value;
 }
 
 /** Options of `YdbJsonlRetiredEekSink`. */
@@ -672,36 +769,61 @@ export interface YdbJsonlRetiredEekSinkOptions {
   syncOnWrite?: boolean;
   /** File port override (tests); defaults to `nodeRetiredEekFilePort`. */
   port?: YdbRetiredEekFilePort;
+  /**
+   * Bounded retry cache (default 1024; `0` disables line reuse). A rebuilt
+   * record for the same `exportId` re-emits the first serialized line, so a
+   * fresh timestamp on a retry cannot destabilize the file.
+   */
+  retryCacheEntries?: number;
+}
+
+interface CachedRetiredEekLine {
+  representation: string;
+  conflictKey: string;
+  line: string;
 }
 
 /**
  * Streaming JSONL retired-EEK sink (spec §17, contract J.1/J.3/J.5).
  *
  * One canonical JSON record per line, bounded memory, owner-only permissions,
- * never overwrites an existing file. At-least-once: duplicate records keep the
- * same deterministic `exportId`, so consumers deduplicate. The caller MUST
- * `flush()` before committing the corresponding batch; a sink failure throws
+ * never overwrites an existing file. Complete record writes are serialized, so
+ * concurrent `write()` calls cannot interleave chunks on the shared file
+ * offset; `flush()` drains all pending writes first. At-least-once: duplicate
+ * records keep the same deterministic `exportId` and the first serialized line
+ * is reused, so consumers deduplicate. The caller MUST `flush()` before
+ * committing the corresponding batch; a sink failure throws
  * `ENCRYPTION_ESCROW_WRITE_FAILED` and the batch must not commit.
  */
 export class YdbJsonlRetiredEekSink implements YdbRetiredEekSink {
   private readonly handle: YdbRetiredEekFileHandle;
   private readonly syncOnWrite: boolean;
+  private readonly retryCacheEntries: number;
+  private readonly retryCache = new Map<string, CachedRetiredEekLine>();
   private written = 0;
   private isClosed = false;
+  private queue: Promise<void> = Promise.resolve();
+  private lastFailure: YdbEncryptionError | undefined;
 
   private constructor(
     readonly path: string,
     handle: YdbRetiredEekFileHandle,
     syncOnWrite: boolean,
+    retryCacheEntries: number,
   ) {
     this.handle = handle;
     this.syncOnWrite = syncOnWrite;
+    this.retryCacheEntries = retryCacheEntries;
   }
 
   /** Creates the sink, creating the output file exclusively. */
   static async open(
     options: YdbJsonlRetiredEekSinkOptions,
   ): Promise<YdbJsonlRetiredEekSink> {
+    const retryCacheEntries = resolveRetryCacheEntries(
+      options.retryCacheEntries,
+      'YdbJsonlRetiredEekSink',
+    );
     const port = options.port ?? nodeRetiredEekFilePort;
     let handle: YdbRetiredEekFileHandle;
     try {
@@ -709,7 +831,7 @@ export class YdbJsonlRetiredEekSink implements YdbRetiredEekSink {
     } catch (error) {
       return fail(
         'ENCRYPTION_ESCROW_WRITE_FAILED',
-        `escrow file "${options.path}" could not be created: ${describeError(error)}`,
+        `escrow output file could not be created: ${describeError(error)}`,
         { path: options.path },
       );
     }
@@ -717,6 +839,7 @@ export class YdbJsonlRetiredEekSink implements YdbRetiredEekSink {
       options.path,
       handle,
       options.syncOnWrite ?? false,
+      retryCacheEntries,
     );
   }
 
@@ -730,81 +853,120 @@ export class YdbJsonlRetiredEekSink implements YdbRetiredEekSink {
     return this.isClosed;
   }
 
-  async write(record: YdbRetiredEekRecord): Promise<void> {
+  /**
+   * Queues one complete record write. Writes are serialized end-to-end so
+   * concurrent callers cannot interleave record chunks.
+   */
+  write(record: YdbRetiredEekRecord): Promise<void> {
+    return this.enqueue(() => this.writeRecord(record));
+  }
+
+  /**
+   * Durability barrier: waits for every pending write, then fsyncs. A rejected
+   * flush (including a prior write failure) means the batch must not commit.
+   */
+  flush(): Promise<void> {
+    return this.enqueue(() => this.flushNow());
+  }
+
+  /** Closes the file after pending writes; idempotent. Use in `finally`. */
+  close(): Promise<void> {
+    return this.enqueue(() => this.closeNow());
+  }
+
+  private enqueue(task: () => Promise<void>): Promise<void> {
+    const run = this.queue.then(task, task);
+    this.queue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  private failWrite(detail: string): never {
+    const error = new YdbEncryptionError(
+      'ENCRYPTION_ESCROW_WRITE_FAILED',
+      detail,
+      { path: this.path },
+    );
+    this.lastFailure = error;
+    throw error;
+  }
+
+  private async writeRecord(record: YdbRetiredEekRecord): Promise<void> {
     if (this.isClosed) {
-      return fail(
-        'ENCRYPTION_ESCROW_WRITE_FAILED',
-        `escrow file "${this.path}" is already closed`,
-        { path: this.path },
-      );
-    }
-    try {
-      assertRetiredEekRecord(record);
-    } catch (error) {
-      return fail(
-        'ENCRYPTION_ESCROW_WRITE_FAILED',
-        `retired EEK record rejected before batch commit: ${describeError(error)}`,
-        { path: this.path },
-      );
+      return this.failWrite('the escrow output file is already closed');
     }
     let line: string;
     try {
       line = retiredEekRecordLine(record);
     } catch (error) {
-      return fail(
-        'ENCRYPTION_ESCROW_WRITE_FAILED',
-        `retired EEK record could not be serialized: ${describeError(error)}`,
-        { path: this.path },
+      return this.failWrite(
+        `retired EEK record rejected before batch commit: ${describeError(error)}`,
       );
     }
+    const cached = this.retryCache.get(record.exportId);
+    const representation = retiredEekRepresentation(record);
+    const conflictKey = retiredEekConflictKey(record);
+    let outgoing = line;
+    if (cached !== undefined) {
+      if (cached.conflictKey !== conflictKey) {
+        return this.failWrite(
+          'a duplicate exportId carries conflicting record content',
+        );
+      }
+      if (cached.representation === representation) outgoing = cached.line;
+    } else {
+      this.remember(record.exportId, { representation, conflictKey, line });
+    }
     try {
-      await this.handle.write(line);
+      await this.handle.write(outgoing);
       if (this.syncOnWrite) await this.handle.sync();
     } catch (error) {
-      return fail(
-        'ENCRYPTION_ESCROW_WRITE_FAILED',
-        `escrow file "${this.path}" write failed before batch commit: ${describeError(error)}`,
-        { path: this.path },
+      return this.failWrite(
+        `escrow output file write failed before batch commit: ${describeError(error)}`,
       );
     }
     this.written += 1;
   }
 
-  /**
-   * Durability barrier: the caller flushes the sink BEFORE the batch commits.
-   * A rejected flush means the batch must not commit.
-   */
-  async flush(): Promise<void> {
+  private async flushNow(): Promise<void> {
     if (this.isClosed) {
-      return fail(
-        'ENCRYPTION_ESCROW_WRITE_FAILED',
-        `escrow file "${this.path}" is already closed`,
-        { path: this.path },
-      );
+      return this.failWrite('the escrow output file is already closed');
     }
+    if (this.lastFailure !== undefined) throw this.lastFailure;
     try {
       await this.handle.sync();
     } catch (error) {
-      return fail(
-        'ENCRYPTION_ESCROW_WRITE_FAILED',
-        `escrow file "${this.path}" flush failed before batch commit: ${describeError(error)}`,
-        { path: this.path },
+      return this.failWrite(
+        `escrow output file flush failed before batch commit: ${describeError(error)}`,
       );
     }
   }
 
-  /** Closes the file; idempotent. Call in the job's `finally` path. */
-  async close(): Promise<void> {
+  private async closeNow(): Promise<void> {
     if (this.isClosed) return;
     this.isClosed = true;
     try {
       await this.handle.close();
     } catch (error) {
-      return fail(
+      const failure = new YdbEncryptionError(
         'ENCRYPTION_ESCROW_WRITE_FAILED',
-        `escrow file "${this.path}" close failed: ${describeError(error)}`,
+        `escrow output file close failed: ${describeError(error)}`,
         { path: this.path },
       );
+      this.lastFailure = failure;
+      throw failure;
+    }
+  }
+
+  private remember(exportId: string, entry: CachedRetiredEekLine): void {
+    if (this.retryCacheEntries <= 0) return;
+    this.retryCache.set(exportId, entry);
+    while (this.retryCache.size > this.retryCacheEntries) {
+      const oldest = this.retryCache.keys().next();
+      if (oldest.done) return;
+      this.retryCache.delete(oldest.value);
     }
   }
 }
@@ -1003,11 +1165,18 @@ async function rewrapRetiredEekForArchivalInner(
 export interface YdbArchivalEscrowSinkOptions extends YdbArchivalRewrapOptions {
   /**
    * Maximum number of rewrapped records kept for byte-stable retry output
-   * (default 1024; `0` disables reuse). A fresh process may produce different
-   * archival bytes for the same exportId because recipient wraps are
-   * randomized; recovery accepts such duplicates by exportId.
+   * (default 1024; `0` disables reuse). Must be a finite nonnegative integer.
+   * A fresh process may produce different archival bytes for the same
+   * exportId because recipient wraps are randomized; recovery retains those
+   * variants and accepts any wrap that unwraps.
    */
   retryCacheEntries?: number;
+}
+
+interface CachedArchivalRecord {
+  representation: string;
+  conflictKey: string;
+  output: YdbRetiredEekRecord;
 }
 
 /**
@@ -1015,7 +1184,9 @@ export interface YdbArchivalEscrowSinkOptions extends YdbArchivalRewrapOptions {
  * §17.2). Records reach the delegate already archival-wrapped, so the original
  * TEK-wrapped bytes never land in the export file.
  *
- * A rewrapped record is reused for the same `exportId` while it is retained, so
+ * The input record is validated BEFORE any cache lookup, conflicts are
+ * rejected, and concurrent writes of one export share a single rewrap. A
+ * rewrapped record is reused for the same `exportId` while it is retained, so
  * an in-process retry emits the identical serialized record even if the
  * recipient provider randomizes its output. Delegate write/flush/close failures
  * are normalized to `ENCRYPTION_ESCROW_WRITE_FAILED`.
@@ -1023,7 +1194,15 @@ export interface YdbArchivalEscrowSinkOptions extends YdbArchivalRewrapOptions {
 export class YdbArchivalEscrowSink implements YdbRetiredEekSink {
   private readonly delegate: YdbRetiredEekSink;
   private readonly options: YdbArchivalEscrowSinkOptions;
-  private readonly retryCache = new Map<string, YdbRetiredEekRecord>();
+  private readonly retryCache = new Map<string, CachedArchivalRecord>();
+  private readonly inflight = new Map<
+    string,
+    {
+      representation: string;
+      conflictKey: string;
+      output: Promise<YdbRetiredEekRecord>;
+    }
+  >();
   private readonly retryCacheEntries: number;
 
   constructor(
@@ -1032,49 +1211,108 @@ export class YdbArchivalEscrowSink implements YdbRetiredEekSink {
   ) {
     this.delegate = delegate;
     this.options = options;
-    this.retryCacheEntries = options.retryCacheEntries ?? 1024;
+    this.retryCacheEntries = resolveRetryCacheEntries(
+      options.retryCacheEntries,
+      'YdbArchivalEscrowSink',
+    );
   }
 
   async write(record: YdbRetiredEekRecord): Promise<void> {
-    let archival = this.retryCache.get(record.exportId);
-    if (archival === undefined) {
-      try {
-        archival = await rewrapRetiredEekForArchival(record, this.options);
-      } catch (error) {
-        if (error instanceof YdbEncryptionError) throw error;
+    try {
+      assertRetiredEekRecord(record);
+    } catch (error) {
+      return fail(
+        'ENCRYPTION_ESCROW_WRITE_FAILED',
+        `retired EEK record rejected before batch commit: ${describeError(error)}`,
+      );
+    }
+    const representation = retiredEekRepresentation(record);
+    const conflictKey = retiredEekConflictKey(record);
+    const cached = this.retryCache.get(record.exportId);
+    if (cached !== undefined) {
+      if (cached.conflictKey !== conflictKey) {
         return fail(
           'ENCRYPTION_ESCROW_WRITE_FAILED',
-          'archival escrow write failed before batch commit',
+          'a duplicate exportId carries conflicting record content',
         );
       }
-      this.remember(record.exportId, archival);
+      if (cached.representation === representation) {
+        return this.writeDelegate(cached.output);
+      }
+      // An alternative wrap for the same export identity: emit it without
+      // replacing the byte-stable record retained for retries.
+      return this.writeDelegate(await this.rewrap(record));
     }
+    const pending = this.inflight.get(record.exportId);
+    if (pending !== undefined) {
+      if (
+        pending.conflictKey !== conflictKey ||
+        pending.representation !== representation
+      ) {
+        return fail(
+          'ENCRYPTION_ESCROW_WRITE_FAILED',
+          'a concurrent duplicate exportId carries conflicting record content',
+        );
+      }
+      return this.writeDelegate(await pending.output);
+    }
+    const output = this.rewrap(record).then((archival) => {
+      this.remember(record.exportId, {
+        representation,
+        conflictKey,
+        output: archival,
+      });
+      return archival;
+    });
+    this.inflight.set(record.exportId, { representation, conflictKey, output });
     try {
-      await this.delegate.write(archival);
-    } catch (error) {
-      return normalizeDelegateFailure(error);
+      await this.writeDelegate(await output);
+    } finally {
+      this.inflight.delete(record.exportId);
     }
   }
 
   async flush(): Promise<void> {
     try {
       await this.delegate.flush();
-    } catch (error) {
-      return normalizeDelegateFailure(error);
+    } catch {
+      return normalizeDelegateFailure();
     }
   }
 
   async close(): Promise<void> {
     try {
       await this.delegate.close();
-    } catch (error) {
-      return normalizeDelegateFailure(error);
+    } catch {
+      return normalizeDelegateFailure();
     }
   }
 
-  private remember(exportId: string, record: YdbRetiredEekRecord): void {
+  private async rewrap(
+    record: YdbRetiredEekRecord,
+  ): Promise<YdbRetiredEekRecord> {
+    try {
+      return await rewrapRetiredEekForArchival(record, this.options);
+    } catch (error) {
+      if (error instanceof YdbEncryptionError) throw error;
+      return fail(
+        'ENCRYPTION_ESCROW_WRITE_FAILED',
+        'archival escrow write failed before batch commit',
+      );
+    }
+  }
+
+  private async writeDelegate(record: YdbRetiredEekRecord): Promise<void> {
+    try {
+      await this.delegate.write(record);
+    } catch {
+      return normalizeDelegateFailure();
+    }
+  }
+
+  private remember(exportId: string, entry: CachedArchivalRecord): void {
     if (this.retryCacheEntries <= 0) return;
-    this.retryCache.set(exportId, record);
+    this.retryCache.set(exportId, entry);
     while (this.retryCache.size > this.retryCacheEntries) {
       const oldest = this.retryCache.keys().next();
       if (oldest.done) return;
@@ -1083,9 +1321,12 @@ export class YdbArchivalEscrowSink implements YdbRetiredEekSink {
   }
 }
 
-/** Sink-boundary normalization: never let a raw delegate error escape. */
-function normalizeDelegateFailure(error: unknown): never {
-  if (error instanceof YdbEncryptionError) throw error;
+/**
+ * Sink-boundary normalization: a delegate error is rebuilt with a fixed code
+ * and message, so its original message/context (which may carry untrusted or
+ * sensitive text) never escapes.
+ */
+function normalizeDelegateFailure(): never {
   throw new YdbEncryptionError(
     'ENCRYPTION_ESCROW_WRITE_FAILED',
     'escrow sink failed before batch commit',

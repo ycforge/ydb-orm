@@ -2,6 +2,7 @@ import 'reflect-metadata';
 import { describe, expect, it } from '@jest/globals';
 import {
   RETIRED_EEK_EXPORT_ID_PREFIX,
+  YdbEncryptionProviderError,
   YdbKeyService,
   YdbTekKeyCache,
   YdbTekStore,
@@ -688,5 +689,189 @@ describe('recoverWithExportedEek — fail-closed guards', () => {
       encodeBase64(markerKey('TEK-PLAINTEXT-MARKER')),
     );
     expect(Object.keys(result)).toEqual(['values', 'eek']);
+  });
+});
+
+describe('recoverWithExportedEek — wrap variant selection', () => {
+  async function archivalVariants(): Promise<{
+    fixture: Awaited<ReturnType<typeof fullModeFixture>>;
+    first: RandomizedRecipientMasterProvider;
+    second: RandomizedRecipientMasterProvider;
+    records: YdbRetiredEekRecord[];
+  }> {
+    const fixture = await fullModeFixture();
+    const first = new RandomizedRecipientMasterProvider(
+      'acme.mek-archive-a:v1',
+      'archive-mek-a',
+    );
+    const second = new RandomizedRecipientMasterProvider(
+      'acme.mek-archive-b:v1',
+      'archive-mek-b',
+    );
+    const records: YdbRetiredEekRecord[] = [];
+    for (const recipient of [first, second]) {
+      records.push(
+        await rewrapRetiredEekForArchival(fixture.record, {
+          registry: providerRegistry(fixture.data, [fixture.master, recipient]),
+          keyService: staticKeyAccess(markerKey()),
+          master: recipient,
+        }),
+      );
+    }
+    expect(records[0].exportId).toBe(records[1].exportId);
+    expect(records[0].wrappedKey).not.toBe(records[1].wrappedKey);
+    return { fixture, first, second, records };
+  }
+
+  it('uses a later wrap variant when the first recipient provider is unavailable', async () => {
+    const { fixture, second, records } = await archivalVariants();
+
+    const result = await recoverWithExportedEek(
+      { records, row: fixture.row, fields: ['secret'] },
+      { registry: providerRegistry(fixture.data, second) },
+    );
+
+    expect(result.values).toEqual({ secret: SECRET_PLAINTEXT });
+  });
+
+  it('falls through a disabled first wrap to a usable duplicate', async () => {
+    const { fixture, first, second, records } = await archivalVariants();
+    first.failure = new YdbEncryptionProviderError(
+      'CRYPTO_KEY_DISABLED',
+      `disabled recipient ${EEK_MARKER}`,
+    );
+
+    const result = await recoverWithExportedEek(
+      { records, row: fixture.row, fields: ['secret'] },
+      { registry: providerRegistry(fixture.data, [first, second]) },
+    );
+
+    expect(result.values).toEqual({ secret: SECRET_PLAINTEXT });
+  });
+
+  it('surfaces the disabled key when every variant is unavailable', async () => {
+    const { fixture, first, second, records } = await archivalVariants();
+    first.failure = new YdbEncryptionProviderError(
+      'CRYPTO_KEY_DISABLED',
+      `disabled recipient ${EEK_MARKER}`,
+    );
+    second.failure = new YdbEncryptionProviderError(
+      'CRYPTO_KEY_DISABLED',
+      `disabled recipient ${EEK_MARKER}`,
+    );
+
+    await expect(
+      recoverWithExportedEek(
+        { records, row: fixture.row, fields: ['secret'] },
+        { registry: providerRegistry(fixture.data, [first, second]) },
+      ),
+    ).rejects.toMatchObject({ code: 'ENCRYPTION_KEY_DISABLED' });
+  });
+
+  it('preserves the missing-key distinction when every variant is unavailable', async () => {
+    const { fixture, second, records } = await archivalVariants();
+    second.failure = new YdbEncryptionProviderError(
+      'CRYPTO_KEY_NOT_FOUND',
+      `missing recipient ${EEK_MARKER}`,
+    );
+
+    const error = await recoverWithExportedEek(
+      { records, row: fixture.row, fields: ['secret'] },
+      { registry: providerRegistry(fixture.data, second) },
+    ).then(
+      () => undefined,
+      (reason: unknown) => reason as Error & { code?: string },
+    );
+    expect(error?.code).toBe('ENCRYPTION_KEY_NOT_FOUND');
+    expect(error?.message).not.toContain(EEK_MARKER);
+  });
+
+  it('rejects a recipient duplicate that conflicts outside its wrap', async () => {
+    const { fixture, second, records } = await archivalVariants();
+    const conflicting: YdbRetiredEekRecord = {
+      ...records[0],
+      fields: { secret: records[0].fields.secret },
+    };
+
+    const error = await recoverWithExportedEek(
+      {
+        records: [records[1], conflicting],
+        row: fixture.row,
+        fields: ['secret'],
+      },
+      { registry: providerRegistry(fixture.data, second) },
+    ).then(
+      () => undefined,
+      (reason: unknown) => reason as Error & { code?: string },
+    );
+    expect(error?.code).toBe('ENCRYPTION_RECOVERY_INCOMPATIBLE');
+  });
+
+  it('maps an authentication failure while unwrapping the exported EEK', async () => {
+    const { fixture, second, records } = await archivalVariants();
+    second.failure = new YdbEncryptionProviderError(
+      'CRYPTO_AUTHENTICATION_FAILED',
+      `recipient auth failed ${EEK_MARKER}`,
+    );
+
+    const error = await recoverWithExportedEek(
+      { records: [records[1]], row: fixture.row, fields: ['secret'] },
+      { registry: providerRegistry(fixture.data, second) },
+    ).then(
+      () => undefined,
+      (reason: unknown) => reason as Error & { code?: string },
+    );
+    expect(error?.code).toBe('ENCRYPTION_RECOVERY_INCOMPATIBLE');
+    expect(error?.message).not.toContain(EEK_MARKER);
+    expect(error?.message).not.toContain('CRYPTO_AUTHENTICATION_FAILED');
+    expect(fixture.row.tableName).toBe('orders');
+  });
+
+  it('sanitizes an unexpected unwrap failure', async () => {
+    const { fixture, second, records } = await archivalVariants();
+    second.failure = new Error(`provider exploded ${EEK_MARKER}`);
+
+    const error = await recoverWithExportedEek(
+      { records: [records[1]], row: fixture.row, fields: ['secret'] },
+      { registry: providerRegistry(fixture.data, second) },
+    ).then(
+      () => undefined,
+      (reason: unknown) => reason as Error & { code?: string },
+    );
+    expect(error?.code).toBe('ENCRYPTION_RECOVERY_INCOMPATIBLE');
+    expect(error?.message).not.toContain(EEK_MARKER);
+    expect(error?.message).not.toContain('provider exploded');
+  });
+
+  it('sanitizes non-authentication provider decrypt failures', async () => {
+    const fixture = await fullModeFixture();
+    class UnavailableData extends AuthenticatedStubDataCryptoProvider {
+      override decrypt(): Promise<string> {
+        return Promise.reject(
+          new YdbEncryptionProviderError(
+            'CRYPTO_PROVIDER_UNAVAILABLE',
+            `provider down ${EEK_MARKER}`,
+          ),
+        );
+      }
+    }
+    const data = new UnavailableData(
+      fixture.data.providerId,
+      fixture.data.keyFormatId,
+    );
+
+    const error = await recoverWithExportedEek(
+      recoveryInput(fixture, ['secret']),
+      {
+        registry: providerRegistry(data),
+        keyService: staticKeyAccess(markerKey()),
+      },
+    ).then(
+      () => undefined,
+      (reason: unknown) => reason as Error & { code?: string },
+    );
+    expect(error?.code).toBe('ENCRYPTION_RECOVERY_INCOMPATIBLE');
+    expect(error?.message).not.toContain(EEK_MARKER);
+    expect(error?.message).not.toContain('provider down');
   });
 });

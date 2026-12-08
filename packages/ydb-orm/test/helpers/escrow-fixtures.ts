@@ -304,19 +304,28 @@ export function expectEncryptionCode(error: unknown, code: string): void {
  * a real KMS: two retry attempts of the same export cannot share wrap bytes.
  */
 export class RandomizedRecipientMasterProvider {
-  readonly providerId = 'acme.mek-archive-random:v1';
-  readonly mekId = 'random-archive-mek';
+  readonly providerId: string;
+  readonly mekId: string;
   readonly mekVersion = '1';
-  processCalls = 0;
   wrapCalls = 0;
+  /** When set, `unwrapKey` fails with this error (availability/abuse tests). */
+  failure?: unknown;
+
+  constructor(
+    providerId = 'acme.mek-archive-random:v1',
+    mekId = 'random-archive-mek',
+  ) {
+    this.providerId = providerId;
+    this.mekId = mekId;
+  }
 
   wrapKey(request: {
     keyMaterial: Uint8Array;
   }): Promise<{ wrappedKey: Uint8Array; mek: YdbMasterKeyReference }> {
     this.wrapCalls += 1;
     const wrappedKey = new Uint8Array(request.keyMaterial.length + 1);
-    wrappedKey[0] = this.processCalls & 0xff;
-    this.processCalls += 1;
+    wrappedKey[0] = randomizedWrapCounter % 251;
+    randomizedWrapCounter += 1;
     wrappedKey.set(request.keyMaterial, 1);
     return Promise.resolve({
       wrappedKey,
@@ -329,9 +338,19 @@ export class RandomizedRecipientMasterProvider {
   }
 
   unwrapKey(request: { wrappedKey: Uint8Array }): Promise<Uint8Array> {
+    if (this.failure !== undefined) {
+      const failure =
+        this.failure instanceof Error
+          ? this.failure
+          : new Error('recipient provider unavailable');
+      return Promise.reject(failure);
+    }
     return Promise.resolve(request.wrappedKey.slice(1));
   }
 }
+
+/** Process-wide counter so two recipient doubles never emit identical bytes. */
+let randomizedWrapCounter = 0;
 
 /** Deterministic exact TEK row + material for read-only key-table tests. */
 export async function tekRowFixture(

@@ -8,6 +8,7 @@ import {
   RETIRED_EEK_FILE_MODE,
   RETIRED_EEK_FORMAT,
   YdbArchivalEscrowSink,
+  YdbEncryptionError,
   YdbJsonlRetiredEekSink,
   buildRetiredEekRecord,
   canonicalJson,
@@ -86,6 +87,49 @@ function fakePort(hooks: FakePortHooks = {}): {
         });
       },
     },
+  };
+}
+
+/**
+ * File port that models a shared file offset: each write snapshots the current
+ * offset, waits, then copies its bytes there and advances by its own length.
+ * Concurrent writes therefore overwrite each other unless the sink serializes
+ * complete record writes.
+ */
+function offsetPort(delayMs = 5): {
+  port: YdbRetiredEekFilePort;
+  content(): string;
+  syncedLength(): number;
+} {
+  const file = Buffer.alloc(4 * 1024 * 1024);
+  let offset = 0;
+  let synced = 0;
+  return {
+    port: {
+      openExclusive() {
+        return Promise.resolve({
+          async write(chunk) {
+            const at = offset;
+            const bytes = Buffer.from(chunk, 'utf8');
+            await new Promise((resolve) => setTimeout(resolve, delayMs));
+            bytes.copy(file, at);
+            offset += bytes.length;
+          },
+          sync() {
+            synced = offset;
+            return Promise.resolve();
+          },
+          chmod() {
+            return Promise.resolve();
+          },
+          close() {
+            return Promise.resolve();
+          },
+        });
+      },
+    },
+    content: () => file.subarray(0, offset).toString('utf8'),
+    syncedLength: () => synced,
   };
 }
 
@@ -765,5 +809,355 @@ describe('archival sink boundary', () => {
     expect(retiredEekRecordLine(delegate.records[0])).toBe(
       retiredEekRecordLine(delegate.records[1]),
     );
+  });
+});
+
+function recordForIndex(
+  fixture: Awaited<ReturnType<typeof fullModeFixture>>,
+  index: number,
+): YdbRetiredEekRecord {
+  return buildRetiredEekRecord({
+    tenant: fixture.tenant,
+    entity: {
+      ...fixture.record.entity,
+      primaryKeyValue: `["pk:v1",[["id","Uuid","00000000-0000-4000-8000-${String(
+        index,
+      ).padStart(12, '0')}"]]]`,
+    },
+    eek: fixture.record.eek,
+    wrappedKey: fixture.record.wrappedKey,
+    wrapping: fixture.record.wrapping,
+    fields: fixture.record.fields,
+    exportedAt: EXPORTED_AT,
+  });
+}
+
+describe('concurrent writes', () => {
+  it('serializes complete records so concurrent writes cannot interleave', async () => {
+    const fixture = await fullModeFixture();
+    const harness = offsetPort();
+    const sink = await YdbJsonlRetiredEekSink.open({
+      path: '/virtual/concurrent.jsonl',
+      port: harness.port,
+    });
+    const records = Array.from({ length: 8 }, (_, index) =>
+      recordForIndex(fixture, index),
+    );
+
+    await Promise.all(records.map((record) => sink.write(record)));
+    await sink.flush();
+
+    const expected = records.map(retiredEekRecordLine).join('');
+    expect(harness.content()).toBe(expected);
+    expect(harness.syncedLength()).toBe(Buffer.byteLength(expected, 'utf8'));
+    expect(sink.recordsWritten).toBe(records.length);
+    await sink.close();
+  });
+
+  it('orders flush after all pending writes', async () => {
+    const fixture = await fullModeFixture();
+    const harness = offsetPort(20);
+    const sink = await YdbJsonlRetiredEekSink.open({
+      path: '/virtual/flush-order.jsonl',
+      port: harness.port,
+    });
+
+    const write = sink.write(fixture.record);
+    const flush = sink.flush();
+    await Promise.all([write, flush]);
+
+    const line = retiredEekRecordLine(fixture.record);
+    expect(harness.content()).toBe(line);
+    expect(harness.syncedLength()).toBe(Buffer.byteLength(line, 'utf8'));
+    await sink.close();
+  });
+
+  it('fails the flush barrier when a queued write failed', async () => {
+    const fixture = await fullModeFixture();
+    const { port } = fakePort({
+      write: () =>
+        Promise.reject(
+          Object.assign(new Error('boom'), {
+            name: 'SECRET-NAME',
+            code: 'SECRET-CODE',
+          }),
+        ),
+    });
+    const sink = await YdbJsonlRetiredEekSink.open({
+      path: '/virtual/failed-flush.jsonl',
+      port,
+    });
+
+    await expect(sink.write(fixture.record)).rejects.toMatchObject({
+      code: 'ENCRYPTION_ESCROW_WRITE_FAILED',
+    });
+    const error = await sink.flush().then(
+      () => undefined,
+      (reason: unknown) => reason as Error & { code?: string },
+    );
+    expect(error?.code).toBe('ENCRYPTION_ESCROW_WRITE_FAILED');
+    expect(error?.message).not.toContain('SECRET-NAME');
+    expect(error?.message).not.toContain('SECRET-CODE');
+    await sink.close();
+  });
+});
+
+describe('stable retry lines', () => {
+  it('re-emits the first serialized line for a rebuilt record with a fresh timestamp', async () => {
+    const fixture = await fullModeFixture();
+    const harness = offsetPort(0);
+    const sink = await YdbJsonlRetiredEekSink.open({
+      path: '/virtual/stable-retry.jsonl',
+      port: harness.port,
+    });
+    const rebuilt = buildRetiredEekRecord({
+      tenant: fixture.tenant,
+      entity: fixture.record.entity,
+      eek: fixture.record.eek,
+      wrappedKey: fixture.record.wrappedKey,
+      wrapping: fixture.record.wrapping,
+      fields: fixture.record.fields,
+      exportedAt: new Date('2027-01-01T00:00:00.000Z'),
+    });
+    expect(rebuilt.exportId).toBe(fixture.record.exportId);
+    expect(rebuilt.exportedAt).not.toBe(fixture.record.exportedAt);
+
+    await sink.write(fixture.record);
+    await sink.write(rebuilt);
+    await sink.flush();
+
+    const line = retiredEekRecordLine(fixture.record);
+    expect(harness.content()).toBe(line + line);
+    await sink.close();
+  });
+
+  it('rejects a duplicate exportId with conflicting content', async () => {
+    const fixture = await fullModeFixture();
+    const { port } = offsetPort(0);
+    const sink = await YdbJsonlRetiredEekSink.open({
+      path: '/virtual/conflicting-retry.jsonl',
+      port,
+    });
+    await sink.write(fixture.record);
+    const conflicting: YdbRetiredEekRecord = {
+      ...fixture.record,
+      fields: { secret: fixture.record.fields.secret },
+    };
+    const error = await sink.write(conflicting).then(
+      () => undefined,
+      (reason: unknown) => reason as Error & { code?: string },
+    );
+    expect(error?.code).toBe('ENCRYPTION_ESCROW_WRITE_FAILED');
+    expect(error?.message).not.toContain(fixture.record.exportId);
+    expect(sink.recordsWritten).toBe(1);
+    await sink.close();
+  });
+
+  it('rejects a non-finite or fractional retry cache size', async () => {
+    const fixture = await fullModeFixture();
+    void fixture;
+    for (const retryCacheEntries of [
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      -1,
+      1.5,
+    ]) {
+      const { port } = fakePort();
+      const error = await YdbJsonlRetiredEekSink.open({
+        path: '/virtual/invalid-cache.jsonl',
+        port,
+        retryCacheEntries,
+      }).then(
+        () => undefined,
+        (reason: unknown) => reason as Error & { code?: string },
+      );
+      expect(error?.code).toBe('ENCRYPTION_ESCROW_WRITE_FAILED');
+      expect(error?.message).toContain('retryCacheEntries');
+    }
+  });
+});
+
+describe('archival sink retry cache', () => {
+  it('validates the record before reusing a cached output', async () => {
+    const fixture = await fullModeFixture();
+    const archivalMaster = new AuthenticatedStubMasterKeyProvider(
+      'acme.mek-archive:v1',
+    );
+    const delegate = new MemorySink();
+    const sink = new YdbArchivalEscrowSink(delegate, {
+      registry: providerRegistry(fixture.data, archivalMaster),
+      keyService: staticKeyAccess(markerKey()),
+      master: archivalMaster,
+    });
+    await sink.write(fixture.record);
+    const invalid = {
+      ...fixture.record,
+      accidentalPlaintext: SECRET_PLAINTEXT,
+    } as unknown as YdbRetiredEekRecord;
+
+    const error = await sink.write(invalid).then(
+      () => undefined,
+      (reason: unknown) => reason as Error & { code?: string },
+    );
+    expect(error?.code).toBe('ENCRYPTION_ESCROW_WRITE_FAILED');
+    expect(error?.message).not.toContain(SECRET_PLAINTEXT);
+    expect(delegate.records).toHaveLength(1);
+  });
+
+  it('rejects conflicting content for a cached exportId', async () => {
+    const fixture = await fullModeFixture();
+    const archivalMaster = new AuthenticatedStubMasterKeyProvider(
+      'acme.mek-archive:v1',
+    );
+    const delegate = new MemorySink();
+    const sink = new YdbArchivalEscrowSink(delegate, {
+      registry: providerRegistry(fixture.data, archivalMaster),
+      keyService: staticKeyAccess(markerKey()),
+      master: archivalMaster,
+    });
+    await sink.write(fixture.record);
+    const conflicting: YdbRetiredEekRecord = {
+      ...fixture.record,
+      fields: { secret: fixture.record.fields.secret },
+    };
+    await expect(sink.write(conflicting)).rejects.toMatchObject({
+      code: 'ENCRYPTION_ESCROW_WRITE_FAILED',
+    });
+    expect(delegate.records).toHaveLength(1);
+  });
+
+  it('shares one rewrap between concurrent misses for one exportId', async () => {
+    const fixture = await fullModeFixture();
+    const recipient = new RandomizedRecipientMasterProvider();
+    const delegate = new MemorySink();
+    const sink = new YdbArchivalEscrowSink(delegate, {
+      registry: providerRegistry(fixture.data, [fixture.master, recipient]),
+      keyService: staticKeyAccess(markerKey()),
+      master: recipient,
+    });
+
+    await Promise.all([sink.write(fixture.record), sink.write(fixture.record)]);
+
+    expect(recipient.wrapCalls).toBe(1);
+    expect(delegate.records).toHaveLength(2);
+    expect(retiredEekRecordLine(delegate.records[0])).toBe(
+      retiredEekRecordLine(delegate.records[1]),
+    );
+  });
+
+  it('rejects a non-finite or fractional retry cache size', async () => {
+    const fixture = await fullModeFixture();
+    const archivalMaster = new AuthenticatedStubMasterKeyProvider(
+      'acme.mek-archive:v1',
+    );
+    for (const retryCacheEntries of [
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      -1,
+      1.5,
+    ]) {
+      expect(
+        () =>
+          new YdbArchivalEscrowSink(new MemorySink(), {
+            registry: providerRegistry(fixture.data, archivalMaster),
+            keyService: staticKeyAccess(markerKey()),
+            master: archivalMaster,
+            retryCacheEntries,
+          }),
+      ).toThrow('retryCacheEntries');
+    }
+  });
+
+  it('rebuilds typed delegate errors without their message or context', async () => {
+    const fixture = await fullModeFixture();
+    const archivalMaster = new AuthenticatedStubMasterKeyProvider(
+      'acme.mek-archive:v1',
+    );
+    const marker = `DELEGATE-${SECRET_PLAINTEXT}`;
+    const delegate: YdbRetiredEekSink = {
+      write() {
+        return Promise.reject(
+          new YdbEncryptionError(
+            'ENCRYPTION_KEY_DISABLED',
+            `delegate detail ${marker}`,
+            { leaked: marker },
+          ),
+        );
+      },
+      flush() {
+        return Promise.resolve();
+      },
+      close() {
+        return Promise.resolve();
+      },
+    };
+    const sink = new YdbArchivalEscrowSink(delegate, {
+      registry: providerRegistry(fixture.data, archivalMaster),
+      keyService: staticKeyAccess(markerKey()),
+      master: archivalMaster,
+    });
+
+    const error = await sink.write(fixture.record).then(
+      () => undefined,
+      (reason: unknown) =>
+        reason as YdbEncryptionError & { context?: Record<string, unknown> },
+    );
+    expect(error?.code).toBe('ENCRYPTION_ESCROW_WRITE_FAILED');
+    expect(error?.message).not.toContain(marker);
+    expect(error?.message).not.toContain('delegate detail');
+    expect(error?.context).toBeUndefined();
+  });
+});
+
+describe('algorithm metadata shape', () => {
+  it('accepts a string wrapping algorithmId and rejects an object', async () => {
+    const fixture = await fullModeFixture();
+    const wrapping = fixture.record.wrapping;
+    const withString = {
+      ...fixture.record,
+      wrapping: { ...wrapping, algorithmId: 'acme.aes-256-gcm' },
+    } as YdbRetiredEekRecord;
+    expect(retiredEekRecordLine(withString)).toContain('acme.aes-256-gcm');
+
+    const withObject = {
+      ...fixture.record,
+      wrapping: {
+        ...wrapping,
+        algorithmId: { plaintext: SECRET_PLAINTEXT },
+      },
+    } as unknown as YdbRetiredEekRecord;
+    const error = (() => {
+      try {
+        retiredEekRecordLine(withObject);
+        return undefined;
+      } catch (reason) {
+        return reason as Error & { code?: string };
+      }
+    })();
+    expect(error?.code).toBe('ENCRYPTION_ESCROW_WRITE_FAILED');
+    expect(error?.message).not.toContain(SECRET_PLAINTEXT);
+  });
+
+  it('rejects the field-level algorithmId that A.16 does not define', async () => {
+    const fixture = await fullModeFixture();
+    const tampered = {
+      ...fixture.record,
+      fields: {
+        secret: {
+          ...fixture.record.fields.secret,
+          algorithmId: SECRET_PLAINTEXT,
+        },
+      },
+    } as unknown as YdbRetiredEekRecord;
+    const error = (() => {
+      try {
+        retiredEekRecordLine(tampered);
+        return undefined;
+      } catch (reason) {
+        return reason as Error & { code?: string };
+      }
+    })();
+    expect(error?.code).toBe('ENCRYPTION_ESCROW_WRITE_FAILED');
+    expect(error?.message).not.toContain(SECRET_PLAINTEXT);
   });
 });
