@@ -1611,6 +1611,54 @@ describe('job-owned retired-EEK export sink', () => {
     }
   });
 
+  it('keeps an export claimed by another job when creation paused before ownership', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'rot-escrow-claim-race-'));
+    const path = join(dir, 'claimed.jsonl');
+    try {
+      let claimedLines: string[] = [];
+      // Job A creates the zero-length export, then pauses before publishing
+      // ownership. Job B claims the file in that window and writes a record.
+      await expect(
+        openOwnedRetiredEekSink({
+          path,
+          jobId: 'job-A',
+          allowCreate: true,
+          hooks: {
+            afterCreate: async () => {
+              const b = await openOwnedRetiredEekSink({
+                path,
+                jobId: 'job-B',
+                allowCreate: true,
+              });
+              await b.write(sampleRecord('eek-B'));
+              await b.flush();
+              await b.close();
+              claimedLines = (await readFile(path, 'utf8'))
+                .split('\n')
+                .filter(Boolean);
+            },
+          },
+        }),
+      ).rejects.toMatchObject({ code: 'ENCRYPTION_ESCROW_WRITE_FAILED' });
+
+      // A must fail closed without unlinking B's export or marker.
+      expect(claimedLines).toHaveLength(1);
+      const lines = (await readFile(path, 'utf8')).split('\n').filter(Boolean);
+      expect(lines).toHaveLength(1);
+      expect(parseRetiredEekRecordLine(lines[0]).eek.id).toBe('eek-B');
+      const owner = JSON.parse(
+        await readFile(`${path}${RETIRED_EEK_OWNER_SUFFIX}`, 'utf8'),
+      ) as { jobId?: string };
+      expect(owner.jobId).toBe('job-B');
+      expect((await readdir(dir)).sort()).toEqual([
+        'claimed.jsonl',
+        'claimed.jsonl.owner',
+      ]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it('never adopts an export owned by another job', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'rot-escrow-other-'));
     const path = join(dir, 'other.jsonl');
