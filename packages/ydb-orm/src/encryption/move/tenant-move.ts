@@ -96,6 +96,11 @@ export interface YdbTenantMoveRowsRequest {
   /** Resume one pair after its last checkpointed key. */
   fromCheckpoint?: YdbTenantMoveCheckpoint;
   /**
+   * Bound of pages processed for one pair (default: unbounded). The job
+   * strategy uses `1` so every batch page commits with its own checkpoint.
+   */
+  maxPages?: number;
+  /**
    * Called inside the page transaction after every row of the page was
    * rewritten and before it commits. Persist the checkpoint through the
    * supplied `trx` so data changes and the checkpoint commit together.
@@ -169,6 +174,17 @@ export interface YdbTenantMoveRowsDeps extends YdbTenantMoveRowDeps {
 
 /** Attempts of one row move on a retryable conflict (matches single-row H.1). */
 const TENANT_MOVE_ATTEMPTS = 3;
+
+/** Validates the per-pair page bound (`maxPages`). */
+function resolveMaxPages(value: number | undefined): number {
+  if (value === undefined) return Number.POSITIVE_INFINITY;
+  if (!Number.isInteger(value) || value < 1) {
+    return invalid(
+      `tenant move maxPages must be a positive integer (got ${JSON.stringify(value)})`,
+    );
+  }
+  return value;
+}
 
 interface ResolvedIdentity {
   identity: YdbTenantMoveIdentity;
@@ -360,10 +376,13 @@ export class YdbTenantMoveRows {
     }
 
     let moved = 0;
+    let pages = 0;
+    const maxPages = resolveMaxPages(request.maxPages);
     for (;;) {
       request.signal?.throwIfAborted();
       const page = await this.runPage(cursor, from, to, batchSize, request);
       moved += page.moved;
+      pages += 1;
       if (page.done) {
         return {
           from: from.identity,
@@ -374,6 +393,15 @@ export class YdbTenantMoveRows {
         };
       }
       cursor = page.cursor;
+      if (pages >= maxPages) {
+        return {
+          from: from.identity,
+          to: to.identity,
+          moved,
+          done: false,
+          ...(page.lastKey !== undefined ? { lastKey: page.lastKey } : {}),
+        };
+      }
     }
   }
 

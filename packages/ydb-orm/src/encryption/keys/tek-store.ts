@@ -1025,20 +1025,91 @@ export class YdbTekStore {
         { tenant: descriptor.name },
       );
     }
+    // Version-space overflow is rejected before any provider call or
+    // transaction is opened.
+    this.nextTekVersion(state, descriptor);
+    try {
+      return await this.executor
+        .transaction({ isolation: 'serializableReadWrite' })
+        .execute((trx) =>
+          this.applyTekRotation(trx, descriptor, identity, state, signal),
+        );
+    } catch (error) {
+      if (error instanceof YdbEncryptionError) throw error;
+      if (isTekClaimConflict(error)) {
+        fail(
+          'ENCRYPTION_ROTATION_CONFLICT',
+          `rotation claim for "${descriptor.name}" collided with a concurrent rotator`,
+          { tenant: descriptor.name },
+        );
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Creates the next enabled TEK version and switches `current_version` using
+   * a caller-supplied executor (the job-registration transaction, so the new
+   * version and the job row commit atomically — contract I.5).
+   */
+  async rotateTekFamilyIn(
+    executor: YdbExecutor,
+    descriptor: YdbTenantDescriptor,
+    identity: YdbTenantIdentity,
+    options?: { signal?: AbortSignal },
+  ): Promise<TekStateRow> {
+    const state = await this.getStateRow(descriptor, identity, { executor });
+    if (!state) {
+      return fail(
+        'ENCRYPTION_KEY_NOT_FOUND',
+        `TEK family of tenant "${descriptor.name}" has no state row`,
+        { tenant: descriptor.name },
+      );
+    }
+    this.nextTekVersion(state, descriptor);
+    return this.applyTekRotation(
+      executor,
+      descriptor,
+      identity,
+      state,
+      options?.signal,
+    );
+  }
+
+  /** Exact next version, failing before providers on Int64 exhaustion. */
+  private nextTekVersion(
+    state: TekStateRow,
+    descriptor: YdbTenantDescriptor,
+  ): string {
     const nextVersion = BigInt(state.latestVersion) + 1n;
     if (nextVersion > 9223372036854775807n) {
-      return fail(
+      fail(
         'ENCRYPTION_ROTATION_CONFLICT',
         `TEK version space of tenant "${descriptor.name}" is exhausted at Int64.MAX_VALUE`,
         { tenant: descriptor.name },
       );
     }
-    const newVersion = nextVersion.toString();
+    return nextVersion.toString();
+  }
+
+  /**
+   * Candidate wrap + version insert + current/latest CAS on one executor. The
+   * state snapshot was read by the caller; a concurrent rotation invalidates
+   * the CAS instead of being overwritten.
+   */
+  private async applyTekRotation(
+    executor: YdbExecutor,
+    descriptor: YdbTenantDescriptor,
+    identity: YdbTenantIdentity,
+    state: TekStateRow,
+    signal?: AbortSignal,
+  ): Promise<TekStateRow> {
+    const newVersion = this.nextTekVersion(state, descriptor);
     const candidate = await this.wrapTek(
       descriptor,
       identity,
       state.tekId,
-      String(newVersion),
+      newVersion,
       signal,
     );
     const createdAt = this.now();
@@ -1061,64 +1132,42 @@ export class YdbTekStore {
       created_at: createdAt,
     });
 
-    try {
-      await this.executor
-        .transaction({ isolation: 'serializableReadWrite' })
-        .execute(async (trx) => {
-          const insert = this.insertRows(descriptor, [versionRow]);
-          const insertQuery = trx([
-            insert.sql,
-          ] as unknown as TemplateStringsArray);
-          this.bindInsert(insertQuery, insert.params);
-          await insertQuery;
+    const insert = this.insertRows(descriptor, [versionRow]);
+    const insertQuery = executor([
+      insert.sql,
+    ] as unknown as TemplateStringsArray);
+    this.bindInsert(insertQuery, insert.params);
+    await insertQuery;
 
-          const whereParts = descriptor.primaryKey.map(
-            (component, index) =>
-              `${quoteIdentifier(component.property)} = $p${index}`,
-          );
-          const updateSql =
-            `UPDATE ${quoteIdentifier(descriptor.keysTable)} ` +
-            `SET current_version = $new_version, latest_version = $new_version, ` +
-            `updated_at = $now ` +
-            `WHERE ${whereParts.join(' AND ')} AND ` +
-            `${quoteIdentifier(TEK_VERSION_COLUMN)} = $state_version AND ` +
-            `current_version = $expected RETURNING current_version`;
-          const update = trx([updateSql] as unknown as TemplateStringsArray);
-          descriptor.primaryKey.forEach((component, index) => {
-            update.parameter(
-              `p${index}`,
-              mapToYdb(component.type, tenantValues[index], component.property),
-            );
-          });
-          update.parameter('new_version', mapToYdb('Int64', newVersion));
-          update.parameter('now', mapToYdb('Timestamp', createdAt));
-          update.parameter(
-            'state_version',
-            mapToYdb('Int64', TEK_STATE_VERSION),
-          );
-          update.parameter('expected', mapToYdb('Int64', state.currentVersion));
-          const result = (await update) as unknown as Record<
-            string,
-            unknown
-          >[][];
-          if ((result[0] ?? []).length === 0) {
-            fail(
-              'ENCRYPTION_ROTATION_CONFLICT',
-              `rotation state changed concurrently for "${descriptor.name}"`,
-              { tenant: descriptor.name },
-            );
-          }
-        });
-    } catch (error) {
-      if (error instanceof YdbEncryptionError) throw error;
-      if (isTekClaimConflict(error)) {
-        fail(
-          'ENCRYPTION_ROTATION_CONFLICT',
-          `rotation claim for "${descriptor.name}" collided with a concurrent rotator`,
-          { tenant: descriptor.name },
-        );
-      }
-      throw error;
+    const whereParts = descriptor.primaryKey.map(
+      (component, index) =>
+        `${quoteIdentifier(component.property)} = $p${index}`,
+    );
+    const updateSql =
+      `UPDATE ${quoteIdentifier(descriptor.keysTable)} ` +
+      `SET current_version = $new_version, latest_version = $new_version, ` +
+      `updated_at = $now ` +
+      `WHERE ${whereParts.join(' AND ')} AND ` +
+      `${quoteIdentifier(TEK_VERSION_COLUMN)} = $state_version AND ` +
+      `current_version = $expected RETURNING current_version`;
+    const update = executor([updateSql] as unknown as TemplateStringsArray);
+    descriptor.primaryKey.forEach((component, index) => {
+      update.parameter(
+        `p${index}`,
+        mapToYdb(component.type, tenantValues[index], component.property),
+      );
+    });
+    update.parameter('new_version', mapToYdb('Int64', newVersion));
+    update.parameter('now', mapToYdb('Timestamp', createdAt));
+    update.parameter('state_version', mapToYdb('Int64', TEK_STATE_VERSION));
+    update.parameter('expected', mapToYdb('Int64', state.currentVersion));
+    const result = (await update) as unknown as Record<string, unknown>[][];
+    if ((result[0] ?? []).length === 0) {
+      fail(
+        'ENCRYPTION_ROTATION_CONFLICT',
+        `rotation state changed concurrently for "${descriptor.name}"`,
+        { tenant: descriptor.name },
+      );
     }
     return {
       tekId: state.tekId,
