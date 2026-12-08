@@ -223,7 +223,7 @@ export class YdbEnvelopeReader {
   /** Decrypts every non-lazy encrypted field of a raw row in place. */
   async decryptRow(
     row: Record<string, unknown>,
-    options?: { signal?: AbortSignal },
+    options?: { signal?: AbortSignal; includeLazy?: boolean },
   ): Promise<void> {
     const envelope = this.decodeRowEnvelope(row);
 
@@ -240,7 +240,9 @@ export class YdbEnvelopeReader {
       }
       projected.push(name);
     }
-    const decryptable = projected.filter((name) => !this.fieldMeta(name).lazy);
+    const decryptable = projected.filter(
+      (name) => options?.includeLazy === true || !this.fieldMeta(name).lazy,
+    );
     if (!projected.length) return;
 
     const pk = entityPkTuple(this.entityClass, row);
