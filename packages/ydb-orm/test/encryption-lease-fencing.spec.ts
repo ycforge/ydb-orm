@@ -22,7 +22,7 @@ const BATCH_UPDATE =
 const CHECKPOINT_UPDATE =
   /^UPDATE `ydb_encryption_jobs` SET checkpoint = \$checkpoint, updated_at = \$updated_at WHERE job_id = \$job_id AND lease_owner = \$lease_owner AND fencing_token = \$fencing_token AND state = \$state/;
 const TERMINAL_UPDATE =
-  /^UPDATE `ydb_encryption_jobs` SET lease_expires_at = \$lease_expires_at, updated_at = \$updated_at WHERE job_id = \$job_id AND lease_owner = \$lease_owner AND fencing_token = \$fencing_token AND state = \$state/;
+  /^UPDATE `ydb_encryption_jobs` SET lease_expires_at = \$lease_expires_at, updated_at = \$updated_at, rows_processed = \$rows_processed, batches_processed = \$batches_processed WHERE job_id = \$job_id AND lease_owner = \$lease_owner AND fencing_token = \$fencing_token AND state = \$state/;
 const DATA_UPDATE = /^UPDATE `orders`/;
 const RESET_UPDATE = /^UPDATE `ydb_encryption_jobs` SET lease_owner = NULL/;
 

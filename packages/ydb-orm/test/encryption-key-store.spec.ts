@@ -679,9 +679,56 @@ describe('YdbTekStore typed tenant keys and lifecycle guards', () => {
     db.assertComplete();
   });
 
+  it('treats an already-in-state CAS miss as an idempotent no-op', async () => {
+    const { db, store } = createStore({ purger: { purge: () => 0 } });
+    db.expect(/UPDATE `org_tenant_keys`/)
+      .inTransaction()
+      .returnsRows();
+    db.expect(/^SELECT status FROM `org_tenant_keys`/)
+      .inTransaction()
+      .returnsRows({ status: 'disabled' });
+
+    await expect(
+      store.disableTek({
+        descriptor: ORG,
+        tenantIdentity: IDENTITY,
+        tekId: 'tek-fixed',
+        tekVersion: '1',
+        expectedStatus: 'enabled',
+      }),
+    ).resolves.toBeUndefined();
+
+    db.assertComplete();
+    expect(db.calls).toHaveLength(2);
+  });
+
+  it('fails a CAS miss on an unseen state with ENCRYPTION_ROTATION_CONFLICT', async () => {
+    const { db, store } = createStore();
+    db.expect(/UPDATE `org_tenant_keys`/)
+      .inTransaction()
+      .returnsRows();
+    db.expect(/^SELECT status FROM `org_tenant_keys`/)
+      .inTransaction()
+      .returnsRows({ status: 'enabled' });
+
+    await expect(
+      store.disableTek({
+        descriptor: ORG,
+        tenantIdentity: IDENTITY,
+        tekId: 'tek-fixed',
+        tekVersion: '1',
+        expectedStatus: 'enabled',
+      }),
+    ).rejects.toMatchObject({ code: 'ENCRYPTION_ROTATION_CONFLICT' });
+    db.assertComplete();
+  });
+
   it('does not disable a version through a stale/wrong tekId', async () => {
     const { db, store } = createStore();
     db.expect(/UPDATE `org_tenant_keys`/)
+      .inTransaction()
+      .returnsRows();
+    db.expect(/^SELECT status FROM `org_tenant_keys`/)
       .inTransaction()
       .returnsRows();
     await expect(
