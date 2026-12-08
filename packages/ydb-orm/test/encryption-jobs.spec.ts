@@ -524,8 +524,8 @@ describe('YdbJobStore state machine', () => {
     expect(update.sql).toContain('lease_owner = NULL');
     expect(update.sql).toContain('lease_expires_at = NULL');
     expect(update.sql).toContain('error_code = NULL');
-    // Verification progress is cleared by the terminal transition.
-    expect(update.sql).toContain('verification_state = NULL');
+    // The verification proof is retained so result() can report it.
+    expect(update.sql).not.toContain('verification_state = NULL');
     expect(update.sql).toContain(
       'WHERE job_id = $job_id AND lease_owner = $lease_owner AND fencing_token = $fencing_token AND state = $expected_state',
     );
@@ -3197,6 +3197,33 @@ describe('YdbJobStore registration transaction (contract I.5)', () => {
     db.assertComplete();
     expect(prepare).not.toHaveBeenCalled();
     expect(result.created).toBe(false);
+  });
+
+  it('falls back to the dedupe winner when a prepared registration loses the race', async () => {
+    const { db, store } = createStore();
+    db.expect(SELECT_JOB).inTransaction().returnsRows();
+    db.expect(INSERT_JOB)
+      .inTransaction()
+      .throws(commitError(new Error('race lost')));
+    // Own candidate id is absent...
+    db.expect(SELECT_JOB).outsideTransaction().returnsRows();
+    // ...so the dedupe winner is used instead of throwing.
+    db.expect(SELECT_JOB)
+      .outsideTransaction()
+      .returnsRows(jobRow({ job_id: 'winner-job', state: 'running' }));
+
+    const result = await store.createJob({
+      kind: 'rotateTek',
+      keyspace: 'org',
+      tenantPk: TENANT_PK,
+      strategy: 'reencrypt-data',
+      mode: 'full',
+      prepare: () => Promise.resolve({ targetRef: { tekId: 'tek-1' } }),
+    });
+
+    db.assertComplete();
+    expect(result.created).toBe(false);
+    expect(result.row.jobId).toBe('winner-job');
   });
 
   it('reconciles an uncertain registration commit by reading the job back', async () => {

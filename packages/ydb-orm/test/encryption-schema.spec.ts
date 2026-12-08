@@ -25,6 +25,10 @@ import type {
   YdbEncryptionSchemaOptions,
   YdbTenantDescriptor,
 } from '../src/index.js';
+import {
+  checkTableSchema,
+  generateAddColumnsYql,
+} from '../src/schema/schema-sync.js';
 import { createScriptedExecutor } from './helpers/ydb-mock.js';
 import {
   describeTableResponse,
@@ -153,6 +157,45 @@ describe('buildEncryptionExpectedSchemas (contract E)', () => {
       details: 'Utf8',
     });
     expect(schemas).toHaveLength(4);
+  });
+
+  it('upgrades a prior job table with only the two nullable counter columns', () => {
+    const expected = buildJobExpectedTableSchema();
+    const typeIds: Record<string, Type_PrimitiveTypeId> = {
+      Utf8: Type_PrimitiveTypeId.UTF8,
+      Int64: Type_PrimitiveTypeId.INT64,
+      Timestamp: Type_PrimitiveTypeId.TIMESTAMP,
+    };
+    const prior = {
+      columns: new Map(
+        Object.entries(expected.columns)
+          .filter(
+            ([name]) =>
+              name !== 'rows_processed' && name !== 'batches_processed',
+          )
+          .map(([name, type]) => [name, typeIds[type as string]]),
+      ),
+      primaryKey: ['job_id'],
+      indexes: [],
+    };
+
+    const check = checkTableSchema(expected, prior);
+
+    expect(check.typeMismatches).toEqual([]);
+    expect(check.primaryKeyMatches).toBe(true);
+    expect(check.missingColumns).toEqual([
+      ['rows_processed', 'Int64'],
+      ['batches_processed', 'Int64'],
+    ]);
+    const ddl = generateAddColumnsYql(
+      expected.tableName,
+      check.missingColumns,
+      expected.optionalColumns ?? [],
+    );
+    expect(ddl).toBe(
+      'ALTER TABLE `ydb_encryption_jobs` ADD COLUMN `rows_processed` Int64?, ' +
+        'ADD COLUMN `batches_processed` Int64?',
+    );
   });
 
   it('honours custom job/audit table names', () => {

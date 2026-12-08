@@ -1085,8 +1085,10 @@ export class YdbJobStore {
       if (input.prepare !== undefined) {
         const persisted = await this.selectRow(this.executor, row.jobId);
         if (persisted) return { row: persisted, created: false };
-        // The registration (including the preparation hook) did not commit.
-        throw error;
+        // A prepared registration may also have lost a dedupe race: the winner
+        // (created by another caller, with its own prepared target state) is
+        // reconciled through the regular dedupe lookup below.
+        if (!dedupe) throw error;
       }
       if (!dedupe) throw error;
       // Lost a serializable create race: the winner's row is now visible.
@@ -1540,7 +1542,7 @@ export class YdbJobStore {
         `UPDATE ${this.table()} SET ${checkpointSql}state = $state, ` +
         `completed_at = $completed_at, updated_at = $updated_at, ` +
         `lease_owner = NULL, lease_expires_at = NULL, ` +
-        `error_code = NULL, error_message = NULL, verification_state = NULL ` +
+        `error_code = NULL, error_message = NULL ` +
         `WHERE job_id = $job_id AND lease_owner = $lease_owner ` +
         `AND fencing_token = $fencing_token AND state = $expected_state ` +
         `RETURNING job_id`;
