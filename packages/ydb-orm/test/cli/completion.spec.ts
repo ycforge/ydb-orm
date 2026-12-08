@@ -402,6 +402,42 @@ describe('completion command', () => {
     );
     expect(lower).toContain('--dry-run');
 
+    const quotedLine = 'ydb-orm --config "my config.ts" encryption:init --dry';
+    const quoted = bashCompletions(
+      script,
+      [
+        'ydb-orm',
+        '--config',
+        '"',
+        'my',
+        'config.ts',
+        '"',
+        'encryption',
+        ':',
+        'init',
+        '--dry',
+      ],
+      quotedLine,
+    );
+    expect(quoted).toContain('--dry-run');
+
+    const escapedLine = 'ydb-orm --config my\\ config.ts encryption:init --dry';
+    const escaped = bashCompletions(
+      script,
+      [
+        'ydb-orm',
+        '--config',
+        'my\\',
+        'config.ts',
+        'encryption',
+        ':',
+        'init',
+        '--dry',
+      ],
+      escapedLine,
+    );
+    expect(escaped).toContain('--dry-run');
+
     const legacyLine = 'ydb-orm --config config.ts migration:run --';
     const legacy = bashCompletions(
       script,

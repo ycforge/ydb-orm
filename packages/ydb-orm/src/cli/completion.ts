@@ -140,6 +140,54 @@ const DIRECTORY_FLAGS = new Set(['--dir']);
 /** Bash completion script. */
 function renderBash(): string {
   return `# bash completion for ydb-orm
+# Splits a raw command line into words respecting quotes and backslash
+# escapes. The line is never evaluated or expanded; quotes are removed and
+# "a b" / a\\ b stay one word.
+__ydb_orm_line_words() {
+  local line="$1"
+  local word="" quote="" char i len
+  len=\${#line}
+  i=0
+  while [[ $i -lt $len ]]; do
+    char="\${line:i:1}"
+    if [[ -n "$quote" ]]; then
+      if [[ "$quote" == "'" ]]; then
+        if [[ "$char" == "'" ]]; then
+          quote=""
+        else
+          word+="$char"
+        fi
+      else
+        if [[ "$char" == '"' ]]; then
+          quote=""
+        elif [[ "$char" == '\\' ]]; then
+          i=$((i + 1))
+          word+="\${line:i:1}"
+        else
+          word+="$char"
+        fi
+      fi
+    else
+      if [[ "$char" == "'" || "$char" == '"' ]]; then
+        quote="$char"
+      elif [[ "$char" == '\\' ]]; then
+        i=$((i + 1))
+        word+="\${line:i:1}"
+      elif [[ "$char" == [[:space:]] ]]; then
+        if [[ -n "$word" ]]; then
+          printf '%s\\n' "$word"
+          word=""
+        fi
+      else
+        word+="$char"
+      fi
+    fi
+    i=$((i + 1))
+  done
+  if [[ -n "$word" ]]; then
+    printf '%s\\n' "$word"
+  fi
+}
 _ydb_orm() {
   local cur prev cmd i word line count
   COMPREPLY=()
@@ -157,8 +205,11 @@ _ydb_orm() {
   cmd=""
   line="\${COMP_LINE:0:\${COMP_POINT}}"
   if [[ -n "\${line}" ]]; then
-    local -a line_words
-    read -r -a line_words <<< "\${line}"
+    local -a line_words=()
+    local token
+    while IFS= read -r token; do
+      line_words+=("\${token}")
+    done < <(__ydb_orm_line_words "\${line}")
     count=\${#line_words[@]}
     if [[ "\${line}" != *[[:space:]] && \${count} -gt 0 ]]; then
       count=$((count - 1))
