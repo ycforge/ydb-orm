@@ -532,6 +532,21 @@ export class YdbKeyService {
     let wrapped;
     try {
       const wrappedOnce = await doWrap(provisional);
+      if (wrappedOnce.mek.providerId !== master.providerId) {
+        generated.keyMaterial.fill(0);
+        return invalidProvider(
+          `master provider "${master.providerId}" returned a reference for a different ` +
+            `provider "${wrappedOnce.mek.providerId}"`,
+          master.providerId,
+        );
+      }
+      if (wrappedOnce.mek.mekId === '' || wrappedOnce.mek.mekVersion === '') {
+        generated.keyMaterial.fill(0);
+        return invalidProvider(
+          `master provider "${master.providerId}" returned an incomplete MEK reference`,
+          master.providerId,
+        );
+      }
       if (known !== undefined) {
         if (!sameMasterReference(wrappedOnce.mek, known)) {
           generated.keyMaterial.fill(0);
