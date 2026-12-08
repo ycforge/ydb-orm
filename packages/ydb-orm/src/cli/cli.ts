@@ -15,12 +15,7 @@ import {
   runMigrationVerification,
   requireEntityMeta,
 } from './migration-verify.js';
-import {
-  exitCodeOf,
-  DEFAULT_EXIT_CODE,
-  EXIT_COMMAND_ERROR,
-  encryptionExitCodeOf,
-} from './exit-codes.js';
+import { formatError, parseArgs, CliArgs } from './args.js';
 import { connectCli, loadCliConfig } from './config.js';
 import { createMigrationFile } from './generators.js';
 import { runEntityCreateCommand } from './entity-wizard.js';
@@ -28,7 +23,6 @@ import { renderCompletionScript } from './completion.js';
 import { renderSchemaDiff } from './diff.js';
 import { buildMetadataDump } from './metadata-dump.js';
 import { buildEntityDiagram, writeDiagramFile } from './entity-diagram.js';
-import { CliArgsError, formatError, parseArgs, CliArgs } from './args.js';
 import type { YdbBaseEntity } from '../entity/base-entity.js';
 import {
   isEncryptionCommand,
@@ -37,6 +31,7 @@ import {
 } from './command-catalog.js';
 import { runEncryptionCommand } from './encryption-commands.js';
 import { consoleEncryptionIo } from './encryption-output.js';
+import { cliFailure } from './failure.js';
 import { configureEntities } from '../core/standalone.js';
 import { getDefaultOrmScope } from '../core/orm-scope.js';
 import { getEncryptionManager } from '../encryption/runtime/ydb-encryption-manager.js';
@@ -114,56 +109,16 @@ Exit-коды migration:check / migration:status / migration:show (#152):
 ${renderEncryptionHelp()}
 `;
 
-/** Readiness-check commands: any of their failures is exit 5 (#152). */
-const MIGRATION_VERIFY_COMMANDS = new Set([
-  'migration:check',
-  'migration:show',
-  'migration:status',
-]);
-
 async function main(): Promise<void> {
   let args: CliArgs = {};
   try {
     args = parseArgs(process.argv.slice(2));
     await runCommand(args);
   } catch (error) {
-    // The exit code may carry a source marker (#152): for the verification
-    // commands any execution failure (config, connection, unexpected crash)
-    // is the dedicated code 5; the other commands keep the old 1.
-    const code = exitCodeOf(error);
-    let exitCode = code;
-    if (code === DEFAULT_EXIT_CODE && args.command !== undefined) {
-      // The exit code may carry a source marker (#152): for the verification
-      // commands any execution failure (config, connection, unexpected crash)
-      // is the dedicated code 5; encryption commands use their own mapping
-      // (contract L.5) and keep codes 2–5 for their documented meanings.
-      if (MIGRATION_VERIFY_COMMANDS.has(args.command)) {
-        exitCode = EXIT_COMMAND_ERROR;
-      } else if (isEncryptionCommand(args.command)) {
-        exitCode = encryptionExitCodeOf(error);
-      }
-    }
-    process.exitCode = exitCode;
-    const verbose = args.verbose === true;
-    const encryptionCommand = isEncryptionCommand(args.command);
-    console.error(
-      formatError(error, {
-        verbose,
-        // Useful environment diagnostics when verbose (#103). The raw argv is
-        // omitted for encryption commands: it can carry tenant identities and
-        // canonical PKs, which must never be echoed into logs (contract L.2).
-        context: [
-          `cwd: ${process.cwd()}`,
-          ...(encryptionCommand
-            ? []
-            : [`argv: ${JSON.stringify(process.argv.slice(2))}`]),
-          `node: ${process.version}`,
-        ],
-      }),
-    );
-    if (!verbose && !(error instanceof CliArgsError) && !encryptionCommand) {
-      console.error('\nRun with --verbose for the full stack trace.');
-    }
+    const failure = cliFailure(args, error);
+    process.exitCode = failure.exitCode;
+    console.error(failure.diagnostic);
+    if (failure.hint !== undefined) console.error(failure.hint);
   }
 }
 

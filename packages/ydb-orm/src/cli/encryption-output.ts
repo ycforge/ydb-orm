@@ -21,6 +21,9 @@ import type {
   YdbEncryptionVerifyReport,
 } from '../encryption/runtime/ydb-encryption-manager.js';
 import type { YdbEncryptionInitResult } from '../encryption/jobs/job-types.js';
+import { CliArgsError } from './args.js';
+import { YdbEncryptionError } from '../encryption/errors.js';
+import { isKnownEncryptionErrorCode } from '../encryption/error-codes.js';
 import {
   EXIT_ENCRYPTION_ERROR,
   EXIT_ENCRYPTION_PENDING_JOB,
@@ -52,6 +55,129 @@ export function writeJsonReport(
   report: EncryptionJsonReport,
 ): void {
   io.stdout(JSON.stringify(report, null, 2));
+}
+
+/** One verification issue of a job report (no free-form provider detail). */
+export interface CliJobIssue {
+  tableName: string;
+  pk: string;
+  code: string;
+}
+
+/** CLI-safe projection of one job attempt (contract L.3). */
+export interface CliJobRunReport {
+  jobId: string;
+  kind: YdbEncryptionJobRunResult['kind'];
+  state: YdbEncryptionJobState;
+  batchesProcessed: number;
+  rowsProcessed: number;
+  /** True when the job can continue from a persisted checkpoint. */
+  resumable: boolean;
+  /** Whether a checkpoint exists; the canonical value itself stays hidden. */
+  checkpointPresent: boolean;
+  errorCode?: string;
+  verification?: {
+    checkedRows: number;
+    okRows: number;
+    issueCount: number;
+    issues: CliJobIssue[];
+    coverageLimitations: string[];
+  };
+}
+
+/** CLI-safe projection of one job status (no raw checkpoint/error message). */
+export interface CliJobStatusReport {
+  jobId: string;
+  kind: YdbEncryptionJobStatus['kind'];
+  state: YdbEncryptionJobState;
+  resumable: boolean;
+  checkpointPresent: boolean;
+  strategy?: string;
+  keyspace?: string;
+  entityName?: string;
+  tableName?: string;
+  createdAt: string;
+  updatedAt: string;
+  completedAt?: string;
+  errorCode?: string;
+}
+
+function isResumableState(
+  state: YdbEncryptionJobState,
+  checkpointPresent: boolean,
+): boolean {
+  return (
+    state === 'pending' ||
+    state === 'running' ||
+    (state === 'failed' && checkpointPresent)
+  );
+}
+
+/**
+ * Removes the raw checkpoint (a canonical tenant/row PK) and free-form error
+ * text from a job result before it reaches stdout. Resumability is reported
+ * explicitly instead of by echoing the checkpoint value.
+ */
+export function toCliJobRunReport(
+  result: YdbEncryptionJobRunResult,
+): CliJobRunReport {
+  const checkpointPresent = result.checkpoint !== undefined;
+  return {
+    jobId: result.jobId,
+    kind: result.kind,
+    state: result.state,
+    batchesProcessed: result.batchesProcessed,
+    rowsProcessed: result.rowsProcessed,
+    resumable: isResumableState(result.state, checkpointPresent),
+    checkpointPresent,
+    ...(result.error?.code !== undefined
+      ? { errorCode: result.error.code }
+      : {}),
+    ...(result.verification !== undefined
+      ? {
+          verification: {
+            checkedRows: result.verification.checkedRows,
+            okRows: result.verification.okRows,
+            issueCount: result.verification.issues.length,
+            issues: result.verification.issues.map((issue) => ({
+              tableName: issue.tableName,
+              pk: issue.pk,
+              code: issue.code,
+            })),
+            coverageLimitations: [...result.verification.coverageLimitations],
+          },
+        }
+      : {}),
+  };
+}
+
+/** CLI-safe projection of a persisted job status. */
+export function toCliJobStatus(
+  job: YdbEncryptionJobStatus,
+): CliJobStatusReport {
+  const checkpointPresent = job.checkpoint !== undefined;
+  return {
+    jobId: job.jobId,
+    kind: job.kind,
+    state: job.state,
+    resumable: isResumableState(job.state, checkpointPresent),
+    checkpointPresent,
+    ...(job.strategy !== undefined ? { strategy: job.strategy } : {}),
+    ...(job.keyspace !== undefined ? { keyspace: job.keyspace } : {}),
+    ...(job.entityName !== undefined ? { entityName: job.entityName } : {}),
+    ...(job.tableName !== undefined ? { tableName: job.tableName } : {}),
+    createdAt: job.createdAt,
+    updatedAt: job.updatedAt,
+    ...(job.completedAt !== undefined ? { completedAt: job.completedAt } : {}),
+    ...(job.errorCode !== undefined ? { errorCode: job.errorCode } : {}),
+  };
+}
+
+/** CLI-safe status report: jobs lose raw checkpoints and error messages. */
+export function toCliStatusReport(
+  status: YdbEncryptionStatus,
+): Omit<YdbEncryptionStatus, 'jobs'> & { jobs: CliJobStatusReport[] } {
+  return { ...status, jobs: status.jobs.map(toCliJobStatus) };
 }
 
 const JOB_STATE_LABELS: Record<YdbEncryptionJobState, string> = {
@@ -187,7 +313,9 @@ export function renderVerifyText(report: YdbEncryptionVerifyReport): string[] {
       `complete: ${report.complete ? 'yes' : 'no'}`,
   ];
   if (report.checkpoint !== undefined) {
-    lines.push(`Resume checkpoint: ${report.checkpoint}`);
+    lines.push(
+      'Resume checkpoint: present (rerun the same command to continue)',
+    );
   }
   for (const issue of report.issues) {
     lines.push(
@@ -240,30 +368,24 @@ export function renderInitText(
 }
 
 /** Human-readable result of one `job.run()` attempt (stdout). */
-export function renderJobResultText(
-  result: YdbEncryptionJobRunResult,
-): string[] {
+export function renderJobResultText(result: CliJobRunReport): string[] {
   const lines = [
     `Job ${result.jobId} (${result.kind}): ${JOB_STATE_LABELS[result.state]}; ` +
       `batches=${result.batchesProcessed} rows=${result.rowsProcessed}`,
+    `  resumable: ${result.resumable ? 'yes' : 'no'}; ` +
+      `checkpoint: ${result.checkpointPresent ? 'present' : 'absent'}`,
   ];
-  if (result.checkpoint !== undefined) {
-    lines.push(`  checkpoint: ${result.checkpoint}`);
-  }
-  if (result.error !== undefined) {
-    lines.push(`  error: ${result.error.code}`);
+  if (result.errorCode !== undefined) {
+    lines.push(`  error: ${result.errorCode}`);
   }
   if (result.verification !== undefined) {
     lines.push(
       `  verification: checked=${result.verification.checkedRows} ` +
         `ok=${result.verification.okRows} ` +
-        `issues=${result.verification.issues.length}`,
+        `issues=${result.verification.issueCount}`,
     );
     for (const issue of result.verification.issues) {
-      lines.push(
-        `    ${issue.tableName} pk=${issue.pk} code=${issue.code}` +
-          `${issue.detail !== undefined ? ` (${issue.detail})` : ''}`,
-      );
+      lines.push(`    ${issue.tableName} pk=${issue.pk} code=${issue.code}`);
     }
     for (const limitation of result.verification.coverageLimitations) {
       lines.push(`    coverage: ${limitation}`);
@@ -319,4 +441,91 @@ export function filterStatusByJob(
   jobId: string,
 ): YdbEncryptionStatus {
   return { ...status, jobs: status.jobs.filter((job) => job.jobId === jobId) };
+}
+
+const MAX_ERROR_TEXT = 400;
+
+/** Safe filesystem categories (a raw filesystem message is never printed). */
+const SAFE_ERROR_CATEGORIES: ReadonlyMap<string, string> = new Map([
+  ['EACCES', 'permission denied'],
+  ['EPERM', 'permission denied'],
+  ['EEXIST', 'the output file already exists'],
+  ['EISDIR', 'the output path is a directory'],
+  ['EMFILE', 'too many open files'],
+  ['ENFILE', 'too many open files'],
+  ['ENOENT', 'a required file was not found'],
+  ['ENOSPC', 'no space left on device'],
+  ['EROFS', 'the filesystem is read-only'],
+  ['EIO', 'I/O error'],
+]);
+
+function sanitizeErrorText(text: string): string {
+  return text
+    .replace(/[\p{Cc}\p{Cf}]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, MAX_ERROR_TEXT);
+}
+
+/**
+ * Picks only allowlisted diagnostic text: a CLI usage message, a recognized
+ * encryption code with its metadata-only message, or a known filesystem
+ * category. Arbitrary messages (config/driver/provider errors) are never
+ * copied, and neither causes nor stacks are rendered.
+ */
+function describeEncryptionError(error: unknown): string | undefined {
+  let current: unknown = error;
+  while (current instanceof Error) {
+    if (current instanceof CliArgsError) {
+      return sanitizeErrorText(current.message);
+    }
+    if (current instanceof YdbEncryptionError) {
+      return `${current.code}: ${sanitizeErrorText(current.message)}`;
+    }
+    const code = (current as Error & { code?: unknown }).code;
+    if (typeof code === 'string' && isKnownEncryptionErrorCode(code)) {
+      return `${code}: encryption command failed`;
+    }
+    current = (current as Error & { cause?: unknown }).cause;
+  }
+  return undefined;
+}
+
+function safeErrorCategory(error: unknown): string | undefined {
+  let current: unknown = error;
+  while (current instanceof Error) {
+    const code = (current as Error & { code?: unknown }).code;
+    if (typeof code === 'string') {
+      const category = SAFE_ERROR_CATEGORIES.get(code);
+      if (category !== undefined) return category;
+    }
+    current = (current as Error & { cause?: unknown }).cause;
+  }
+  return undefined;
+}
+
+/**
+ * Stack-free, allowlist-only error rendering for encryption commands
+ * (contract L.3): no raw causes, no stacks (even with `--verbose`), no argv.
+ */
+export function formatEncryptionError(
+  error: unknown,
+  options?: { verbose?: boolean; context?: readonly string[] },
+): string {
+  const lines: string[] = [];
+  if (options?.verbose && options.context?.length) {
+    lines.push(...options.context.map((line) => `[ydb-orm] ${line}`), '');
+  }
+  const described = describeEncryptionError(error);
+  if (described !== undefined) {
+    lines.push(described);
+    return lines.join('\n');
+  }
+  const category = safeErrorCategory(error);
+  lines.push(
+    category !== undefined
+      ? `Encryption command failed: ${category}.`
+      : 'Encryption command failed: unexpected failure (details withheld).',
+  );
+  return lines.join('\n');
 }

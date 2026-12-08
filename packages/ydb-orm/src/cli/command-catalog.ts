@@ -139,7 +139,9 @@ export const CLI_FLAG_SPECS: readonly CliFlagDescriptor[] = [
     kind: 'value',
     valueName: 'path',
     description: 'JSONL file with tenant identities',
-    help: 'UTF-8 JSON Lines: по одной идентичности tenant-а на строку',
+    help:
+      'UTF-8 JSON Lines: по одной идентичности tenant-а на строку ' +
+      '(строка ≤ 64 КиБ, поток ≤ 100000 записей)',
     pathKind: 'file',
   },
   {
@@ -509,15 +511,19 @@ export const ENCRYPTION_COMMANDS: readonly EncryptionCommandDescriptor[] = [
   {
     name: 'encryption:job:run',
     summary: 'Run or resume an encryption job by id',
-    usage: 'encryption:job:run --job <id> [--tenants-file <path>] [--dry-run]',
+    usage:
+      'encryption:job:run --job <id> ' +
+      '[--tenants-file <path> | --from-entity <name>] [--dry-run]',
     help:
       'Запустить или продолжить job по идентификатору. Повторный запуск ' +
       'возобновляет job с чекпоинта; завершённый job ничего не делает. ' +
       'Стриминговый job createMissingTek нельзя возобновить без источника ' +
-      'tenant-ов: передайте тот же --tenants-file, что и при создании, — ' +
-      'команда перепривяжется к job-у (reattach) по стабильному sourceId.',
-    flags: ['--job', '--tenants-file', '--dry-run'],
+      'tenant-ов: передайте тот же --tenants-file или --from-entity, что и ' +
+      'при создании, — команда перепривяжется к job-у (reattach) по ' +
+      'стабильному sourceId. Для остальных типов job-ов эти флаги отклоняются.',
+    flags: ['--job', '--tenants-file', '--from-entity', '--dry-run'],
     required: ['--job'],
+    conflicts: [['--tenants-file', '--from-entity']],
     readOnly: false,
     writes: 'data',
     exitCodes: [
@@ -615,11 +621,11 @@ export const ENCRYPTION_COMMANDS: readonly EncryptionCommandDescriptor[] = [
     name: 'encryption:tek:disable',
     summary: 'Disable one TEK version',
     usage:
-      'encryption:tek:disable --keyspace <name> --tenant <json> --tek-version <n> [--tek-id <id>]',
+      'encryption:tek:disable --keyspace <name> --tenant <json> --tek-version <n> [--tek-id <id>] [--dry-run]',
     help:
       'Отключить одну версию TEK. Отключение текущей версии не продвигает ' +
       'новую автоматически: для записи потребуется ротация.',
-    flags: ['--keyspace', '--tenant', '--tek-version', '--tek-id'],
+    flags: ['--keyspace', '--tenant', '--tek-version', '--tek-id', '--dry-run'],
     required: ['--keyspace', '--tenant', '--tek-version'],
     readOnly: false,
     writes: 'data',
@@ -633,11 +639,11 @@ export const ENCRYPTION_COMMANDS: readonly EncryptionCommandDescriptor[] = [
     name: 'encryption:tek:enable',
     summary: 'Re-enable one TEK version without promoting it',
     usage:
-      'encryption:tek:enable --keyspace <name> --tenant <json> --tek-version <n> [--tek-id <id>]',
+      'encryption:tek:enable --keyspace <name> --tenant <json> --tek-version <n> [--tek-id <id>] [--dry-run]',
     help:
       'Снова включить версию TEK. Версия не становится текущей: текущий ' +
       'указатель не меняется.',
-    flags: ['--keyspace', '--tenant', '--tek-version', '--tek-id'],
+    flags: ['--keyspace', '--tenant', '--tek-version', '--tek-id', '--dry-run'],
     required: ['--keyspace', '--tenant', '--tek-version'],
     readOnly: false,
     writes: 'data',

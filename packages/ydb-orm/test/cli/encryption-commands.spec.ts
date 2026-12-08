@@ -19,6 +19,7 @@ import {
 } from '../../src/cli/encryption-commands.js';
 import type { EncryptionIo } from '../../src/cli/encryption-output.js';
 import { jobRunExitCode } from '../../src/cli/encryption-output.js';
+import { cliFailure } from '../../src/cli/failure.js';
 import { exitCodeOf } from '../../src/cli/exit-codes.js';
 import type {
   YdbEncryptionJobHandle,
@@ -38,6 +39,9 @@ import {
   createManagerHarness,
   ManagerDocument,
 } from '../helpers/encryption-manager-harness.js';
+import type { YdbRetiredEekRecord } from '../../src/encryption/escrow/retired-eek.js';
+import { buildRetiredEekRecord } from '../../src/encryption/escrow/jsonl-sink.js';
+import { YdbEncryptionError } from '../../src/encryption/errors.js';
 
 const PK = `["pk:v1",[["id","Uuid","550e8400-e29b-41d4-a716-446655440000"]]]`;
 const TENANT = `{"name":"public","primaryKeyValue":${JSON.stringify(PK)}}`;
@@ -688,7 +692,11 @@ describe('encryption:tek:rotate / mek:rewrap / eek:rotate', () => {
 
     expect(code).toBe(0);
     expect(manager.rotateTek).not.toHaveBeenCalled();
-    expect(jsonOf(captured).dryRun).toBe(true);
+    expect(manager.status).toHaveBeenCalledWith({ keyspace: 'public' });
+    const report = jsonOf(captured);
+    expect(report.dryRun).toBe(true);
+    expect(report.statements.length).toBeGreaterThan(0);
+    expect(report.plan.join('\n')).toContain('tables touched:');
   });
 
   it('maps mek:rewrap filters', async () => {
@@ -832,8 +840,10 @@ describe('encryption:tenant:move', () => {
     expect(pairs).toHaveLength(1);
     expect(jsonOf(captured).moveSource).toMatchObject({
       mode: 'stream',
+      resumable: false,
       complete: false,
     });
+    expect(captured.stdout.join('\n')).toContain('not persisted');
   });
 });
 
@@ -908,33 +918,15 @@ describe('encryption:job:run', () => {
 });
 
 describe('encryption:tek:disable / enable', () => {
-  const familyStatus = () => ({
-    ...emptyStatus(),
-    keyspaces: [
-      {
-        name: 'public',
-        keysTable: 'public_tenant_keys',
-        tenantPk: PK,
-        tekId: 'tek-1',
-        currentVersion: '3',
-        latestVersion: '3',
-        versions: [
-          {
-            version: '2',
-            status: 'enabled' as const,
-            mekProviderId: 'mek:v1',
-            dataProviderId: 'data:v1',
-            keyFormatId: 'fmt:v1',
-          },
-        ],
-      },
-    ],
+  const family = () => ({
+    tekId: 'tek-1',
+    currentVersion: '3',
+    latestVersion: '3',
+    versions: [{ version: '2', status: 'enabled' as const, tekId: 'tek-1' }],
   });
 
   it('resolves the current TEK family when --tek-id is omitted', async () => {
-    const manager = createMockManager({
-      status: jest.fn(async () => familyStatus()),
-    });
+    const manager = createMockManager();
     const captured = capture();
 
     const code = await runEncryptionCommand(
@@ -947,7 +939,7 @@ describe('encryption:tek:disable / enable', () => {
         '--tek-version',
         '2',
       ]),
-      deps(manager, captured.io),
+      deps(manager, captured.io, { loadKeyspaceFamily: async () => family() }),
     );
 
     expect(code).toBe(0);
@@ -986,45 +978,67 @@ describe('encryption:tek:disable / enable', () => {
       tekVersion: '2',
     });
   });
+
+  it('dry-run validates the requested version through the targeted read', async () => {
+    const manager = createMockManager();
+    const captured = capture();
+
+    await expect(
+      runEncryptionCommand(
+        parseArgs([
+          'encryption:tek:enable',
+          '--keyspace',
+          'public',
+          '--tenant',
+          TENANT,
+          '--tek-version',
+          '9',
+          '--tek-id',
+          'tek-1',
+          '--dry-run',
+        ]),
+        deps(manager, captured.io, {
+          loadKeyspaceFamily: async () => family(),
+        }),
+      ),
+    ).rejects.toThrow(/TEK tek-1:9 of keyspace "public" was not found/);
+    expect(manager.enableTek).not.toHaveBeenCalled();
+  });
 });
 
 describe('encryption:tek:destroy', () => {
-  function destroyStatus(currentVersion = '3') {
+  function destroyFamily(currentVersion = '3') {
     return {
-      ...emptyStatus(),
-      keyspaces: [
-        {
-          name: 'public',
-          keysTable: 'public_tenant_keys',
-          tenantPk: PK,
-          tekId: 'tek-1',
-          currentVersion,
-          latestVersion: '3',
-          versions: [
-            {
-              version: '1',
-              status: 'disabled' as const,
-              mekProviderId: 'mek:v1',
-              dataProviderId: 'data:v1',
-              keyFormatId: 'fmt:v1',
-            },
-            {
-              version: '3',
-              status: 'enabled' as const,
-              mekProviderId: 'mek:v1',
-              dataProviderId: 'data:v1',
-              keyFormatId: 'fmt:v1',
-            },
-          ],
-        },
+      tekId: 'tek-1',
+      currentVersion,
+      latestVersion: '3',
+      versions: [
+        { version: '1', status: 'disabled' as const, tekId: 'tek-1' },
+        { version: '3', status: 'enabled' as const, tekId: 'tek-1' },
       ],
     };
   }
 
-  it('destroys a disabled non-current version with the exact token', async () => {
-    const manager = createMockManager({
-      status: jest.fn(async () => destroyStatus()),
+  const destroyProof = () => ({
+    referencesScanned: 12,
+    tablesScanned: ['orders'],
+    unfinishedJobs: 0,
+  });
+
+  function destroyDeps(
+    manager: ReturnType<typeof createMockManager>,
+    io: EncryptionIo,
+    overrides: Record<string, unknown> = {},
+  ) {
+    return deps(manager, io, {
+      loadKeyspaceFamily: async () => destroyFamily(),
+      preflightDestroy: async () => destroyProof(),
+      ...overrides,
     });
+  }
+
+  it('destroys a disabled non-current version with the exact token', async () => {
+    const manager = createMockManager();
     const captured = capture();
 
     const code = await runEncryptionCommand(
@@ -1041,7 +1055,7 @@ describe('encryption:tek:destroy', () => {
         'destroy:public:tek-1:1',
         '--json',
       ]),
-      deps(manager, captured.io),
+      destroyDeps(manager, captured.io),
     );
 
     expect(code).toBe(0);
@@ -1060,9 +1074,7 @@ describe('encryption:tek:destroy', () => {
   });
 
   it('refuses a wrong confirmation token with exit 5 before any write', async () => {
-    const manager = createMockManager({
-      status: jest.fn(async () => destroyStatus()),
-    });
+    const manager = createMockManager();
     const captured = capture();
 
     let error: unknown;
@@ -1080,7 +1092,7 @@ describe('encryption:tek:destroy', () => {
           '--confirm',
           'destroy:public:tek-1:2',
         ]),
-        deps(manager, captured.io),
+        destroyDeps(manager, captured.io),
       );
     } catch (caught) {
       error = caught;
@@ -1092,9 +1104,7 @@ describe('encryption:tek:destroy', () => {
   });
 
   it('refuses an enabled version with exit 5', async () => {
-    const manager = createMockManager({
-      status: jest.fn(async () => destroyStatus()),
-    });
+    const manager = createMockManager();
     const captured = capture();
 
     await expectExitCode(
@@ -1111,7 +1121,7 @@ describe('encryption:tek:destroy', () => {
           '--confirm',
           'destroy:public:tek-1:3',
         ]),
-        deps(manager, captured.io),
+        destroyDeps(manager, captured.io),
       ),
       5,
     );
@@ -1119,9 +1129,7 @@ describe('encryption:tek:destroy', () => {
   });
 
   it('refuses the current version with exit 5', async () => {
-    const manager = createMockManager({
-      status: jest.fn(async () => destroyStatus('1')),
-    });
+    const manager = createMockManager();
     const captured = capture();
 
     await expectExitCode(
@@ -1138,7 +1146,9 @@ describe('encryption:tek:destroy', () => {
           '--confirm',
           'destroy:public:tek-1:1',
         ]),
-        deps(manager, captured.io),
+        destroyDeps(manager, captured.io, {
+          loadKeyspaceFamily: async () => destroyFamily('1'),
+        }),
       ),
       5,
     );
@@ -1146,9 +1156,7 @@ describe('encryption:tek:destroy', () => {
   });
 
   it('dry-run performs guards and writes nothing', async () => {
-    const manager = createMockManager({
-      status: jest.fn(async () => destroyStatus()),
-    });
+    const manager = createMockManager();
     const captured = capture();
 
     const code = await runEncryptionCommand(
@@ -1165,7 +1173,7 @@ describe('encryption:tek:destroy', () => {
         'destroy:public:tek-1:1',
         '--dry-run',
       ]),
-      deps(manager, captured.io),
+      destroyDeps(manager, captured.io),
     );
 
     expect(code).toBe(0);
@@ -1275,10 +1283,44 @@ describe('job exit codes (contract L.5)', () => {
 });
 
 describe('no key or plaintext material in any output', () => {
-  it('never prints the wrapped key field of an escrow JSONL record', async () => {
+  const WRAPPED = Buffer.from('SENTINEL-WRAPPED-BYTE').toString('base64');
+
+  function escrowSentinels(): YdbRetiredEekRecord {
+    return buildRetiredEekRecord({
+      entity: {
+        entityName: 'order',
+        tableName: 'orders',
+        primaryKeyValue: PK,
+      },
+      eek: { id: 'eek-1', version: '1', keyFormatId: 'fmt:v1' },
+      wrappedKey: WRAPPED,
+      wrapping: {
+        kind: 'mek',
+        reference: {
+          providerId: 'sensitive-provider:v1',
+          mekId: 'mek-1',
+          mekVersion: '1',
+        },
+      },
+      fields: {
+        secret: {
+          providerId: 'SENTINEL-PROVIDER:v1',
+          key: { kind: 'eek', eekId: 'eek-1', eekVersion: '1' },
+        },
+      },
+      exportedAt: '2026-12-08T00:00:00.000Z',
+    });
+  }
+
+  it('writes a real escrow record but nothing reaches stdout/stderr', async () => {
     const dir = tempDir();
     const output = join(dir, 'eek.jsonl');
-    const manager = createMockManager();
+    const manager = createMockManager({
+      rotateEek: jest.fn(async (input: { escrow?: { sink: any } }) => {
+        await input.escrow!.sink.write(escrowSentinels());
+        return handle();
+      }),
+    });
     const captured = capture();
 
     await runEncryptionCommand(
@@ -1295,7 +1337,470 @@ describe('no key or plaintext material in any output', () => {
       deps(manager, captured.io),
     );
 
+    const file = readFileSync(output, 'utf8');
+    expect(file).toContain('SENTINEL-PROVIDER:v1');
+    expect(file).toContain(WRAPPED);
     const all = [...captured.stdout, ...captured.stderr].join('\n');
+    expect(all).not.toContain('SENTINEL-PROVIDER:v1');
+    expect(all).not.toContain('SENTINEL-WRAPPED-BYTE');
+    expect(all).not.toContain(WRAPPED);
+    expect(all).not.toContain('sensitive-provider:v1');
     expect(all).not.toMatch(/wrappedKey|keyMaterial|ciphertext/i);
+  });
+
+  it('the binary failure path withholds a sentinel escrow error', () => {
+    // cliFailure is the exact renderer used by main(); the sentinel stands for
+    // a provider/escrow message that must never reach stderr.
+    const failure = cliFailure(
+      parseArgs([
+        'encryption:eek:rotate',
+        '--entity',
+        'order',
+        '--pk',
+        PK,
+        '--verbose',
+      ]),
+      new Error('SENTINEL-ESCROW-MESSAGE', {
+        cause: new Error('SENTINEL-ESCROW-CAUSE'),
+      }),
+    );
+    expect(failure.diagnostic).not.toContain('SENTINEL-ESCROW-MESSAGE');
+    expect(failure.diagnostic).not.toContain('SENTINEL-ESCROW-CAUSE');
+    expect(failure.diagnostic).toContain('details withheld');
+  });
+});
+
+describe('encryption:verify incomplete budget', () => {
+  it('returns a nonzero resumable code instead of a false success', async () => {
+    const verify = jest
+      .fn<() => Promise<YdbEncryptionVerifyReport>>()
+      .mockResolvedValueOnce({
+        ...cleanVerification(),
+        complete: false,
+        checkpoint: 'cp-1',
+      })
+      .mockResolvedValueOnce({
+        ...cleanVerification(),
+        complete: false,
+        checkpoint: 'cp-2',
+      });
+    const manager = createMockManager({ verify });
+    const captured = capture();
+
+    const code = await runEncryptionCommand(
+      parseArgs(['encryption:verify', '--json']),
+      deps(manager, captured.io, { maxVerifyCalls: 2 }),
+    );
+
+    expect(code).toBe(3);
+    const report = jsonOf(captured);
+    expect(report.exitCode).toBe(3);
+    expect(report.verification.complete).toBe(false);
+    expect(captured.stderr.join('\n')).toContain('Verification is incomplete');
+  });
+});
+
+describe('encryption:status --job selection filters', () => {
+  it('does not show a job that does not match --keyspace', async () => {
+    const manager = createMockManager({
+      jobStatus: jest.fn(async () =>
+        jobStatus({ jobId: 'job-2', keyspace: 'public', state: 'pending' }),
+      ),
+    });
+    const captured = capture();
+
+    const code = await runEncryptionCommand(
+      parseArgs([
+        'encryption:status',
+        '--keyspace',
+        'other',
+        '--job',
+        'job-2',
+        '--json',
+      ]),
+      deps(manager, captured.io),
+    );
+
+    expect(code).toBe(0);
+    expect(jsonOf(captured).status.jobs).toEqual([]);
+    expect(captured.stderr.join('\n')).toContain('does not match');
+  });
+
+  it('does not show a job that does not match --state', async () => {
+    const manager = createMockManager({
+      jobStatus: jest.fn(async () =>
+        jobStatus({ jobId: 'job-2', keyspace: 'public', state: 'pending' }),
+      ),
+    });
+    const captured = capture();
+
+    await runEncryptionCommand(
+      parseArgs([
+        'encryption:status',
+        '--state',
+        'completed',
+        '--job',
+        'job-2',
+        '--json',
+      ]),
+      deps(manager, captured.io),
+    );
+
+    expect(jsonOf(captured).status.jobs).toEqual([]);
+  });
+
+  it('shows a matching job fetched outside the status page', async () => {
+    const manager = createMockManager({
+      jobStatus: jest.fn(async () =>
+        jobStatus({ jobId: 'job-2', keyspace: 'public', state: 'pending' }),
+      ),
+    });
+    const captured = capture();
+
+    await runEncryptionCommand(
+      parseArgs([
+        'encryption:status',
+        '--keyspace',
+        'public',
+        '--state',
+        'pending',
+        '--job',
+        'job-2',
+        '--json',
+      ]),
+      deps(manager, captured.io),
+    );
+
+    const jobs = jsonOf(captured).status.jobs;
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0].jobId).toBe('job-2');
+    expect(jobs[0].checkpointPresent).toBe(false);
+  });
+});
+
+describe('CLI-safe job reports', () => {
+  it('streamed TEK creation hides the checkpoint and free-form error text', async () => {
+    const dir = tempDir();
+    const file = join(dir, 'tenants.jsonl');
+    writeFileSync(
+      file,
+      `${JSON.stringify({ name: 'public', primaryKeyValue: PK })}\n`,
+    );
+    const checkpoint = '["pk:v1",[["id","Uuid","SENTINEL-TENANT-PK"]]]';
+    const manager = createMockManager({
+      createMissingTek: jest.fn(async () =>
+        handle(
+          completedResult({
+            state: 'failed',
+            checkpoint,
+            error: {
+              code: 'ENCRYPTION_JOB_LEASE_LOST',
+              message: 'SENTINEL-RAW-ERROR-MESSAGE',
+            },
+          }),
+        ),
+      ),
+    });
+    const captured = capture();
+
+    const code = await runEncryptionCommand(
+      parseArgs([
+        'encryption:tek:create',
+        '--keyspace',
+        'public',
+        '--tenants-file',
+        file,
+        '--json',
+      ]),
+      deps(manager, captured.io),
+    );
+
+    expect(code).toBe(4);
+    const report = jsonOf(captured);
+    expect(report.job).toMatchObject({
+      resumable: true,
+      checkpointPresent: true,
+      errorCode: 'ENCRYPTION_JOB_LEASE_LOST',
+    });
+    expect(report.job.checkpoint).toBeUndefined();
+    expect(report.job.error).toBeUndefined();
+    const all = [...captured.stdout, ...captured.stderr].join('\n');
+    expect(all).not.toContain('SENTINEL-TENANT-PK');
+    expect(all).not.toContain('SENTINEL-RAW-ERROR-MESSAGE');
+  });
+
+  it('job status projections hide checkpoint values and error messages', async () => {
+    const manager = createMockManager({
+      status: jest.fn(async () => ({
+        ...emptyStatus(),
+        jobs: [
+          jobStatus({
+            checkpoint: '["pk:v1",[["id","Uuid","SENTINEL-STATUS-PK"]]]',
+            errorMessage: 'SENTINEL-STATUS-ERROR',
+            errorCode: 'ENCRYPTION_ENVELOPE_INVALID',
+          }),
+        ],
+      })),
+    });
+    const captured = capture();
+
+    await runEncryptionCommand(
+      parseArgs(['encryption:status', '--json']),
+      deps(manager, captured.io),
+    );
+
+    const text = captured.stdout.join('\n');
+    expect(text).not.toContain('SENTINEL-STATUS-PK');
+    expect(text).not.toContain('SENTINEL-STATUS-ERROR');
+    expect(jsonOf(captured).status.jobs[0]).toMatchObject({
+      checkpointPresent: true,
+      errorCode: 'ENCRYPTION_ENVELOPE_INVALID',
+    });
+  });
+});
+
+describe('encryption:job:run reattachment guards', () => {
+  it('rejects --tenants-file for a non-createMissingTek job', async () => {
+    const dir = tempDir();
+    const file = join(dir, 'tenants.jsonl');
+    writeFileSync(
+      file,
+      `${JSON.stringify({ name: 'public', primaryKeyValue: PK })}\n`,
+    );
+    const manager = createMockManager({
+      jobStatus: jest.fn(async () => jobStatus({ kind: 'rotateTek' })),
+    });
+    const captured = capture();
+
+    await expect(
+      runEncryptionCommand(
+        parseArgs([
+          'encryption:job:run',
+          '--job',
+          'job-1',
+          '--tenants-file',
+          file,
+        ]),
+        deps(manager, captured.io),
+      ),
+    ).rejects.toThrow(/only supported when resuming a createMissingTek job/);
+    expect(manager.getJobHandle).not.toHaveBeenCalled();
+  });
+
+  it('reattaches --from-entity TEK creation through the stable source id', async () => {
+    const manager = createMockManager({
+      jobStatus: jest.fn(async () =>
+        jobStatus({ kind: 'createMissingTek', keyspace: 'public' }),
+      ),
+    });
+    const captured = capture();
+    const identity = { name: 'public', primaryKeyValue: PK };
+
+    const code = await runEncryptionCommand(
+      parseArgs([
+        'encryption:job:run',
+        '--job',
+        'job-1',
+        '--from-entity',
+        'order',
+        '--json',
+      ]),
+      deps(manager, captured.io, {
+        discoverTenants: () =>
+          (async function* () {
+            yield identity;
+          })(),
+      }),
+    );
+
+    expect(code).toBe(0);
+    const input = manager.createMissingTek.mock.calls[0][0] as {
+      sourceId: string;
+      reattach: { jobId: string; sourceId: string };
+      tenants: AsyncIterable<unknown>;
+    };
+    expect(input.sourceId).toBe(entityDiscoverySourceId('public', 'order'));
+    expect(input.reattach).toEqual({
+      jobId: 'job-1',
+      sourceId: input.sourceId,
+    });
+    const identities: unknown[] = [];
+    for await (const item of input.tenants) identities.push(item);
+    expect(identities).toEqual([identity]);
+  });
+});
+
+describe('streamed source bounds', () => {
+  it('rejects an overlong --tenants-file record without echoing it', async () => {
+    const dir = tempDir();
+    const file = join(dir, 'tenants.jsonl');
+    writeFileSync(file, `${'x'.repeat(65537)}\n`);
+    const manager = createMockManager();
+    const captured = capture();
+
+    let message = '';
+    try {
+      await runEncryptionCommand(
+        parseArgs([
+          'encryption:tek:create',
+          '--keyspace',
+          'public',
+          '--tenants-file',
+          file,
+          '--dry-run',
+        ]),
+        deps(manager, captured.io),
+      );
+    } catch (error) {
+      message = (error as Error).message;
+    }
+
+    expect(message).toContain('exceeds the 65536-character record bound');
+    expect(message).not.toContain('xxxxxxxxxx');
+  });
+
+  it('rejects a stream larger than the configured identity budget', async () => {
+    const dir = tempDir();
+    const file = join(dir, 'tenants.jsonl');
+    const second =
+      '["pk:v1",[["id","Uuid","11111111-1111-4111-8111-111111111111"]]]';
+    const third =
+      '["pk:v1",[["id","Uuid","22222222-2222-4222-8222-222222222222"]]]';
+    writeFileSync(
+      file,
+      [PK, second, third]
+        .map((pk) => JSON.stringify({ name: 'public', primaryKeyValue: pk }))
+        .join('\n') + '\n',
+    );
+    const manager = createMockManager();
+    const captured = capture();
+
+    await expect(
+      runEncryptionCommand(
+        parseArgs([
+          'encryption:tek:create',
+          '--keyspace',
+          'public',
+          '--tenants-file',
+          file,
+          '--dry-run',
+        ]),
+        deps(manager, captured.io, { maxStreamedTenants: 2 }),
+      ),
+    ).rejects.toThrow(/exceeds the 2-identity CLI bound/);
+  });
+});
+
+describe('encryption:tek lifecycle targeted reads', () => {
+  it('does not fall back to another tenant family', async () => {
+    const manager = createMockManager();
+    const captured = capture();
+
+    await expect(
+      runEncryptionCommand(
+        parseArgs([
+          'encryption:tek:disable',
+          '--keyspace',
+          'public',
+          '--tenant',
+          TENANT,
+          '--tek-version',
+          '2',
+        ]),
+        deps(manager, captured.io, {
+          loadKeyspaceFamily: async () => undefined,
+        }),
+      ),
+    ).rejects.toThrow(/no TEK family was found/);
+    expect(manager.disableTek).not.toHaveBeenCalled();
+  });
+});
+
+describe('encryption:tek:destroy preflight', () => {
+  const baseArgs = [
+    'encryption:tek:destroy',
+    '--keyspace',
+    'public',
+    '--tenant',
+    TENANT,
+    '--tek-version',
+    '1',
+    '--force',
+    '--confirm',
+    'destroy:public:tek-1:1',
+  ];
+
+  it('runs the reference/job proof for --dry-run', async () => {
+    const manager = createMockManager();
+    const captured = capture();
+    const proof = jest.fn(async () => ({
+      referencesScanned: 7,
+      tablesScanned: ['orders'],
+      unfinishedJobs: 0,
+    }));
+
+    const code = await runEncryptionCommand(
+      parseArgs([...baseArgs, '--dry-run', '--json']),
+      deps(manager, captured.io, {
+        loadKeyspaceFamily: async () => ({
+          tekId: 'tek-1',
+          currentVersion: '3',
+          versions: [
+            { version: '1', status: 'disabled' as const, tekId: 'tek-1' },
+          ],
+        }),
+        preflightDestroy: proof,
+      }),
+    );
+
+    expect(code).toBe(0);
+    expect(proof).toHaveBeenCalledWith({
+      keyspace: 'public',
+      tenant: { name: 'public', primaryKeyValue: PK },
+      tekId: 'tek-1',
+      tekVersion: '1',
+    });
+    const report = jsonOf(captured);
+    expect(report.referencesScanned).toBe(7);
+    expect(report.tablesScanned).toEqual(['orders']);
+    expect(report.plan.join('\n')).toContain('reference scan: 7 row(s)');
+  });
+
+  it('refuses dry-run and execution when the proof finds references', async () => {
+    const manager = createMockManager();
+    const captured = capture();
+    const preflightDestroy = jest.fn(async () => {
+      throw new YdbEncryptionError(
+        'ENCRYPTION_KEY_REFERENCED',
+        'TEK tek-1:1 is referenced by row ...',
+      );
+    });
+    const overrides = {
+      loadKeyspaceFamily: async () => ({
+        tekId: 'tek-1',
+        currentVersion: '3',
+        versions: [
+          { version: '1', status: 'disabled' as const, tekId: 'tek-1' },
+        ],
+      }),
+      preflightDestroy,
+    };
+
+    await expectExitCode(
+      runEncryptionCommand(
+        parseArgs([...baseArgs, '--dry-run']),
+        deps(manager, captured.io, overrides),
+      ),
+      5,
+    );
+    await expectExitCode(
+      runEncryptionCommand(
+        parseArgs(baseArgs),
+        deps(manager, captured.io, overrides),
+      ),
+      5,
+    );
+    expect(preflightDestroy).toHaveBeenCalledTimes(2);
+    expect(manager.destroyTek).not.toHaveBeenCalled();
   });
 });

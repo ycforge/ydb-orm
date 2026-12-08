@@ -315,6 +315,7 @@ describe('completion command', () => {
     );
     expect(jobBlock).toContain('--job');
     expect(jobBlock).toContain('--tenants-file');
+    expect(jobBlock).toContain('--from-entity');
     expect(jobBlock).not.toContain('--force');
   });
 

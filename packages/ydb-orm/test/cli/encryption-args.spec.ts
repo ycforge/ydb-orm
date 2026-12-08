@@ -671,6 +671,7 @@ describe('encryption command combination validation', () => {
       ['--keyspace', 'public', '--tenant', TENANT, '--strategy', 'rewrap-eek'],
     ],
     ['encryption:job:run', ['--job', 'job-1']],
+    ['encryption:job:run', ['--job', 'job-1', '--from-entity', 'order']],
     ['encryption:mek:rewrap', ['--keyspace', 'public']],
     ['encryption:eek:rotate', ['--entity', 'order', '--pk', PK_TUPLE]],
     [
@@ -798,6 +799,18 @@ describe('encryption command combination validation', () => {
         './t.jsonl',
       ]),
     ).toThrow(/--tenant and --tenants-file cannot be used together/);
+
+    expect(() =>
+      parseArgs([
+        'encryption:job:run',
+        '--job',
+        'job-1',
+        '--tenants-file',
+        './t.jsonl',
+        '--from-entity',
+        'order',
+      ]),
+    ).toThrow(/--tenants-file and --from-entity cannot be used together/);
 
     expect(() =>
       parseArgs([
@@ -1037,6 +1050,7 @@ describe('command catalog (spec §20.1, contract L.1)', () => {
     const jobHelp = renderEncryptionCommandHelp('encryption:job:run');
     expect(jobHelp).toContain('--job <id>');
     expect(jobHelp).toContain('--tenants-file <path>');
+    expect(jobHelp).toContain('--from-entity <name>');
     expect(jobHelp).toContain('reattach');
 
     expect(() => renderEncryptionCommandHelp('encryption:nope')).toThrow(

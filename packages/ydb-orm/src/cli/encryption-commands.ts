@@ -57,6 +57,7 @@ import {
   confirmationTokenMatches,
 } from './command-catalog.js';
 import {
+  EXIT_ENCRYPTION_PENDING_JOB,
   EXIT_ENCRYPTION_UNSAFE,
   EXIT_ENCRYPTION_VERIFICATION,
   tagExitCode,
@@ -71,13 +72,24 @@ import {
   renderPlanText,
   renderStatusText,
   renderVerifyText,
+  toCliJobRunReport,
+  toCliJobStatus,
+  toCliStatusReport,
   writeJsonReport,
+  type CliJobStatusReport,
   type EncryptionIo,
 } from './encryption-output.js';
 import type {
   YdbEncryptionStatus,
   YdbEncryptionVerifyReport,
 } from '../encryption/runtime/ydb-encryption-manager.js';
+import {
+  DESTROY_COVERAGE_LIMITATIONS,
+  createDestroyPreflight,
+  createKeyspaceFamilyLoader,
+  type DestroyPreflight,
+  type KeyspaceFamilyLoader,
+} from './encryption-preflight.js';
 
 /** Manager surface used by the CLI (structurally satisfied by the manager). */
 export type CliEncryptionManager = Pick<
@@ -128,13 +140,27 @@ export interface EncryptionCommandDeps {
   entities?: readonly (typeof YdbBaseEntity)[];
   openEscrow?: EscrowSinkOpener;
   discoverTenants?: TenantDiscovery;
+  /** Targeted TEK-family read; defaults to a keys-table lookup. */
+  loadKeyspaceFamily?: KeyspaceFamilyLoader;
+  /** Read-only destroy proof; defaults to envelope/job scans. */
+  preflightDestroy?: DestroyPreflight;
+  /** Upper bound of one verification CLI run (tests lower it). */
+  maxVerifyCalls?: number;
+  /** Upper bound of identities accepted from one streamed source. */
+  maxStreamedTenants?: number;
 }
 
 /** Default job-table name used by the reset-leases token (contract L.4). */
 export const CLI_DEFAULT_JOB_TABLE = DEFAULT_ENCRYPTION_JOB_TABLE;
 
+/** Hard bound of one streamed tenant source (identities held in memory). */
+export const MAX_STREAMED_TENANTS = 100_000;
+
+/** Hard bound of one `--tenants-file` line (a canonical identity is tiny). */
+export const MAX_TENANTS_LINE_LENGTH = 64 * 1024;
+
 const DISCOVERY_PAGE_SIZE = 1000;
-const MAX_VERIFY_CALLS = 10000;
+const DEFAULT_MAX_VERIFY_CALLS = 10_000;
 
 function usageError(message: string): never {
   throw new CliArgsError(message);
@@ -196,11 +222,21 @@ async function* readJsonlLines(file: string): AsyncGenerator<string> {
     throw new CliArgsError(`Cannot read --tenants-file: ${file}`);
   }
   const lines = createInterface({ input: stream, crlfDelay: Infinity });
+  let lineNo = 0;
   try {
     for await (const line of lines) {
-      if (line.trim() !== '') yield line;
+      lineNo += 1;
+      if (line.trim() === '') continue;
+      if (line.length > MAX_TENANTS_LINE_LENGTH) {
+        throw new CliArgsError(
+          `--tenants-file ${file} line ${lineNo} exceeds the ` +
+            `${MAX_TENANTS_LINE_LENGTH}-character record bound.`,
+        );
+      }
+      yield line;
     }
   } catch (error) {
+    if (error instanceof CliArgsError) throw error;
     const code = (error as { code?: unknown }).code;
     throw new CliArgsError(
       `Cannot read --tenants-file: ${file}` +
@@ -282,6 +318,33 @@ async function countStream(
     count += 1;
   }
   return count;
+}
+
+/**
+ * Bounds one streamed source. The manager keeps committed identities to reject
+ * duplicates on resume; the CLI refuses to feed more than
+ * `MAX_STREAMED_TENANTS` identities into one job, so that bookkeeping stays
+ * bounded. Callers can split a larger tenant set into independent jobs.
+ */
+function capTenantStream<T>(
+  source: AsyncIterable<T>,
+  max: number,
+  what: string,
+): AsyncIterable<T> {
+  return (async function* bounded(): AsyncGenerator<T> {
+    let count = 0;
+    for await (const item of source) {
+      count += 1;
+      if (count > max) {
+        throw new YdbEncryptionError(
+          'ENCRYPTION_MODE_INVALID',
+          `${what} exceeds the ${max}-identity CLI bound; split it into ` +
+            'separate jobs',
+        );
+      }
+      yield item;
+    }
+  })();
 }
 
 /**
@@ -504,32 +567,73 @@ async function runInit(
   return 0;
 }
 
+function jobMatchesStatusFilters(
+  job: {
+    jobId: string;
+    state: string;
+    keyspace?: string;
+    entityName?: string;
+    tableName?: string;
+  },
+  args: CliArgs,
+): boolean {
+  if (args.job !== undefined && job.jobId !== args.job) return false;
+  if (args.state !== undefined && job.state !== args.state) return false;
+  if (args.keyspace !== undefined && job.keyspace !== args.keyspace) {
+    return false;
+  }
+  if (
+    args.entity !== undefined &&
+    job.entityName !== args.entity &&
+    job.tableName !== args.entity
+  ) {
+    return false;
+  }
+  return true;
+}
+
 async function runStatus(
   args: CliArgs,
   deps: EncryptionCommandDeps,
 ): Promise<number> {
+  const io = deps.io ?? consoleEncryptionIo;
   const status = await deps.manager.status({
     ...(args.keyspace !== undefined ? { keyspace: args.keyspace } : {}),
     ...(args.entity !== undefined ? { entity: args.entity } : {}),
     ...(args.state !== undefined ? { state: args.state } : {}),
   });
   let report: YdbEncryptionStatus = status;
+  let jobs: CliJobStatusReport[] = toCliStatusReport(status).jobs;
   if (args.job !== undefined) {
     const filtered = filterStatusByJob(status, args.job);
-    // The job may be outside the status page (default limit 100); a direct
-    // read still shows it instead of silently reporting "no such job".
-    report =
-      filtered.jobs.length > 0
-        ? filtered
-        : {
-            ...status,
-            jobs: [await deps.manager.jobStatus(args.job)],
-          };
+    if (filtered.jobs.length > 0) {
+      report = filtered;
+      jobs = toCliStatusReport(filtered).jobs;
+    } else {
+      // The job may be outside the status page (default limit 100). A direct
+      // read is still filtered by the same --state/--keyspace/--entity
+      // selection, so a mismatched job is never shown as if it matched.
+      const direct = await deps.manager.jobStatus(args.job);
+      if (jobMatchesStatusFilters(direct, args)) {
+        report = { ...status, jobs: [direct] };
+        jobs = [toCliJobStatus(direct)];
+      } else {
+        report = { ...status, jobs: [] };
+        jobs = [];
+        io.stderr(
+          `Job "${args.job}" does not match the selected status filters.`,
+        );
+      }
+    }
   }
   emit(
-    deps.io ?? consoleEncryptionIo,
+    io,
     args.json === true,
-    { command: 'encryption:status', exitCode: 0, status: report },
+    {
+      command: 'encryption:status',
+      exitCode: 0,
+      status: { ...report, jobs },
+    },
     renderStatusText(report),
   );
   return 0;
@@ -540,9 +644,11 @@ async function runVerify(
   args: CliArgs,
   deps: EncryptionCommandDeps,
 ): Promise<number> {
+  const io = deps.io ?? consoleEncryptionIo;
+  const maxCalls = deps.maxVerifyCalls ?? DEFAULT_MAX_VERIFY_CALLS;
   let report: YdbEncryptionVerifyReport | undefined;
   let checkpoint: string | undefined;
-  for (let call = 0; call < MAX_VERIFY_CALLS; call += 1) {
+  for (let call = 0; call < maxCalls; call += 1) {
     const next = await deps.manager.verify({
       ...(args.entity !== undefined ? { entity: args.entity } : {}),
       ...(args.keyspace !== undefined ? { keyspace: args.keyspace } : {}),
@@ -573,14 +679,22 @@ async function runVerify(
       'verification produced no report',
     );
   }
-  const exitCode = report.issues.length > 0 ? EXIT_ENCRYPTION_VERIFICATION : 0;
+  // Issues always win (exit 2); an incomplete budget-limited scan is still not
+  // clean, so it returns the resumable-job code instead of a false success.
+  const exitCode =
+    report.issues.length > 0
+      ? EXIT_ENCRYPTION_VERIFICATION
+      : report.complete
+        ? 0
+        : EXIT_ENCRYPTION_PENDING_JOB;
   if (!report.complete) {
-    (deps.io ?? consoleEncryptionIo).stderr(
-      'Verification is incomplete: the scan budget ended before every table was read.',
+    io.stderr(
+      'Verification is incomplete: the scan budget ended before every table ' +
+        'was read; rerun the command to resume from the reported checkpoint.',
     );
   }
   emit(
-    deps.io ?? consoleEncryptionIo,
+    io,
     args.json === true,
     { command: 'encryption:verify', exitCode, verification: report },
     renderVerifyText(report),
@@ -601,6 +715,66 @@ type TenantSource =
       sourceId: string;
       iterable: AsyncIterable<YdbTenantIdentityInput>;
     };
+
+interface ReadOnlyPlan {
+  tables: string[];
+  rowCounts: {
+    table: string;
+    totalRows: number;
+    legacyRows: number;
+    envelopeRows: number;
+  }[];
+  statements: string[];
+  lines: string[];
+}
+
+/**
+ * Dry-run support (contract L.4): reads the same metadata the execution path
+ * validates (keyspaces/entities and row counts) and prints the statements and
+ * tables that would be touched. Nothing is written.
+ */
+async function readOnlyPlan(
+  deps: EncryptionCommandDeps,
+  filters: {
+    keyspace?: string;
+    entity?: string;
+    state?: CliArgs['state'];
+  },
+  statements: readonly string[],
+): Promise<ReadOnlyPlan> {
+  const status = await deps.manager.status(filters);
+  if (
+    filters.entity !== undefined &&
+    !status.entities.some(
+      (entity) =>
+        entity.entityName === filters.entity ||
+        entity.tableName === filters.entity,
+    )
+  ) {
+    throw new YdbEncryptionError(
+      'ENCRYPTION_MODE_INVALID',
+      `entity "${filters.entity}" is not part of this encryption configuration`,
+      { entity: filters.entity },
+    );
+  }
+  const tables = [
+    ...new Set([
+      ...status.keyspaces.map((keyspace) => keyspace.keysTable),
+      ...status.entities.map((entity) => entity.tableName),
+    ]),
+  ];
+  const rowCounts = status.migrationCounts.map((count) => ({ ...count }));
+  const lines = [
+    ...statements.map((statement) => `statement: ${statement}`),
+    `tables touched: ${tables.length > 0 ? tables.join(', ') : '(none)'}`,
+    ...rowCounts.map(
+      (count) =>
+        `rows ${count.table}: total=${count.totalRows} ` +
+        `legacy=${count.legacyRows} envelope=${count.envelopeRows}`,
+    ),
+  ];
+  return { tables, rowCounts, statements: [...statements], lines };
+}
 
 function resolveTekCreateSource(
   args: CliArgs,
@@ -635,7 +809,11 @@ function resolveTekCreateSource(
         `stable source id: ${sourceId}`,
       ],
       sourceId,
-      iterable: readTenantIdentitiesFile(file, keyspace),
+      iterable: capTenantStream(
+        readTenantIdentitiesFile(file, keyspace),
+        deps.maxStreamedTenants ?? MAX_STREAMED_TENANTS,
+        '--tenants-file',
+      ),
     };
   }
   if (args.fromEntity !== undefined) {
@@ -648,7 +826,11 @@ function resolveTekCreateSource(
         'the discovered set is NOT the complete external tenant registry',
       ],
       sourceId: entityDiscoverySourceId(keyspace, entity),
-      iterable: discovery({ entity, keyspace }),
+      iterable: capTenantStream(
+        discovery({ entity, keyspace }),
+        deps.maxStreamedTenants ?? MAX_STREAMED_TENANTS,
+        '--from-entity discovery',
+      ),
     };
   }
   return {
@@ -687,6 +869,12 @@ async function runTekCreate(
       const count = await countStream(source.iterable);
       planned.push(`tenants: ${count}`);
     }
+    const jobTable = deps.jobTableName ?? CLI_DEFAULT_JOB_TABLE;
+    const plan = await readOnlyPlan(deps, { keyspace }, [
+      `INSERT INTO <keys table of "${keyspace}"> (tenant key family) per missing tenant`,
+      `INSERT INTO "${jobTable}" (createMissingTek job row)`,
+    ]);
+    planned.push(...plan.lines);
     emit(
       io,
       args.json === true,
@@ -696,6 +884,9 @@ async function runTekCreate(
         dryRun: true,
         keyspace,
         plan: planned,
+        statements: plan.statements,
+        tables: plan.tables,
+        rowCounts: plan.rowCounts,
         ...(discovery !== undefined ? { discovery } : {}),
       },
       renderPlanText(planned),
@@ -717,7 +908,8 @@ async function runTekCreate(
     handle,
   });
   const exitCode = jobRunExitCode(result);
-  const text = renderJobResultText(result);
+  const report = toCliJobRunReport(result);
+  const text = renderJobResultText(report);
   if (discovery !== undefined) text.push(`note: ${discovery.disclaimer}`);
   emit(
     io,
@@ -725,7 +917,7 @@ async function runTekCreate(
     {
       command: 'encryption:tek:create',
       exitCode,
-      job: result,
+      job: report,
       ...(discovery !== undefined ? { discovery } : {}),
     },
     text,
@@ -758,14 +950,26 @@ async function runTekRotate(
         ? [`archival rewrap provider: ${args.rewrapProvider}`]
         : []),
     ];
+    const jobTable = deps.jobTableName ?? CLI_DEFAULT_JOB_TABLE;
+    const summary = await readOnlyPlan(deps, { keyspace }, [
+      `INSERT INTO "${jobTable}" (rotateTek job row)`,
+      `UPDATE <keys table of "${keyspace}"> (TEK pointer/version state)`,
+      strategy === 'rewrap-eek'
+        ? 'UPDATE rows: rewrap EEK envelopes only'
+        : 'UPDATE rows: re-encrypt field ciphertext',
+    ]);
+    plan.push(...summary.lines);
     emit(
       io,
-      true === args.json,
+      args.json === true,
       {
         command: 'encryption:tek:rotate',
         exitCode: 0,
         dryRun: true,
         plan,
+        statements: summary.statements,
+        tables: summary.tables,
+        rowCounts: summary.rowCounts,
       },
       renderPlanText(plan),
     );
@@ -794,6 +998,7 @@ async function runTekRotate(
     const handle = await deps.manager.rotateTek(input);
     const { result } = await runJob({ handle });
     const exitCode = jobRunExitCode(result);
+    const report = toCliJobRunReport(result);
     const jsonEscrow = escrowJson(escrow, args.rewrapProvider);
     emit(
       io,
@@ -801,11 +1006,11 @@ async function runTekRotate(
       {
         command: 'encryption:tek:rotate',
         exitCode,
-        job: result,
+        job: report,
         ...(jsonEscrow !== undefined ? { escrow: jsonEscrow } : {}),
       },
       [
-        ...renderJobResultText(result),
+        ...renderJobResultText(report),
         ...(jsonEscrow !== undefined ? [`escrow output: ${escrow!.path}`] : []),
       ],
     );
@@ -831,10 +1036,32 @@ async function runMekRewrap(
         ? [`batch size: ${args.batchSize}`]
         : []),
     ];
+    const jobTable = deps.jobTableName ?? CLI_DEFAULT_JOB_TABLE;
+    const summary = await readOnlyPlan(
+      deps,
+      {
+        ...(args.keyspace !== undefined ? { keyspace: args.keyspace } : {}),
+        ...(args.entity !== undefined ? { entity: args.entity } : {}),
+      },
+      [
+        `INSERT INTO "${jobTable}" (rewrapMek job row)`,
+        'UPDATE key tables: rewrap TEK wraps under the new MEK',
+        'UPDATE rows: rewrap per-entity EEK envelopes under the new MEK',
+      ],
+    );
+    plan.push(...summary.lines);
     emit(
       io,
       args.json === true,
-      { command: 'encryption:mek:rewrap', exitCode: 0, dryRun: true, plan },
+      {
+        command: 'encryption:mek:rewrap',
+        exitCode: 0,
+        dryRun: true,
+        plan,
+        statements: summary.statements,
+        tables: summary.tables,
+        rowCounts: summary.rowCounts,
+      },
       renderPlanText(plan),
     );
     return 0;
@@ -849,11 +1076,12 @@ async function runMekRewrap(
     handle,
   });
   const exitCode = jobRunExitCode(result);
+  const report = toCliJobRunReport(result);
   emit(
     io,
     args.json === true,
-    { command: 'encryption:mek:rewrap', exitCode, job: result },
-    renderJobResultText(result),
+    { command: 'encryption:mek:rewrap', exitCode, job: report },
+    renderJobResultText(report),
   );
   return exitCode;
 }
@@ -873,10 +1101,24 @@ async function runEekRotate(
         ? [`archival rewrap provider: ${args.rewrapProvider}`]
         : []),
     ];
+    const jobTable = deps.jobTableName ?? CLI_DEFAULT_JOB_TABLE;
+    const summary = await readOnlyPlan(deps, { entity }, [
+      `INSERT INTO "${jobTable}" (rotateEek job row)`,
+      `UPDATE "${entity}" row: replace the EEK wrap (field ciphertext unchanged)`,
+    ]);
+    plan.push(...summary.lines);
     emit(
       io,
       args.json === true,
-      { command: 'encryption:eek:rotate', exitCode: 0, dryRun: true, plan },
+      {
+        command: 'encryption:eek:rotate',
+        exitCode: 0,
+        dryRun: true,
+        plan,
+        statements: summary.statements,
+        tables: summary.tables,
+        rowCounts: summary.rowCounts,
+      },
       renderPlanText(plan),
     );
     return 0;
@@ -901,6 +1143,7 @@ async function runEekRotate(
     const handle = await deps.manager.rotateEek(input);
     const { result } = await runJob({ handle });
     const exitCode = jobRunExitCode(result);
+    const report = toCliJobRunReport(result);
     const jsonEscrow = escrowJson(escrow, args.rewrapProvider);
     emit(
       io,
@@ -908,11 +1151,11 @@ async function runEekRotate(
       {
         command: 'encryption:eek:rotate',
         exitCode,
-        job: result,
+        job: report,
         ...(jsonEscrow !== undefined ? { escrow: jsonEscrow } : {}),
       },
       [
-        ...renderJobResultText(result),
+        ...renderJobResultText(report),
         ...(jsonEscrow !== undefined ? [`escrow output: ${escrow!.path}`] : []),
       ],
     );
@@ -943,19 +1186,38 @@ async function runTenantMove(
     const plan = [`would move tenants of entity "${entity}"`];
     if (fromFile) {
       const count = await countStream(
-        readTenantMovePairsFile(args.tenantsFile!),
+        capTenantStream(
+          readTenantMovePairsFile(args.tenantsFile!),
+          deps.maxStreamedTenants ?? MAX_STREAMED_TENANTS,
+          '--tenants-file move list',
+        ),
       );
       plan.push(`pairs from --tenants-file: ${count}`);
-      plan.push('bulk destinations are not a complete verification scope');
+      plan.push('bulk destinations are not a resumable verification scope');
     } else {
       plan.push('source and target tenant: one explicit pair');
     }
     if (args.batchSize !== undefined)
       plan.push(`batch size: ${args.batchSize}`);
+    const jobTable = deps.jobTableName ?? CLI_DEFAULT_JOB_TABLE;
+    const summary = await readOnlyPlan(deps, { entity }, [
+      `INSERT INTO "${jobTable}" (moveTenant job row)`,
+      `UPDATE "${entity}" rows: rewrap EEK under the destination tenant key`,
+      'UPDATE blind-index columns: recompute tenant-domain hashes',
+    ]);
+    plan.push(...summary.lines);
     emit(
       io,
       args.json === true,
-      { command: 'encryption:tenant:move', exitCode: 0, dryRun: true, plan },
+      {
+        command: 'encryption:tenant:move',
+        exitCode: 0,
+        dryRun: true,
+        plan,
+        statements: summary.statements,
+        tables: summary.tables,
+        rowCounts: summary.rowCounts,
+      },
       renderPlanText(plan),
     );
     return 0;
@@ -966,7 +1228,11 @@ async function runTenantMove(
     ...(args.batchSize !== undefined ? { batchSize: args.batchSize } : {}),
   };
   if (fromFile) {
-    input.pairs = readTenantMovePairsFile(args.tenantsFile!);
+    input.pairs = capTenantStream(
+      readTenantMovePairsFile(args.tenantsFile!),
+      deps.maxStreamedTenants ?? MAX_STREAMED_TENANTS,
+      '--tenants-file move list',
+    );
   } else {
     input.from = args.fromTenant;
     input.to = args.toTenant;
@@ -976,11 +1242,12 @@ async function runTenantMove(
     handle,
   });
   const exitCode = jobRunExitCode(result);
-  const text = renderJobResultText(result);
+  const report = toCliJobRunReport(result);
+  const text = renderJobResultText(report);
   if (fromFile) {
     text.push(
-      'note: a streamed move list is not persisted; resuming requires the same ' +
-        'file (destination scope of the job is not complete).',
+      'note: the streamed move list is NOT persisted by the job; the job ' +
+        'cannot be resumed from it. Re-running the file creates a new job.',
     );
   }
   emit(
@@ -989,15 +1256,16 @@ async function runTenantMove(
     {
       command: 'encryption:tenant:move',
       exitCode,
-      job: result,
+      job: report,
       ...(fromFile
         ? {
             moveSource: {
               mode: 'stream',
+              resumable: false,
               complete: false,
               disclaimer:
-                'A streamed move list is not persisted; the destination scope ' +
-                'of the job is not complete for later verification.',
+                'A streamed move list is not persisted by the job and cannot ' +
+                'be reattached; re-running the same file creates a new job.',
             },
           }
         : {}),
@@ -1017,20 +1285,31 @@ async function runJobCommand(
 ): Promise<number> {
   const io = deps.io ?? consoleEncryptionIo;
   const jobId = required(args.job, '--job');
+  if (args.tenantsFile !== undefined && args.fromEntity !== undefined) {
+    usageError(
+      'Options --tenants-file and --from-entity cannot be used together.',
+    );
+  }
   const status = await deps.manager.jobStatus(jobId);
+  const resumable = toCliJobStatus(status).resumable;
 
   if (args.dryRun === true) {
     const plan = [
       `job ${jobId} (${status.kind}) is ${status.state}`,
-      ...(status.checkpoint !== undefined
-        ? [`checkpoint: ${status.checkpoint}`]
-        : []),
+      `resumable: ${resumable ? 'yes' : 'no'}; ` +
+        `checkpoint: ${status.checkpoint !== undefined ? 'present' : 'absent'}`,
       ...(status.keyspace !== undefined
         ? [`keyspace: ${status.keyspace}`]
         : []),
       ...(status.entityName !== undefined
         ? [`entity: ${status.entityName}`]
         : []),
+      ...(status.tableName !== undefined
+        ? [`table touched: ${status.tableName}`]
+        : []),
+      `statement: UPDATE "${
+        deps.jobTableName ?? CLI_DEFAULT_JOB_TABLE
+      }" (lease/checkpoint/state writes by the job runner)`,
       'would run/resume the job and commit its batches',
     ];
     emit(
@@ -1040,16 +1319,26 @@ async function runJobCommand(
         command: 'encryption:job:run',
         exitCode: 0,
         dryRun: true,
-        job: status,
+        job: toCliJobStatus(status),
         plan,
+        tables: status.tableName !== undefined ? [status.tableName] : [],
       },
       renderPlanText(plan),
     );
     return 0;
   }
 
+  const hasTenantSource =
+    args.tenantsFile !== undefined || args.fromEntity !== undefined;
+  if (status.kind !== 'createMissingTek' && hasTenantSource) {
+    usageError(
+      '--tenants-file/--from-entity are only supported when resuming a ' +
+        `createMissingTek job (job "${jobId}" is ${status.kind}).`,
+    );
+  }
+
   let result: YdbEncryptionJobRunResult;
-  if (status.kind === 'createMissingTek' && args.tenantsFile !== undefined) {
+  if (status.kind === 'createMissingTek' && hasTenantSource) {
     const keyspace = status.keyspace;
     if (keyspace === undefined) {
       throw new YdbEncryptionError(
@@ -1057,10 +1346,29 @@ async function runJobCommand(
         `job "${jobId}" has no keyspace to reattach a tenant source to`,
       );
     }
-    const sourceId = tenantsFileSourceId(keyspace, args.tenantsFile);
+    const maxStreamedTenants = deps.maxStreamedTenants ?? MAX_STREAMED_TENANTS;
+    let sourceId: string;
+    let tenants: AsyncIterable<YdbTenantIdentityInput>;
+    if (args.tenantsFile !== undefined) {
+      sourceId = tenantsFileSourceId(keyspace, args.tenantsFile);
+      tenants = capTenantStream(
+        readTenantIdentitiesFile(args.tenantsFile, keyspace),
+        maxStreamedTenants,
+        '--tenants-file',
+      );
+    } else {
+      const entity = args.fromEntity!;
+      const discovery = deps.discoverTenants ?? discoverEntityTenants(deps);
+      sourceId = entityDiscoverySourceId(keyspace, entity);
+      tenants = capTenantStream(
+        discovery({ entity, keyspace }),
+        maxStreamedTenants,
+        '--from-entity discovery',
+      );
+    }
     const handle = await deps.manager.createMissingTek({
       keyspace,
-      tenants: readTenantIdentitiesFile(args.tenantsFile, keyspace),
+      tenants,
       sourceId,
       reattach: { jobId, sourceId },
       ...(args.batchSize !== undefined ? { batchSize: args.batchSize } : {}),
@@ -1078,8 +1386,8 @@ async function runJobCommand(
       ) {
         throw new YdbEncryptionError(
           error.code,
-          `${error.message}; pass --tenants-file to resume a streamed ` +
-            'createMissingTek job from the CLI',
+          `${error.message}; pass --tenants-file or --from-entity to resume a ` +
+            'streamed createMissingTek job from the CLI',
           error.context,
         );
       }
@@ -1087,11 +1395,12 @@ async function runJobCommand(
     }
   }
   const exitCode = jobRunExitCode(result);
+  const report = toCliJobRunReport(result);
   emit(
     io,
     args.json === true,
-    { command: 'encryption:job:run', exitCode, job: result },
-    renderJobResultText(result),
+    { command: 'encryption:job:run', exitCode, job: report },
+    renderJobResultText(report),
   );
   return exitCode;
 }
@@ -1100,54 +1409,10 @@ async function runJobCommand(
 // TEK lifecycle
 // ─────────────────────────────────────────────────────────────────────────────
 
-interface KeyspaceFamily {
-  tekId: string;
-  currentVersion?: string;
-  versions: { version: string; status: 'enabled' | 'disabled' }[];
-}
-
-/** Reads the key family of one tenant through the read-only status report. */
-async function readKeyspaceFamily(
+function keyspaceFamilyLoader(
   deps: EncryptionCommandDeps,
-  keyspace: string,
-  tenant: CliTenantIdentity,
-): Promise<KeyspaceFamily | undefined> {
-  const status = await deps.manager.status({ keyspace });
-  const families = status.keyspaces.filter(
-    (item) => item.name === keyspace && item.tekId !== undefined,
-  );
-  const family =
-    families.find((item) => item.tenantPk === tenant.primaryKeyValue) ??
-    (families.length === 1 ? families[0] : undefined);
-  if (!family?.tekId) return undefined;
-  return {
-    tekId: family.tekId,
-    ...(family.currentVersion !== undefined
-      ? { currentVersion: family.currentVersion }
-      : {}),
-    versions: family.versions.map((version) => ({
-      version: version.version,
-      status: version.status,
-    })),
-  };
-}
-
-async function resolveTekId(
-  args: CliArgs,
-  deps: EncryptionCommandDeps,
-  keyspace: string,
-  tenant: CliTenantIdentity,
-): Promise<string> {
-  if (args.tekId !== undefined) return args.tekId;
-  const family = await readKeyspaceFamily(deps, keyspace, tenant);
-  if (!family) {
-    throw new YdbEncryptionError(
-      'ENCRYPTION_KEY_NOT_FOUND',
-      `no TEK family was found for tenant "${keyspace}"; pass --tek-id`,
-      { keyspace },
-    );
-  }
-  return family.tekId;
+): KeyspaceFamilyLoader {
+  return deps.loadKeyspaceFamily ?? createKeyspaceFamilyLoader(deps);
 }
 
 async function runTekLifecycle(
@@ -1164,11 +1429,43 @@ async function runTekLifecycle(
       `--tenant identity belongs to keyspace "${tenant.name}", not "${keyspace}".`,
     );
   }
-  const tekId = await resolveTekId(args, deps, keyspace, tenant);
   const action = command === 'encryption:tek:disable' ? 'disable' : 'enable';
+  let tekId = args.tekId;
+  if (tekId === undefined || args.dryRun === true) {
+    const family = await keyspaceFamilyLoader(deps)({
+      keyspace,
+      tenant,
+      ...(tekId !== undefined ? { tekId } : {}),
+    });
+    tekId ??= family?.tekId;
+    if (tekId === undefined) {
+      throw new YdbEncryptionError(
+        'ENCRYPTION_KEY_NOT_FOUND',
+        `no TEK family was found for the selected tenant in keyspace "${keyspace}"; ` +
+          'pass --tek-id',
+        { keyspace },
+      );
+    }
+    if (
+      args.dryRun === true &&
+      !family?.versions.some(
+        (version) => version.version === tekVersion && version.tekId === tekId,
+      )
+    ) {
+      throw new YdbEncryptionError(
+        'ENCRYPTION_KEY_NOT_FOUND',
+        `TEK ${tekId}:${tekVersion} of keyspace "${keyspace}" was not found`,
+        { keyspace, tekId, tekVersion },
+      );
+    }
+  }
   if (args.dryRun === true) {
     const plan = [
       `would ${action} TEK ${tekId}:${tekVersion} of keyspace "${keyspace}"`,
+      `statement: UPDATE <key table of "${keyspace}"> ` +
+        `SET status = '${action === 'disable' ? 'disabled' : 'enabled'}' ` +
+        `WHERE tek_id = '${tekId}' AND key_version = ${tekVersion}`,
+      `tables touched: <key table of "${keyspace}">`,
       ...(action === 'disable'
         ? ['disabling the current version does not promote another version']
         : ['re-enabling a version does not make it current']),
@@ -1226,12 +1523,17 @@ async function runTekDestroy(
     );
   }
 
-  const family = await readKeyspaceFamily(deps, keyspace, tenant);
+  const family = await keyspaceFamilyLoader(deps)({
+    keyspace,
+    tenant,
+    ...(args.tekId !== undefined ? { tekId: args.tekId } : {}),
+  });
   const tekId = args.tekId ?? family?.tekId;
   if (tekId === undefined) {
     throw new YdbEncryptionError(
       'ENCRYPTION_KEY_NOT_FOUND',
-      `no TEK family was found for tenant "${keyspace}"; pass --tek-id`,
+      `no TEK family was found for the selected tenant in keyspace "${keyspace}"; ` +
+        'pass --tek-id',
       { keyspace },
     );
   }
@@ -1253,7 +1555,7 @@ async function runTekDestroy(
   }
 
   const versionRow = family?.versions.find(
-    (version) => version.version === tekVersion,
+    (version) => version.version === tekVersion && version.tekId === tekId,
   );
   if (!versionRow) {
     throw new YdbEncryptionError(
@@ -1283,16 +1585,33 @@ async function runTekDestroy(
     );
   }
 
-  const coverageLimitations = [
-    'Rows written or modified by raw SQL are outside this proof; only rows written through ORM metadata are scanned.',
-    'Tables not registered in the encryption configuration are outside this proof.',
-    'Backup-retention verification remains an operator responsibility.',
-  ];
+  // The same read-only proof runs for `--dry-run` and execution. Execution
+  // then calls destroyTek(), which re-runs the proof inside the deleting
+  // serializable transaction.
+  const preflight = deps.preflightDestroy ?? createDestroyPreflight(deps);
+  let proof: Awaited<ReturnType<DestroyPreflight>>;
+  try {
+    proof = await preflight({ keyspace, tenant, tekId, tekVersion });
+  } catch (error) {
+    if (
+      error instanceof YdbEncryptionError &&
+      error.code === 'ENCRYPTION_KEY_REFERENCED'
+    ) {
+      throw tagExitCode(error, EXIT_ENCRYPTION_UNSAFE);
+    }
+    throw error;
+  }
+
   if (args.dryRun === true) {
     const plan = [
       `would destroy TEK ${tekId}:${tekVersion} of keyspace "${keyspace}"`,
-      'a bounded full-PK scan of every registered dependent table would read _ydb_envelope and reject live references or unfinished jobs',
-      ...coverageLimitations.map((line) => `  ${line}`),
+      `reference scan: ${proof.referencesScanned} row(s) in ` +
+        `${proof.tablesScanned.length} table(s), ` +
+        `${proof.unfinishedJobs} unfinished job(s) checked`,
+      `statement: DELETE FROM <key table of "${keyspace}"> ` +
+        `WHERE tek_id = '${tekId}' AND key_version = ${tekVersion}`,
+      `tables touched: ${proof.tablesScanned.join(', ') || '(none)'}`,
+      ...DESTROY_COVERAGE_LIMITATIONS.map((line) => `  ${line}`),
     ];
     emit(
       io,
@@ -1304,7 +1623,10 @@ async function runTekDestroy(
         keyspace,
         tekId,
         tekVersion,
-        coverageLimitations,
+        referencesScanned: proof.referencesScanned,
+        tablesScanned: proof.tablesScanned,
+        unfinishedJobs: proof.unfinishedJobs,
+        coverageLimitations: [...DESTROY_COVERAGE_LIMITATIONS],
         plan,
       },
       renderPlanText(plan),
@@ -1332,13 +1654,13 @@ async function runTekDestroy(
       referencesScanned: result.referencesScanned,
       latestVersionPreserved: result.latestVersionPreserved,
       auditId: result.auditId,
-      coverageLimitations,
+      coverageLimitations: [...DESTROY_COVERAGE_LIMITATIONS],
     },
     [
       `TEK ${tekId}:${tekVersion} was destroyed; ` +
         `scanned references: ${result.referencesScanned}, ` +
         `latest version preserved: ${result.latestVersionPreserved}.`,
-      ...coverageLimitations.map((line) => `  ${line}`),
+      ...DESTROY_COVERAGE_LIMITATIONS.map((line) => `  ${line}`),
     ],
   );
   return 0;
@@ -1361,6 +1683,9 @@ async function runResetLeases(
     const plan = [
       `would clear lease_owner and lease_expires_at of every row of ` +
         `"${jobTableName}", preserving fencing_token`,
+      `statement: UPDATE "${jobTableName}" SET lease_owner = NULL, ` +
+        'lease_expires_at = epoch',
+      `tables touched: ${jobTableName}`,
       'workers of the encryption jobs must already be stopped',
     ];
     emit(
