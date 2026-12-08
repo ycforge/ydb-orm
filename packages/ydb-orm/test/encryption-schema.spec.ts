@@ -140,6 +140,7 @@ describe('buildEncryptionExpectedSchemas (contract E)', () => {
       dedupe_key: 'Utf8',
       checkpoint: 'Utf8',
       manifest: 'Utf8',
+      verification_state: 'Utf8',
     });
     expect(audit.primaryKey).toEqual(['audit_id']);
     expect(audit.columns).toMatchObject({

@@ -11,6 +11,10 @@ import {
   buildAuditDetails,
   checkpointFingerprint,
 } from '../src/encryption/keys/audit-store.js';
+import {
+  encodeVerificationProgress,
+  parseVerificationProgress,
+} from '../src/encryption/jobs/verification-state.js';
 import { YdbJobRunner } from '../src/encryption/jobs/job-runner.js';
 import type {
   YdbJobRunHandler,
@@ -41,6 +45,8 @@ const COMPLETE_UPDATE =
   /^UPDATE `ydb_encryption_jobs` SET (checkpoint = \$checkpoint, )?state = \$state, completed_at = \$completed_at/;
 const FAIL_UPDATE =
   /^UPDATE `ydb_encryption_jobs` SET state = \$state, error_code = \$error_code/;
+const VERIFY_STATE_UPDATE =
+  /^UPDATE `ydb_encryption_jobs` SET verification_state = \$verification_state, updated_at = \$updated_at WHERE job_id = \$job_id AND lease_owner = \$lease_owner AND fencing_token = \$fencing_token AND state = \$state/;
 
 /** Static heartbeat timers: tests never wait for a real interval. */
 const silentTimers = {
@@ -80,6 +86,7 @@ function jobRow(
     updated_at: NOW,
     completed_at: null,
     manifest: null,
+    verification_state: null,
     ...overrides,
   };
 }
@@ -150,7 +157,7 @@ describe('YdbJobStore.createJob', () => {
     const insert = db.calls.find((call) => INSERT_JOB.test(call.sql))!;
     expect(insert.scope).toContain('trx');
     expect(insert.sql).toContain(
-      '(`job_id`, `kind`, `state`, `entity_name`, `table_name`, `keyspace`, `tenant_pk`, `strategy`, `target_ref`, `checkpoint`, `lease_owner`, `lease_expires_at`, `fencing_token`, `dedupe_key`, `error_code`, `error_message`, `created_at`, `updated_at`, `completed_at`, `manifest`)',
+      '(`job_id`, `kind`, `state`, `entity_name`, `table_name`, `keyspace`, `tenant_pk`, `strategy`, `target_ref`, `checkpoint`, `lease_owner`, `lease_expires_at`, `fencing_token`, `dedupe_key`, `error_code`, `error_message`, `created_at`, `updated_at`, `completed_at`, `manifest`, `verification_state`)',
     );
     expect(value(insert.params.state)).toBe('pending');
     expect(value(insert.params.fencing_token)).toBe(0n);
@@ -443,6 +450,8 @@ describe('YdbJobStore state machine', () => {
     expect(update.sql).toContain('lease_owner = NULL');
     expect(update.sql).toContain('lease_expires_at = NULL');
     expect(update.sql).toContain('error_code = NULL');
+    // Verification progress is cleared by the terminal transition.
+    expect(update.sql).toContain('verification_state = NULL');
     expect(update.sql).toContain(
       'WHERE job_id = $job_id AND lease_owner = $lease_owner AND fencing_token = $fencing_token AND state = $expected_state',
     );
@@ -1431,6 +1440,92 @@ describe('append-only audit (contract E.3)', () => {
       '{"errorCode":"ENCRYPTION_JOB_LEASE_LOST"}',
       '{"resetJobs":2}',
     ]);
+  });
+});
+
+describe('verification state persistence (contract I.7)', () => {
+  const PROGRESS = {
+    checkpoint: CHECKPOINT,
+    cursor: 'page-2',
+    complete: false,
+    clean: true,
+    checkedRows: 40,
+    okRows: 40,
+    issues: [],
+    coverageLimitations: ['raw SQL rows are outside this proof'],
+  };
+
+  it('round-trips progress and rejects a non-clean/clean disagreement', () => {
+    const state = encodeVerificationProgress(PROGRESS);
+    expect(parseVerificationProgress(state)).toEqual(PROGRESS);
+    expect(() => parseVerificationProgress(state.replace('{', '{ '))).toThrow(
+      'ENCRYPTION_JOB_STATE_INVALID',
+    );
+
+    // `clean` must agree with the persisted findings.
+    const inconsistent = JSON.stringify({
+      format: 'ydb-orm.verification/v1',
+      complete: true,
+      clean: true,
+      checkedRows: 1,
+      okRows: 0,
+      issues: [{ tableName: 'orders', pk: CHECKPOINT, code: 'X' }],
+      coverageLimitations: [],
+    });
+    expect(() => parseVerificationProgress(inconsistent)).toThrow(
+      'ENCRYPTION_JOB_STATE_INVALID',
+    );
+  });
+
+  it('persists canonical progress under the owner+fencing CAS', async () => {
+    const { db, store } = createStore();
+    db.expect(VERIFY_STATE_UPDATE)
+      .inTransaction()
+      .returnsRows({ job_id: 'job-1' });
+    const state = encodeVerificationProgress(PROGRESS);
+
+    await store.saveVerificationState({
+      jobId: 'job-1',
+      owner: 'worker-1',
+      fencingToken: '1',
+      state,
+    });
+
+    db.assertComplete();
+    const update = db.calls[0];
+    expect(value(update.params.verification_state)).toBe(state);
+    expect(value(update.params.fencing_token)).toBe(1n);
+    expect(value(update.params.lease_owner)).toBe('worker-1');
+  });
+
+  it('clears progress with null', async () => {
+    const { db, store } = createStore();
+    db.expect(VERIFY_STATE_UPDATE)
+      .inTransaction()
+      .returnsRows({ job_id: 'job-1' });
+
+    await store.saveVerificationState({
+      jobId: 'job-1',
+      owner: 'worker-1',
+      fencingToken: '1',
+      state: null,
+    });
+
+    db.assertComplete();
+    expect(item(db.calls[0].params.verification_state)).toBeNull();
+  });
+
+  it('rejects invalid progress before any SQL', async () => {
+    const { db, store } = createStore();
+    await expect(
+      store.saveVerificationState({
+        jobId: 'job-1',
+        owner: 'worker-1',
+        fencingToken: '1',
+        state: '{"not":"verification state"}',
+      }),
+    ).rejects.toMatchObject({ code: 'ENCRYPTION_JOB_STATE_INVALID' });
+    expect(db.calls).toHaveLength(0);
   });
 });
 

@@ -20,6 +20,7 @@ import {
 } from '../envelope/canonical-json.js';
 import type { YdbAuditEvent, YdbAuditStore } from '../keys/audit-store.js';
 import { parseKeysetCheckpoint, type YdbKeysetColumn } from './keyset.js';
+import { assertVerificationState } from './verification-state.js';
 import type {
   YdbEncryptionJobKind,
   YdbEncryptionJobState,
@@ -104,6 +105,7 @@ const JOB_COLUMNS = [
   'updated_at',
   'completed_at',
   'manifest',
+  'verification_state',
 ] as const;
 
 type JobColumn = (typeof JOB_COLUMNS)[number];
@@ -129,6 +131,7 @@ const JOB_COLUMN_TYPES: Record<JobColumn, 'Utf8' | 'Timestamp' | 'Int64'> = {
   updated_at: 'Timestamp',
   completed_at: 'Timestamp',
   manifest: 'Utf8',
+  verification_state: 'Utf8',
 };
 
 /** Maximum stored length of a sanitized job error message (contract E.2). */
@@ -172,6 +175,8 @@ export interface YdbEncryptionJobRow {
   updatedAt: Date;
   completedAt?: Date;
   manifest?: string;
+  /** Persisted completion-verification progress (canonical JSON). */
+  verificationState?: string;
 }
 
 /** Active lease handed to a worker by `claim()`. */
@@ -779,6 +784,9 @@ export class YdbJobStore {
       ...(optionalString(row.manifest) !== undefined
         ? { manifest: optionalString(row.manifest) }
         : {}),
+      ...(optionalString(row.verification_state) !== undefined
+        ? { verificationState: optionalString(row.verification_state) }
+        : {}),
     };
   }
 
@@ -864,6 +872,8 @@ export class YdbJobStore {
           return row.completedAt ?? null;
         case 'manifest':
           return row.manifest ?? null;
+        case 'verification_state':
+          return row.verificationState ?? null;
       }
     };
     for (const column of JOB_COLUMNS) {
@@ -1191,6 +1201,46 @@ export class YdbJobStore {
   }
 
   /**
+   * Persists (or clears) completion-verification progress under the same
+   * owner + fencing CAS as checkpoints, so a stale worker can never move the
+   * resume cursor. `null` clears the state.
+   */
+  async saveVerificationState(input: {
+    jobId: string;
+    owner: string;
+    fencingToken: YdbInt64String;
+    state: string | null;
+    signal?: AbortSignal;
+  }): Promise<void> {
+    if (input.state !== null) {
+      assertVerificationState(input.state);
+    }
+    const now = this.now();
+    await this.runTransaction(async (trx) => {
+      const sql =
+        `UPDATE ${this.table()} SET verification_state = $verification_state, ` +
+        `updated_at = $updated_at ` +
+        `WHERE job_id = $job_id AND lease_owner = $lease_owner ` +
+        `AND fencing_token = $fencing_token AND state = $state ` +
+        `RETURNING job_id`;
+      const query = trx([sql] as unknown as TemplateStringsArray);
+      query.parameter('verification_state', mapToYdb('Utf8', input.state));
+      query.parameter('updated_at', mapToYdb('Timestamp', now));
+      query.parameter('job_id', mapToYdb('Utf8', input.jobId));
+      query.parameter('lease_owner', mapToYdb('Utf8', input.owner));
+      query.parameter('fencing_token', mapToYdb('Int64', input.fencingToken));
+      query.parameter('state', mapToYdb('Utf8', 'running'));
+      const result = (await query) as unknown as Record<string, unknown>[][];
+      if ((result[0] ?? []).length === 0) {
+        return leaseLost(
+          `job "${input.jobId}" lease/fencing token is no longer valid; verification state rejected`,
+          input.jobId,
+        );
+      }
+    }, input.signal);
+  }
+
+  /**
    * One batch in one `serializableReadWrite` transaction (contract I.2–I.3):
    * fencing/state/owner guard → strategy data writes → checkpoint + lease +
    * fencing CAS. A failed CAS throws and rolls back every data write.
@@ -1306,7 +1356,7 @@ export class YdbJobStore {
         `UPDATE ${this.table()} SET ${checkpointSql}state = $state, ` +
         `completed_at = $completed_at, updated_at = $updated_at, ` +
         `lease_owner = NULL, lease_expires_at = NULL, ` +
-        `error_code = NULL, error_message = NULL ` +
+        `error_code = NULL, error_message = NULL, verification_state = NULL ` +
         `WHERE job_id = $job_id AND lease_owner = $lease_owner ` +
         `AND fencing_token = $fencing_token AND state = $expected_state ` +
         `RETURNING job_id`;
@@ -1362,7 +1412,8 @@ export class YdbJobStore {
       const sql =
         `UPDATE ${this.table()} SET state = $state, error_code = $error_code, ` +
         `error_message = $error_message, completed_at = $completed_at, ` +
-        `updated_at = $updated_at, lease_owner = NULL, lease_expires_at = NULL ` +
+        `updated_at = $updated_at, lease_owner = NULL, lease_expires_at = NULL, ` +
+        `verification_state = NULL ` +
         `WHERE job_id = $job_id AND lease_owner = $lease_owner ` +
         `AND fencing_token = $fencing_token AND state = $expected_state ` +
         `RETURNING job_id`;
