@@ -27,6 +27,17 @@ export type {
   LegacyEncryptionProviders,
   YdbEncryptionRuntime,
 } from './encryption/runtime/encryption-runtime.js';
+export {
+  YdbTenantMoveRows,
+  decodeTenantMoveStoredValue,
+} from './encryption/move/tenant-move.js';
+export type {
+  YdbTenantMoveCheckpoint,
+  YdbTenantMoveIdentity,
+  YdbTenantMovePairResult,
+  YdbTenantMoveRowsRequest,
+  YdbTenantMoveRowsResult,
+} from './encryption/move/tenant-move.js';
 
 /** Minimal structural driver handle for official integrations. */
 export interface YdbOwnedDriver {
