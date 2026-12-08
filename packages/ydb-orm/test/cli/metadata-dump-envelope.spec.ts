@@ -43,6 +43,16 @@ class DumpOrder extends YdbBaseEntity {
   declare secret: string;
 }
 
+@YdbEncryption({ mode: 'legacy' })
+@YdbEntity('dump_explicit_legacy')
+class DumpExplicitLegacy extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  declare id: string;
+
+  @YdbEncrypted({ blindIndex: false })
+  declare secret: string;
+}
+
 @YdbEntity('dump_legacy_only')
 class DumpLegacy extends YdbBaseEntity {
   @YdbPrimaryColumn('Uuid')
@@ -139,6 +149,19 @@ describe('metadata dump v3 — envelope metadata', () => {
       synthetic: true,
       encryptionRole: 'envelope',
     });
+  });
+
+  it('keeps an explicit legacy decorator enrolled (contract E.4)', () => {
+    const dump = buildMetadataDump([DumpExplicitLegacy]);
+    const entity = dump.entities.find(
+      (e) => e.table === 'dump_explicit_legacy',
+    )!;
+    expect(entity.encryption?.mode).toBe('legacy');
+    expect(entity.encryption?.envelopeColumns).toEqual([
+      ENVELOPE_SCHEME_COLUMN,
+      ENVELOPE_COLUMN,
+    ]);
+    expect(entity.columns.some((c) => c.name === ENVELOPE_COLUMN)).toBe(true);
   });
 
   it('keeps a legacy-only entity byte-identical and unenrolled', () => {

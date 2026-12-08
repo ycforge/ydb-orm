@@ -33,7 +33,9 @@ export function isEntityEnrolledForSchema(
   connectionMode: YdbEncryptionMode,
 ): boolean {
   const decorator = getEntityEncryptionOptions(entity);
-  return (decorator?.mode ?? connectionMode) !== 'legacy';
+  // Contract E.4: an explicit @YdbEncryption decorator enrolls the entity even
+  // when its mode is `legacy` (rows still need scheme/envelope columns).
+  return decorator !== undefined || connectionMode !== 'legacy';
 }
 
 /** Envelope columns of an entity for the expected physical schema. */
@@ -53,8 +55,9 @@ export function buildEntityEnvelopeColumns(
 export function buildEncryptionExpectedSchemas(
   options: YdbEncryptionSchemaOptions,
 ): ExpectedTableSchema[] {
+  const descriptors = dedupeTenantDescriptors(options.tenantDescriptors);
   const keysTables = new Map<string, string>();
-  for (const descriptor of options.tenantDescriptors) {
+  for (const descriptor of descriptors) {
     const owner = keysTables.get(descriptor.keysTable);
     if (owner !== undefined && owner !== descriptor.name) {
       invalid(
@@ -89,10 +92,46 @@ export function buildEncryptionExpectedSchemas(
     }
   }
 
-  const schemas: ExpectedTableSchema[] = options.tenantDescriptors.map(
-    (descriptor) => buildTekExpectedTableSchema(descriptor),
+  const schemas: ExpectedTableSchema[] = descriptors.map((descriptor) =>
+    buildTekExpectedTableSchema(descriptor),
   );
   schemas.push(buildJobExpectedTableSchema(resolvedJobTable));
   schemas.push(buildAuditExpectedTableSchema(resolvedAuditTable));
   return schemas;
+}
+
+function descriptorFingerprint(descriptor: YdbTenantDescriptor): string {
+  return JSON.stringify({
+    keysTable: descriptor.keysTable,
+    primaryKey: descriptor.primaryKey.map((component) => [
+      component.property,
+      component.type,
+    ]),
+  });
+}
+
+/**
+ * Keeps one descriptor per keyspace name. Identical re-declarations (e.g. the
+ * same local descriptor discovered twice) collapse; conflicting definitions of
+ * one keyspace fail configuration before any DDL.
+ */
+function dedupeTenantDescriptors(
+  descriptors: readonly YdbTenantDescriptor[],
+): YdbTenantDescriptor[] {
+  const byName = new Map<string, YdbTenantDescriptor>();
+  for (const descriptor of descriptors) {
+    const existing = byName.get(descriptor.name);
+    if (!existing) {
+      byName.set(descriptor.name, descriptor);
+      continue;
+    }
+    if (descriptorFingerprint(existing) !== descriptorFingerprint(descriptor)) {
+      invalid(
+        `tenant keyspace "${descriptor.name}" is declared with conflicting ` +
+          `schemas (keys table / primary key)`,
+        { keyspace: descriptor.name },
+      );
+    }
+  }
+  return [...byName.values()];
 }

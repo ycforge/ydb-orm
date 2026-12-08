@@ -26,9 +26,9 @@ export function isEntityEnvelopeEnrolled(
   runtime?: { getEntityConfig(entity: typeof YdbBaseEntity): { mode: string } },
 ): boolean {
   const decorator = getDecoratorOptions(meta.target);
-  if (decorator?.mode !== undefined) {
-    return decorator.mode !== 'legacy';
-  }
+  // Contract E.4: presence of @YdbEncryption enrolls the entity even for an
+  // explicit `mode: 'legacy'`; otherwise enrollment follows the effective mode.
+  if (decorator !== undefined) return true;
   const attached = getEntityRuntime(
     meta.target as typeof YdbBaseEntity,
   ).encryption;
@@ -43,9 +43,7 @@ export function isEntityEnvelopeEnrolled(
       return false;
     }
   }
-  // Metadata-only usage (dump/schema without a bootstrapped runtime): presence
-  // of the decorator is the strongest signal available.
-  return decorator !== undefined;
+  return false;
 }
 
 /** Synthetic envelope columns for an enrolled entity. */

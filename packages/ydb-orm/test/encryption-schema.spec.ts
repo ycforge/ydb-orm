@@ -225,11 +225,41 @@ describe('entity enrollment (contract E.4 / AD-4)', () => {
     });
   });
 
-  it('keeps an explicit legacy decorator unenrolled under a non-legacy connection', () => {
+  it('enrolls an explicit legacy decorator under a non-legacy connection', () => {
     const schemas = buildExpectedSchemas([LegacyDecoratedEntity], {
       encryption: schemaOptions(),
     });
-    expect(schemas[0].columns).not.toHaveProperty(ENVELOPE_SCHEME_COLUMN);
+    // Contract E.4: presence of @YdbEncryption enrolls even for mode 'legacy'.
+    expect(schemas[0].columns).toHaveProperty(ENVELOPE_SCHEME_COLUMN);
+    expect(schemas[0].columns).toHaveProperty(ENVELOPE_COLUMN);
+    expect(schemas[0].optionalColumns).toEqual(
+      expect.arrayContaining([ENVELOPE_SCHEME_COLUMN, ENVELOPE_COLUMN]),
+    );
+  });
+
+  it('deduplicates identical tenant descriptors and rejects conflicting ones', () => {
+    const duplicated = buildEncryptionExpectedSchemas(
+      schemaOptions({ tenantDescriptors: [ORG, { ...ORG }] }),
+    );
+    expect(duplicated.map((schema) => schema.tableName)).toEqual([
+      'org_tenant_keys',
+      'ydb_encryption_jobs',
+      'ydb_encryption_audit',
+    ]);
+
+    expect(() =>
+      buildEncryptionExpectedSchemas(
+        schemaOptions({
+          tenantDescriptors: [
+            ORG,
+            {
+              ...ORG,
+              primaryKey: [{ property: 'otherId', type: 'Uuid' }],
+            },
+          ],
+        }),
+      ),
+    ).toThrow(/conflicting schemas/);
   });
 
   it('rejects internal table names that collide with entity tables', () => {
