@@ -33,6 +33,7 @@ export function buildJobExpectedTableSchema(
     updated_at: 'Timestamp',
     completed_at: 'Timestamp',
     manifest: 'Utf8',
+    verification_state: 'Utf8',
   };
   return {
     tableName,
@@ -54,6 +55,7 @@ export function buildJobExpectedTableSchema(
       'error_message',
       'completed_at',
       'manifest',
+      'verification_state',
     ],
   };
 }
