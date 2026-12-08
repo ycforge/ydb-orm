@@ -209,6 +209,50 @@ class CorruptingCache extends InMemoryQueryCache {
   }
 }
 
+class MutatingCache extends InMemoryQueryCache {
+  constructor(
+    private readonly mutate: (rows: Array<Record<string, unknown>>) => void,
+  ) {
+    super();
+  }
+
+  override set(
+    key: string,
+    value: unknown,
+    ttlMs: number,
+    tags?: string[],
+  ): Promise<void> {
+    if (Array.isArray(value)) {
+      this.mutate(value as Array<Record<string, unknown>>);
+    }
+    return super.set(key, value, ttlMs, tags);
+  }
+}
+
+/** Master double that always reports a foreign provider id. */
+class ForeignMasterProvider extends StubMasterKeyProvider {
+  calls = 0;
+
+  constructor() {
+    super('acme.mek-selected:v1', 'selected-mek', '1');
+  }
+
+  override wrapKey(request: { keyMaterial: Uint8Array }): Promise<{
+    wrappedKey: Uint8Array;
+    mek: { providerId: string; mekId: string; mekVersion: string };
+  }> {
+    this.calls += 1;
+    return Promise.resolve({
+      wrappedKey: new Uint8Array(request.keyMaterial),
+      mek: {
+        providerId: 'acme.mek-foreign:v1',
+        mekId: 'foreign-mek',
+        mekVersion: '1',
+      },
+    });
+  }
+}
+
 class MissingMasterProvider extends StubMasterKeyProvider {
   override unwrapKey(): Promise<Uint8Array> {
     return Promise.reject(
@@ -1325,14 +1369,18 @@ describe('WS3a scripted insert/read', () => {
   it('binds data parameters before mutating a caller-owned transaction', async () => {
     const db = createScriptedExecutor();
     configure(db, 'full', [EeFullOrder]);
-    db.expect(/SELECT tek_id, current_version, latest_version/).returnsRows();
+    db.expect(/SELECT tek_id, current_version, latest_version/)
+      .inTransaction()
+      .returnsRows();
     const order = new EeFullOrder();
     order.organization = { id: ORG_ID } as EeOrg;
     order.secret = 'bad-bind';
     order.revision = 1;
     (order as any).counter = {};
     await expect(
-      EeFullOrder.save(order, { trx: db.executor }),
+      db.transaction().execute(async (trx) => {
+        await EeFullOrder.save(order, { trx });
+      }),
     ).rejects.toThrow();
     db.assertComplete();
     expect(
@@ -1340,6 +1388,7 @@ describe('WS3a scripted insert/read', () => {
         call.sql.includes('INSERT INTO `ee_org_tenant_keys`'),
       ),
     ).toBe(false);
+    expect(db.transactionEvents.at(-1)?.type).toBe('rollback');
   });
 
   it('accepts the resolved legacy blind-index fallback and hashes the domain preimage', async () => {
@@ -1591,5 +1640,186 @@ describe('WS3a scripted insert/read', () => {
     db.assertComplete();
     expect(captured.length).toBeGreaterThanOrEqual(1);
     expect(captured[0].every((byte) => byte === 0)).toBe(true);
+  });
+  it('dooms a caller-owned transaction when cancellation happens after key rows', async () => {
+    const db = createScriptedExecutor();
+    configure(db, 'full', [EeFullOrder]);
+    const controller = new AbortController();
+    db.expect(/SELECT tek_id, current_version, latest_version/)
+      .inTransaction()
+      .returnsRows();
+    db.expect(/INSERT INTO `ee_org_tenant_keys`/)
+      .inTransaction()
+      .returnsRows();
+    db.expect(/INSERT INTO `ee_full_orders`/)
+      .inTransaction()
+      .hangsUntilAbort();
+
+    const order = new EeFullOrder();
+    order.organization = { id: ORG_ID } as EeOrg;
+    order.secret = 'cancel-after-key';
+    order.revision = 1;
+
+    let saveError: unknown;
+    await expect(
+      db.transaction().execute(async (trx) => {
+        const timer = setTimeout(() => controller.abort(), 0);
+        try {
+          await EeFullOrder.save(order, {
+            trx,
+            signal: controller.signal,
+          });
+        } catch (error) {
+          saveError = error;
+        } finally {
+          clearTimeout(timer);
+        }
+      }),
+    ).rejects.toThrow(/abort/i);
+    db.assertComplete();
+    expect(saveError).toBeInstanceOf(Error);
+    expect(
+      db.calls.some((call) =>
+        call.sql.includes('INSERT INTO `ee_org_tenant_keys`'),
+      ),
+    ).toBe(true);
+    expect(db.transactionEvents.at(-1)?.type).toBe('rollback');
+  });
+
+  it('rejects a master that returns a stable but foreign provider id', async () => {
+    const db = createScriptedExecutor();
+    const data = authenticatedStubEncryptionStack('foreign');
+    const master = new ForeignMasterProvider();
+    configureEntities([EeEntityOrder], {
+      executor: db.executor,
+      encryption: {
+        mode: 'per-entity',
+        master: { readProviders: [master], writeProvider: master },
+        data: {
+          readProviders: [data.data],
+          writeProvider: data.data,
+        },
+        blindIndex: {
+          readProviders: [data.blindIndex],
+          writeProvider: data.blindIndex,
+        },
+      },
+    });
+    const order = new EeEntityOrder();
+    order.secret = 'foreign-mek';
+    await expect(EeEntityOrder.save(order)).rejects.toThrow(
+      /ENCRYPTION_PROVIDER_INCOMPATIBLE/,
+    );
+    db.assertComplete();
+    expect(master.calls).toBe(1);
+    expect(db.calls).toHaveLength(0);
+  });
+
+  it('validates the tenant for a lazy-only projection with mismatched raw tenant', async () => {
+    const db = createScriptedExecutor();
+    configure(db, 'full', [EeFullOrder]);
+    const { row } = await seedFullRow(db);
+    const lazyOnly: Record<string, any> = {
+      uuid: row.uuid,
+      revision: row.revision,
+      organizationId: ORG_ID_2,
+      hidden: row.hidden,
+      _ydb_enc_scheme: row._ydb_enc_scheme,
+      _ydb_envelope: row._ydb_envelope,
+    };
+    db.expect(/SELECT .* FROM `ee_full_orders`/).returnsRows(lazyOnly);
+    await expect(
+      EeFullOrder.find({ uuid: row.uuid, revision: row.revision } as any, {
+        select: ['hidden'],
+      }),
+    ).rejects.toThrow(/ENCRYPTION_TENANT_BINDING_MISMATCH/);
+    db.assertComplete();
+  });
+
+  it('rejects cached envelope rows with absent scheme/envelope columns', async () => {
+    const db = createScriptedExecutor();
+    const cache = new MutatingCache((rows) => {
+      delete rows[0]._ydb_enc_scheme;
+      delete rows[0]._ydb_envelope;
+    });
+    configure(db, 'full', [EeCachedOrder], { cacheProvider: cache });
+    db.expect(/SELECT tek_id, current_version, latest_version/).returnsRows();
+    db.expect(/INSERT INTO `ee_org_tenant_keys`/)
+      .inTransaction()
+      .returnsRows();
+    db.expect(/INSERT INTO `ee_cached_orders`/)
+      .inTransaction()
+      .returnsRows();
+    const order = new EeCachedOrder();
+    order.organization = { id: ORG_ID } as EeOrg;
+    order.secret = 'cache-absent-columns';
+    await EeCachedOrder.save(order);
+    db.assertComplete();
+    const keyInsert = db.calls.find((call) =>
+      call.sql.includes('INSERT INTO `ee_org_tenant_keys`'),
+    )!;
+    const row: Record<string, any> = {
+      ...rowFromInsert(
+        db.calls.find((call) =>
+          call.sql.includes('INSERT INTO `ee_cached_orders`'),
+        )!,
+      ),
+      uuid: order.uuid,
+      organizationId: ORG_ID,
+    };
+    db.expect(/SELECT .* FROM `ee_cached_orders`/).returnsRows(row);
+    db.expect(/SELECT `key_version`, tek_id, status, wrapped_key/).returnsRows(
+      versionRowFromKeyInsert(keyInsert),
+    );
+    await EeCachedOrder.find({ uuid: order.uuid } as any);
+    db.assertComplete();
+
+    await expect(
+      EeCachedOrder.find({ uuid: order.uuid } as any),
+    ).rejects.toThrow(/ENCRYPTION_CACHE_INVALID/);
+    db.assertComplete();
+  });
+
+  it('rejects a cached NULL scheme with non-null envelope bytes', async () => {
+    const db = createScriptedExecutor();
+    const cache = new MutatingCache((rows) => {
+      rows[0]._ydb_enc_scheme = null;
+    });
+    configure(db, 'full', [EeCachedOrder], { cacheProvider: cache });
+    db.expect(/SELECT tek_id, current_version, latest_version/).returnsRows();
+    db.expect(/INSERT INTO `ee_org_tenant_keys`/)
+      .inTransaction()
+      .returnsRows();
+    db.expect(/INSERT INTO `ee_cached_orders`/)
+      .inTransaction()
+      .returnsRows();
+    const order = new EeCachedOrder();
+    order.organization = { id: ORG_ID } as EeOrg;
+    order.secret = 'cache-inconsistent';
+    await EeCachedOrder.save(order);
+    db.assertComplete();
+    const keyInsert = db.calls.find((call) =>
+      call.sql.includes('INSERT INTO `ee_org_tenant_keys`'),
+    )!;
+    const row: Record<string, any> = {
+      ...rowFromInsert(
+        db.calls.find((call) =>
+          call.sql.includes('INSERT INTO `ee_cached_orders`'),
+        )!,
+      ),
+      uuid: order.uuid,
+      organizationId: ORG_ID,
+    };
+    db.expect(/SELECT .* FROM `ee_cached_orders`/).returnsRows(row);
+    db.expect(/SELECT `key_version`, tek_id, status, wrapped_key/).returnsRows(
+      versionRowFromKeyInsert(keyInsert),
+    );
+    await EeCachedOrder.find({ uuid: order.uuid } as any);
+    db.assertComplete();
+
+    await expect(
+      EeCachedOrder.find({ uuid: order.uuid } as any),
+    ).rejects.toThrow(/ENCRYPTION_CACHE_INVALID/);
+    db.assertComplete();
   });
 });
