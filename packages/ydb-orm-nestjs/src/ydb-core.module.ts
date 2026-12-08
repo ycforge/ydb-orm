@@ -126,7 +126,7 @@ async function closeOwnedDriver(
  * not closed. Both the shutdown hook and the provider-failure paths call it,
  * so a failed bootstrap leaves nothing behind (#232).
  */
-async function disposeCoreModule(
+async function runDisposeCoreModule(
   state: CoreModuleState,
   resources: {
     topics?: YdbTopics;
@@ -141,23 +141,19 @@ async function disposeCoreModule(
     }
   };
 
-  // 0. Detach the scope registrations before anything else: a shutdown or
-  //    failed-bootstrap handle must never resolve a manager backed by a closed
-  //    executor, and a new bootstrap must not reuse a disposed runtime.
-  detachEncryptionManager(state.ormScope);
-
-  // 1. Encryption runtime: detach it (when it is the attached one) and await
-  //    cache zeroization while the executor/scope are still allocated.
+  // 1. Detach and dispose only the registrations owned by THIS state: when the
+  //    scope already carries a replacement runtime (default-scope restart), a
+  //    late cleanup must neither detach its manager nor dispose its runtime.
+  const ownedRuntime = resources.encryptionRuntime ?? state.encryptionRuntime;
   const attachedRuntime = getAttachedEncryptionRuntime(state.ormScope);
-  const runtime =
-    resources.encryptionRuntime ?? state.encryptionRuntime ?? attachedRuntime;
-  if (runtime) {
+  if (ownedRuntime) {
     state.encryptionRuntime = undefined;
     try {
-      if (attachedRuntime === runtime) {
-        await detachEncryptionRuntime(state.ormScope, runtime);
+      if (attachedRuntime === ownedRuntime) {
+        detachEncryptionManager(state.ormScope);
+        await detachEncryptionRuntime(state.ormScope, ownedRuntime);
       } else {
-        await runtime.dispose();
+        await ownedRuntime.dispose();
       }
     } catch (error) {
       record(error);
@@ -188,6 +184,34 @@ async function disposeCoreModule(
   releaseCoreModuleInit(state);
 
   if (failure !== undefined) throw failure;
+}
+
+/**
+ * Idempotent, memoized cleanup of one module instance (contract K.2): the
+ * scoped manager and runtime registrations are detached first (so
+ * `getEncryptionManager(scope)` rejects and a re-bootstrap cannot reuse a
+ * disposed runtime), then the key-cache/config caches are zeroized, then
+ * topics close, then the owned driver, and only after that the entity scope and
+ * the connection-name claim.
+ *
+ * Every entry point — the shutdown hook, provider failure paths and the
+ * exported cleanup callback — joins the SAME promise. A retained callback from
+ * an old bootstrap therefore cannot detach a replacement configuration's
+ * manager or clear its entity registrations, and concurrent failures never run
+ * the teardown twice.
+ */
+function disposeCoreModule(
+  state: CoreModuleState,
+  resources: {
+    topics?: YdbTopics;
+    encryptionRuntime?: YdbEncryptionRuntime;
+  },
+  opts: { ignoreCloseErrors?: boolean } = {},
+): Promise<void> {
+  if (state.disposePromise === undefined) {
+    state.disposePromise = runDisposeCoreModule(state, resources, opts);
+  }
+  return state.disposePromise;
 }
 
 /**
@@ -419,8 +443,16 @@ export class YdbCoreModule {
           // Credentials provider (#96): an explicit opts.credentialsProvider
           // is used as-is; otherwise auth (AuthManager from @ycforge/auth);
           // otherwise driverOptions.credentialsProvider.
+          //
+          // It depends on the validated encryption runtime so the runtime is
+          // already attached when credentials resolution runs: a credentials
+          // failure can then dispose it before releasing the name, and no
+          // sibling provider can attach a runtime afterwards.
           provide: tokens.credentials,
-          useFactory: async (opts: YdbModuleOptions) => {
+          useFactory: async (
+            opts: YdbModuleOptions,
+            _encryptionRuntime: YdbEncryptionRuntime,
+          ) => {
             try {
               return resolveCredentialsProvider(opts);
             } catch (error) {
@@ -431,7 +463,7 @@ export class YdbCoreModule {
               throw error;
             }
           },
-          inject: [tokens.options],
+          inject: [tokens.options, tokens.encryptionRuntime],
         },
 
         {

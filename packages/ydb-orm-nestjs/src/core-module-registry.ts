@@ -43,6 +43,13 @@ export interface CoreModuleState {
    * driver.
    */
   topics?: YdbTopics;
+  /**
+   * Memoized disposal of this module instance. Every cleanup entry point
+   * (shutdown hook, provider failure, retained cleanup callback) joins this
+   * promise, so a stale callback from a previous bootstrap can never tear down
+   * a replacement configuration that reused the same (default) scope.
+   */
+  disposePromise?: Promise<void>;
 }
 
 /**

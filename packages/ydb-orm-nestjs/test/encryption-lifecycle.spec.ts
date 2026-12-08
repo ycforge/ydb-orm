@@ -4,10 +4,12 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, it, expect, afterEach, jest } from '@jest/globals';
 import { Test, TestingModule } from '@nestjs/testing';
+import { createAuth } from '@ycforge/auth';
 import type { Driver } from '@ydbjs/core';
 import {
   YdbSchemaSyncer,
   YdbTekKeyCache,
+  getDefaultOrmScope,
   getEncryptionManager,
   getEntityOrmScope,
 } from '@ycforge/ydb-orm';
@@ -21,6 +23,7 @@ import {
   YdbOrmModule,
   YDB_ORM_SCOPE,
   YDB_QUERY,
+  getCoreCleanupToken,
   getEncryptionManagerToken,
   getScopedToken,
   getTopicsToken,
@@ -252,6 +255,103 @@ describe('NestJS: envelope encryption lifecycle (WS6a)', () => {
     expect(getAttachedEncryptionRuntime(scope)).toBe(secondRuntime);
     expect(secondRuntime).not.toBe(firstRuntime);
     expect(second.get(getEncryptionManagerToken())).toBeDefined();
+  });
+
+  it('a retained cleanup callback cannot tear down a restarted configuration', async () => {
+    const { encryption } = encryptionOptions('stale');
+    const options = { ...baseOptions(), encryption };
+    const create = async () =>
+      track(
+        await Test.createTestingModule({
+          imports: [
+            YdbCoreModule.forRootAsync({ useFactory: () => options }),
+            YdbOrmModule.forFeature([NestEnvelopeDocument]),
+          ],
+        })
+          .overrideProvider(YDB_QUERY)
+          .useValue(createMockExecutor().executor)
+          .compile(),
+      );
+
+    const first = await create();
+    await first.init();
+    const staleCleanup = first.get<() => Promise<void>>(getCoreCleanupToken());
+    const firstManager = first.get(getEncryptionManagerToken());
+    const scope = first.get(getScopedToken(YDB_ORM_SCOPE, 'default'));
+    await first.close();
+    expect(getAttachedEncryptionRuntime(scope)).toBeUndefined();
+
+    // Successful restart on the same (default) scope with identical options.
+    const second = await create();
+    await second.init();
+    const secondRuntime = second.get<YdbEncryptionRuntime>(
+      getEncryptionRuntimeToken(),
+    );
+    const secondManager = second.get(getEncryptionManagerToken());
+    expect(getAttachedEncryptionRuntime(scope)).toBe(secondRuntime);
+    expect(secondManager).not.toBe(firstManager);
+
+    // The retained callback of the old module joins its memoized cleanup; it
+    // must not detach the replacement manager, clear its entity registrations
+    // or release the new configuration's state.
+    await staleCleanup();
+    await staleCleanup();
+
+    expect(getAttachedEncryptionRuntime(scope)).toBe(secondRuntime);
+    expect(getEncryptionManager(scope)).toBe(secondManager);
+    expect(getEntityOrmScope(NestEnvelopeDocument)?.name).toBe('default');
+    expect(second.get(getEncryptionManagerToken())).toBe(secondManager);
+  });
+
+  it('credentials failure disposes the runtime and retries with the same options', async () => {
+    const { encryption } = encryptionOptions('cred');
+    const failingAuth = {
+      get config(): never {
+        throw new Error('credentials adapter failed');
+      },
+    } as never;
+    const options = {
+      ...baseOptions(),
+      auth: failingAuth,
+      encryption,
+    };
+
+    await expect(
+      Test.createTestingModule({
+        imports: [YdbCoreModule.forRootAsync({ useFactory: () => options })],
+      }).compile(),
+    ).rejects.toThrow('credentials adapter failed');
+
+    // The runtime provider runs BEFORE credentials, so its failure path can
+    // dispose an already attached runtime and no pending sibling attaches it
+    // after the name was released.
+    const scope = getDefaultOrmScope();
+    expect(getAttachedEncryptionRuntime(scope)).toBeUndefined();
+
+    const retry = track(
+      await Test.createTestingModule({
+        imports: [
+          YdbCoreModule.forRootAsync({
+            useFactory: () => ({
+              ...options,
+              auth: createAuth({ type: 'anonymous' }),
+            }),
+          }),
+        ],
+      })
+        .overrideProvider(YDB_QUERY)
+        .useValue(createMockExecutor().executor)
+        .compile(),
+    );
+    await retry.init();
+
+    const retryRuntime = retry.get<YdbEncryptionRuntime>(
+      getEncryptionRuntimeToken(),
+    );
+    expect(getAttachedEncryptionRuntime(scope)).toBe(retryRuntime);
+    expect(getEncryptionManager(scope)).toBe(
+      retry.get(getEncryptionManagerToken()),
+    );
   });
 
   it('disposes the runtime before topics, driver and entity-scope release', async () => {
