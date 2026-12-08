@@ -1314,8 +1314,16 @@ await job.run({ signal });
 await job.status();
 
 await manager.rewrapMek({ keyspaces: ['org'] });
-await manager.rotateEek({ entity: 'Order', pk: { id: orderId }, escrow: { outputPath } });
-const move = await manager.moveTenant({ entity: 'Order', from, to });
+await manager.rotateEek({
+  entity: 'Order',
+  pk: { id: orderId },
+  escrow: { outputPath: './eek.jsonl' },
+});
+const move = await manager.moveTenant({
+  entity: 'Order',
+  from: { id: sourceOrganizationId },
+  to: { id: targetOrganizationId },
+});
 await move.run();
 
 const tenant = { id: organizationId };
