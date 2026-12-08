@@ -1192,18 +1192,18 @@ Enrollment: сущность включена, если у неё есть `@Ydb
 {
   "format": "ydb-orm.envelope/v1",
   "mode": "full",
-  "tenant": { "name": "org", "primaryKeyValue": "[\"pk:v1\",[[\"id\",\"Uuid\",\"…\"]]]" },
+  "tenant": { "name": "org", "primaryKeyValue": "[\"pk:v1\",[[\"id\",\"Uuid\",\"550e8400-e29b-41d4-a716-446655440000\"]]]" },
   "eek": {
     "id": "eek-family-id",
     "version": "1",
     "keyFormatId": "ycforge.raw-aes-256:v1",
-    "wrappedKey": "base64…",
+    "wrappedKey": "AAECAwQFBgcICQ==",
     "wrapping": {
       "kind": "tek",
       "reference": {
         "providerId": "acme.aes-gcm:v1",
         "tenantName": "org",
-        "tenantPrimaryKeyValue": "[\"pk:v1\",…]",
+        "tenantPrimaryKeyValue": "[\"pk:v1\",[[\"id\",\"Uuid\",\"550e8400-e29b-41d4-a716-446655440000\"]]]",
         "tekId": "tek-family-id",
         "tekVersion": "3"
       }
@@ -1529,7 +1529,7 @@ ydb-orm encryption:init --dry-run
 ydb-orm encryption:status --keyspace org --json
 ydb-orm encryption:tek:create --keyspace org
 ydb-orm encryption:tek:rotate --keyspace org \
-  --tenant '{"name":"org","primaryKeyValue":"[\"pk:v1\",[[\"id\",\"Uuid\",\"…\"]]]"}' \
+  --tenant '{"name":"org","primaryKeyValue":"[\"pk:v1\",[[\"id\",\"Uuid\",\"550e8400-e29b-41d4-a716-446655440000\"]]]"}' \
   --strategy rewrap-eek
 ydb-orm encryption:verify --entity Order --json
 ```
