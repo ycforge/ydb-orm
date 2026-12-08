@@ -132,7 +132,7 @@ export const CLI_FLAG_SPECS: readonly CliFlagDescriptor[] = [
     kind: 'value',
     valueName: 'json',
     description: 'Tenant identity JSON',
-    help: 'Идентичность tenant-а: {"name":string,"primaryKeyValue":"pk:v1-...",}',
+    help: 'Идентичность tenant-а: {"name":string,"primaryKeyValue":"pk:v1-..."}',
   },
   {
     name: '--tenants-file',
@@ -264,9 +264,34 @@ export const CLI_FLAG_NAMES: readonly CliFlagName[] = CLI_FLAG_SPECS.map(
   (flag) => flag.name,
 );
 
-/** Flags available for shell completion (help aliases are handled by shells). */
-export const COMPLETION_FLAG_NAMES: readonly CliFlagName[] =
-  CLI_FLAG_NAMES.filter((name) => name !== '--help' && name !== '-h');
+/** Flags available for shell completion, including both help aliases. */
+export const COMPLETION_FLAG_NAMES: readonly CliFlagName[] = CLI_FLAG_NAMES;
+
+/** Flags accepted by legacy (non-encryption) commands. */
+export const LEGACY_COMMAND_FLAGS: readonly CliFlagName[] = [
+  '--config',
+  '--dir',
+  '--output',
+  '--json',
+  '--as-applied',
+  '--as-reverted',
+  '--verbose',
+  '--help',
+  '-h',
+];
+
+const LEGACY_COMMAND_FLAG_SET = new Set<string>(LEGACY_COMMAND_FLAGS);
+
+/** Flags that only encryption commands may use. */
+export const ENCRYPTION_ONLY_FLAGS: readonly CliFlagName[] =
+  CLI_FLAG_NAMES.filter((name) => !LEGACY_COMMAND_FLAG_SET.has(name));
+
+const ENCRYPTION_ONLY_FLAG_SET = new Set<string>(ENCRYPTION_ONLY_FLAGS);
+
+/** Whether the flag is restricted to encryption commands. */
+export function isEncryptionOnlyFlag(name: string): boolean {
+  return ENCRYPTION_ONLY_FLAG_SET.has(name);
+}
 
 /** Flags accepted by every command, regardless of its own table row. */
 export const GLOBAL_COMMAND_FLAGS: readonly CliFlagName[] = [
@@ -340,6 +365,16 @@ export const DESTROY_CONFIRMATION_FORMAT =
 
 /** Default reset-leases confirmation token (contract L.4). */
 export const RESET_LEASES_CONFIRMATION_DEFAULT = `reset:${DEFAULT_ENCRYPTION_JOB_TABLE}`;
+
+/** Valid single-component `pk:v1` tuple used by copyable CLI examples. */
+export const EXAMPLE_PK_TUPLE =
+  '["pk:v1",[["id","Uuid","550e8400-e29b-41d4-a716-446655440000"]]]';
+
+/** Valid canonical tenant identity accepted by `--tenant`. */
+export const EXAMPLE_TENANT_IDENTITY_JSON = JSON.stringify({
+  name: 'acme',
+  primaryKeyValue: EXAMPLE_PK_TUPLE,
+});
 
 /**
  * The 13 encryption commands from spec §20.1 / contract L.1, in table order.
@@ -460,7 +495,7 @@ export const ENCRYPTION_COMMANDS: readonly EncryptionCommandDescriptor[] = [
     ],
     managerMethod: 'rotateTek',
     examples: [
-      'ydb-orm encryption:tek:rotate --keyspace public --tenant \'{"name":"acme","primaryKeyValue":"..."}\' --strategy rewrap-eek',
+      `ydb-orm encryption:tek:rotate --keyspace public --tenant '${EXAMPLE_TENANT_IDENTITY_JSON}' --strategy rewrap-eek`,
     ],
   },
   {
@@ -480,7 +515,7 @@ export const ENCRYPTION_COMMANDS: readonly EncryptionCommandDescriptor[] = [
       EXIT_ENCRYPTION_PENDING_JOB,
       EXIT_ENCRYPTION_CONFLICT,
     ],
-    managerMethod: 'jobHandle.run()',
+    managerMethod: 'handle.run()',
     examples: ['ydb-orm encryption:job:run --job 0f5c...'],
   },
   {
@@ -524,7 +559,7 @@ export const ENCRYPTION_COMMANDS: readonly EncryptionCommandDescriptor[] = [
     ],
     managerMethod: 'rotateEek',
     examples: [
-      'ydb-orm encryption:eek:rotate --entity order --pk \'["pk:v1",[["id","Uuid","..."]]]\' --output ./eek.jsonl',
+      `ydb-orm encryption:eek:rotate --entity order --pk '${EXAMPLE_PK_TUPLE}' --output ./eek.jsonl`,
     ],
   },
   {
@@ -580,7 +615,7 @@ export const ENCRYPTION_COMMANDS: readonly EncryptionCommandDescriptor[] = [
     exitCodes: [EXIT_ENCRYPTION_ERROR],
     managerMethod: 'disableTek',
     examples: [
-      'ydb-orm encryption:tek:disable --keyspace public --tenant \'{"name":"acme",...}\' --tek-version 2',
+      `ydb-orm encryption:tek:disable --keyspace public --tenant '${EXAMPLE_TENANT_IDENTITY_JSON}' --tek-version 2`,
     ],
   },
   {
@@ -598,7 +633,7 @@ export const ENCRYPTION_COMMANDS: readonly EncryptionCommandDescriptor[] = [
     exitCodes: [EXIT_ENCRYPTION_ERROR],
     managerMethod: 'enableTek',
     examples: [
-      'ydb-orm encryption:tek:enable --keyspace public --tenant \'{"name":"acme",...}\' --tek-version 2',
+      `ydb-orm encryption:tek:enable --keyspace public --tenant '${EXAMPLE_TENANT_IDENTITY_JSON}' --tek-version 2`,
     ],
   },
   {
@@ -640,7 +675,7 @@ export const ENCRYPTION_COMMANDS: readonly EncryptionCommandDescriptor[] = [
     exitCodes: [EXIT_ENCRYPTION_ERROR, EXIT_ENCRYPTION_UNSAFE],
     managerMethod: 'destroyTek',
     examples: [
-      'ydb-orm encryption:tek:destroy --keyspace public --tenant \'{"name":"acme",...}\' --tek-version 2 --force --confirm destroy:public:tek-1:2',
+      `ydb-orm encryption:tek:destroy --keyspace public --tenant '${EXAMPLE_TENANT_IDENTITY_JSON}' --tek-version 2 --force --confirm destroy:public:tek-1:2`,
     ],
   },
   {
