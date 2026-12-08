@@ -1203,9 +1203,9 @@ append-only: the ORM never issues UPDATE/DELETE against it.
 
 Canonical JSON: object keys are recursively sorted by code point with no
 insignificant whitespace; binary values use standard padded base64; versions are
-decimal strings. The parser rejects duplicate keys, unknown format/mode, extra
-fields, a `_ydb_enc_scheme`/envelope mismatch and input over 1 MiB
-(`ENCRYPTION_ENVELOPE_INVALID`). Envelope metadata is treated as untrusted until
+decimal strings. The parser rejects duplicate keys, unknown format/mode and extra fields, and
+input over 1 MiB; the reader additionally compares `_ydb_enc_scheme` with
+`envelope.mode` (all cases are `ENCRYPTION_ENVELOPE_INVALID`). Envelope metadata is treated as untrusted until
 authenticated: it selects candidates but never authorizes plaintext.
 
 #### AAD and binding
