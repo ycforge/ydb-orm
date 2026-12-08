@@ -1,0 +1,512 @@
+import 'reflect-metadata';
+import { describe, expect, it } from '@jest/globals';
+import {
+  YdbKeyService,
+  YdbTekKeyCache,
+  YdbTekStore,
+  buildRetiredEekRecord,
+  encodeBase64,
+  recoverWithExportedEek,
+  retiredEekRecordLine,
+  rewrapRetiredEekForArchival,
+  type YdbEncryptionProviderRegistry,
+  type YdbExportedEekRecoveryInput,
+  type YdbRetiredEekRecord,
+  type YdbTenantDescriptor,
+} from '../src/index.js';
+import { createScriptedExecutor } from './helpers/ydb-mock.js';
+import {
+  EEK_MARKER,
+  EXPORTED_AT,
+  LAZY_PLAINTEXT,
+  SECRET_PLAINTEXT,
+  fullModeFixture,
+  fieldBinding,
+  markerKey,
+  perEntityFixture,
+  providerRegistry,
+  staticKeyAccess,
+  tekRowFixture,
+} from './helpers/escrow-fixtures.js';
+import {
+  AuthenticatedStubDataCryptoProvider,
+  AuthenticatedStubMasterKeyProvider,
+} from './helpers/envelope-providers.js';
+
+const orgDescriptor: YdbTenantDescriptor = {
+  name: 'org',
+  source: 'extended',
+  keysTable: 'org_tenant_keys',
+  primaryKey: [{ property: 'id', type: 'Uuid' }],
+};
+
+/** Read-only key access backed by a scripted executor and the real key service. */
+async function keyAccessFromTable(
+  data: AuthenticatedStubDataCryptoProvider,
+  master: AuthenticatedStubMasterKeyProvider,
+): Promise<{
+  db: ReturnType<typeof createScriptedExecutor>;
+  keyService: {
+    unwrapEek: YdbKeyService['unwrapEek'];
+  };
+  registry: YdbEncryptionProviderRegistry;
+  tekMaterial: Uint8Array;
+}> {
+  const db = createScriptedExecutor();
+  const tek = await tekRowFixture(data, master);
+  db.expect('SELECT').returnsRows(tek.row);
+  const registry = providerRegistry(data, master);
+  const cache = new YdbTekKeyCache();
+  const store = new YdbTekStore({
+    executor: db.executor,
+    master,
+    data,
+    resolveDescriptor: (name) => {
+      if (name !== orgDescriptor.name)
+        throw new Error(`unknown keyspace ${name}`);
+      return orgDescriptor;
+    },
+    keyCache: cache,
+  });
+  const keyService = new YdbKeyService({
+    scopeName: 'escrow-recovery',
+    store,
+    cache,
+    registry,
+  });
+  return {
+    db,
+    keyService: { unwrapEek: keyService.unwrapEek.bind(keyService) },
+    registry,
+    tekMaterial: tek.material,
+  };
+}
+
+function recoveryInput(
+  fixture: {
+    record: YdbRetiredEekRecord;
+    row: YdbExportedEekRecoveryInput['row'];
+  },
+  fields: readonly string[],
+): YdbExportedEekRecoveryInput {
+  return {
+    records: [fixture.record],
+    row: fixture.row,
+    fields,
+  };
+}
+
+describe('recoverWithExportedEek — original TEK parent', () => {
+  it('decrypts selected fields through a read-only key-table lookup', async () => {
+    const fixture = await fullModeFixture();
+    const { db, keyService, registry } = await keyAccessFromTable(
+      fixture.data,
+      fixture.master,
+    );
+
+    const result = await recoverWithExportedEek(
+      recoveryInput(fixture, ['secret']),
+      { registry, keyService },
+    );
+
+    expect(result).toEqual({
+      values: { secret: SECRET_PLAINTEXT },
+      eek: { id: 'eek-01', version: '1' },
+    });
+
+    // Read-only: exactly the TEK SELECT ran, no transaction, no DML anywhere.
+    expect(db.calls).toHaveLength(1);
+    expect(db.calls[0].sql.trim().startsWith('SELECT')).toBe(true);
+    expect(
+      db.calls.some((call) =>
+        /\b(INSERT|UPDATE|DELETE|UPSERT)\b/i.test(call.sql),
+      ),
+    ).toBe(false);
+    expect(db.transactionEvents).toHaveLength(0);
+    db.assertComplete();
+  });
+
+  it('returns plaintext for exactly the requested fields', async () => {
+    const fixture = await fullModeFixture();
+    const keyMaterial = markerKey();
+    const keyService = staticKeyAccess(keyMaterial);
+    const decrypted: string[] = [];
+    class CountingData extends AuthenticatedStubDataCryptoProvider {
+      override decrypt(
+        request: Parameters<AuthenticatedStubDataCryptoProvider['decrypt']>[0],
+      ): Promise<string> {
+        decrypted.push(request.context.fieldName);
+        return super.decrypt(request);
+      }
+    }
+    const data = new CountingData(
+      fixture.data.providerId,
+      fixture.data.keyFormatId,
+    );
+
+    const result = await recoverWithExportedEek(
+      recoveryInput(fixture, ['hidden']),
+      { registry: providerRegistry(data), keyService },
+    );
+
+    expect(result.values).toEqual({ hidden: LAZY_PLAINTEXT });
+    expect(Object.keys(result.values)).toEqual(['hidden']);
+    expect(decrypted).toEqual(['hidden']);
+    // The transient EEK material is zeroized after recovery.
+    expect(keyMaterial.every((byte) => byte === 0)).toBe(true);
+  });
+});
+
+describe('recoverWithExportedEek — archival recipient', () => {
+  it('recovers from an archival record without key-table access', async () => {
+    const fixture = await fullModeFixture();
+    const archivalMaster = new AuthenticatedStubMasterKeyProvider(
+      'acme.mek-archive:v1',
+      'archive-mek',
+      '7',
+    );
+    const archival = await rewrapRetiredEekForArchival(fixture.record, {
+      registry: providerRegistry(fixture.data, archivalMaster),
+      keyService: staticKeyAccess(markerKey()),
+      master: archivalMaster,
+    });
+
+    const unusedKeyService = staticKeyAccess(markerKey(), () => {
+      throw new Error('archival recovery must not touch the key table');
+    });
+    const db = createScriptedExecutor();
+
+    const result = await recoverWithExportedEek(
+      {
+        records: [retiredEekRecordLine(archival)],
+        row: fixture.row,
+        fields: ['secret', 'hidden'],
+      },
+      {
+        registry: providerRegistry(fixture.data, archivalMaster),
+        keyService: unusedKeyService,
+      },
+    );
+
+    expect(result.values).toEqual({
+      secret: SECRET_PLAINTEXT,
+      hidden: LAZY_PLAINTEXT,
+    });
+    expect(unusedKeyService.calls).toHaveLength(0);
+    expect(db.calls).toHaveLength(0);
+    db.assertComplete();
+  });
+
+  it('recovers a per-entity record through the MEK without key-table access', async () => {
+    const fixture = await perEntityFixture();
+    const result = await recoverWithExportedEek(
+      { records: [fixture.record], row: fixture.row, fields: ['secret'] },
+      { registry: providerRegistry(fixture.data, fixture.master) },
+    );
+    expect(result.values).toEqual({ secret: SECRET_PLAINTEXT });
+  });
+
+  it('recovers an archival per-entity record with no tenant', async () => {
+    const fixture = await perEntityFixture();
+    const archivalMaster = new AuthenticatedStubMasterKeyProvider(
+      'acme.mek-archive:v1',
+    );
+    const archival = await rewrapRetiredEekForArchival(fixture.record, {
+      registry: providerRegistry(fixture.data, [
+        fixture.master,
+        archivalMaster,
+      ]),
+      keyService: staticKeyAccess(markerKey()),
+      master: archivalMaster,
+    });
+    const result = await recoverWithExportedEek(
+      { records: [archival], row: fixture.row, fields: ['secret'] },
+      { registry: providerRegistry(fixture.data, archivalMaster) },
+    );
+    expect(result.values).toEqual({ secret: SECRET_PLAINTEXT });
+    expect(result.eek).toEqual({ id: 'eek-01', version: '1' });
+  });
+});
+
+describe('recoverWithExportedEek — fail-closed guards', () => {
+  it('rejects a disabled parent TEK without bypassing it', async () => {
+    const fixture = await fullModeFixture();
+    const db = createScriptedExecutor();
+    const tek = await tekRowFixture(fixture.data, fixture.master);
+    db.expect('SELECT').returnsRows({ ...tek.row, status: 'disabled' });
+    const cache = new YdbTekKeyCache();
+    const store = new YdbTekStore({
+      executor: db.executor,
+      master: fixture.master,
+      data: fixture.data,
+      resolveDescriptor: () => orgDescriptor,
+      keyCache: cache,
+    });
+    const keyService = new YdbKeyService({
+      scopeName: 'escrow-recovery',
+      store,
+      cache,
+      registry: providerRegistry(fixture.data, fixture.master),
+    });
+
+    await expect(
+      recoverWithExportedEek(recoveryInput(fixture, ['secret']), {
+        registry: providerRegistry(fixture.data),
+        keyService,
+      }),
+    ).rejects.toMatchObject({ code: 'ENCRYPTION_KEY_DISABLED' });
+    expect(
+      db.calls.some((call) =>
+        /\b(INSERT|UPDATE|DELETE|UPSERT)\b/i.test(call.sql),
+      ),
+    ).toBe(false);
+    db.assertComplete();
+  });
+
+  it('rejects a missing parent TEK', async () => {
+    const fixture = await fullModeFixture();
+    const db = createScriptedExecutor();
+    db.expect('SELECT').returnsRows();
+    const cache = new YdbTekKeyCache();
+    const store = new YdbTekStore({
+      executor: db.executor,
+      master: fixture.master,
+      data: fixture.data,
+      resolveDescriptor: () => orgDescriptor,
+      keyCache: cache,
+    });
+    const keyService = new YdbKeyService({
+      scopeName: 'escrow-recovery',
+      store,
+      cache,
+      registry: providerRegistry(fixture.data, fixture.master),
+    });
+
+    await expect(
+      recoverWithExportedEek(recoveryInput(fixture, ['secret']), {
+        registry: providerRegistry(fixture.data),
+        keyService,
+      }),
+    ).rejects.toMatchObject({ code: 'ENCRYPTION_KEY_NOT_FOUND' });
+    db.assertComplete();
+  });
+
+  it('rejects an unregistered historical provider', async () => {
+    const fixture = await fullModeFixture();
+    await expect(
+      recoverWithExportedEek(recoveryInput(fixture, ['secret']), {
+        registry: providerRegistry(),
+        keyService: staticKeyAccess(markerKey()),
+      }),
+    ).rejects.toMatchObject({ code: 'ENCRYPTION_PROVIDER_NOT_REGISTERED' });
+  });
+
+  it('rejects a record with a different parent reference (binding mismatch)', async () => {
+    const fixture = await fullModeFixture();
+    const wrapping = fixture.record.wrapping;
+    if (wrapping.kind !== 'tek') throw new Error('fixture must be TEK-wrapped');
+    const otherParent: YdbRetiredEekRecord = {
+      ...buildRetiredEekRecord({
+        tenant: fixture.tenant,
+        entity: fixture.record.entity,
+        eek: fixture.record.eek,
+        wrappedKey: fixture.record.wrappedKey,
+        wrapping: {
+          kind: 'tek',
+          reference: { ...wrapping.reference, tekVersion: '9' },
+        },
+        fields: fixture.record.fields,
+        exportedAt: EXPORTED_AT,
+      }),
+    };
+
+    await expect(
+      recoverWithExportedEek(
+        { records: [otherParent], row: fixture.row, fields: ['secret'] },
+        {
+          registry: providerRegistry(fixture.data),
+          keyService: staticKeyAccess(markerKey()),
+        },
+      ),
+    ).rejects.toMatchObject({ code: 'ENCRYPTION_RECOVERY_INCOMPATIBLE' });
+  });
+
+  it('rejects a field that the record does not cover', async () => {
+    const fixture = await fullModeFixture();
+    const trimmed: YdbRetiredEekRecord = {
+      ...fixture.record,
+      fields: { secret: fixture.record.fields.secret },
+    };
+    await expect(
+      recoverWithExportedEek(
+        { records: [trimmed], row: fixture.row, fields: ['hidden'] },
+        {
+          registry: providerRegistry(fixture.data),
+          keyService: staticKeyAccess(markerKey()),
+        },
+      ),
+    ).rejects.toMatchObject({ code: 'ENCRYPTION_RECOVERY_INCOMPATIBLE' });
+  });
+
+  it('rejects an unknown field, a duplicate selection and an empty selection', async () => {
+    const fixture = await fullModeFixture();
+    const deps = {
+      registry: providerRegistry(fixture.data),
+      keyService: staticKeyAccess(markerKey()),
+    };
+    await expect(
+      recoverWithExportedEek(recoveryInput(fixture, ['missing']), deps),
+    ).rejects.toMatchObject({ code: 'ENCRYPTION_RECOVERY_INCOMPATIBLE' });
+    await expect(
+      recoverWithExportedEek(
+        recoveryInput(fixture, ['secret', 'secret']),
+        deps,
+      ),
+    ).rejects.toMatchObject({ code: 'ENCRYPTION_RECOVERY_INCOMPATIBLE' });
+    await expect(
+      recoverWithExportedEek(recoveryInput(fixture, []), deps),
+    ).rejects.toMatchObject({ code: 'ENCRYPTION_RECOVERY_INCOMPATIBLE' });
+  });
+
+  it('rejects a row without envelope data or with a scheme mismatch', async () => {
+    const fixture = await fullModeFixture();
+    const deps = {
+      registry: providerRegistry(fixture.data),
+      keyService: staticKeyAccess(markerKey()),
+    };
+    await expect(
+      recoverWithExportedEek(
+        {
+          records: [fixture.record],
+          row: { ...fixture.row, scheme: null },
+          fields: ['secret'],
+        },
+        deps,
+      ),
+    ).rejects.toMatchObject({ code: 'ENCRYPTION_RECOVERY_INCOMPATIBLE' });
+    await expect(
+      recoverWithExportedEek(
+        {
+          records: [fixture.record],
+          row: { ...fixture.row, scheme: 'per-tenant' },
+          fields: ['secret'],
+        },
+        deps,
+      ),
+    ).rejects.toMatchObject({ code: 'ENCRYPTION_RECOVERY_INCOMPATIBLE' });
+    await expect(
+      recoverWithExportedEek(
+        {
+          records: [fixture.record],
+          row: { ...fixture.row, envelopeBytes: null },
+          fields: ['secret'],
+        },
+        deps,
+      ),
+    ).rejects.toMatchObject({ code: 'ENCRYPTION_RECOVERY_INCOMPATIBLE' });
+  });
+
+  it('rejects a row tenant that differs from the envelope tenant', async () => {
+    const fixture = await fullModeFixture();
+    await expect(
+      recoverWithExportedEek(
+        {
+          records: [fixture.record],
+          row: { ...fixture.row, tenantPkValue: '["pk:v1",[]]' },
+          fields: ['secret'],
+        },
+        {
+          registry: providerRegistry(fixture.data),
+          keyService: staticKeyAccess(markerKey()),
+        },
+      ),
+    ).rejects.toMatchObject({ code: 'ENCRYPTION_RECOVERY_INCOMPATIBLE' });
+  });
+
+  it('rejects duplicate exportIds with different content', async () => {
+    const fixture = await fullModeFixture();
+    const conflicting: YdbRetiredEekRecord = {
+      ...fixture.record,
+      exportedAt: new Date('2026-12-09T00:00:00.000Z').toISOString(),
+    };
+    await expect(
+      recoverWithExportedEek(
+        {
+          records: [fixture.record, conflicting],
+          row: fixture.row,
+          fields: ['secret'],
+        },
+        {
+          registry: providerRegistry(fixture.data),
+          keyService: staticKeyAccess(markerKey()),
+        },
+      ),
+    ).rejects.toMatchObject({ code: 'ENCRYPTION_RECOVERY_INCOMPATIBLE' });
+  });
+
+  it('deduplicates identical JSONL retry records', async () => {
+    const fixture = await fullModeFixture();
+    const line = retiredEekRecordLine(fixture.record);
+    const keyMaterial = markerKey();
+    const result = await recoverWithExportedEek(
+      {
+        records: [line, line, line],
+        row: fixture.row,
+        fields: ['secret'],
+      },
+      {
+        registry: providerRegistry(fixture.data),
+        keyService: staticKeyAccess(keyMaterial),
+      },
+    );
+    expect(result.values).toEqual({ secret: SECRET_PLAINTEXT });
+    expect(keyMaterial.some((byte) => byte === 0)).toBe(true);
+  });
+
+  it('uses the byte-exact historical field binding', async () => {
+    const fixture = await fullModeFixture();
+    let observed: string | undefined;
+    class CapturingData extends AuthenticatedStubDataCryptoProvider {
+      override decrypt(
+        request: Parameters<AuthenticatedStubDataCryptoProvider['decrypt']>[0],
+      ): Promise<string> {
+        observed = request.aad;
+        return super.decrypt(request);
+      }
+    }
+    const data = new CapturingData(
+      fixture.data.providerId,
+      fixture.data.keyFormatId,
+    );
+    await recoverWithExportedEek(recoveryInput(fixture, ['secret']), {
+      registry: providerRegistry(data),
+      keyService: staticKeyAccess(markerKey()),
+    });
+    expect(observed).toBe(
+      fieldBinding(
+        'secret',
+        fixture.data.providerId,
+        { kind: 'eek', eekId: 'eek-01', eekVersion: '1' },
+        fixture.tenant,
+      ),
+    );
+  });
+
+  it('never returns key material or non-requested values', async () => {
+    const fixture = await fullModeFixture();
+    const result = await recoverWithExportedEek(
+      recoveryInput(fixture, ['secret']),
+      {
+        registry: providerRegistry(fixture.data),
+        keyService: staticKeyAccess(markerKey()),
+      },
+    );
+    const serialized = JSON.stringify(result);
+    expect(serialized).not.toContain(EEK_MARKER);
+    expect(serialized).not.toContain(encodeBase64(fixture.eekMaterial));
+    expect(serialized).not.toContain(
+      encodeBase64(markerKey('TEK-PLAINTEXT-MARKER')),
+    );
+    expect(Object.keys(result)).toEqual(['values', 'eek']);
+  });
+});
