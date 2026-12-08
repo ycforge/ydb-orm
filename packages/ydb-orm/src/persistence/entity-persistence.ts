@@ -5030,14 +5030,16 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       fullPlaintext,
       ...(args.options?.signal ? { signal: args.options.signal } : {}),
     });
-    // Register/revalidate the caller-owned doom guard BEFORE the pending TEK
-    // insert: a missing native commit hook must fail closed before any write.
-    const callerGuard = this.createCallerTxGuard(
-      db,
-      args.options,
-      `update of ${this.entityClass.name}`,
-    );
+    let callerGuard: YdbCallerTransactionGuard | undefined;
     try {
+      // Register/revalidate the guard BEFORE the pending TEK insert: a
+      // missing native commit hook must fail closed before any write. Inside
+      // the try so a failure still releases the plan.
+      callerGuard = this.createCallerTxGuard(
+        db,
+        args.options,
+        `update of ${this.entityClass.name}`,
+      );
       if (writer.hasPendingKeyFamily(plan)) {
         await writer.insertPendingKeyFamily(plan, db);
       }
@@ -6724,14 +6726,16 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       }
       const patchValues: Record<string, any> = { ...args.data };
       writer.applyToRow(plan, patchValues);
-      // No write has happened yet in the partial path; register the guard
-      // before the single UPDATE.
-      const callerGuard = this.createCallerTxGuard(
-        db,
-        args.options,
-        `update of ${this.entityClass.name}`,
-      );
+      let callerGuard: YdbCallerTransactionGuard | undefined;
       try {
+        // No write has happened yet in the partial path; register the guard
+        // before the single UPDATE. Inside the try so a failure releases the
+        // plan.
+        callerGuard = this.createCallerTxGuard(
+          db,
+          args.options,
+          `update of ${this.entityClass.name}`,
+        );
         return await this.executeEnvelopeUpdate({
           writer,
           plan,
