@@ -19,6 +19,11 @@ import {
   type YdbRetiredEekRecord,
   type YdbRetiredEekSink,
 } from './retired-eek.js';
+import {
+  retiredEekArchivalBinding,
+  unwrapRetiredEek,
+  type YdbEscrowUnwrapDeps,
+} from './unwrap.js';
 
 /** Prefix of the deterministic retired-EEK export id (contract J.2). */
 export const RETIRED_EEK_EXPORT_ID_PREFIX = 'v1:';
@@ -603,5 +608,207 @@ export class YdbJsonlRetiredEekSink implements YdbRetiredEekSink {
         { path: this.path },
       );
     }
+  }
+}
+
+/** Dependencies of the archival rewrap (spec §17.2, contract J.4). */
+export interface YdbArchivalRewrapOptions extends YdbEscrowUnwrapDeps {
+  /** Registered master provider used as the archival recipient. */
+  master: YdbMasterKeyProvider;
+}
+
+function configuredRecipientReference(
+  provider: YdbMasterKeyProvider,
+): YdbMasterKeyReference | undefined {
+  const candidate = provider as unknown as {
+    mekId?: unknown;
+    mekVersion?: unknown;
+    currentMekReference?: unknown;
+  };
+  if (
+    typeof candidate.mekId === 'string' &&
+    typeof candidate.mekVersion === 'string'
+  ) {
+    return {
+      providerId: provider.providerId,
+      mekId: candidate.mekId,
+      mekVersion: candidate.mekVersion,
+    };
+  }
+  const current = candidate.currentMekReference;
+  if (current !== null && typeof current === 'object') {
+    const reference = current as Partial<YdbMasterKeyReference>;
+    if (
+      typeof reference.mekId === 'string' &&
+      typeof reference.mekVersion === 'string'
+    ) {
+      return {
+        providerId: provider.providerId,
+        mekId: reference.mekId,
+        mekVersion: reference.mekVersion,
+      };
+    }
+  }
+  return undefined;
+}
+
+function sameReference(
+  left: YdbMasterKeyReference,
+  right: YdbMasterKeyReference,
+): boolean {
+  return (
+    left.providerId === right.providerId &&
+    left.mekId === right.mekId &&
+    left.mekVersion === right.mekVersion
+  );
+}
+
+/**
+ * Archival rewrap of one retired EEK (spec §17.2): unwrap with the old parent,
+ * immediately wrap with the archival recipient provider, and emit ONLY the
+ * archival-wrapped bytes plus the recipient reference. The plaintext EEK exists
+ * transiently and is zeroized before returning; the exportId and export
+ * timestamp are preserved so retries deduplicate.
+ *
+ * An already archival-wrapped record is returned unchanged (idempotent retry).
+ */
+export async function rewrapRetiredEekForArchival(
+  record: YdbRetiredEekRecord,
+  options: YdbArchivalRewrapOptions,
+): Promise<YdbRetiredEekRecord> {
+  assertRetiredEekRecord(record);
+  if (record.wrapping.kind === 'recipient') {
+    if (record.wrapping.reference.providerId !== options.master.providerId) {
+      return fail(
+        'ENCRYPTION_ESCROW_WRITE_FAILED',
+        `retired EEK ${record.eek.id}:${record.eek.version} is already archival-wrapped ` +
+          `by provider "${record.wrapping.reference.providerId}"`,
+        { providerId: record.wrapping.reference.providerId },
+      );
+    }
+    return record;
+  }
+
+  const { material, dataProviderId } = await unwrapRetiredEek(record, options);
+  try {
+    const master = options.master;
+    const known = configuredRecipientReference(master);
+    const provisional: YdbMasterKeyReference = known ?? {
+      providerId: master.providerId,
+      mekId: '',
+      mekVersion: '',
+    };
+    const buildAad = (recipient: YdbMasterKeyReference): string =>
+      retiredEekArchivalBinding(record, recipient, dataProviderId);
+    const doWrap = (recipient: YdbMasterKeyReference) =>
+      master.wrapKey({
+        keyMaterial: material,
+        purpose: 'eek',
+        child: {
+          purpose: 'eek',
+          eekId: record.eek.id,
+          eekVersion: record.eek.version,
+        },
+        ...(record.tenant !== undefined ? { tenant: record.tenant } : {}),
+        entity: record.entity,
+        dataProviderId,
+        keyFormatId: record.eek.keyFormatId,
+        aad: buildAad(recipient),
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+
+    let wrapped: YdbMasterWrapKeyResult;
+    const once = await doWrap(provisional);
+    if (once.mek.providerId !== master.providerId) {
+      return fail(
+        'ENCRYPTION_ESCROW_WRITE_FAILED',
+        `archival provider "${master.providerId}" returned a reference for a different ` +
+          `provider "${once.mek.providerId}"`,
+        { providerId: master.providerId },
+      );
+    }
+    if (once.mek.mekId === '' || once.mek.mekVersion === '') {
+      return fail(
+        'ENCRYPTION_ESCROW_WRITE_FAILED',
+        `archival provider "${master.providerId}" returned an incomplete MEK reference`,
+        { providerId: master.providerId },
+      );
+    }
+    if (known !== undefined) {
+      if (!sameReference(once.mek, known)) {
+        return fail(
+          'ENCRYPTION_ESCROW_WRITE_FAILED',
+          `archival provider "${master.providerId}" wrapped with a different MEK reference ` +
+            `than configured`,
+          { providerId: master.providerId },
+        );
+      }
+      wrapped = once;
+    } else {
+      // The recipient reference is part of the wrap AAD; wrap again with the
+      // resolved reference so a recovery can rebuild identical bytes.
+      const referenceOnce: YdbMasterKeyReference = {
+        providerId: once.mek.providerId,
+        mekId: once.mek.mekId,
+        mekVersion: once.mek.mekVersion,
+      };
+      wrapped = await doWrap(referenceOnce);
+      if (!sameReference(wrapped.mek, referenceOnce)) {
+        return fail(
+          'ENCRYPTION_ESCROW_WRITE_FAILED',
+          `archival provider "${master.providerId}" changed the MEK version between wrap ` +
+            `calls; the recipient reference would not match its AAD`,
+          { providerId: master.providerId },
+        );
+      }
+    }
+
+    const archival: YdbRetiredEekRecord = {
+      ...record,
+      wrappedKey: encodeBase64(wrapped.wrappedKey),
+      wrapping: {
+        kind: 'recipient',
+        reference: {
+          providerId: wrapped.mek.providerId,
+          mekId: wrapped.mek.mekId,
+          mekVersion: wrapped.mek.mekVersion,
+        },
+        ...(wrapped.algorithmId !== undefined
+          ? { algorithmId: wrapped.algorithmId }
+          : {}),
+      },
+    };
+    assertRetiredEekRecord(archival);
+    return archival;
+  } finally {
+    material.fill(0);
+  }
+}
+
+/**
+ * Sink decorator that applies the archival rewrap before delegating (spec
+ * §17.2). Records reach the delegate already archival-wrapped, so the original
+ * TEK-wrapped bytes never land in the export file.
+ */
+export class YdbArchivalEscrowSink implements YdbRetiredEekSink {
+  private readonly delegate: YdbRetiredEekSink;
+  private readonly options: YdbArchivalRewrapOptions;
+
+  constructor(delegate: YdbRetiredEekSink, options: YdbArchivalRewrapOptions) {
+    this.delegate = delegate;
+    this.options = options;
+  }
+
+  async write(record: YdbRetiredEekRecord): Promise<void> {
+    const archival = await rewrapRetiredEekForArchival(record, this.options);
+    await this.delegate.write(archival);
+  }
+
+  flush(): Promise<void> {
+    return this.delegate.flush();
+  }
+
+  close(): Promise<void> {
+    return this.delegate.close();
   }
 }
