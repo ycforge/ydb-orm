@@ -185,15 +185,24 @@ function rawParam<T = unknown>(
   return value as T;
 }
 
-/** Reads a SET parameter by its logical column. */
-function setParam<T = unknown>(
-  call: { sql: string; params: Record<string, unknown> },
-  column: string,
-): T {
-  const names = placeholderNames(call.sql, column);
-  const name = names.find((candidate) => candidate.startsWith('s'));
-  if (!name) throw new Error(`no SET parameter for ${column}`);
-  return rawParam<T>(call, name);
+/** Decodes an INSERT column/value list with opaque (`i0`, …) parameters. */
+function insertRow(call: {
+  sql: string;
+  params: Record<string, unknown>;
+}): Record<string, any> {
+  const match = /INSERT INTO `[^`]+` \((.*?)\) VALUES \((.*?)\)/s.exec(
+    call.sql,
+  );
+  if (!match) return {};
+  const columns = match[1]
+    .split(', ')
+    .map((column) => column.replace(/`/g, ''));
+  const names = match[2].split(', ').map((name) => name.replace(/^\$/, ''));
+  const row: Record<string, any> = {};
+  columns.forEach((column, index) => {
+    row[column] = rawParam(call, names[index]);
+  });
+  return row;
 }
 
 /**
@@ -1053,7 +1062,13 @@ describe('WS3b2 updateBy: tenant resolution and partial patches', () => {
     db.expect(/SELECT `uuid`, `organizationId` FROM `ub_aad_moves`/)
       .inTransaction()
       .returnsRows();
-    db.expect(/UPDATE `ub_aad_moves`/)
+    db.expect(/INSERT INTO `ub_aad_moves`/)
+      .inTransaction()
+      .returnsRows();
+    db.expect(/DELETE FROM `ub_aad_moves`/)
+      .inTransaction()
+      .returnsRows({ uuid: seeded.row.uuid, organizationId: ORG_A });
+    db.expect(/SELECT .* FROM `ub_aad_moves`/)
       .inTransaction()
       .returnsRows({
         uuid: seeded.row.uuid,
@@ -1068,20 +1083,27 @@ describe('WS3b2 updateBy: tenant resolution and partial patches', () => {
     );
     db.assertComplete();
     expect(count).toBe(1);
+    expect(
+      db.calls.some((call) => call.sql.includes('UPDATE `ub_aad_moves`')),
+    ).toBe(false);
 
-    const update = updateCall(db, 'ub_aad_moves');
-    expect(setParam(update, 'organizationId')).toBe(ORG_B);
-    const pkParams = placeholderNames(update.sql, 'organizationId').filter(
-      (name) => name.startsWith('k'),
-    );
-    expect(pkParams).toHaveLength(1);
-    expect(rawParam(update, pkParams[0])).toBe(ORG_A);
-    expect(placeholderNames(update.sql, 'organizationId')).toContain('s0');
+    const insert = db.calls
+      .filter((call) => call.sql.includes('INSERT INTO `ub_aad_moves`'))
+      .at(-1)!;
+    const inserted = insertRow(insert);
+    expect(inserted.organizationId).toBe(ORG_B);
+    const deletion = db.calls.find((call) =>
+      call.sql.includes('DELETE FROM `ub_aad_moves`'),
+    )!;
+    const sourcePk = placeholderNames(deletion.sql, 'organizationId').find(
+      (name) => name.startsWith('w'),
+    )!;
+    expect(rawParam(deletion, sourcePk)).toBe(ORG_A);
+    expect(deletion.sql).toContain('`_ydb_envelope` = $envelope_cas');
     expect(new Set(cache.evictedTags).size).toBeGreaterThanOrEqual(3);
     const stored: Record<string, any> = {
-      ...setRow(update),
+      ...inserted,
       uuid: seeded.row.uuid,
-      organizationId: ORG_B,
     };
     expect(stored.organizationId).toBe(ORG_B);
     const envelope = decodeEnvelope(stored._ydb_envelope);

@@ -26,7 +26,10 @@ import { createScriptedExecutor } from './helpers/ydb-mock.js';
 import { unavailableError } from './helpers/ydb-responses.js';
 import { authenticatedStubEncryptionStack } from './helpers/envelope-providers.js';
 import { encodeTenantDomainPreimage } from '../src/encryption/blind-index/domain.js';
-import type { YdbTenantMoveCheckpoint } from '../src/encryption/move/tenant-move.js';
+import {
+  entityFacingAadValue,
+  type YdbTenantMoveCheckpoint,
+} from '../src/encryption/move/tenant-move.js';
 
 /**
  * WS3b2 scripted bulk tenant-move row engine (spec §12.2, contract H.2):
@@ -216,6 +219,35 @@ function setParam<T = unknown>(
   return rawParam<T>(call, match[1]);
 }
 
+/** Parameter names bound to a column in the SQL text. */
+function placeholderNames(sql: string, column: string): string[] {
+  const pattern = new RegExp('`' + column + '` = \\$([A-Za-z0-9_]+)', 'g');
+  const names: string[] = [];
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(sql)) !== null) names.push(match[1]);
+  return names;
+}
+
+/** Decodes an INSERT column/value list with opaque (`i0`, …) parameters. */
+function insertRow(call: {
+  sql: string;
+  params: Record<string, unknown>;
+}): Record<string, any> {
+  const match = /INSERT INTO `[^`]+` \((.*?)\) VALUES \((.*?)\)/s.exec(
+    call.sql,
+  );
+  if (!match) return {};
+  const columns = match[1]
+    .split(', ')
+    .map((column) => column.replace(/`/g, ''));
+  const names = match[2].split(', ').map((name) => name.replace(/^\$/, ''));
+  const row: Record<string, any> = {};
+  columns.forEach((column, index) => {
+    row[column] = rawParam(call, names[index]);
+  });
+  return row;
+}
+
 /** Decodes an UPDATE SET list whose parameter names are opaque. */
 function setRow(call: {
   sql: string;
@@ -364,6 +396,20 @@ class FailingCache extends RecordingCache {
     return super.delByTags(tags);
   }
 }
+
+describe('WS3b2 bulk tenant move: AAD normalization', () => {
+  it('matches hydration for native JSON and @YdbJson text', () => {
+    const meta = {
+      schema: { native: 'Json', text: 'Utf8' },
+      jsonColumns: ['native', 'text'],
+    } as any;
+    // Native Json is already decoded: "42" must stay a string, never become 42.
+    expect(entityFacingAadValue(MvOrder, meta, 'native', '42')).toBe('42');
+    // @YdbJson on Utf8 stores JSON text and hydration parses it.
+    expect(entityFacingAadValue(MvOrder, meta, 'text', '42')).toBe(42);
+    expect(entityFacingAadValue(MvOrder, meta, 'text', '"x"')).toBe('x');
+  });
+});
 
 describe('WS3b2 bulk tenant move: page transactions', () => {
   it('moves a page and its checkpoint in one transaction', async () => {
@@ -681,7 +727,13 @@ describe('WS3b2 bulk tenant move: page transactions', () => {
     db.expect(/SELECT `uuid`, `organizationId` FROM `mv_aad_orders`/)
       .inTransaction()
       .returnsRows();
-    db.expect(/UPDATE `mv_aad_orders`/)
+    db.expect(/INSERT INTO `mv_aad_orders`/)
+      .inTransaction()
+      .returnsRows();
+    db.expect(/DELETE FROM `mv_aad_orders`/)
+      .inTransaction()
+      .returnsRows({ uuid: row.uuid, organizationId: ORG_A });
+    db.expect(/SELECT .* FROM `mv_aad_orders`/)
       .inTransaction()
       .returnsRows({
         uuid: row.uuid,
@@ -700,14 +752,24 @@ describe('WS3b2 bulk tenant move: page transactions', () => {
     db.assertComplete();
     expect(result.moved).toBe(1);
 
-    const update = db.calls.find((call) =>
-      call.sql.includes('UPDATE `mv_aad_orders`'),
+    expect(
+      db.calls.some((call) => call.sql.includes('UPDATE `mv_aad_orders`')),
+    ).toBe(false);
+    const insert = db.calls
+      .filter((call) => call.sql.includes('INSERT INTO `mv_aad_orders`'))
+      .at(-1)!;
+    const inserted = insertRow(insert);
+    expect(inserted.organizationId).toBe(ORG_B);
+    const deletion = db.calls.find((call) =>
+      call.sql.includes('DELETE FROM `mv_aad_orders`'),
     )!;
-    expect(update.sql).toContain('`organizationId` =');
+    expect(deletion.sql).toContain('`_ydb_envelope` = $envelope_cas');
+    expect(
+      placeholderNames(deletion.sql, 'organizationId').length,
+    ).toBeGreaterThan(0);
     const moved: Record<string, any> = {
-      ...setRow(update),
+      ...inserted,
       uuid: row.uuid,
-      organizationId: ORG_B,
     };
     // Reading the rewritten row with AAD = the target FK must authenticate;
     // using the source FK would fail the authenticated provider.

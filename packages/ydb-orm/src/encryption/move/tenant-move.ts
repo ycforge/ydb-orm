@@ -129,6 +129,8 @@ export interface YdbTenantMoveRowDeps {
     pkFilter: Record<string, unknown>;
     casOldEnvelope: Uint8Array | null;
     previousTenantPk: string | undefined;
+    /** Full selected source row; required for a PK-resident rekey. */
+    sourceRow: Record<string, unknown>;
     options?: QueryOptions;
   }): Promise<void>;
   /** True for CAS/transient/TEK-claim failures that allow a fresh retry. */
@@ -178,8 +180,12 @@ function invalid(detail: string, context?: Record<string, string>): never {
   );
 }
 
-/** Storage-to-entity conversion of one AAD column (enum ordinal -> label). */
-function entityFacingAadValue(
+/**
+ * Storage-to-entity conversion of one AAD column, matching hydration exactly:
+ * enum ordinals become labels; `@YdbJson` Utf8 text is parsed; native
+ * `Json`/`JsonDocument` values are already decoded and stay untouched.
+ */
+export function entityFacingAadValue(
   entityClass: typeof YdbBaseEntity,
   meta: YdbEntityMetadata,
   key: string,
@@ -200,6 +206,8 @@ function entityFacingAadValue(
     }
     return value;
   }
+  const dbType = meta.schema[key];
+  if (dbType === 'Json' || dbType === 'JsonDocument') return value;
   if (meta.jsonColumns.includes(key) && typeof value === 'string') {
     try {
       return JSON.parse(value) as unknown;
@@ -714,6 +722,7 @@ export class YdbTenantMoveRows {
         pkFilter,
         casOldEnvelope: oldEnvelope,
         previousTenantPk: stored?.tenantPkValue,
+        sourceRow: row,
         ...(options !== undefined ? { options } : {}),
       });
       return {

@@ -5007,6 +5007,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
             : null,
         previousTenantPk: stored?.tenantPkValue,
         ...(guard !== undefined ? { guard } : {}),
+        sourceRow: row,
       });
     } finally {
       writer.release(plan);
@@ -5081,6 +5082,8 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     previousTenantPk: string | undefined;
     /** Complete original predicate, enforced atomically with the write. */
     guard?: YdbWherePredicate;
+    /** Full source row; required when a rekey must insert the destination. */
+    sourceRow?: Record<string, any>;
   }): Promise<Record<string, any>> {
     const meta = this.getMeta();
     const pkFields = this.getPkFields(meta);
@@ -5170,6 +5173,9 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
           { entity: this.entityClass.name },
         );
       }
+      // YDB cannot UPDATE a primary-key column: move by inserting the
+      // destination row and deleting the source, atomically.
+      return this.executeEnvelopeRekey(input, data, newPkFilter);
     }
 
     const guardClause = input.guard
@@ -5234,6 +5240,151 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         .join(', ');
       throw new Error(
         `Entity ${this.entityClass.name} with ${pkDescription} not found — nothing to update`,
+      );
+    }
+    return raw;
+  }
+
+  /**
+   * PK-resident tenant move: insert the rewritten destination row and delete
+   * the source row under the original predicate and CAS in the caller's
+   * transaction (YDB rejects `UPDATE ... SET` on PK columns).
+   */
+  private async executeEnvelopeRekey(
+    input: {
+      writer: YdbEnvelopeWriter;
+      plan: YdbEnvelopeWritePlan;
+      args: {
+        entityValues: Record<string, any>;
+        pkFilter: Record<string, any>;
+        relationValues: ReadonlyMap<string, unknown>;
+        suppressed: ReadonlySet<string>;
+        dbSchema: Record<string, YdbPrimitive>;
+        tableName: string;
+        options?: QueryOptions;
+      };
+      db: YdbExecutor;
+      casOldEnvelope: Uint8Array | null | undefined;
+      previousTenantPk: string | undefined;
+      guard?: YdbWherePredicate;
+      sourceRow?: Record<string, any>;
+    },
+    data: Record<string, any>,
+    newPkFilter: Record<string, unknown>,
+  ): Promise<Record<string, any>> {
+    const meta = this.getMeta();
+    const pkFields = this.getPkFields(meta);
+    const { args, db, sourceRow } = input;
+    if (!sourceRow) {
+      throw new YdbEncryptionError(
+        'ENCRYPTION_MODE_INVALID',
+        `tenant move rekey of ${this.entityClass.name} requires the complete source row`,
+        { entity: this.entityClass.name },
+      );
+    }
+
+    // The source row carries storage values for untouched columns; encrypted
+    // fields come from the immutable plan (every field is re-encrypted by a
+    // move). Patched/entity-facing values override the source.
+    const encrypted = new Set(
+      meta.encryptedFields.map((field) => field.propertyKey),
+    );
+    const merged: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(sourceRow)) {
+      if (encrypted.has(key)) continue;
+      merged[key] = value;
+    }
+    for (const [key, value] of Object.entries(data)) merged[key] = value;
+    for (const [key, value] of args.relationValues) merged[key] = value;
+
+    const columns = this.orderColumns(
+      Object.keys(merged).filter(
+        (key) => Object.hasOwn(args.dbSchema, key) && merged[key] !== undefined,
+      ),
+    );
+    const insertNames = columns.map((_column, index) => `i${index}`);
+    const insertSql =
+      `INSERT INTO ${quoteIdentifier(args.tableName)} ` +
+      `(${columns.map(quoteIdentifier).join(', ')}) VALUES ` +
+      `(${insertNames.map((name) => `$${name}`).join(', ')})`;
+    const insert = db([insertSql] as unknown as TemplateStringsArray);
+    const enums = getYdbEnumMetadata(this.entityClass);
+    columns.forEach((key, index) => {
+      let value: unknown;
+      if (args.relationValues.has(key)) {
+        value = args.relationValues.get(key);
+      } else if (Object.hasOwn(data, key)) {
+        const enumMeta = enums.find((item) => item.propertyKey === key);
+        value = this.convertEnumOut(data[key], enumMeta);
+        value = this.convertJsonOut(key, value);
+      } else {
+        // Raw storage value from the selected source row.
+        value = merged[key];
+      }
+      insert.parameter(
+        insertNames[index],
+        mapToYdb(args.dbSchema[key], value, key),
+      );
+    });
+    await this.executeQuery(insert, args.options);
+
+    const sourceWhere = input.guard
+      ? input.guard.whereClause.replace(/^WHERE /, '')
+      : pkFields
+          .map((field, index) => `${quoteIdentifier(field)} = $r${index}`)
+          .join(' AND ');
+    let deleteSql = `DELETE FROM ${quoteIdentifier(args.tableName)} WHERE ${sourceWhere}`;
+    if (input.casOldEnvelope === null) {
+      deleteSql += ` AND ${quoteIdentifier(ENVELOPE_COLUMN)} IS NULL`;
+    } else if (input.casOldEnvelope !== undefined) {
+      deleteSql += ` AND ${quoteIdentifier(ENVELOPE_COLUMN)} = $envelope_cas`;
+    }
+    deleteSql += ` RETURNING ${pkFields.map(quoteIdentifier).join(', ')}`;
+    const deletion = db([deleteSql] as unknown as TemplateStringsArray);
+    if (input.guard) {
+      this.bindNormalizedParams(
+        deletion,
+        input.guard.values,
+        input.guard.keys,
+        input.guard.dbSchema,
+        input.guard.fields,
+      );
+    } else {
+      pkFields.forEach((field, index) => {
+        deletion.parameter(
+          `r${index}`,
+          mapToYdb(args.dbSchema[field], args.pkFilter[field], field),
+        );
+      });
+    }
+    if (input.casOldEnvelope !== undefined && input.casOldEnvelope !== null) {
+      deletion.parameter(
+        'envelope_cas',
+        mapToYdb('Bytes', input.casOldEnvelope, ENVELOPE_COLUMN),
+      );
+    }
+    const deleted = await this.executeQuery<Record<string, any>[][]>(
+      deletion,
+      args.options,
+    );
+    if (!deleted[0]?.length) {
+      if (input.casOldEnvelope !== undefined) {
+        throw new EnvelopeCasConflictError();
+      }
+      throw new Error(
+        `Entity ${this.entityClass.name} not found — nothing to update`,
+      );
+    }
+
+    const raw = await this.selectPhysicalRowByPk(
+      db,
+      newPkFilter,
+      args.dbSchema,
+      args.options,
+    );
+    if (!raw) {
+      throw new Error(
+        `Entity ${this.entityClass.name} destination row not found after move`,
       );
     }
     return raw;
@@ -6691,6 +6842,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
           db: input.db,
           casOldEnvelope: input.casOldEnvelope,
           previousTenantPk: input.previousTenantPk,
+          sourceRow: input.sourceRow,
         });
       },
       isRetryable: (error) =>
