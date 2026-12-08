@@ -26,6 +26,7 @@ import {
   restoreEntityRuntime,
   snapshotEntityRuntime,
   requestEntitiesForApp,
+  type YdbEncryptionRuntime,
   type YdbEntityAppScope,
   claimEntitiesForScopeWithTracking,
 } from '@ycforge/ydb-orm/internal';
@@ -37,6 +38,11 @@ import {
 } from '@ycforge/ydb-orm';
 import { releaseEntitiesFromScope, type YdbOrmScope } from '@ycforge/ydb-orm';
 import { getOrCreateRepository } from '@ycforge/ydb-orm';
+import {
+  addEncryptionEntity,
+  removeEncryptionEntities,
+} from './encryption/encryption-entities.js';
+import { getEncryptionRuntimeToken } from './encryption/encryption.tokens.js';
 
 /**
  * Provider that, on module initialization, wires the executor and the
@@ -65,6 +71,7 @@ export function createActiveRecordEntityProvider(
       ormScope?: YdbOrmScope,
       coreCleanup?: () => Promise<void>,
       cacheProvider?: YdbQueryCacheProvider,
+      encryptionRuntime?: YdbEncryptionRuntime,
     ) => {
       let runtimeSnapshot: ReturnType<typeof snapshotEntityRuntime> | undefined;
       let newlyClaimed: ReturnType<typeof claimEntitiesForScopeWithTracking> =
@@ -80,11 +87,39 @@ export function createActiveRecordEntityProvider(
           requestEntitiesForApp(entityScope, [entityClass]);
         }
 
-        // Validate BEFORE binding to the scope: an invalid entity gets no
-        // executor/providers and leaves no ownership behind (#199 + atomicity).
+        // Snapshot BEFORE attaching the encryption runtime/config: a failed
+        // validation must leave no trace (existing atomic rollback contract).
+        runtimeSnapshot = snapshotEntityRuntime(entityClass);
+
+        // Envelope encryption (contract K.2): attach the scope runtime and the
+        // entity's resolved effective config before metadata validation, so
+        // missing providers/bindings fail bootstrap with the encryption
+        // error codes instead of failing later on the first write/read.
+        const resolvedEncryptionConfig =
+          encryptionRuntime?.getEntityConfig(entityClass);
+        if (encryptionRuntime && resolvedEncryptionConfig) {
+          getEntityRuntime(entityClass).encryption = {
+            runtime: encryptionRuntime,
+            config: resolvedEncryptionConfig,
+          };
+        }
+
+        // Legacy providers supplied through `encryption.legacy.*` are the
+        // effective source when no top-level provider is configured (C.1);
+        // the runtime already normalized them.
+        const effectiveEncryptionProvider =
+          encryptionRuntime?.options?.legacy?.encryptionProvider ??
+          encryptionProvider;
+        const effectiveBlindIndexProvider =
+          encryptionRuntime?.options?.legacy?.blindIndexProvider ??
+          blindIndexProvider;
+
         const issues = validateEntityMetadataIssues(entityClass, {
-          encryptionProviderConfigured: Boolean(encryptionProvider),
-          blindIndexProviderConfigured: Boolean(blindIndexProvider),
+          encryptionProviderConfigured: Boolean(effectiveEncryptionProvider),
+          blindIndexProviderConfigured: Boolean(effectiveBlindIndexProvider),
+          ...(resolvedEncryptionConfig !== undefined
+            ? { resolvedEncryptionConfig }
+            : {}),
         });
         if (issues.length) {
           throw new Error(
@@ -103,10 +138,12 @@ export function createActiveRecordEntityProvider(
           newlyClaimed = claimEntitiesForScopeWithTracking(ormScope, [
             entityClass,
           ]);
+          if (encryptionRuntime) {
+            // The manager of this configuration receives the entity list by
+            // reference; forFeature runs after the manager was constructed.
+            addEncryptionEntity(ormScope, entityClass);
+          }
         }
-
-        // Snapshot of the runtime configuration for atomic rollback on error.
-        runtimeSnapshot = snapshotEntityRuntime(entityClass);
 
         const runtime = getEntityRuntime(entityClass);
         runtime.uuidGenerator = opts.uuidVersion === 'v4' ? uuidv4 : uuidv7;
@@ -121,8 +158,8 @@ export function createActiveRecordEntityProvider(
         // them (tests, hot-restart) must not leave the previous
         // configuration's providers behind — undefined resets the previous
         // value.
-        entityClass.setEncryptionProvider(encryptionProvider);
-        entityClass.setBlindIndexProvider(blindIndexProvider);
+        entityClass.setEncryptionProvider(effectiveEncryptionProvider);
+        entityClass.setBlindIndexProvider(effectiveBlindIndexProvider);
         entityClass.setValidationProvider(validationProvider);
         entityClass.setCacheProvider(
           cacheProvider ?? opts.cacheProvider ?? opts.cache?.provider,
@@ -139,6 +176,10 @@ export function createActiveRecordEntityProvider(
         }
         if (ormScope && newlyClaimed.length > 0) {
           releaseEntitiesFromScope(ormScope, newlyClaimed);
+          removeEncryptionEntities(
+            ormScope,
+            newlyClaimed as (typeof YdbBaseEntity)[],
+          );
         }
         // A forFeature failure happens after the driver and executor already
         // exist and the connection name is claimed. Release the whole
@@ -171,6 +212,10 @@ export function createActiveRecordEntityProvider(
       { token: getCoreCleanupToken(connectionName), optional: true },
       {
         token: getScopedToken(YDB_CACHE_PROVIDER, connectionName),
+        optional: true,
+      },
+      {
+        token: getEncryptionRuntimeToken(connectionName),
         optional: true,
       },
     ],
