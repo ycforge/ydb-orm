@@ -1958,7 +1958,101 @@ describe('YdbJobRunner', () => {
     // Omitted findings keep the scan dirty: the job fails instead of completing.
     expect(result.state).toBe('failed');
     expect(result.error?.code).toBe('ENCRYPTION_PROVIDER_MIGRATION_INCOMPLETE');
+    // The report states the loss even though no retained issue is left.
+    expect(result.verification?.issues).toEqual([]);
+    expect(result.verification?.coverageLimitations).toContain(
+      'Verification omitted 3 finding(s) to stay within the persisted state bound.',
+    );
     expect(db.calls.some((call) => COMPLETE_UPDATE.test(call.sql))).toBe(false);
+  });
+
+  it('reports the omitted finding count on a resumed compacted scan', async () => {
+    const { db, store } = createStore();
+    const omitted = encodeVerificationProgress({
+      checkpointFingerprint: verificationCheckpointFingerprint(CHECKPOINT),
+      cursor: 'page-2',
+      complete: false,
+      clean: false,
+      checkedRows: 2,
+      okRows: 0,
+      issues: [],
+      omittedIssues: 2,
+      coverageLimitations: ['raw SQL rows are outside this proof'],
+    });
+
+    db.expect(SELECT_JOB)
+      .outsideTransaction()
+      .returnsRows(
+        jobRow({
+          state: 'running',
+          checkpoint: CHECKPOINT,
+          fencing_token: 1n,
+          verification_state: omitted,
+        }),
+      );
+    db.expect(SELECT_JOB)
+      .inTransaction()
+      .returnsRows(
+        jobRow({
+          state: 'running',
+          checkpoint: CHECKPOINT,
+          fencing_token: 1n,
+          verification_state: omitted,
+        }),
+      );
+    db.expect(CLAIM_UPDATE).inTransaction().returnsRows({ fencing_token: 2n });
+    db.expect(SELECT_JOB)
+      .inTransaction()
+      .returnsRows(
+        jobRow({
+          state: 'running',
+          checkpoint: CHECKPOINT,
+          fencing_token: 2n,
+          lease_owner: 'worker-1',
+        }),
+      );
+    db.expect(TERMINAL_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
+    db.expect(VERIFY_STATE_UPDATE)
+      .inTransaction()
+      .returnsRows({ job_id: 'job-1' });
+
+    const cursors: Array<string | undefined> = [];
+    const runner = new YdbJobRunner({
+      store,
+      timers: silentTimers,
+      generateWorkerId: () => 'worker-1',
+    });
+    const result = await runner.run({
+      jobId: 'job-1',
+      checkpointColumns: CHECKPOINT_COLUMNS,
+      maxVerificationPages: 1,
+      handler: {
+        runBatch: () => Promise.resolve({ done: true }),
+        verify: (input) => {
+          cursors.push(input.verificationCheckpoint);
+          return Promise.resolve(
+            cleanVerification({
+              checkedRows: 1,
+              okRows: 1,
+              complete: false,
+              checkpoint: 'page-3',
+            }),
+          );
+        },
+      },
+    });
+
+    db.assertComplete();
+    // The compacted scan resumes from its persisted cursor...
+    expect(cursors).toEqual(['page-2']);
+    expect(result.state).toBe('running');
+    // ...and the report distinguishes it from a genuinely clean scan: every
+    // retained finding is gone, but the omitted count is still stated.
+    expect(result.verification?.issues).toEqual([]);
+    expect(result.verification?.coverageLimitations).toEqual([
+      'raw SQL rows are outside this proof',
+      'Verification omitted 2 finding(s) to stay within the persisted state bound.',
+    ]);
   });
 
   it('resumes a verification scan across run() calls from the persisted cursor', async () => {

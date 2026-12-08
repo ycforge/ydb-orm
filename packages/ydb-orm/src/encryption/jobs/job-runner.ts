@@ -154,6 +154,15 @@ function isLeaseOrStateError(error: unknown): boolean {
   );
 }
 
+/**
+ * Coverage note for findings that did not fit the persisted verification
+ * state. It is derived on every report so an omission is always visible, even
+ * when the compacted record retained no finding at all.
+ */
+function omittedFindingsNote(count: number): string {
+  return `Verification omitted ${count} finding(s) to stay within the persisted state bound.`;
+}
+
 function resolvePositiveMs(
   value: number | undefined,
   fallback: number,
@@ -618,12 +627,22 @@ export class YdbJobRunner {
         ? input.progress
         : fresh();
 
-    const report = (): YdbEncryptionVerification => ({
-      checkedRows: progress.checkedRows,
-      okRows: progress.okRows,
-      issues: progress.issues,
-      coverageLimitations: progress.coverageLimitations,
-    });
+    const report = (): YdbEncryptionVerification => {
+      const coverageLimitations = [...progress.coverageLimitations];
+      const omitted = progress.omittedIssues ?? 0;
+      if (omitted > 0) {
+        // A compacted scan can return no retained finding at all: the note is
+        // the only difference between it and a genuinely clean report.
+        const note = omittedFindingsNote(omitted);
+        if (!coverageLimitations.includes(note)) coverageLimitations.push(note);
+      }
+      return {
+        checkedRows: progress.checkedRows,
+        okRows: progress.okRows,
+        issues: progress.issues,
+        coverageLimitations,
+      };
+    };
     const outcome = (): {
       report: YdbEncryptionVerification;
       complete: boolean;
