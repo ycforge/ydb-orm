@@ -7,6 +7,7 @@ import {
   YdbBaseEntity,
   YdbCache,
   YdbEncrypted,
+  YdbSecurityAAD,
   InMemoryQueryCache,
   configureEntities,
   getEntityOrmScope,
@@ -44,6 +45,20 @@ class CachedLazySecret extends YdbBaseEntity {
   declare uuid: Uuid;
 
   @YdbEncrypted({ lazy: true, blindIndex: false })
+  declare secret: string;
+}
+
+@YdbEntity('qc_override_secrets')
+@YdbCache(60_000)
+class CachedOverrideSecret extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  declare uuid: Uuid;
+
+  @YdbSecurityAAD()
+  @YdbColumn('Utf8')
+  declare tenant: Utf8;
+
+  @YdbEncrypted({ aadOverride: 'pin', blindIndex: false })
   declare secret: string;
 }
 
@@ -107,12 +122,13 @@ function configure(executor: unknown, cache: InMemoryQueryCache): void {
 }
 
 afterEach(() => {
-  for (const entity of [CachedSecret, CachedLazySecret]) {
+  for (const entity of [CachedSecret, CachedLazySecret, CachedOverrideSecret]) {
     const scope = getEntityOrmScope(entity);
     if (scope) releaseEntitiesFromScope(scope, [entity]);
     entity.setExecutor(undefined);
     entity.setEncryptionProvider(undefined);
     entity.setBlindIndexProvider(undefined);
+    entity.setCacheProvider(undefined);
   }
 });
 
@@ -268,6 +284,54 @@ describe('query cache keeps raw ciphertext rows (WS0)', () => {
 
     await expect(
       CachedSecret.find({ uuid: ID }, { cache: { ttlMs: 60_000 } }),
+    ).rejects.toMatchObject({ code: 'ENCRYPTION_CACHE_INVALID' });
+    db.assertComplete();
+  });
+});
+
+describe('query cache binding-column applicability', () => {
+  it('projected aadOverride field omits AAD columns and still hits the cache', async () => {
+    const db = createScriptedExecutor();
+    const cache = new InMemoryQueryCache();
+    // This fixture intentionally uses a non-PK AAD column to prove that
+    // `aadOverride` projections do not require it. Validation normally rejects
+    // such metadata, so bind the runtime directly instead of configureEntities.
+    CachedOverrideSecret.setExecutor(db.executor);
+    CachedOverrideSecret.setEncryptionProvider(
+      new RecordingEncryptionProvider(),
+    );
+    CachedOverrideSecret.setCacheProvider(cache);
+
+    // The projection intentionally omits `tenant` (the AAD column) because the
+    // field carries an explicit aadOverride; PK identity is still present.
+    db.expect('SELECT').returnsRows({ uuid: ID, secret: CIPHERTEXT });
+    const miss = await CachedOverrideSecret.find(
+      { uuid: ID },
+      { select: ['uuid', 'secret'], cache: { ttlMs: 60_000 } },
+    );
+    expect(miss?.secret).toBe(SECRET);
+
+    const hit = await CachedOverrideSecret.find(
+      { uuid: ID },
+      { select: ['uuid', 'secret'], cache: { ttlMs: 60_000 } },
+    );
+    expect(hit?.secret).toBe(SECRET);
+    expect(cache.stats().hits).toBe(1);
+    db.assertComplete();
+  });
+
+  it('a corrupt lazy cache hit fails ENCRYPTION_CACHE_INVALID at the boundary', async () => {
+    const db = createScriptedExecutor();
+    const cache = new InMemoryQueryCache();
+    configure(db.executor, cache);
+
+    db.expect('SELECT').returnsRows({ uuid: ID, secret: CIPHERTEXT });
+    await CachedLazySecret.find({ uuid: ID }, { cache: { ttlMs: 60_000 } });
+
+    entryForRow(cache, ID)!.value = [{ uuid: ID, secret: 'plaintext-leak' }];
+
+    await expect(
+      CachedLazySecret.find({ uuid: ID }, { cache: { ttlMs: 60_000 } }),
     ).rejects.toMatchObject({ code: 'ENCRYPTION_CACHE_INVALID' });
     db.assertComplete();
   });

@@ -2350,19 +2350,31 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
   private assertCachedRowsDecryptable(rows: Record<string, any>[]): void {
     if (!this.getEncryptionProvider()) return;
     const meta = this.getMeta();
-    const decryptable = meta.encryptedFields.filter((ef) => !ef.lazy);
-    if (!decryptable.length) return;
+    if (!meta.encryptedFields.length) return;
 
-    const bindingColumns = [...this.getPkFields(meta), ...meta.aadFields];
+    const pkColumns = this.getPkFields(meta);
     for (const row of rows) {
-      const present = decryptable.filter(
+      // Complete record identity is always required: it authenticates every
+      // cached ciphertext regardless of field-level AAD overrides.
+      for (const column of pkColumns) {
+        if (!Object.hasOwn(row, column)) {
+          throw new YdbEncryptionError(
+            'ENCRYPTION_CACHE_INVALID',
+            `cached row for table "${meta.tableName}" is missing the binding column "${column}"`,
+            { table: meta.tableName, column },
+          );
+        }
+      }
+
+      // Ciphertext type is validated for lazy fields too: a lazy hit is still
+      // decrypted later from the cached raw row, so a plaintext leak must fail
+      // at the cache boundary.
+      const present = meta.encryptedFields.filter(
         (ef) =>
           Object.hasOwn(row, ef.propertyKey) &&
           row[ef.propertyKey] !== null &&
           row[ef.propertyKey] !== undefined,
       );
-      if (!present.length) continue;
-
       for (const ef of present) {
         if (!(row[ef.propertyKey] instanceof Uint8Array)) {
           throw new YdbEncryptionError(
@@ -2378,13 +2390,18 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         }
       }
 
-      for (const column of bindingColumns) {
-        if (!Object.hasOwn(row, column)) {
-          throw new YdbEncryptionError(
-            'ENCRYPTION_CACHE_INVALID',
-            `cached row for table "${meta.tableName}" is missing the binding column "${column}"`,
-            { table: meta.tableName, column },
-          );
+      // Security AAD columns are required only for a present field that does
+      // not carry an explicit aadOverride (projections intentionally omit them
+      // for overridden fields).
+      if (present.some((ef) => ef.aadOverride === undefined)) {
+        for (const column of meta.aadFields) {
+          if (!Object.hasOwn(row, column)) {
+            throw new YdbEncryptionError(
+              'ENCRYPTION_CACHE_INVALID',
+              `cached row for table "${meta.tableName}" is missing the binding column "${column}"`,
+              { table: meta.tableName, column },
+            );
+          }
         }
       }
     }
