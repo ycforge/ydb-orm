@@ -93,6 +93,31 @@ function emptyStatus(): YdbEncryptionStatus {
   };
 }
 
+function rotationStatus(mode: 'full' | 'per-tenant' = 'full') {
+  return {
+    ...emptyStatus(),
+    keyspaces: [
+      {
+        name: 'public',
+        keysTable: 'public_tenant_keys',
+        tekId: 'tek-1',
+        currentVersion: '1',
+        latestVersion: '1',
+        versions: [],
+      },
+    ],
+    entities: [
+      {
+        entityName: 'order',
+        tableName: 'orders',
+        mode,
+        eekLifetime: 'persistent',
+        tenantBinding: 'public',
+      },
+    ],
+  };
+}
+
 function completedResult(
   overrides: Partial<YdbEncryptionJobRunResult> = {},
 ): YdbEncryptionJobRunResult {
@@ -635,7 +660,9 @@ describe('encryption:tek:rotate / mek:rewrap / eek:rotate', () => {
   it('maps rotation flags and closes a 0600 escrow file', async () => {
     const dir = tempDir();
     const output = join(dir, 'eek.jsonl');
-    const manager = createMockManager();
+    const manager = createMockManager({
+      status: jest.fn(async () => rotationStatus()),
+    });
     const captured = capture();
 
     const code = await runEncryptionCommand(
@@ -672,7 +699,9 @@ describe('encryption:tek:rotate / mek:rewrap / eek:rotate', () => {
   });
 
   it('dry-run of rotation creates nothing', async () => {
-    const manager = createMockManager();
+    const manager = createMockManager({
+      status: jest.fn(async () => rotationStatus()),
+    });
     const captured = capture();
 
     const code = await runEncryptionCommand(
@@ -697,6 +726,30 @@ describe('encryption:tek:rotate / mek:rewrap / eek:rotate', () => {
     expect(report.dryRun).toBe(true);
     expect(report.statements.length).toBeGreaterThan(0);
     expect(report.plan.join('\n')).toContain('tables touched:');
+  });
+
+  it('rejects an invalid strategy for the keyspace mode in dry-run and execution', async () => {
+    for (const dryRun of [true, false]) {
+      const manager = createMockManager({
+        status: jest.fn(async () => rotationStatus('per-tenant')),
+      });
+      const captured = capture();
+      const argv = [
+        'encryption:tek:rotate',
+        '--keyspace',
+        'public',
+        '--tenant',
+        TENANT,
+        '--strategy',
+        'rewrap-eek',
+        ...(dryRun ? ['--dry-run'] : []),
+      ];
+
+      await expect(
+        runEncryptionCommand(parseArgs(argv), deps(manager, captured.io)),
+      ).rejects.toThrow(/rewrap-eek is only valid for mode "full"/);
+      expect(manager.rotateTek).not.toHaveBeenCalled();
+    }
   });
 
   it('maps mek:rewrap filters', async () => {
@@ -844,6 +897,48 @@ describe('encryption:tenant:move', () => {
       complete: false,
     });
     expect(captured.stdout.join('\n')).toContain('not persisted');
+  });
+
+  it('keeps a streamed move non-resumable even with a pending checkpoint', async () => {
+    const dir = tempDir();
+    const file = join(dir, 'moves.jsonl');
+    writeFileSync(
+      file,
+      `${JSON.stringify({
+        from: { name: 'public', primaryKeyValue: PK },
+        to: { name: 'public', primaryKeyValue: PK },
+      })}\n`,
+    );
+    const manager = createMockManager({
+      moveTenant: jest.fn(async () =>
+        handle(
+          completedResult({
+            kind: 'moveTenant',
+            state: 'pending',
+            checkpoint: '["pk:v1",[["id","Uuid","SENTINEL-MOVE-PK"]]]',
+          }),
+        ),
+      ),
+    });
+    const captured = capture();
+
+    await runEncryptionCommand(
+      parseArgs([
+        'encryption:tenant:move',
+        '--entity',
+        'order',
+        '--tenants-file',
+        file,
+        '--json',
+      ]),
+      deps(manager, captured.io),
+    );
+
+    const report = jsonOf(captured);
+    expect(report.job.resumable).toBe(false);
+    expect(report.job.checkpointPresent).toBe(true);
+    expect(report.moveSource.resumable).toBe(false);
+    expect(captured.stdout.join('\n')).not.toContain('SENTINEL-MOVE-PK');
   });
 });
 
@@ -1397,6 +1492,7 @@ describe('encryption:verify incomplete budget', () => {
     expect(report.exitCode).toBe(3);
     expect(report.verification.complete).toBe(false);
     expect(captured.stderr.join('\n')).toContain('Verification is incomplete');
+    expect(captured.stderr.join('\n')).not.toContain('resume from');
   });
 });
 
@@ -1560,31 +1656,34 @@ describe('CLI-safe job reports', () => {
 });
 
 describe('encryption:job:run reattachment guards', () => {
-  it('rejects --tenants-file for a non-createMissingTek job', async () => {
+  it('rejects unsupported resume-source flags before dry-run and execution', async () => {
     const dir = tempDir();
     const file = join(dir, 'tenants.jsonl');
     writeFileSync(
       file,
       `${JSON.stringify({ name: 'public', primaryKeyValue: PK })}\n`,
     );
-    const manager = createMockManager({
-      jobStatus: jest.fn(async () => jobStatus({ kind: 'rotateTek' })),
-    });
-    const captured = capture();
+    for (const dryRun of [true, false]) {
+      const manager = createMockManager({
+        jobStatus: jest.fn(async () => jobStatus({ kind: 'rotateTek' })),
+      });
+      const captured = capture();
 
-    await expect(
-      runEncryptionCommand(
-        parseArgs([
-          'encryption:job:run',
-          '--job',
-          'job-1',
-          '--tenants-file',
-          file,
-        ]),
-        deps(manager, captured.io),
-      ),
-    ).rejects.toThrow(/only supported when resuming a createMissingTek job/);
-    expect(manager.getJobHandle).not.toHaveBeenCalled();
+      await expect(
+        runEncryptionCommand(
+          parseArgs([
+            'encryption:job:run',
+            '--job',
+            'job-1',
+            '--tenants-file',
+            file,
+            ...(dryRun ? ['--dry-run'] : []),
+          ]),
+          deps(manager, captured.io),
+        ),
+      ).rejects.toThrow(/only supported when resuming a createMissingTek job/);
+      expect(manager.getJobHandle).not.toHaveBeenCalled();
+    }
   });
 
   it('reattaches --from-entity TEK creation through the stable source id', async () => {
@@ -1655,8 +1754,34 @@ describe('streamed source bounds', () => {
       message = (error as Error).message;
     }
 
-    expect(message).toContain('exceeds the 65536-character record bound');
+    expect(message).toContain('exceeds the 65536-byte record bound');
     expect(message).not.toContain('xxxxxxxxxx');
+  });
+
+  it('rejects an oversized whitespace-only record without buffering it', async () => {
+    const dir = tempDir();
+    const file = join(dir, 'tenants.jsonl');
+    writeFileSync(
+      file,
+      `${' '.repeat(65537)}
+`,
+    );
+    const manager = createMockManager();
+    const captured = capture();
+
+    await expect(
+      runEncryptionCommand(
+        parseArgs([
+          'encryption:tek:create',
+          '--keyspace',
+          'public',
+          '--tenants-file',
+          file,
+          '--dry-run',
+        ]),
+        deps(manager, captured.io),
+      ),
+    ).rejects.toThrow(/exceeds the 65536-byte record bound/);
   });
 
   it('rejects a stream larger than the configured identity budget', async () => {

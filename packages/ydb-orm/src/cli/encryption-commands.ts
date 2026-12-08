@@ -15,7 +15,6 @@
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import path from 'node:path';
-import { createInterface } from 'node:readline';
 import type { YdbBaseEntity } from '../entity/base-entity.js';
 import type { YdbExecutor } from '../core/interfaces.js';
 import { quoteIdentifier } from '../core/sql-utils.js';
@@ -42,6 +41,8 @@ import {
   type YdbKeysetColumn,
 } from '../encryption/jobs/keyset.js';
 import { DEFAULT_ENCRYPTION_JOB_TABLE } from '../encryption/config/ydb-encryption-options.js';
+import type { YdbEncryptionMode } from '../encryption/config/ydb-encryption-options.js';
+import { assertRotationMode } from '../encryption/jobs/job-store.js';
 import { YdbJsonlRetiredEekSink } from '../encryption/escrow/jsonl-sink.js';
 import type { YdbArchivalEscrowSinkOptions } from '../encryption/escrow/jsonl-sink.js';
 import type { YdbRetiredEekSink } from '../encryption/escrow/retired-eek.js';
@@ -213,27 +214,65 @@ export function entityDiscoverySourceId(
   return `cli:from-entity:${keyspace}:${entity}`;
 }
 
-/** Reads one JSONL file line by line with bounded memory (never echoes it). */
+/**
+ * Reads one JSONL file without buffering an over-long record.
+ *
+ * Chunks are scanned for newlines and accumulated as raw UTF-8 bytes; the
+ * 64 KiB bound is enforced as bytes arrive, so a whitespace-only or unterminated
+ * record can never force an unbounded buffer before the check.
+ */
 async function* readJsonlLines(file: string): AsyncGenerator<string> {
   let stream: ReturnType<typeof createReadStream>;
   try {
-    stream = createReadStream(file, { encoding: 'utf8' });
+    stream = createReadStream(file);
   } catch {
     throw new CliArgsError(`Cannot read --tenants-file: ${file}`);
   }
-  const lines = createInterface({ input: stream, crlfDelay: Infinity });
+  let parts: Buffer[] = [];
+  let size = 0;
   let lineNo = 0;
+  const completeLine = (): string => {
+    const buffer = Buffer.concat(parts, size);
+    parts = [];
+    size = 0;
+    const line = buffer.toString('utf8');
+    return line.endsWith('\r') ? line.slice(0, -1) : line;
+  };
+  const tooLong = (nextLine: number): never => {
+    throw new CliArgsError(
+      `--tenants-file ${file} line ${nextLine} exceeds the ` +
+        `${MAX_TENANTS_LINE_LENGTH}-byte record bound.`,
+    );
+  };
   try {
-    for await (const line of lines) {
-      lineNo += 1;
-      if (line.trim() === '') continue;
-      if (line.length > MAX_TENANTS_LINE_LENGTH) {
-        throw new CliArgsError(
-          `--tenants-file ${file} line ${lineNo} exceeds the ` +
-            `${MAX_TENANTS_LINE_LENGTH}-character record bound.`,
-        );
+    for await (const chunk of stream as AsyncIterable<Buffer>) {
+      let start = 0;
+      for (let index = 0; index < chunk.length; index += 1) {
+        if (chunk[index] !== 0x0a) continue;
+        const segment = chunk.subarray(start, index);
+        if (size + segment.length > MAX_TENANTS_LINE_LENGTH) {
+          tooLong(lineNo + 1);
+        }
+        parts.push(segment);
+        size += segment.length;
+        lineNo += 1;
+        const line = completeLine();
+        start = index + 1;
+        if (line.trim() !== '') yield line;
       }
-      yield line;
+      const rest = chunk.subarray(start);
+      if (size + rest.length > MAX_TENANTS_LINE_LENGTH) {
+        tooLong(lineNo + 1);
+      }
+      if (rest.length > 0) {
+        parts.push(rest);
+        size += rest.length;
+      }
+    }
+    if (size > 0) {
+      lineNo += 1;
+      const line = completeLine();
+      if (line.trim() !== '') yield line;
     }
   } catch (error) {
     if (error instanceof CliArgsError) throw error;
@@ -243,7 +282,6 @@ async function* readJsonlLines(file: string): AsyncGenerator<string> {
         (typeof code === 'string' ? ` (${code})` : ''),
     );
   } finally {
-    lines.close();
     stream.destroy();
   }
 }
@@ -336,8 +374,7 @@ function capTenantStream<T>(
     for await (const item of source) {
       count += 1;
       if (count > max) {
-        throw new YdbEncryptionError(
-          'ENCRYPTION_MODE_INVALID',
+        throw new CliArgsError(
           `${what} exceeds the ${max}-identity CLI bound; split it into ` +
             'separate jobs',
         );
@@ -361,8 +398,7 @@ export function discoverEntityTenants(
     const executor = deps.executor;
     const entities = deps.entities ?? [];
     if (!runtime || !executor) {
-      throw new YdbEncryptionError(
-        'ENCRYPTION_MODE_INVALID',
+      throw new CliArgsError(
         '--from-entity discovery requires an encryption runtime and executor',
       );
     }
@@ -476,18 +512,15 @@ export function openEscrowFile(deps: EncryptionCommandDeps): EscrowSinkOpener {
       const runtime = deps.runtime;
       const executor = deps.executor;
       if (!runtime || !executor) {
-        throw new YdbEncryptionError(
-          'ENCRYPTION_MODE_INVALID',
+        throw new CliArgsError(
           '--rewrap-provider requires an encryption runtime and executor',
         );
       }
       const master: YdbMasterKeyProvider | undefined =
         runtime.registry.master.get(options.rewrapProvider);
       if (!master) {
-        throw new YdbEncryptionError(
-          'ENCRYPTION_PROVIDER_NOT_REGISTERED',
+        throw new CliArgsError(
           `master provider "${options.rewrapProvider}" is not registered`,
-          { providerId: options.rewrapProvider },
         );
       }
       archival = {
@@ -666,18 +699,14 @@ async function runVerify(
           };
     if (next.complete) break;
     if (next.checkpoint === undefined || next.checkpoint === checkpoint) {
-      throw new YdbEncryptionError(
-        'ENCRYPTION_JOB_STATE_INVALID',
+      throw new CliArgsError(
         'verification did not make progress; rerun with a smaller --batch-size',
       );
     }
     checkpoint = next.checkpoint;
   }
   if (report === undefined) {
-    throw new YdbEncryptionError(
-      'ENCRYPTION_JOB_STATE_INVALID',
-      'verification produced no report',
-    );
+    throw new CliArgsError('verification produced no report');
   }
   // Issues always win (exit 2); an incomplete budget-limited scan is still not
   // clean, so it returns the resumable-job code instead of a false success.
@@ -690,7 +719,7 @@ async function runVerify(
   if (!report.complete) {
     io.stderr(
       'Verification is incomplete: the scan budget ended before every table ' +
-        'was read; rerun the command to resume from the reported checkpoint.',
+        'was read; this run is not clean.',
     );
   }
   emit(
@@ -751,12 +780,17 @@ async function readOnlyPlan(
         entity.tableName === filters.entity,
     )
   ) {
-    throw new YdbEncryptionError(
-      'ENCRYPTION_MODE_INVALID',
+    throw new CliArgsError(
       `entity "${filters.entity}" is not part of this encryption configuration`,
-      { entity: filters.entity },
     );
   }
+  return planFromStatus(status, statements);
+}
+
+function planFromStatus(
+  status: YdbEncryptionStatus,
+  statements: readonly string[],
+): ReadOnlyPlan {
   const tables = [
     ...new Set([
       ...status.keyspaces.map((keyspace) => keyspace.keysTable),
@@ -774,6 +808,42 @@ async function readOnlyPlan(
     ),
   ];
   return { tables, rowCounts, statements: [...statements], lines };
+}
+
+/**
+ * Read-only validation shared by `tek:rotate --dry-run` and execution:
+ * resolves the keyspace mode from the configured entities and applies the
+ * same create-time strategy constraint the manager enforces. The manager still
+ * revalidates while creating the job.
+ */
+async function validateRotationOperation(
+  deps: EncryptionCommandDeps,
+  keyspace: string,
+  strategy: CliArgs['strategy'],
+): Promise<ReadOnlyPlan> {
+  const status = await deps.manager.status({ keyspace });
+  const bound = status.entities.filter(
+    (entity) => entity.tenantBinding === keyspace,
+  );
+  if (bound.length === 0) {
+    throw new CliArgsError(
+      `keyspace "${keyspace}" is not referenced by any configured entity`,
+    );
+  }
+  const modes = [...new Set(bound.map((entity) => entity.mode))];
+  if (modes.length !== 1) {
+    throw new CliArgsError(
+      `keyspace "${keyspace}" is bound to entities with conflicting modes`,
+    );
+  }
+  assertRotationMode('rotateTek', strategy, modes[0] as YdbEncryptionMode);
+  return planFromStatus(status, [
+    `INSERT INTO "${deps.jobTableName ?? CLI_DEFAULT_JOB_TABLE}" (rotateTek job row)`,
+    `UPDATE <keys table of "${keyspace}"> (TEK pointer/version state)`,
+    strategy === 'rewrap-eek'
+      ? 'UPDATE rows: rewrap EEK envelopes only'
+      : 'UPDATE rows: re-encrypt field ciphertext',
+  ]);
 }
 
 function resolveTekCreateSource(
@@ -938,6 +1008,9 @@ async function runTekRotate(
       `--tenant identity belongs to keyspace "${tenant.name}", not "${keyspace}".`,
     );
   }
+  // Shared read-only validation: both --dry-run and execution resolve the
+  // keyspace mode and reject an invalid strategy before any write.
+  const summary = await validateRotationOperation(deps, keyspace, strategy);
   if (args.dryRun === true) {
     const plan = [
       `would create a rotateTek job for keyspace "${keyspace}"`,
@@ -950,14 +1023,6 @@ async function runTekRotate(
         ? [`archival rewrap provider: ${args.rewrapProvider}`]
         : []),
     ];
-    const jobTable = deps.jobTableName ?? CLI_DEFAULT_JOB_TABLE;
-    const summary = await readOnlyPlan(deps, { keyspace }, [
-      `INSERT INTO "${jobTable}" (rotateTek job row)`,
-      `UPDATE <keys table of "${keyspace}"> (TEK pointer/version state)`,
-      strategy === 'rewrap-eek'
-        ? 'UPDATE rows: rewrap EEK envelopes only'
-        : 'UPDATE rows: re-encrypt field ciphertext',
-    ]);
     plan.push(...summary.lines);
     emit(
       io,
@@ -1242,7 +1307,10 @@ async function runTenantMove(
     handle,
   });
   const exitCode = jobRunExitCode(result);
-  const report = toCliJobRunReport(result);
+  const jobReport = toCliJobRunReport(result);
+  // A streamed move has no persisted source, so the operation as a whole is
+  // not resumable even when the job row still has a checkpoint.
+  const report = fromFile ? { ...jobReport, resumable: false } : jobReport;
   const text = renderJobResultText(report);
   if (fromFile) {
     text.push(
@@ -1292,6 +1360,14 @@ async function runJobCommand(
   }
   const status = await deps.manager.jobStatus(jobId);
   const resumable = toCliJobStatus(status).resumable;
+  const hasTenantSource =
+    args.tenantsFile !== undefined || args.fromEntity !== undefined;
+  if (status.kind !== 'createMissingTek' && hasTenantSource) {
+    usageError(
+      '--tenants-file/--from-entity are only supported when resuming a ' +
+        `createMissingTek job (job "${jobId}" is ${status.kind}).`,
+    );
+  }
 
   if (args.dryRun === true) {
     const plan = [
@@ -1328,21 +1404,11 @@ async function runJobCommand(
     return 0;
   }
 
-  const hasTenantSource =
-    args.tenantsFile !== undefined || args.fromEntity !== undefined;
-  if (status.kind !== 'createMissingTek' && hasTenantSource) {
-    usageError(
-      '--tenants-file/--from-entity are only supported when resuming a ' +
-        `createMissingTek job (job "${jobId}" is ${status.kind}).`,
-    );
-  }
-
   let result: YdbEncryptionJobRunResult;
   if (status.kind === 'createMissingTek' && hasTenantSource) {
     const keyspace = status.keyspace;
     if (keyspace === undefined) {
-      throw new YdbEncryptionError(
-        'ENCRYPTION_JOB_STATE_INVALID',
+      throw new CliArgsError(
         `job "${jobId}" has no keyspace to reattach a tenant source to`,
       );
     }
@@ -1384,11 +1450,9 @@ async function runJobCommand(
         error instanceof YdbEncryptionError &&
         error.code === 'ENCRYPTION_JOB_STATE_INVALID'
       ) {
-        throw new YdbEncryptionError(
-          error.code,
-          `${error.message}; pass --tenants-file or --from-entity to resume a ` +
-            'streamed createMissingTek job from the CLI',
-          error.context,
+        throw new CliArgsError(
+          'this createMissingTek job has a streamed tenant source; pass ' +
+            '--tenants-file or --from-entity to resume it',
         );
       }
       throw error;
@@ -1439,11 +1503,9 @@ async function runTekLifecycle(
     });
     tekId ??= family?.tekId;
     if (tekId === undefined) {
-      throw new YdbEncryptionError(
-        'ENCRYPTION_KEY_NOT_FOUND',
-        `no TEK family was found for the selected tenant in keyspace "${keyspace}"; ` +
-          'pass --tek-id',
-        { keyspace },
+      throw new CliArgsError(
+        `no TEK family was found for the selected tenant in keyspace ` +
+          `"${keyspace}"; pass --tek-id`,
       );
     }
     if (
@@ -1452,10 +1514,8 @@ async function runTekLifecycle(
         (version) => version.version === tekVersion && version.tekId === tekId,
       )
     ) {
-      throw new YdbEncryptionError(
-        'ENCRYPTION_KEY_NOT_FOUND',
+      throw new CliArgsError(
         `TEK ${tekId}:${tekVersion} of keyspace "${keyspace}" was not found`,
-        { keyspace, tekId, tekVersion },
       );
     }
   }
@@ -1515,10 +1575,7 @@ async function runTekDestroy(
   }
   if (args.force !== true) {
     throw tagExitCode(
-      new YdbEncryptionError(
-        'ENCRYPTION_KEY_REFERENCED',
-        'encryption:tek:destroy requires --force',
-      ),
+      new CliArgsError('encryption:tek:destroy requires --force'),
       EXIT_ENCRYPTION_UNSAFE,
     );
   }
@@ -1530,11 +1587,9 @@ async function runTekDestroy(
   });
   const tekId = args.tekId ?? family?.tekId;
   if (tekId === undefined) {
-    throw new YdbEncryptionError(
-      'ENCRYPTION_KEY_NOT_FOUND',
-      `no TEK family was found for the selected tenant in keyspace "${keyspace}"; ` +
-        'pass --tek-id',
-      { keyspace },
+    throw new CliArgsError(
+      `no TEK family was found for the selected tenant in keyspace ` +
+        `"${keyspace}"; pass --tek-id`,
     );
   }
   const expected = buildDestroyConfirmationToken({
@@ -1544,11 +1599,9 @@ async function runTekDestroy(
   });
   if (!confirmationTokenMatches(args.confirm, expected)) {
     throw tagExitCode(
-      new YdbEncryptionError(
-        'ENCRYPTION_KEY_REFERENCED',
+      new CliArgsError(
         `confirmation token mismatch for encryption:tek:destroy ` +
           `(expected --confirm ${expected})`,
-        { keyspace, tekId, tekVersion },
       ),
       EXIT_ENCRYPTION_UNSAFE,
     );
@@ -1558,28 +1611,22 @@ async function runTekDestroy(
     (version) => version.version === tekVersion && version.tekId === tekId,
   );
   if (!versionRow) {
-    throw new YdbEncryptionError(
-      'ENCRYPTION_KEY_NOT_FOUND',
+    throw new CliArgsError(
       `TEK ${tekId}:${tekVersion} of keyspace "${keyspace}" was not found`,
-      { keyspace, tekId, tekVersion },
     );
   }
   if (versionRow.status !== 'disabled') {
     throw tagExitCode(
-      new YdbEncryptionError(
-        'ENCRYPTION_KEY_REFERENCED',
+      new CliArgsError(
         `TEK ${tekId}:${tekVersion} is enabled; disable it before destruction`,
-        { keyspace, tekId, tekVersion },
       ),
       EXIT_ENCRYPTION_UNSAFE,
     );
   }
   if (family?.currentVersion === tekVersion) {
     throw tagExitCode(
-      new YdbEncryptionError(
-        'ENCRYPTION_KEY_REFERENCED',
+      new CliArgsError(
         `TEK ${tekId}:${tekVersion} is the current version; it cannot be destroyed`,
-        { keyspace, tekId, tekVersion },
       ),
       EXIT_ENCRYPTION_UNSAFE,
     );
