@@ -238,6 +238,7 @@ export class YdbTekStore {
     }
     if (
       !Array.isArray(parsed) ||
+      parsed.length !== 2 ||
       parsed[0] !== 'pk:v1' ||
       !Array.isArray(parsed[1])
     ) {
@@ -291,6 +292,24 @@ export class YdbTekStore {
             `is not a valid ${expected.type} storage value`,
         );
       }
+    }
+    // Rebuild the complete canonical tuple from validated typed values and
+    // require exact equality: extra outer/tuple items or noncanonical
+    // serialization (e.g. pretty-printed whitespace) would otherwise select
+    // the same SQL row while producing a different wrap AAD.
+    const canonical = JSON.stringify([
+      'pk:v1',
+      descriptor.primaryKey.map((component, index) => [
+        component.property,
+        component.type,
+        canonicalStoredValue(component.type, values[index]),
+      ]),
+    ]);
+    if (canonical !== identity.primaryKeyValue) {
+      return fail(
+        'ENCRYPTION_TENANT_REQUIRED',
+        `tenant "${descriptor.name}" primary key is not the canonical pk:v1 tuple`,
+      );
     }
     return values;
   }
@@ -660,7 +679,15 @@ export class YdbTekStore {
         { tenant: descriptor.name },
       );
     }
-    const newVersion = (BigInt(state.latestVersion) + 1n).toString();
+    const nextVersion = BigInt(state.latestVersion) + 1n;
+    if (nextVersion > 9223372036854775807n) {
+      return fail(
+        'ENCRYPTION_ROTATION_CONFLICT',
+        `TEK version space of tenant "${descriptor.name}" is exhausted at Int64.MAX_VALUE`,
+        { tenant: descriptor.name },
+      );
+    }
+    const newVersion = nextVersion.toString();
     const candidate = await this.wrapTek(
       descriptor,
       identity,

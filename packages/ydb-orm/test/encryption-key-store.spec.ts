@@ -615,6 +615,30 @@ describe('YdbTekStore typed tenant keys and lifecycle guards', () => {
     expect(Array.from(params.p2.value as Uint8Array)).toEqual([1, 2, 3]);
   });
 
+  it.each([
+    [
+      'extra tuple item',
+      `["pk:v1",[["id","Uuid","${TENANT_ID}"],["extra","Utf8","x"]]]`,
+    ],
+    [
+      'extra outer array item',
+      `["pk:v1",[["id","Uuid","${TENANT_ID}"]],"extra"]`,
+    ],
+    [
+      'whitespace-pretty tuple',
+      JSON.stringify(['pk:v1', [['id', 'Uuid', TENANT_ID]]], null, 2),
+    ],
+  ])(
+    'rejects a noncanonical complete tuple (%s) before SQL',
+    async (_label, primaryKeyValue) => {
+      const { db, store } = createStore();
+      await expect(
+        store.getStateRow(ORG, { name: 'org', primaryKeyValue }),
+      ).rejects.toThrow(/ENCRYPTION_TENANT_REQUIRED/);
+      db.assertComplete();
+    },
+  );
+
   it('rejects a canonical tuple whose component type does not match', async () => {
     const { db, store } = compositeStore();
     const wrong = COMPOSITE_PK.replace('"Int32"', '"Int64"');
@@ -786,6 +810,36 @@ describe('YdbTekStore candidate zeroization and claim conflicts', () => {
     db.assertComplete();
     expect(state.tekId).toBe('winner');
     expect(zeroize).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects version overflow before invoking providers or mutation SQL', async () => {
+    const master = new StubMasterKeyProvider('acme.mek:v1');
+    const data = new StubDataCryptoProvider('acme.data:v1');
+    const generate = jest.spyOn(data, 'generateKey');
+    const wrap = jest.spyOn(master, 'wrapKey');
+    const db = createScriptedExecutor();
+    const store = new YdbTekStore({
+      executor: db.executor,
+      master,
+      data,
+      resolveDescriptor: () => ORG,
+      generateId: () => 'tek-fixed',
+      now: () => NOW,
+    });
+    db.expect(/SELECT tek_id, current_version, latest_version/).returnsRows(
+      stateRow({
+        current_version: 9223372036854775807n,
+        latest_version: 9223372036854775807n,
+      }),
+    );
+    await expect(store.rotateTekFamily(ORG, IDENTITY)).rejects.toThrow(
+      /ENCRYPTION_ROTATION_CONFLICT/,
+    );
+    db.assertComplete();
+    expect(generate).not.toHaveBeenCalled();
+    expect(wrap).not.toHaveBeenCalled();
+    expect(db.calls).toHaveLength(1);
+    expect(db.transactionEvents).toHaveLength(0);
   });
 
   it('zeroizes candidate material when the rotation claim is lost', async () => {
