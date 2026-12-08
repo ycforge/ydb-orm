@@ -855,10 +855,9 @@ async function resolveEscrow(
     // Durable ownership marker decides create-vs-append; job state only gates
     // creating an export when no marker exists (a committed job must never
     // start an empty replacement).
-    const committed =
-      job.rowsProcessed > 0 ||
-      job.checkpoint !== undefined ||
-      job.state === 'failed';
+    // Committed export-bearing progress, not job state: a first run that
+    // failed on a temporary filesystem error may still create its export.
+    const committed = job.rowsProcessed > 0 || job.checkpoint !== undefined;
     const sink = await openOwnedRetiredEekSink({
       path: manifest.outputPath,
       jobId: job.jobId,
