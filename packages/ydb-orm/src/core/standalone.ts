@@ -33,6 +33,7 @@ import {
 } from '../encryption/runtime/encryption-runtime.js';
 import {
   createEncryptionManager,
+  detachEncryptionManager,
   type YdbEncryptionRotationStrategies,
   type YdbEncryptionSchemaInspector,
 } from '../encryption/runtime/ydb-encryption-manager.js';
@@ -244,7 +245,15 @@ export function configureEntities(
             ? { schemaInspector: options.encryptionSchemaInspector }
             : {}),
         });
+      } else {
+        // Reconfiguring without envelope encryption must not leave the previous
+        // manager (old executor/runtime) reachable through the scope.
+        detachEncryptionManager(scope);
       }
+    } else {
+      // A legacy-only reconfiguration replaces the attached runtime as well, so
+      // a manager from an earlier envelope configuration is stale.
+      detachEncryptionManager(scope);
     }
   } catch (e) {
     for (const entity of entities) {

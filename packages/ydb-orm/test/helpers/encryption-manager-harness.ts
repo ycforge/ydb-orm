@@ -206,6 +206,8 @@ export const FAIL_UPDATE =
   /^UPDATE `ydb_encryption_jobs` SET state = \$state, error_code = \$error_code/;
 export const JOB_STATE_SCAN =
   /^SELECT `job_id`, `kind`, .* FROM `ydb_encryption_jobs` WHERE state = \$state ORDER BY/;
+export const ACTIVE_TEK_JOB_SCAN =
+  /^SELECT `job_id`, `kind`, .* FROM `ydb_encryption_jobs` WHERE kind = \$kind AND state = \$state AND keyspace = \$keyspace ORDER BY/;
 export const BATCH_UPDATE =
   /^UPDATE `ydb_encryption_jobs` SET checkpoint = \$checkpoint, lease_expires_at/;
 export const VERIFY_STATE_UPDATE =

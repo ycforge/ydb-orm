@@ -1,6 +1,8 @@
 import 'reflect-metadata';
 import { describe, expect, it } from '@jest/globals';
 import {
+  decodeEnvelope,
+  encodeEnvelope,
   YdbEncryptionError,
   YdbEncryptionProviderError,
 } from '../src/index.js';
@@ -8,10 +10,12 @@ import type { YdbKeyService } from '../src/encryption/keys/key-service.js';
 import { createScriptedExecutor } from './helpers/ydb-mock.js';
 import {
   INSERT_JOB,
+  DATA_PROVIDER_ID,
   ManagerDocument,
   ManagerLocalOrg,
   ORG_PK,
   createManagerHarness,
+  documentEnvelopeBytes,
   documentRow,
   jobRow,
   tekStateRow,
@@ -397,17 +401,208 @@ describe('YdbEncryptionManager.verify (read-only)', () => {
     ).returnsRows(
       jobRow({
         kind: 'rotateTek',
-        target_ref:
-          '{"keyspace":"mgr-org","mode":"full","tekId":"tek-1","tekVersion":"2"}',
+        target_ref: JSON.stringify({
+          keyspace: 'mgr-org',
+          mode: 'full',
+          tekId: 'tek-1',
+          tekVersion: '2',
+          tenant: { name: 'mgr-org', primaryKeyValue: ORG_PK },
+        }),
       }),
     );
-    db.expect(VERIFY_PAGE).returnsRows(documentRow());
+    db.expect(
+      /^SELECT `id`, `_ydb_enc_scheme`, `_ydb_envelope`, `secret`, `lazySecret`, `orgId` FROM `mgr_documents` WHERE \(\(`orgId` = \$t0_0\)\) ORDER BY `id` LIMIT 100$/,
+    ).returnsRows(documentRow());
 
     const report = await manager.verify({ jobId: 'job-1' });
 
     db.assertComplete();
     expect(report.issues.map((issue) => issue.code)).toContain(
       'TEK_REFERENCE_MISMATCH',
+    );
+  });
+
+  it('rejects a rotateTek target without tenant or generation', async () => {
+    const db = createScriptedExecutor();
+    const { manager } = createManagerHarness({
+      db,
+      entities: [ManagerDocument],
+    });
+    db.expect(
+      /^SELECT `job_id`, `kind`, `state`, .*WHERE job_id = \$job_id$/,
+    ).returnsRows(
+      jobRow({
+        kind: 'rotateTek',
+        target_ref: '{"keyspace":"mgr-org","mode":"full","tekId":"tek-1"}',
+      }),
+    );
+
+    await expect(manager.verify({ jobId: 'job-1' })).rejects.toThrow(
+      /missing the target TEK generation/,
+    );
+    db.assertComplete();
+
+    db.expect(
+      /^SELECT `job_id`, `kind`, `state`, .*WHERE job_id = \$job_id$/,
+    ).returnsRows(
+      jobRow({
+        kind: 'rotateTek',
+        target_ref: JSON.stringify({
+          keyspace: 'mgr-org',
+          mode: 'full',
+          tekId: 'tek-1',
+          tekVersion: '2',
+        }),
+      }),
+    );
+    await expect(manager.verify({ jobId: 'job-1' })).rejects.toThrow(
+      /missing the tenant identity/,
+    );
+    db.assertComplete();
+  });
+
+  it('applies the moveTenant destination as a tenant filter', async () => {
+    const db = createScriptedExecutor();
+    const { manager } = createManagerHarness({
+      db,
+      entities: [ManagerDocument],
+    });
+    db.expect(
+      /^SELECT `job_id`, `kind`, `state`, .*WHERE job_id = \$job_id$/,
+    ).returnsRows(
+      jobRow({
+        kind: 'moveTenant',
+        entity_name: 'ManagerDocument',
+        table_name: 'mgr_documents',
+        keyspace: 'mgr-org',
+        target_ref: JSON.stringify({
+          tableName: 'mgr_documents',
+          to: { name: 'mgr-org', primaryKeyValue: ORG_PK },
+        }),
+      }),
+    );
+    db.expect(
+      /^SELECT `id`, `_ydb_enc_scheme`, `_ydb_envelope`, `secret`, `lazySecret`, `orgId` FROM `mgr_documents` WHERE \(\(`orgId` = \$t0_0\)\) ORDER BY `id` LIMIT 100$/,
+    ).returnsRows(documentRow({ _ydb_enc_scheme: null, _ydb_envelope: null }));
+
+    const report = await manager.verify({ jobId: 'job-1' });
+
+    db.assertComplete();
+    expect(report.checkedRows).toBe(1);
+    expect(report.unverifiedRows).toBe(1);
+  });
+
+  it('rejects a moveTenant target without destination tenants', async () => {
+    const db = createScriptedExecutor();
+    const { manager } = createManagerHarness({
+      db,
+      entities: [ManagerDocument],
+    });
+    db.expect(
+      /^SELECT `job_id`, `kind`, `state`, .*WHERE job_id = \$job_id$/,
+    ).returnsRows(
+      jobRow({
+        kind: 'moveTenant',
+        entity_name: 'ManagerDocument',
+        table_name: 'mgr_documents',
+        target_ref: '{"tableName":"mgr_documents"}',
+      }),
+    );
+
+    await expect(manager.verify({ jobId: 'job-1' })).rejects.toThrow(
+      /missing the destination tenant/,
+    );
+    db.assertComplete();
+  });
+
+  it('reports a missing rotateEek target row instead of a clean empty scan', async () => {
+    const db = createScriptedExecutor();
+    const { manager } = createManagerHarness({
+      db,
+      entities: [ManagerDocument],
+    });
+    db.expect(
+      /^SELECT `job_id`, `kind`, `state`, .*WHERE job_id = \$job_id$/,
+    ).returnsRows(
+      jobRow({
+        kind: 'rotateEek',
+        entity_name: 'ManagerDocument',
+        table_name: 'mgr_documents',
+        target_ref: `{"tableName":"mgr_documents","pk":${JSON.stringify(DOC_PK)}}`,
+      }),
+    );
+    db.expect(VERIFY_ROW_PAGE).returnsRows();
+
+    const report = await manager.verify({ jobId: 'job-1' });
+
+    db.assertComplete();
+    expect(report.complete).toBe(true);
+    expect(report.checkedRows).toBe(0);
+    expect(report.issues).toEqual([
+      expect.objectContaining({ code: 'TARGET_ROW_MISSING' }),
+    ]);
+    expect(report.okRows).toBe(0);
+  });
+
+  it('redacts structural diagnostic text (stored scheme and parser errors)', async () => {
+    const db = createScriptedExecutor();
+    const sentinel = 'STRUCTURAL-SENTINEL-77';
+    const { manager } = createManagerHarness({
+      db,
+      entities: [ManagerDocument],
+      keyService: fakeKeyService(
+        new YdbEncryptionError('ENCRYPTION_KEY_DISABLED', 'x'),
+      ),
+    });
+    db.expect(VERIFY_PAGE).returnsRows(
+      documentRow({ _ydb_enc_scheme: sentinel }),
+    );
+    const schemeReport = await manager.verify();
+    expect(JSON.stringify(schemeReport)).not.toContain(sentinel);
+    expect(schemeReport.issues.map((issue) => issue.code)).toContain(
+      'SCHEME_MISMATCH',
+    );
+
+    const rawParserSentinel = new TextEncoder().encode(
+      `{"format":"ydb-orm.envelope/v1","secret":"${sentinel}"`,
+    );
+    db.expect(VERIFY_PAGE).returnsRows(
+      documentRow({ _ydb_envelope: rawParserSentinel }),
+    );
+    const parseReport = await manager.verify();
+    db.assertComplete();
+    expect(JSON.stringify(parseReport)).not.toContain(sentinel);
+    expect(parseReport.issues.map((issue) => issue.code)).toContain(
+      'ENVELOPE_PARSE_FAILED',
+    );
+  });
+
+  it('never counts a row with an omitted finding as verified', async () => {
+    const db = createScriptedExecutor();
+    const { manager } = createManagerHarness({
+      db,
+      entities: [ManagerDocument],
+      keyService: fakeKeyService(() => Promise.resolve(new Uint8Array(32))),
+    });
+    const envelope = decodeEnvelope(documentEnvelopeBytes());
+    for (let index = 0; index < 1001; index += 1) {
+      envelope.fields[`extra${index}`] = {
+        providerId: DATA_PROVIDER_ID,
+        key: { kind: 'eek', eekId: 'eek-1', eekVersion: '1' },
+      };
+    }
+    db.expect(VERIFY_PAGE).returnsRows(
+      documentRow({ _ydb_envelope: encodeEnvelope(envelope) }),
+    );
+
+    const report = await manager.verify();
+
+    db.assertComplete();
+    expect(report.checkedRows).toBe(1);
+    expect(report.okRows).toBe(0);
+    expect(report.issues).toHaveLength(1000);
+    expect(report.coverageLimitations).toContain(
+      'Verification stopped recording issues after 1000; counters still reflect every scanned row.',
     );
   });
 
