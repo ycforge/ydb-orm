@@ -229,14 +229,12 @@ function disposeCoreModule(
  * - onApplicationShutdown: unregisters the instance (see
  *   core-module-registry) and closes the driver created by the module
  *   itself. A driver passed from outside (overrideProvider/useValue) is
- *   not closed — the caller owns it. Repeated shutdown is safe
- *   (idempotent).
+ *   not closed — the caller owns it. Repeated/concurrent shutdown is safe
+ *   and every caller awaits the same memoized teardown.
  */
 class YdbCoreModuleLifecycle
   implements OnApplicationBootstrap, OnApplicationShutdown
 {
-  private disposed = false;
-
   constructor(
     private readonly state: CoreModuleState,
     private readonly schemaSyncer: YdbSchemaSyncer,
@@ -291,12 +289,14 @@ class YdbCoreModuleLifecycle
     };
   }
 
-  /** Idempotent: runtime dispose → topics → driver → scope → name claim. */
+  /**
+   * Idempotent: runtime dispose → topics → driver → scope → name claim.
+   * Every invocation (including a concurrent second shutdown) awaits the
+   * state's memoized cleanup promise instead of returning early.
+   */
   private async dispose(
     opts: { ignoreCloseErrors?: boolean } = {},
   ): Promise<void> {
-    if (this.disposed) return;
-    this.disposed = true;
     await disposeCoreModule(
       this.state,
       { topics: this.topics, encryptionRuntime: this.encryptionRuntime },

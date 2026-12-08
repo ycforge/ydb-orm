@@ -21,6 +21,7 @@ import * as nestApi from '../src/index.js';
 import {
   YdbCoreModule,
   YdbOrmModule,
+  YDB_CORE_LIFECYCLE,
   YDB_ORM_SCOPE,
   YDB_QUERY,
   getCoreCleanupToken,
@@ -352,6 +353,112 @@ describe('NestJS: envelope encryption lifecycle (WS6a)', () => {
     expect(getEncryptionManager(scope)).toBe(
       retry.get(getEncryptionManagerToken()),
     );
+  });
+
+  it('concurrent shutdown invocations both await the same teardown', async () => {
+    const events: string[] = [];
+    let markTopicsStarted!: () => void;
+    const topicsStarted = new Promise<void>((resolve) => {
+      markTopicsStarted = resolve;
+    });
+    let releaseTopics!: () => void;
+    const topicsGate = new Promise<void>((resolve) => {
+      releaseTopics = resolve;
+    });
+    const topics = {
+      close: () => {
+        events.push('topics');
+        markTopicsStarted();
+        return topicsGate;
+      },
+    };
+    const driver = {
+      close: () => {
+        events.push('driver');
+      },
+    };
+    const { encryption } = encryptionOptions('concurrent');
+
+    const module = track(
+      await Test.createTestingModule({
+        imports: [
+          YdbCoreModule.forRootAsync({
+            name: 'concurrent',
+            useFactory: () => ({
+              ...baseOptions(),
+              encryption,
+              driverFactory: () => driver as unknown as Driver,
+            }),
+          }),
+          YdbOrmModule.forFeature([NestEnvelopeDocument], 'concurrent'),
+        ],
+      })
+        .overrideProvider(YDB_QUERY)
+        .useValue(createMockExecutor().executor)
+        .overrideProvider(getTopicsToken('concurrent'))
+        .useValue(topics)
+        .compile(),
+    );
+    await module.init();
+
+    const lifecycle = module.get<{ onApplicationShutdown(): Promise<void> }>(
+      getScopedToken(YDB_CORE_LIFECYCLE, 'concurrent'),
+    );
+    let firstDone = false;
+    let secondDone = false;
+    const first = lifecycle.onApplicationShutdown().then(() => {
+      firstDone = true;
+    });
+    const second = lifecycle.onApplicationShutdown().then(() => {
+      secondDone = true;
+    });
+
+    // Teardown is gated at topics.close(): neither caller may observe
+    // completion, and the connection name is still held.
+    await topicsStarted;
+    const firstDoneWhileGated = firstDone;
+    const secondDoneWhileGated = secondDone;
+    try {
+      await expect(
+        Test.createTestingModule({
+          imports: [
+            YdbCoreModule.forRootAsync({
+              name: 'concurrent',
+              useFactory: () => baseOptions(),
+            }),
+          ],
+        })
+          .overrideProvider(YDB_QUERY)
+          .useValue(createMockExecutor().executor)
+          .compile(),
+      ).rejects.toThrow(/Duplicate YDB module initialization/);
+    } finally {
+      releaseTopics();
+    }
+    await Promise.all([first, second]);
+
+    expect(firstDoneWhileGated).toBe(false);
+    expect(secondDoneWhileGated).toBe(false);
+    expect(firstDone).toBe(true);
+    expect(secondDone).toBe(true);
+    expect(events).toEqual(['topics', 'driver']);
+    expect(getEntityOrmScope(NestEnvelopeDocument)).toBeUndefined();
+
+    // The name is released last: an immediate same-name bootstrap succeeds.
+    const retry = track(
+      await Test.createTestingModule({
+        imports: [
+          YdbCoreModule.forRootAsync({
+            name: 'concurrent',
+            useFactory: () => baseOptions(),
+          }),
+        ],
+      })
+        .overrideProvider(YDB_QUERY)
+        .useValue(createMockExecutor().executor)
+        .compile(),
+    );
+    await retry.init();
   });
 
   it('disposes the runtime before topics, driver and entity-scope release', async () => {
