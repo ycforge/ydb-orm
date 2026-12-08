@@ -20,7 +20,11 @@ import {
 } from '../envelope/canonical-json.js';
 import type { YdbAuditEvent, YdbAuditStore } from '../keys/audit-store.js';
 import { parseKeysetCheckpoint, type YdbKeysetColumn } from './keyset.js';
-import { assertVerificationState } from './verification-state.js';
+import {
+  assertVerificationState,
+  parseVerificationProgress,
+  verificationCheckpointFingerprint,
+} from './verification-state.js';
 import type {
   YdbEncryptionJobKind,
   YdbEncryptionJobState,
@@ -684,6 +688,44 @@ export function toJobStatus(row: YdbEncryptionJobRow): YdbEncryptionJobStatus {
   };
 }
 
+/**
+ * Completion proof of a row-rewriting job (contract I.7): the persisted
+ * verification scan must be complete, clean and bound to the data checkpoint
+ * being finalized. Key-only jobs (`createMissingTek`) have nothing to prove.
+ */
+function assertCompletionProof(
+  row: YdbEncryptionJobRow,
+  checkpoint: string | undefined,
+): void {
+  if (!VERIFICATION_REQUIRED_JOB_KINDS.includes(row.kind)) return;
+  if (row.verificationState === undefined) {
+    return stateInvalid(
+      `job "${row.jobId}" cannot be completed without a persisted verification result`,
+    );
+  }
+  // Fail closed on a corrupt record instead of repairing resume state.
+  const progress = parseVerificationProgress(row.verificationState);
+  if (!progress.complete) {
+    return stateInvalid(
+      `job "${row.jobId}" verification scan is incomplete; the job stays resumable`,
+    );
+  }
+  if (!progress.clean || progress.issues.length > 0) {
+    return stateInvalid(
+      `job "${row.jobId}" verification found ${progress.issues.length} issue(s); the job cannot complete`,
+    );
+  }
+  const expected =
+    checkpoint !== undefined
+      ? verificationCheckpointFingerprint(checkpoint)
+      : undefined;
+  if (progress.checkpointFingerprint !== expected) {
+    return stateInvalid(
+      `job "${row.jobId}" verification result is bound to another data checkpoint`,
+    );
+  }
+}
+
 export class YdbJobStore {
   private readonly executor: YdbExecutor;
   private readonly tableName: string;
@@ -1330,7 +1372,15 @@ export class YdbJobStore {
     });
   }
 
-  /** Marks the job `completed` (terminal) under the owner + fencing CAS. */
+  /**
+   * Marks the job `completed` (terminal) under the owner + fencing CAS.
+   *
+   * Row-rewriting jobs must present a durable completion proof: the persisted
+   * `verification_state` is re-read **inside this transaction** and must be a
+   * complete, clean scan bound to the job's current data checkpoint (contract
+   * I.7). Missing, stale or dirty proof prevents completion — a clean page that
+   * was never persisted can never authorize it.
+   */
   async complete(input: {
     jobId: string;
     owner: string;
@@ -1350,6 +1400,22 @@ export class YdbJobStore {
     }
     const now = this.now();
     await this.runTransaction(async (trx) => {
+      const row = await this.selectRow(trx, input.jobId);
+      if (!row) {
+        return stateInvalid(`job "${input.jobId}" was not found`);
+      }
+      if (
+        row.fencingToken !== input.fencingToken ||
+        row.state !== 'running' ||
+        row.leaseOwner !== input.owner
+      ) {
+        return leaseLost(
+          `job "${input.jobId}" lease/fencing token is no longer valid; completion rejected`,
+          input.jobId,
+        );
+      }
+      assertCompletionProof(row, input.checkpoint ?? row.checkpoint);
+
       const checkpointSql =
         input.checkpoint !== undefined ? 'checkpoint = $checkpoint, ' : '';
       const sql =

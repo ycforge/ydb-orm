@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { YdbEncryptionVerification } from './job-types.js';
 import { YdbEncryptionError } from '../errors.js';
 import {
@@ -12,8 +13,8 @@ import {
  * Verification is a bounded, resumable scan: between two `run()` calls the
  * cursor, counters and findings live in the job row (`verification_state`), so
  * a later worker continues the scan instead of restarting at page one. The
- * state is bound to the data checkpoint it was collected at; the runner
- * discards it when the data moved on.
+ * state is bound to the data checkpoint it was collected at through a bounded
+ * fingerprint; the runner discards it when the data moved on.
  *
  * The encoding is canonical JSON (contract D.2), so the value is deterministic
  * and re-encoding can validate it exactly.
@@ -28,14 +29,29 @@ export const MAX_VERIFICATION_STATE_BYTES = 512 * 1024;
 /** Issue cap mirrored by the verifier/runner. */
 const MAX_PERSISTED_ISSUES = 1000;
 
-const MAX_CURSOR_LENGTH = 4096;
-const MAX_CHECKPOINT_LENGTH = 4096;
-const MAX_ISSUE_TEXT_LENGTH = 400;
+/** Exact hex shape of the persisted data-checkpoint fingerprint. */
+const CHECKPOINT_FINGERPRINT = /^[0-9a-f]{64}$/;
+
+/**
+ * Per-text-field bound. The whole state is bounded separately, so a field may
+ * use the entire budget: valid keyset checkpoints and verifier cursors are not
+ * truncated to an arbitrary smaller size (a dropped cursor cannot resume).
+ */
+const MAX_TEXT_LENGTH = MAX_VERIFICATION_STATE_BYTES;
+
+/**
+ * Bounded fingerprint of the data checkpoint that verification progress is
+ * bound to. The full checkpoint stays in the job table's `checkpoint` column;
+ * persisting it twice would let a large composite PK exceed the state budget.
+ */
+export function verificationCheckpointFingerprint(checkpoint: string): string {
+  return createHash('sha256').update(checkpoint, 'utf8').digest('hex');
+}
 
 /** Accumulated findings and resume cursor of a verification scan. */
 export interface YdbVerificationProgress {
-  /** Data checkpoint the findings belong to (stale state is discarded). */
-  checkpoint?: string;
+  /** Fingerprint of the data checkpoint the findings belong to. */
+  checkpointFingerprint?: string;
   /** Resume pointer for the next `verify()` page. */
   cursor?: string;
   /** True once every registered table was scanned to the end. */
@@ -67,8 +83,8 @@ function buildState(
 ): Record<string, unknown> {
   return {
     format,
-    ...(progress.checkpoint !== undefined
-      ? { checkpoint: progress.checkpoint }
+    ...(progress.checkpointFingerprint !== undefined
+      ? { checkpointFingerprint: progress.checkpointFingerprint }
       : {}),
     ...(progress.cursor !== undefined ? { cursor: progress.cursor } : {}),
     complete: progress.complete,
@@ -115,27 +131,11 @@ export function encodeVerificationProgress(
   );
 }
 
-/** Validates the canonical `pk:v1` shape of the bound data checkpoint. */
-function assertCheckpointShape(value: string): void {
-  if (value.length === 0 || value.length > MAX_CHECKPOINT_LENGTH) {
-    stateInvalid('verification state checkpoint has an invalid length');
-  }
-  let parsed: CanonicalJsonValue;
-  try {
-    parsed = parseCanonicalJson(value);
-  } catch {
-    stateInvalid('verification state checkpoint is not canonical JSON');
-  }
-  if (
-    !Array.isArray(parsed) ||
-    parsed.length !== 2 ||
-    parsed[0] !== 'pk:v1' ||
-    !Array.isArray(parsed[1]) ||
-    parsed[1].length === 0 ||
-    canonicalJson(parsed) !== value
-  ) {
+/** Validates the bounded data-checkpoint binding of the persisted state. */
+function assertCheckpointFingerprint(value: string): void {
+  if (!CHECKPOINT_FINGERPRINT.test(value)) {
     stateInvalid(
-      'verification state checkpoint is not a canonical pk:v1 tuple',
+      'verification state checkpoint fingerprint is not a sha256 hex digest',
     );
   }
 }
@@ -161,7 +161,7 @@ function readIssue(
     if (
       typeof field !== 'string' ||
       field.length === 0 ||
-      field.length > MAX_ISSUE_TEXT_LENGTH
+      field.length > MAX_TEXT_LENGTH
     ) {
       stateInvalid(`verification state issue ${index}.${key} is invalid`);
     }
@@ -169,7 +169,7 @@ function readIssue(
   if (record.detail !== undefined) {
     if (
       typeof record.detail !== 'string' ||
-      record.detail.length > MAX_ISSUE_TEXT_LENGTH
+      record.detail.length > MAX_TEXT_LENGTH
     ) {
       stateInvalid(`verification state issue ${index}.detail is invalid`);
     }
@@ -205,7 +205,7 @@ export function parseVerificationProgress(
   const record = parsed as Record<string, CanonicalJsonValue>;
   const allowed = new Set([
     'format',
-    'checkpoint',
+    'checkpointFingerprint',
     'cursor',
     'complete',
     'clean',
@@ -222,17 +222,19 @@ export function parseVerificationProgress(
   if (record.format !== VERIFICATION_STATE_FORMAT) {
     stateInvalid('verification state has an unknown format');
   }
-  if (record.checkpoint !== undefined) {
-    if (typeof record.checkpoint !== 'string') {
-      stateInvalid('verification state checkpoint must be a string');
+  if (record.checkpointFingerprint !== undefined) {
+    if (typeof record.checkpointFingerprint !== 'string') {
+      stateInvalid(
+        'verification state checkpoint fingerprint must be a string',
+      );
     }
-    assertCheckpointShape(record.checkpoint);
+    assertCheckpointFingerprint(record.checkpointFingerprint);
   }
   if (record.cursor !== undefined) {
     if (
       typeof record.cursor !== 'string' ||
       record.cursor.length === 0 ||
-      record.cursor.length > MAX_CURSOR_LENGTH
+      record.cursor.length > MAX_TEXT_LENGTH
     ) {
       stateInvalid('verification state cursor is invalid');
     }
@@ -263,7 +265,7 @@ export function parseVerificationProgress(
     if (
       typeof entry !== 'string' ||
       entry.length === 0 ||
-      entry.length > MAX_ISSUE_TEXT_LENGTH
+      entry.length > MAX_TEXT_LENGTH
     ) {
       stateInvalid('verification state coverage limitation is invalid');
     }
@@ -276,8 +278,8 @@ export function parseVerificationProgress(
     okRows: record.okRows,
     issues,
     coverageLimitations,
-    ...(record.checkpoint !== undefined
-      ? { checkpoint: record.checkpoint }
+    ...(record.checkpointFingerprint !== undefined
+      ? { checkpointFingerprint: record.checkpointFingerprint }
       : {}),
     ...(record.cursor !== undefined ? { cursor: record.cursor } : {}),
   };

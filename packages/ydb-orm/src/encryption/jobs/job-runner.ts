@@ -24,6 +24,7 @@ import { assertKeysetColumns, resolveKeysetPageSize } from './keyset.js';
 import {
   encodeVerificationProgress,
   parseVerificationProgress,
+  verificationCheckpointFingerprint,
   type YdbVerificationProgress,
 } from './verification-state.js';
 
@@ -525,13 +526,15 @@ export class YdbJobRunner {
         }
         const persisted = await this.store.get(input.jobId);
         if (!persisted) throw error;
-        if (persisted.state === 'completed') return { done: true };
+        // A terminal row is only ours when the fencing token still matches:
+        // a completion written by a later claim is that worker's outcome.
         if (persisted.fencingToken !== input.fencingToken) {
           return fail(
             'ENCRYPTION_JOB_LEASE_LOST',
             `job "${input.jobId}" lease is owned by another worker`,
           );
         }
+        if (persisted.state === 'completed') return { done: true };
         input.onCheckpointAdopted(persisted.checkpoint);
         input.checkpoint = persisted.checkpoint;
         if (
@@ -580,10 +583,15 @@ export class YdbJobRunner {
       );
     }
     const verify = input.handler.verify.bind(input.handler);
+    // Progress is bound to the exact data position it was collected at; only
+    // its bounded fingerprint is persisted (a large composite PK is not
+    // duplicated into the state row).
+    const binding =
+      input.checkpoint !== undefined
+        ? verificationCheckpointFingerprint(input.checkpoint)
+        : undefined;
     const fresh = (): YdbVerificationProgress => ({
-      ...(input.checkpoint !== undefined
-        ? { checkpoint: input.checkpoint }
-        : {}),
+      ...(binding !== undefined ? { checkpointFingerprint: binding } : {}),
       complete: false,
       clean: true,
       checkedRows: 0,
@@ -595,7 +603,7 @@ export class YdbJobRunner {
     // collected at; anything else is stale and restarts from scratch.
     let progress: YdbVerificationProgress =
       input.progress !== undefined &&
-      input.progress.checkpoint === input.checkpoint
+      input.progress.checkpointFingerprint === binding
         ? input.progress
         : fresh();
 
@@ -665,9 +673,7 @@ export class YdbJobRunner {
       }
 
       progress = {
-        ...(input.checkpoint !== undefined
-          ? { checkpoint: input.checkpoint }
-          : {}),
+        ...(binding !== undefined ? { checkpointFingerprint: binding } : {}),
         ...(result.complete
           ? progress.cursor !== undefined
             ? { cursor: progress.cursor }
@@ -681,10 +687,9 @@ export class YdbJobRunner {
         coverageLimitations,
       };
 
-      if (progress.complete && progress.clean) {
-        // Nothing left to remember: completion follows immediately.
-        return { report: report(), complete: true };
-      }
+      // Persist every page — including the clean final one: completion proves
+      // success by re-reading this record inside its fenced transaction, so a
+      // page that is never persisted can never authorize completion.
       await input.persist(progress);
       if (progress.complete) {
         return { report: report(), complete: true };
@@ -698,8 +703,9 @@ export class YdbJobRunner {
   /**
    * Shared failure path of batch and verification failures: `fail()` under the
    * fence, with read-back reconciliation when its response is lost. A
-   * transition recorded under a different fencing token means this worker is
-   * stale and is reported as a lost lease.
+   * definitive lease/state error is propagated directly (no read-back), and a
+   * reconciled outcome is only accepted when its fencing token is still ours:
+   * a transition recorded under a different token means this worker is stale.
    */
   private async recordFailure(input: {
     jobId: string;
@@ -715,6 +721,11 @@ export class YdbJobRunner {
       await this.store.fail(input);
       return { state: 'failed', error: sanitized };
     } catch (error) {
+      if (isLeaseOrStateError(error)) {
+        // Definitive: this worker may not record anything anymore, and another
+        // worker's row must not be adopted as our outcome.
+        throw error;
+      }
       let persisted: YdbEncryptionJobRow | null;
       try {
         persisted = await this.store.get(input.jobId);
@@ -741,6 +752,12 @@ export class YdbJobRunner {
         };
       }
       if (persisted?.state === 'completed') {
+        if (persisted.fencingToken !== input.fencingToken) {
+          return fail(
+            'ENCRYPTION_JOB_LEASE_LOST',
+            `job "${input.jobId}" completed under another fencing token`,
+          );
+        }
         return { state: 'completed' };
       }
       throw error;
@@ -750,6 +767,8 @@ export class YdbJobRunner {
   /**
    * `complete()` with unknown-outcome reconciliation: a completion that
    * committed while the response was lost must not be reported as a failure.
+   * Definitive lease/state errors are propagated directly, and a reconciled
+   * `completed` row is accepted only under this worker's fencing token.
    */
   private async completeWithReconciliation(input: {
     jobId: string;
@@ -761,8 +780,26 @@ export class YdbJobRunner {
     try {
       await this.store.complete(input);
     } catch (error) {
-      const persisted = await this.store.get(input.jobId);
-      if (persisted?.state === 'completed') return;
+      if (isLeaseOrStateError(error)) {
+        // Includes a missing/stale/dirty verification proof: never completed.
+        throw error;
+      }
+      let persisted: YdbEncryptionJobRow | null;
+      try {
+        persisted = await this.store.get(input.jobId);
+      } catch {
+        // A read-back failure must not mask the completion-write error.
+        throw error;
+      }
+      if (persisted?.state === 'completed') {
+        if (persisted.fencingToken !== input.fencingToken) {
+          return fail(
+            'ENCRYPTION_JOB_LEASE_LOST',
+            `job "${input.jobId}" completed under another fencing token`,
+          );
+        }
+        return;
+      }
       throw error;
     }
   }
