@@ -108,7 +108,21 @@ import {
 } from '../encryption/envelope/columns.js';
 import { decodeEnvelope } from '../encryption/envelope/codec.js';
 import type { YdbEnvelopeV1 } from '../encryption/envelope/types.js';
-import { setStoredEnvelopeState } from '../encryption/read/envelope-state.js';
+import {
+  getStoredEnvelopeState,
+  setStoredEnvelopeState,
+} from '../encryption/read/envelope-state.js';
+import {
+  computeEnvelopeLazyFingerprint,
+  YdbEnvelopeReader,
+} from '../encryption/read/envelope-read.js';
+import {
+  YdbEnvelopeWriter,
+  type YdbEnvelopeWritePlan,
+} from '../encryption/write/envelope-persistence.js';
+import { createEncryptionKeyService } from '../encryption/keys/key-service-factory.js';
+import { isTekClaimConflict } from '../encryption/keys/tek-store.js';
+import { readTenantBindingComponents } from '../encryption/metadata/tenant-binding.js';
 import { resolveTenantBinding } from '../encryption/metadata/tenant-binding.js';
 import {
   captureStoredState,
@@ -121,6 +135,7 @@ import {
   cloneStoredValue,
 } from './relation-stored-state.js';
 import { canonicalStoredValue } from '../core/canonical-value.js';
+import { canonicalPkTuple } from '../encryption/envelope/identity.js';
 import {
   physicalTupleKey,
   readPhysicalKeyComponents,
@@ -359,6 +374,102 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
 
   private getEncryptionProvider(): YdbEncryptionProvider | undefined {
     return this.options.encryptionProvider;
+  }
+
+  /** Envelope configuration attached to this entity, if the effective mode is not legacy. */
+  private getEnvelopeAttachment():
+    | {
+        runtime: import('../encryption/runtime/encryption-runtime.js').YdbEncryptionRuntime;
+        config: import('../encryption/config/effective-config.js').ResolvedEntityEncryptionConfig;
+      }
+    | undefined {
+    const attached = getEntityRuntime(this.entityClass).encryption;
+    if (!attached) return undefined;
+    return attached.config.mode === 'legacy' ? undefined : attached;
+  }
+
+  private isEnvelopeEntity(): boolean {
+    return this.getEnvelopeAttachment() !== undefined;
+  }
+
+  private requireNotEnvelope(operation: string): void {
+    if (!this.isEnvelopeEntity()) return;
+    throw new YdbEncryptionError(
+      'ENCRYPTION_MODE_INVALID',
+      `${operation}() for envelope-encrypted entity ${this.entityClass.name} is not ` +
+        `implemented in this release; use a single-row insert/save (WS3b adds the other paths)`,
+      { entity: this.entityClass.name, operation },
+    );
+  }
+
+  private createEnvelopeWriter(executor: YdbExecutor): YdbEnvelopeWriter {
+    const attached = this.getEnvelopeAttachment();
+    if (!attached) {
+      throw new YdbEncryptionError(
+        'ENCRYPTION_MODE_INVALID',
+        `envelope writer requested for legacy entity ${this.entityClass.name}`,
+        { entity: this.entityClass.name },
+      );
+    }
+    const meta = this.getMeta();
+    return new YdbEnvelopeWriter({
+      entityClass: this.entityClass,
+      meta,
+      config: attached.config,
+      keyService: createEncryptionKeyService(executor, attached.runtime),
+      buildSupplementaryAad: (source, field) =>
+        field.aadOverride ?? this.buildAAD(source, meta.aadFields),
+      buildAadFields: (source) => this.buildAadFields(source, false),
+    });
+  }
+
+  private createEnvelopeReader(executor: YdbExecutor): YdbEnvelopeReader {
+    const attached = this.getEnvelopeAttachment();
+    if (!attached) {
+      throw new YdbEncryptionError(
+        'ENCRYPTION_MODE_INVALID',
+        `envelope reader requested for legacy entity ${this.entityClass.name}`,
+        { entity: this.entityClass.name },
+      );
+    }
+    const meta = this.getMeta();
+    return new YdbEnvelopeReader({
+      entityClass: this.entityClass,
+      meta,
+      config: attached.config,
+      keyService: createEncryptionKeyService(executor, attached.runtime),
+      supplementaryAad: (source, field, storage) =>
+        field.aadOverride ??
+        buildAad(
+          meta.aadFields,
+          (name) => {
+            const value = source[name];
+            return value === undefined || value === null
+              ? value
+              : storage
+                ? this.canonicalStorageKeyValue(name, value)
+                : this.canonicalKeyValue(name, value);
+          },
+          this.options.aadFormat ?? DEFAULT_AAD_FORMAT,
+        ),
+      aadFields: (source, storage) => this.buildAadFields(source, storage),
+    });
+  }
+
+  private buildAadFields(
+    source: Record<string, any>,
+    storage: boolean,
+  ): Record<string, string> {
+    const meta = this.getMeta();
+    const values: Record<string, string> = {};
+    for (const name of meta.aadFields) {
+      const value = source[name];
+      if (value === undefined || value === null) continue;
+      values[name] = storage
+        ? this.canonicalStorageKeyValue(name, value)
+        : this.canonicalKeyValue(name, value);
+    }
+    return values;
   }
 
   private getBlindIndexProvider(): YdbBlindIndexProvider | undefined {
@@ -723,6 +834,33 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     field: EncryptedFieldMeta,
     physicalKey?: Record<string, unknown>,
   ): string {
+    const stored = getStoredEnvelopeState(entity);
+    const attached = getEntityRuntime(this.entityClass).encryption;
+    if (
+      stored?.scheme !== null &&
+      stored?.scheme !== undefined &&
+      attached !== undefined &&
+      attached.config.mode !== 'legacy'
+    ) {
+      const pk =
+        this.pkValueForContext(meta, entity, physicalKey) ??
+        stored.entityPkValue;
+      const tenant = this.tenantTupleForGuard(entity);
+      const entry = stored.envelope?.fields[field.propertyKey];
+      return computeEnvelopeLazyFingerprint({
+        mode: stored.scheme,
+        format: stored.envelope?.format ?? 'unknown',
+        entityPkValue: pk,
+        ...(tenant?.primaryKeyValue !== undefined
+          ? { tenantPkValue: tenant.primaryKeyValue }
+          : {}),
+        fieldName: field.propertyKey,
+        providerId: entry?.providerId ?? '',
+        key: entry?.key ?? { kind: 'eek', eekId: '', eekVersion: '' },
+        supplementaryAad:
+          field.aadOverride ?? this.buildAAD(entity, meta.aadFields),
+      });
+    }
     const pk = this.pkValueForContext(meta, entity, physicalKey);
     if (pk === undefined)
       throw new Error(
@@ -734,6 +872,39 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       pk,
       field.aadOverride ?? this.buildAAD(entity, meta.aadFields),
     ]);
+  }
+
+  /** Tenant tuple of an instance for envelope lazy-binding guards. */
+  private tenantTupleForGuard(
+    entity: Record<string, any>,
+  ): { name: string; primaryKeyValue: string } | undefined {
+    const attached = getEntityRuntime(this.entityClass).encryption;
+    const binding =
+      attached?.config.tenantBinding ??
+      (() => {
+        try {
+          return resolveTenantBinding(this.entityClass);
+        } catch {
+          return undefined;
+        }
+      })();
+    if (!binding) return undefined;
+    try {
+      const values = readTenantBindingComponents(this.entityClass, entity);
+      if (!values) return undefined;
+      return {
+        name: binding.descriptor.name,
+        primaryKeyValue: canonicalPkTuple(
+          binding.columns.map((column) => ({
+            property: column.property,
+            type: column.type,
+          })),
+          values.stored,
+        ),
+      };
+    } catch {
+      return undefined;
+    }
   }
 
   private buildAAD(
@@ -823,6 +994,16 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     const meta = this.getMeta();
     if (!meta.encryptedFields.length) return entity;
 
+    if (this.isEnvelopeEntity()) {
+      throw new YdbEncryptionError(
+        'ENCRYPTION_MODE_INVALID',
+        `envelope-encrypted entity ${this.entityClass.name} cannot use the legacy ` +
+          `encryptEntity path; insert uses the envelope write facade and other write ` +
+          `paths are rejected until WS3b`,
+        { entity: this.entityClass.name },
+      );
+    }
+
     const encryptionProvider = this.requireEncryptionProvider();
     // AAD inputs come from the prepared snapshot, which may carry captured FK
     // values that are not part of the effective SET list (I4).
@@ -909,53 +1090,89 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
   /** Decrypts fields in a query result. Null/undefined and lazy fields are skipped. */
   async decryptResult(
     result: Record<string, any> | Record<string, any>[] | null,
+    options?: QueryOptions,
   ): Promise<void> {
     if (!result) return;
     const rows: Record<string, any>[] = Array.isArray(result)
       ? result
       : [result];
 
-    const encryptionProvider = this.getEncryptionProvider();
-    if (!encryptionProvider) return;
-
     const meta = this.getMeta();
+    const envelope = this.getEnvelopeAttachment();
+    const encryptionProvider = this.getEncryptionProvider();
+    if (!envelope && !encryptionProvider) return;
+
+    const reader = envelope
+      ? this.createEnvelopeReader(this.getExecutor(options?.trx))
+      : undefined;
 
     for (const row of rows) {
-      const aadFields: Record<string, string> = {};
-      for (const aadName of meta.aadFields) {
-        const av = row[aadName];
-        if (av !== undefined && av !== null)
-          aadFields[aadName] = this.canonicalStorageKeyValue(aadName, av);
+      const scheme = row[ENVELOPE_SCHEME_COLUMN];
+      const isEnvelopeRow = scheme !== null && scheme !== undefined;
+
+      if (!isEnvelopeRow) {
+        if (envelope) {
+          if (!envelope.config.legacy.readFallback || !encryptionProvider) {
+            throw new YdbEncryptionError(
+              'ENCRYPTION_LEGACY_DISABLED',
+              `row of ${this.entityClass.name} has no envelope (Legacy ciphertext) and ` +
+                `legacy.readFallback is disabled or has no provider`,
+              { entity: this.entityClass.name },
+            );
+          }
+        }
+        if (!encryptionProvider) continue;
+
+        const aadFields: Record<string, string> = {};
+        for (const aadName of meta.aadFields) {
+          const av = row[aadName];
+          if (av !== undefined && av !== null)
+            aadFields[aadName] = this.canonicalStorageKeyValue(aadName, av);
+        }
+
+        // Row values are storage representations: build the PK override from the
+        // physical fields so no entity-label conversion is applied.
+        const physicalKey: Record<string, unknown> = {};
+        for (const field of this.getPkFields(meta)) {
+          if (Object.hasOwn(row, field)) physicalKey[field] = row[field];
+        }
+
+        for (const ef of meta.encryptedFields) {
+          if (ef.lazy) continue;
+          const ct = row[ef.propertyKey];
+          if (ct === null || ct === undefined) continue;
+
+          row[ef.propertyKey] = await this.decryptWithAadFallback(
+            encryptionProvider,
+            ct as Uint8Array,
+            ef.aadOverride,
+            meta.aadFields,
+            (name) => row[name],
+            {
+              entityName: this.entityClass.name,
+              tableName: meta.tableName,
+              fieldName: ef.propertyKey,
+              primaryKeyValue: this.requireEncryptionPk(meta, row, physicalKey),
+              aadFields,
+            },
+            true,
+          );
+        }
+        continue;
       }
 
-      // Row values are storage representations: build the PK override from the
-      // physical fields so no entity-label conversion is applied.
-      const physicalKey: Record<string, unknown> = {};
-      for (const field of this.getPkFields(meta)) {
-        if (Object.hasOwn(row, field)) physicalKey[field] = row[field];
-      }
-
-      for (const ef of meta.encryptedFields) {
-        if (ef.lazy) continue;
-        const ct = row[ef.propertyKey];
-        if (ct === null || ct === undefined) continue;
-
-        row[ef.propertyKey] = await this.decryptWithAadFallback(
-          encryptionProvider,
-          ct as Uint8Array,
-          ef.aadOverride,
-          meta.aadFields,
-          (name) => row[name],
-          {
-            entityName: this.entityClass.name,
-            tableName: meta.tableName,
-            fieldName: ef.propertyKey,
-            primaryKeyValue: this.requireEncryptionPk(meta, row, physicalKey),
-            aadFields,
-          },
-          true,
+      if (!reader) {
+        throw new YdbEncryptionError(
+          'ENCRYPTION_MODE_INVALID',
+          `row of ${this.entityClass.name} carries an envelope but the effective ` +
+            `encryption mode is legacy`,
+          { entity: this.entityClass.name },
         );
       }
+      await reader.decryptRow(
+        row,
+        options?.signal ? { signal: options.signal } : undefined,
+      );
     }
   }
 
@@ -3207,7 +3424,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     options?: QueryOptions,
     opts?: { eager?: boolean; afterFind?: boolean },
   ): Promise<T[]> {
-    await this.decryptResult(raw);
+    await this.decryptResult(raw, options);
     const result = raw.map((r) => this.instantiate(r));
     if (!result.length) return result;
 
@@ -3663,31 +3880,49 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     const preparedRefs = this.capturePreparedPhysicalKeyRefs(
       entity as Record<string, any>,
     );
-    const data = await this.encryptEntity(
-      entityValues,
-      entity,
-      pkFilter,
-      aadValues,
-      this.lazyPendingFields(entity),
-    );
-    const keys = this.orderColumns([
-      ...Object.keys(data).filter(
-        (k) =>
-          data[k] !== undefined &&
-          Object.hasOwn(dbSchema, k) &&
-          !relationValues.has(k),
-      ),
-      ...relationValues.keys(),
-    ]);
-    const columns = keys.map(quoteIdentifier).join(', ');
-    const values = keys.map((k) => `$${k}`).join(', ');
+    const envelopeInsert =
+      this.getEnvelopeAttachment() && meta.encryptedFields.length
+        ? await this.runEnvelopeInsert(
+            entity as Record<string, any>,
+            entityValues,
+            aadValues,
+            pkFilter,
+            relationValues,
+            dbSchema,
+            tableName,
+            exec,
+            options,
+          )
+        : undefined;
+    const data =
+      envelopeInsert?.data ??
+      (await this.encryptEntity(
+        entityValues,
+        entity,
+        pkFilter,
+        aadValues,
+        this.lazyPendingFields(entity),
+      ));
+    if (!envelopeInsert) {
+      const keys = this.orderColumns([
+        ...Object.keys(data).filter(
+          (k) =>
+            data[k] !== undefined &&
+            Object.hasOwn(dbSchema, k) &&
+            !relationValues.has(k),
+        ),
+        ...relationValues.keys(),
+      ]);
+      const columns = keys.map(quoteIdentifier).join(', ');
+      const values = keys.map((k) => `$${k}`).join(', ');
 
-    const sql = `UPSERT INTO ${quoteIdentifier(tableName)} (${columns}) VALUES (${values})`;
+      const sql = `UPSERT INTO ${quoteIdentifier(tableName)} (${columns}) VALUES (${values})`;
 
-    const query = exec([sql] as unknown as TemplateStringsArray);
-    this.bindWriteParams(query, data, keys, relationValues, dbSchema);
+      const query = exec([sql] as unknown as TemplateStringsArray);
+      this.bindWriteParams(query, data, keys, relationValues, dbSchema);
 
-    await this.executeQuery(query, options);
+      await this.executeQuery(query, options);
+    }
 
     this.applyShadowPlan(entity, relationValues);
     this.applyStoredPlan(
@@ -3703,7 +3938,103 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     return entity;
   }
 
+  /**
+   * Envelope insert orchestration (contract G.1/G.3): prepares an immutable
+   * plan, writes the data row, and atomically creates missing tenant key state
+   * in one `serializableReadWrite` transaction (spec §11.2).
+   */
+  private async runEnvelopeInsert(
+    entitySource: Record<string, any>,
+    entityValues: Record<string, any>,
+    aadValues: Record<string, any>,
+    pkFilter: Record<string, any>,
+    relationValues: ReadonlyMap<string, unknown>,
+    dbSchema: Record<string, YdbPrimitive>,
+    tableName: string,
+    exec: YdbExecutor,
+    options?: QueryOptions,
+  ): Promise<{ data: Record<string, any> }> {
+    const meta = this.getMeta();
+    const entityPkValue = this.pkValueForContext(meta, entityValues, pkFilter);
+    if (!entityPkValue) {
+      throw new YdbEncryptionError(
+        'ENCRYPTION_MODE_INVALID',
+        `insert of ${this.entityClass.name} requires the complete entity primary key`,
+        { entity: this.entityClass.name },
+      );
+    }
+
+    let writer = this.createEnvelopeWriter(exec);
+    let attempts = 0;
+    for (;;) {
+      const plan: YdbEnvelopeWritePlan = await writer.prepareInsert(
+        entityValues,
+        {
+          entityPkValue,
+          aadSource: aadValues,
+          tenantSource: entitySource,
+          ...(options?.signal ? { signal: options.signal } : {}),
+        },
+      );
+      const data: Record<string, any> = { ...entityValues };
+      writer.applyToRow(plan, data);
+
+      const keys = this.orderColumns([
+        ...Object.keys(data).filter(
+          (k) =>
+            data[k] !== undefined &&
+            Object.hasOwn(dbSchema, k) &&
+            !relationValues.has(k),
+        ),
+        ...relationValues.keys(),
+      ]);
+      const columns = keys.map(quoteIdentifier).join(', ');
+      const values = keys.map((k) => `$${k}`).join(', ');
+      const sql = `UPSERT INTO ${quoteIdentifier(tableName)} (${columns}) VALUES (${values})`;
+      const run = async (db: YdbExecutor): Promise<void> => {
+        const query = db([sql] as unknown as TemplateStringsArray);
+        this.bindWriteParams(query, data, keys, relationValues, dbSchema);
+        await this.executeQuery(query, options);
+      };
+
+      const pending = writer.hasPendingKeyFamily(plan);
+      try {
+        if (!pending) {
+          await run(exec);
+        } else if (
+          options?.trx !== undefined ||
+          getActiveTransaction() !== undefined
+        ) {
+          // Never open a nested transaction: the caller's transaction owns
+          // atomicity of key state + data row.
+          await writer.insertPendingKeyFamily(plan, exec);
+          await run(exec);
+        } else {
+          await exec
+            .transaction({ isolation: 'serializableReadWrite' })
+            .execute(async (trx) => {
+              await writer.insertPendingKeyFamily(plan, trx);
+              await run(trx);
+            });
+        }
+      } catch (error) {
+        writer.release(plan);
+        if (pending && isTekClaimConflict(error) && attempts < 2) {
+          attempts += 1;
+          writer = this.createEnvelopeWriter(exec);
+          continue;
+        }
+        throw error;
+      }
+
+      writer.afterWrite(entitySource, plan);
+      writer.release(plan);
+      return { data };
+    }
+  }
+
   private async update(entity: T, options?: QueryOptions): Promise<T> {
+    this.requireNotEnvelope('update');
     const exec = this.getExecutor(options?.trx);
     const meta = this.getMeta();
     const { tableName } = meta;
@@ -3840,6 +4171,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
    * @returns the inserted entities (mutated by uuid/timestamp fill).
    */
   async insertMany(entities: T[], options?: QueryOptions): Promise<T[]> {
+    this.requireNotEnvelope('insertMany');
     if (!entities.length) return [];
 
     const exec = this.getExecutor(options?.trx);
@@ -4044,6 +4376,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     patch: Partial<Record<string, any>>,
     options?: QueryOptions,
   ): Promise<number> {
+    this.requireNotEnvelope('updateBy');
     if (!Object.keys(where).length) {
       throw new Error(
         `updateBy() on ${this.entityClass.name} requires at least one WHERE condition to prevent full-table update`,
@@ -4527,6 +4860,32 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       pending.delete(name);
       if (!pending.size) lazyPendingCiphertext.delete(instance);
       return (instance as any)[name];
+    }
+
+    const storedEnvelope = getStoredEnvelopeState(instance);
+    if (storedEnvelope !== undefined && storedEnvelope.scheme !== null) {
+      if (
+        lazyOriginalBindings.get(instance)?.get(name) !==
+        this.lazyBinding(meta, instance as Record<string, any>, ef)
+      ) {
+        throw new Error(
+          `Cannot decrypt lazy field "${name}" after changing its primary key or AAD. Restore the original binding first.`,
+        );
+      }
+      const reader = this.createEnvelopeReader(this.getExecutor());
+      const plaintext = await reader.decryptLazyField(
+        instance as unknown as Record<string, unknown>,
+        ef,
+        ciphertext as Uint8Array,
+      );
+      (instance as any)[name] = plaintext;
+      pending.delete(name);
+      lazyOriginalBindings.get(instance)?.delete(name);
+      if (!pending.size) {
+        lazyPendingCiphertext.delete(instance);
+        lazyOriginalBindings.delete(instance);
+      }
+      return plaintext;
     }
 
     const provider = this.getEncryptionProvider();
