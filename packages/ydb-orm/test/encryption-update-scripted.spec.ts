@@ -1,5 +1,5 @@
 import 'reflect-metadata';
-import { describe, expect, it } from '@jest/globals';
+import { describe, expect, it, jest } from '@jest/globals';
 import {
   YdbBaseEntity,
   YdbColumn,
@@ -698,6 +698,80 @@ describe('WS3b1 scripted save/update', () => {
     expect(db.calls.some((call) => call.sql.includes('tenant_keys'))).toBe(
       false,
     );
+  });
+
+  it('creates a fresh per-entity EEK when the stored envelope has no fields', async () => {
+    const db = createScriptedExecutor();
+    const first = authenticatedStubEncryptionStack('ue-entity');
+    const secondData = new AuthenticatedStubDataCryptoProvider(
+      'acme.data-ue-entity2:v1',
+    );
+    const apply = (writeData: AuthenticatedStubDataCryptoProvider) => {
+      configureEntities([UeEntityOrder], {
+        executor: db.executor,
+        encryption: {
+          mode: 'per-entity',
+          master: {
+            readProviders: [first.master],
+            writeProvider: first.master,
+          },
+          data: {
+            readProviders: [first.data, secondData],
+            writeProvider: writeData,
+          },
+          blindIndex: {
+            readProviders: [first.blindIndex],
+            writeProvider: first.blindIndex,
+          },
+        },
+      });
+    };
+
+    apply(first.data);
+    db.expect(/INSERT INTO `ue_entity_orders`/)
+      .outsideTransaction()
+      .returnsRows();
+    const order = new UeEntityOrder();
+    order.secret = null as unknown as string;
+    await UeEntityOrder.save(order);
+    db.assertComplete();
+    const seededRow: Record<string, any> = {
+      ...rowFromCall(
+        db.calls.find((call) =>
+          call.sql.includes('INSERT INTO `ue_entity_orders`'),
+        )!,
+      ),
+      uuid: order.uuid,
+      secret: null,
+    };
+    const oldEnvelope = decodeEnvelope(seededRow._ydb_envelope);
+    expect(oldEnvelope.fields).toEqual({});
+
+    const unwrap = jest.spyOn(first.master, 'unwrapKey');
+    apply(secondData);
+    const loaded = await loadRow(db, 'ue_entity_orders', seededRow, {
+      uuid: seededRow.uuid,
+    });
+    loaded.secret = 'first-entity-secret';
+    db.expect(/SELECT .* FROM `ue_entity_orders`/)
+      .inTransaction()
+      .returnsRows({ ...seededRow });
+    db.expect(/UPDATE `ue_entity_orders`/)
+      .inTransaction()
+      .returnsRows({
+        uuid: seededRow.uuid,
+        _ydb_enc_scheme: seededRow._ydb_enc_scheme,
+        _ydb_envelope: seededRow._ydb_envelope,
+      });
+    await UeEntityOrder.save(loaded);
+    db.assertComplete();
+
+    expect(unwrap).not.toHaveBeenCalled();
+    const row = rowFromCall(updateCall(db, 'ue_entity_orders'));
+    const envelope = decodeEnvelope(row._ydb_envelope);
+    expect(envelope.eek?.id).not.toBe(oldEnvelope.eek?.id);
+    expect(envelope.fields.secret.providerId).toBe(secondData.providerId);
+    expect(row.secret).toBeInstanceOf(Uint8Array);
   });
 
   it('converts a Legacy row to the current mode on a normal save', async () => {

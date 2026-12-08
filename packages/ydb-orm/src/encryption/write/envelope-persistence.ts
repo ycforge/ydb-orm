@@ -766,12 +766,19 @@ export class YdbEnvelopeWriter {
       Object.values(storedEnvelope.fields).some(
         (entry) => entry.providerId !== data.providerId,
       );
+    const storedFieldCount =
+      storedEnvelope !== null ? Object.keys(storedEnvelope.fields).length : 0;
     const freshEek =
       mode === 'full' || mode === 'per-entity'
         ? legacyRow ||
           modeChanged ||
           tenantMoved ||
           providerDrift ||
+          // A per-entity EEK with no fields has no recorded creating provider:
+          // its wrap AAD cannot be rebuilt under a possibly different writer.
+          (mode === 'per-entity' &&
+            storedEnvelope !== null &&
+            storedFieldCount === 0) ||
           this.config.eekLifetime === 'per-write' ||
           storedEnvelope?.eek === undefined
         : false;
