@@ -184,8 +184,11 @@ export function decodeKeysetStoredValue(
 
 /**
  * Parses a canonical `pk:v1` checkpoint into typed cursor values.
- * Anything that is not exactly the canonical tuple of these columns fails: a
- * checkpoint is resume state, never user input to be repaired.
+ *
+ * The string must be **byte-for-byte** the canonical encoding of those values
+ * (same component names/types/order, canonical storage forms, no whitespace or
+ * non-canonical escapes): a checkpoint is resume state, never user input to be
+ * repaired. Anything else fails.
  */
 export function parseKeysetCheckpoint(
   checkpoint: string,
@@ -243,6 +246,12 @@ export function parseKeysetCheckpoint(
       );
     }
   });
+  // Whitespace, key order, escapes and trailing data can all round-trip
+  // through JSON.parse while producing a different (but equivalent) string.
+  // Resume state must be exactly the canonical re-encoding.
+  if (encodeKeysetCheckpoint(columns, values) !== checkpoint) {
+    return invalidCheckpoint('checkpoint is not the canonical pk:v1 encoding');
+  }
   return values;
 }
 

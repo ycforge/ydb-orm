@@ -487,6 +487,19 @@ describe('keyset pagination primitives', () => {
     expect(parseKeysetCheckpoint(checkpoint, COMPOSITE)).toEqual([ROW_ID, 7]);
   });
 
+  it('rejects a checkpoint that differs from its canonical re-encoding', () => {
+    // Same values, non-canonical spelling (whitespace): a resume pointer must
+    // be byte-identical to the canonical tuple, not merely equivalent JSON.
+    const pretty = `[ "pk:v1", [ [ "tenant_id", "Uuid", "${ROW_ID}" ], [ "seq", "Int32", "7" ] ] ]`;
+    expect(() => parseKeysetCheckpoint(pretty, COMPOSITE)).toThrow(
+      'ENCRYPTION_JOB_STATE_INVALID',
+    );
+    const reordered = `["pk:v1",[["seq","Int32","7"],["tenant_id","Uuid","${ROW_ID}"]]]`;
+    expect(() => parseKeysetCheckpoint(reordered, COMPOSITE)).toThrow(
+      'ENCRYPTION_JOB_STATE_INVALID',
+    );
+  });
+
   it('rejects non-canonical or mismatched checkpoints', () => {
     expect(() =>
       parseKeysetCheckpoint(
