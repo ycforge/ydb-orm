@@ -296,6 +296,48 @@ export type {
   YdbTenantDescriptorPrimaryKey,
 } from './encryption/metadata/tenant-metadata.js';
 export { resolveTenantBinding } from './encryption/metadata/tenant-binding.js';
+export { ENVELOPE_FORMAT } from './encryption/envelope/types.js';
+export type {
+  YdbEnvelopeEek,
+  YdbEnvelopeEekWrapping,
+  YdbEnvelopeFieldEntry,
+  YdbEnvelopeFieldKey,
+  YdbEnvelopeFieldKeyEek,
+  YdbEnvelopeFieldKeyTek,
+  YdbEnvelopeFormat,
+  YdbEnvelopeTenant,
+  YdbEnvelopeV1,
+} from './encryption/envelope/types.js';
+export { RETIRED_EEK_FORMAT } from './encryption/escrow/retired-eek.js';
+export type {
+  YdbRetiredEekRecord,
+  YdbRetiredEekSink,
+} from './encryption/escrow/retired-eek.js';
+export type {
+  YdbCreateMissingTekInput,
+  YdbDestroyTekInput,
+  YdbDestroyTekResult,
+  YdbEncryptionInitOptions,
+  YdbEncryptionInitResult,
+  YdbEncryptionJobHandle,
+  YdbEncryptionJobKind,
+  YdbEncryptionJobRunResult,
+  YdbEncryptionJobState,
+  YdbEncryptionJobStatus,
+  YdbEncryptionVerification,
+  YdbEscrowOptions,
+  YdbMoveTenantInput,
+  YdbResetJobLeasesInput,
+  YdbResetJobLeasesResult,
+  YdbRewrapMekInput,
+  YdbRotateEekInput,
+  YdbRotateTekInput,
+  YdbTekReferenceInput,
+  YdbTekRotationStrategy,
+  YdbTenantIdentity,
+  YdbTenantIdentityInput,
+  YdbTenantKeyspaceRef,
+} from './encryption/jobs/job-types.js';
 
 // Test encryption stub moved to a separate package
 // @ycforge/js-dev-tools (see README). Ready-to-use KMS/HMAC providers —
