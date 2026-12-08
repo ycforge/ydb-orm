@@ -183,9 +183,11 @@ Local-stack specifics:
 ## Limitations
 
 - No KMS/HSM isolation, remote audit or key-access policy.
-- No automatic MEK version lifecycle: a new version means a new provider instance
-  with the same `providerId` and a different `mekVersion`, while the old instance
-  must stay available for reads.
+- No automatic MEK version lifecycle: one instance holds exactly one version, and
+  the core registry rejects one `providerId` for two different instances.
+  Publish versions under distinct stable IDs (for example
+  `acme.local.raw-master:v1` and `acme.local.raw-master:v2`) and keep the old
+  instance registered while TEK/EEK wrapped by it still exist.
 - No online HMAC-secret rotation: changing the secret requires a new
   `providerId` and re-indexing.
 - `generateWrappedKey` (HSM-style) is intentionally absent: the core generates
