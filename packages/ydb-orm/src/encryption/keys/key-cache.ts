@@ -33,6 +33,15 @@ export interface YdbTekKeyCacheOptions {
   now?: () => number;
 }
 
+interface InflightEntry {
+  promise: Promise<Uint8Array>;
+  generation: number;
+  tenantName: string;
+  tenantPkValue: string;
+  tekId: string;
+  tekVersion: string;
+}
+
 interface CacheEntry {
   key: string;
   tenantName: string;
@@ -79,7 +88,7 @@ export class YdbTekKeyCache {
   private readonly maxEntries: number;
   private readonly now: () => number;
   private readonly entries = new Map<string, CacheEntry>();
-  private readonly inflight = new Map<string, Promise<Uint8Array>>();
+  private readonly inflight = new Map<string, InflightEntry>();
   /**
    * Monotonic generation. Purges/dispose bump it; an in-flight load started in
    * an older generation must not repopulate the cache after invalidation.
@@ -156,15 +165,28 @@ export class YdbTekKeyCache {
     if (cached) return cached;
 
     const pending = this.inflight.get(cacheKey);
-    if (pending) return copy(await pending);
+    if (pending) {
+      // A purge/detach always removes the map entry; the generation check is
+      // defense-in-depth against joining a stale promise.
+      if (pending.generation === this.generation) {
+        return copy(await pending.promise);
+      }
+      this.inflight.delete(cacheKey);
+    }
 
     const loadGeneration = this.generation;
+    const entry = {} as InflightEntry;
+    entry.generation = loadGeneration;
+    entry.tenantName = key.tenantName;
+    entry.tenantPkValue = key.tenantPkValue;
+    entry.tekId = key.tekId;
+    entry.tekVersion = key.tekVersion;
     const promise = (async () => {
       try {
         const loaded = await loader();
         // Install only if no purge/dispose invalidated this generation while
         // the loader was pending.
-        if (loadGeneration === this.generation) {
+        if (entry.generation === this.generation) {
           this.entries.set(cacheKey, {
             key: cacheKey,
             tenantName: key.tenantName,
@@ -178,16 +200,39 @@ export class YdbTekKeyCache {
         }
         return copy(loaded);
       } finally {
-        this.inflight.delete(cacheKey);
+        // Never delete a replacement entry started after an invalidation.
+        if (this.inflight.get(cacheKey) === entry) {
+          this.inflight.delete(cacheKey);
+        }
       }
     })();
-    this.inflight.set(cacheKey, promise);
+    entry.promise = promise;
+    this.inflight.set(cacheKey, entry);
     return promise;
   }
 
   /** Purges entries matching a TEK reference (disable/destroy hook). */
   purge(reference: YdbTekCachePurgeReference): number {
     let removed = 0;
+    for (const [cacheKey, entry] of this.inflight) {
+      if (entry.tenantName !== reference.tenantName) continue;
+      if (
+        reference.tenantPkValue !== undefined &&
+        entry.tenantPkValue !== reference.tenantPkValue
+      ) {
+        continue;
+      }
+      if (reference.tekId !== undefined && entry.tekId !== reference.tekId) {
+        continue;
+      }
+      if (
+        reference.tekVersion !== undefined &&
+        entry.tekVersion !== reference.tekVersion
+      ) {
+        continue;
+      }
+      this.inflight.delete(cacheKey);
+    }
     for (const [cacheKey, entry] of this.entries) {
       if (entry.tenantName !== reference.tenantName) continue;
       if (
@@ -225,6 +270,7 @@ export class YdbTekKeyCache {
   purgeAll(): void {
     for (const entry of this.entries.values()) zeroize(entry.material);
     this.entries.clear();
+    this.inflight.clear();
     this.generation += 1;
   }
 

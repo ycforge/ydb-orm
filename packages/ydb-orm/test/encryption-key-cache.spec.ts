@@ -185,6 +185,35 @@ describe('YdbTekKeyCache', () => {
     expect(db.size).toBe(0);
   });
 
+  it('does not let a request started after purge join the invalidated loader', async () => {
+    let resolveFirst: (value: Uint8Array) => void = () => undefined;
+    let resolveSecond: (value: Uint8Array) => void = () => undefined;
+    const firstMaterial = new Promise<Uint8Array>((resolve) => {
+      resolveFirst = resolve;
+    });
+    const secondMaterial = new Promise<Uint8Array>((resolve) => {
+      resolveSecond = resolve;
+    });
+    const cache = new YdbTekKeyCache();
+    const firstLoader = jest.fn(() => firstMaterial);
+    const secondLoader = jest.fn(() => secondMaterial);
+
+    const first = cache.getOrLoad(key(), firstLoader);
+    cache.purgeAll();
+    const second = cache.getOrLoad(key(), secondLoader);
+    expect(secondLoader).toHaveBeenCalledTimes(1);
+
+    resolveFirst(material(1));
+    expect(Array.from(await first)).toEqual([1, 2, 3, 4]);
+    // The stale in-flight result must not repopulate the cache.
+    expect(cache.size).toBe(0);
+
+    resolveSecond(material(2));
+    expect(Array.from(await second)).toEqual([2, 3, 4, 5]);
+    expect(cache.size).toBe(1);
+    expect(Array.from(cache.peek(key())!)).toEqual([2, 3, 4, 5]);
+  });
+
   it('dispose never mutates caller-held material and never throws', async () => {
     const cache = new YdbTekKeyCache();
     const held = await cache.getOrLoad(key({ tekVersion: '1' }), () =>
