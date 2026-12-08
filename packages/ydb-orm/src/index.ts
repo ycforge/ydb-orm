@@ -385,6 +385,45 @@ export type {
   YdbRetiredEekRecord,
   YdbRetiredEekSink,
 } from './encryption/escrow/retired-eek.js';
+export {
+  RETIRED_EEK_EXPORT_ID_PREFIX,
+  RETIRED_EEK_FILE_MODE,
+  YdbArchivalEscrowSink,
+  YdbJsonlRetiredEekSink,
+  assertRetiredEekRecord,
+  buildRetiredEekRecord,
+  nodeRetiredEekFilePort,
+  parseRetiredEekExportId,
+  parseRetiredEekRecordLine,
+  retiredEekExportId,
+  retiredEekExportIdForParent,
+  retiredEekParentReferenceJson,
+  retiredEekRecordLine,
+  rewrapRetiredEekForArchival,
+} from './encryption/escrow/jsonl-sink.js';
+export type {
+  YdbArchivalEscrowSinkOptions,
+  YdbArchivalRewrapOptions,
+  YdbJsonlRetiredEekSinkOptions,
+  YdbRetiredEekExportIdInput,
+  YdbRetiredEekFileHandle,
+  YdbRetiredEekFilePort,
+  YdbRetiredEekRecordInput,
+} from './encryption/escrow/jsonl-sink.js';
+export {
+  parseExportedEekRecords,
+  recoverWithExportedEek,
+} from './encryption/escrow/recovery.js';
+export type {
+  YdbExportedEekRecoveryDeps,
+  YdbExportedEekRecoveryInput,
+  YdbExportedEekRecoveryResult,
+  YdbExportedEekRecoveryRow,
+} from './encryption/escrow/recovery.js';
+export type {
+  YdbEscrowReadKeyAccess,
+  YdbEscrowUnwrapDeps,
+} from './encryption/escrow/unwrap.js';
 export type {
   YdbCreateMissingTekInput,
   YdbDestroyTekInput,
