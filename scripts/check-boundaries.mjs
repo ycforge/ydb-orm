@@ -1,10 +1,12 @@
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
+import ts from 'typescript';
 
 const root = process.cwd();
 const errors = [];
 
 function walk(dir, visit) {
+  if (!existsSync(dir)) return;
   for (const entry of readdirSync(dir)) {
     if (
       [
@@ -37,25 +39,45 @@ function codeFiles(dir, extensions) {
 }
 
 /**
- * Every module specifier referenced by a file: static `from` clauses,
- * side-effect imports, dynamic `import()` and CommonJS `require()`.
+ * Every module specifier referenced by a file, extracted from the TypeScript
+ * syntax tree: static imports/exports (`import x from`, `export * from`),
+ * side-effect imports, dynamic `import()` (string or no-substitution template,
+ * with or without an options argument) and CommonJS `require()`.
+ *
+ * Parsing (instead of regular expressions) avoids matching import-like text in
+ * comments, string literals and templates.
  */
-function importSpecifiers(source) {
+function importSpecifiers(fileName, source) {
+  const sourceFile = ts.createSourceFile(
+    fileName,
+    source,
+    ts.ScriptTarget.Latest,
+    false,
+    ts.ScriptKind.TS,
+  );
   const specifiers = [];
-  for (const match of source.matchAll(/\bfrom\s*['"]([^'"]+)['"]/g)) {
-    specifiers.push(match[1]);
-  }
-  for (const match of source.matchAll(
-    /\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g,
-  )) {
-    specifiers.push(match[1]);
-  }
-  for (const match of source.matchAll(/\bimport\s+['"]([^'"]+)['"]/g)) {
-    specifiers.push(match[1]);
-  }
-  for (const match of source.matchAll(/\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)/g)) {
-    specifiers.push(match[1]);
-  }
+
+  const add = (node) => {
+    if (node && ts.isStringLiteralLike(node)) specifiers.push(node.text);
+  };
+
+  const visit = (node) => {
+    if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
+      add(node.moduleSpecifier);
+    } else if (ts.isCallExpression(node)) {
+      const callee = node.expression;
+      const dynamicImport = callee.kind === ts.SyntaxKind.ImportKeyword;
+      const requireCall = ts.isIdentifier(callee) && callee.text === 'require';
+      if (dynamicImport || requireCall) {
+        // The first argument is the specifier; any further arguments (for
+        // example dynamic-import attributes) do not change it.
+        add(node.arguments[0]);
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+
+  visit(sourceFile);
   return specifiers;
 }
 
@@ -69,16 +91,26 @@ const nestDir = join(root, 'packages', 'ydb-orm-nestjs');
 
 for (const file of codeFiles(join(coreDir, 'src'), ['.ts', '.mts', '.cts'])) {
   const source = readFileSync(file, 'utf8');
-  if (/from\s+['"]@nestjs\//.test(source)) {
-    fail(`${relative(root, file)} must not import NestJS from core`);
-  }
-  if (/from\s+['"]@ycforge\/ydb-orm-nestjs/.test(source)) {
-    fail(`${relative(root, file)} must not import the Nest package from core`);
-  }
-  if (/from\s+['"]@ycforge\/orm-security-providers/.test(source)) {
-    fail(
-      `${relative(root, file)} must not import the security providers package from core`,
-    );
+  for (const specifier of importSpecifiers(file, source)) {
+    if (specifier.startsWith('@nestjs/')) {
+      fail(`${relative(root, file)} must not import NestJS from core`);
+    }
+    if (
+      specifier === '@ycforge/ydb-orm-nestjs' ||
+      specifier.startsWith('@ycforge/ydb-orm-nestjs/')
+    ) {
+      fail(
+        `${relative(root, file)} must not import the Nest package from core`,
+      );
+    }
+    if (
+      specifier === '@ycforge/orm-security-providers' ||
+      specifier.startsWith('@ycforge/orm-security-providers/')
+    ) {
+      fail(
+        `${relative(root, file)} must not import the security providers package from core`,
+      );
+    }
   }
 }
 for (const file of [
@@ -86,26 +118,34 @@ for (const file of [
   ...codeFiles(join(coreDir, 'examples'), ['.ts', '.mts', '.cts']),
 ]) {
   const source = readFileSync(file, 'utf8');
-  if (/from\s+['"]@nestjs\//.test(source)) {
-    fail(
-      `${relative(root, file)} must not import NestJS from core tests/examples`,
-    );
-  }
-  if (/from\s+['"]@ycforge\/ydb-orm-nestjs/.test(source)) {
-    fail(
-      `${relative(root, file)} must not import the Nest package from core tests/examples`,
-    );
-  }
-  if (/from\s+['"]@ycforge\/orm-security-providers/.test(source)) {
-    fail(
-      `${relative(root, file)} must not import the security providers package from core tests/examples`,
-    );
+  for (const specifier of importSpecifiers(file, source)) {
+    if (specifier.startsWith('@nestjs/')) {
+      fail(
+        `${relative(root, file)} must not import NestJS from core tests/examples`,
+      );
+    }
+    if (
+      specifier === '@ycforge/ydb-orm-nestjs' ||
+      specifier.startsWith('@ycforge/ydb-orm-nestjs/')
+    ) {
+      fail(
+        `${relative(root, file)} must not import the Nest package from core tests/examples`,
+      );
+    }
+    if (
+      specifier === '@ycforge/orm-security-providers' ||
+      specifier.startsWith('@ycforge/orm-security-providers/')
+    ) {
+      fail(
+        `${relative(root, file)} must not import the security providers package from core tests/examples`,
+      );
+    }
   }
 }
 
 for (const file of codeFiles(join(nestDir, 'src'), ['.ts', '.mts', '.cts'])) {
   const source = readFileSync(file, 'utf8');
-  for (const specifier of importSpecifiers(source)) {
+  for (const specifier of importSpecifiers(file, source)) {
     if (specifier.startsWith('./') || specifier.startsWith('../')) {
       // A relative import must stay inside the Nest package sources; the
       // health/ subdirectory uses ../constants.js legitimately.
@@ -166,7 +206,7 @@ for (const dir of ['src', 'test', 'examples']) {
   if (!existsSync(base)) continue;
   for (const file of codeFiles(base, ['.ts', '.mts', '.cts'])) {
     const source = readFileSync(file, 'utf8');
-    for (const specifier of importSpecifiers(source)) {
+    for (const specifier of importSpecifiers(file, source)) {
       if (specifier.startsWith('./') || specifier.startsWith('../')) {
         const target = resolve(dirname(file), specifier);
         if (!target.startsWith(providersDir + sep)) {
