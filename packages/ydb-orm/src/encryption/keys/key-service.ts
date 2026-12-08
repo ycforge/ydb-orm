@@ -1,11 +1,32 @@
+import { v4 as uuidv4 } from 'uuid';
 import type { YdbTenantDescriptor } from '../metadata/tenant-metadata.js';
 import type { YdbTenantIdentity } from '../jobs/job-types.js';
 import type { YdbEncryptionProviderRegistry } from '../providers/provider-registry.js';
 import { YdbEncryptionProviderError } from '../providers/provider-errors.js';
-import type { YdbTenantKeyReference } from '../envelope/references.js';
+import type {
+  YdbEntityKeyReference,
+  YdbMasterKeyReference,
+  YdbTenantKeyReference,
+} from '../envelope/references.js';
 import { YdbEncryptionError } from '../errors.js';
-import { encodeTekWrapBinding } from '../envelope/binding.js';
-import type { YdbTekStore, TekVersionRow } from './tek-store.js';
+import {
+  encodeEekWrapBinding,
+  encodeTekWrapBinding,
+} from '../envelope/binding.js';
+import type {
+  YdbEnvelopeEek,
+  YdbEnvelopeEekWrapping,
+} from '../envelope/types.js';
+import { decodeBase64 } from '../envelope/codec.js';
+import type { YdbMasterKeyProvider } from '../providers/master-key-provider.interface.js';
+import type { YdbDataCryptoProvider } from '../providers/data-crypto-provider.interface.js';
+import type { YdbEekLifetime } from '../config/ydb-encryption-options.js';
+import type { ResolvedEntityEncryptionConfig } from '../config/effective-config.js';
+import type {
+  PreparedTenantKeyFamily,
+  TekVersionRow,
+  YdbTekStore,
+} from './tek-store.js';
 import type { YdbTekKeyCache } from './key-cache.js';
 
 export interface YdbKeyServiceDeps {
@@ -13,25 +34,154 @@ export interface YdbKeyServiceDeps {
   store: YdbTekStore;
   cache: YdbTekKeyCache;
   registry: YdbEncryptionProviderRegistry;
+  generateId?: () => string;
+}
+
+/** Current TEK material plus the exact stored version row. */
+export interface YdbResolvedTek {
+  reference: YdbTenantKeyReference;
+  row: TekVersionRow;
+  material: Uint8Array;
+}
+
+/** Current TEK resolved for a write; `pending` is set when state is missing. */
+export interface YdbPreparedWriteTek extends YdbResolvedTek {
+  pending?: PreparedTenantKeyFamily;
+}
+
+/** Input of `createEekForWrite` (contract F.2 / spec §11.3). */
+export interface YdbCreateEekInput {
+  config: ResolvedEntityEncryptionConfig;
+  entityName: string;
+  tableName: string;
+  /** Canonical complete entity PK (`pk:v1`). */
+  entityPk: string;
+  /** Required for `full`; absent for `per-entity`. */
+  tenant?: { name: string; primaryKeyValue: string };
+  /** Required for `full`: exact current TEK reference + plaintext material. */
+  tek?: {
+    reference: YdbTenantKeyReference;
+    material: Uint8Array;
+    keyFormatId: string;
+  };
+  eekLifetime: YdbEekLifetime;
+  signal?: AbortSignal;
+}
+
+/** Result of `createEekForWrite`. */
+export interface YdbCreatedEek {
+  reference: YdbEntityKeyReference;
+  /** Plaintext EEK material; never persisted or cached. */
+  material: Uint8Array;
+  wrappedKey: Uint8Array;
+  keyFormatId: string;
+  wrapping: YdbEnvelopeEekWrapping;
+  algorithmId?: string;
+}
+
+/** Row context used to rebuild the exact EEK wrap binding on read. */
+export interface YdbEekRowContext {
+  entityName: string;
+  tableName: string;
+  primaryKeyValue: string;
+  tenant?: { name: string; primaryKeyValue: string };
+  /** Data provider that created the EEK (per-entity binding). */
+  dataProviderId?: string;
+}
+
+function invalidProvider(detail: string, providerId?: string): never {
+  throw new YdbEncryptionError(
+    'ENCRYPTION_PROVIDER_INCOMPATIBLE',
+    detail,
+    providerId !== undefined ? { providerId } : undefined,
+  );
+}
+
+function equalReference(
+  left: YdbTenantKeyReference,
+  right: YdbTenantKeyReference,
+): boolean {
+  return (
+    left.providerId === right.providerId &&
+    left.tenantName === right.tenantName &&
+    left.tenantPrimaryKeyValue === right.tenantPrimaryKeyValue &&
+    left.tekId === right.tekId &&
+    left.tekVersion === right.tekVersion
+  );
+}
+
+function sameMasterReference(
+  left: YdbMasterKeyReference,
+  right: YdbMasterKeyReference,
+): boolean {
+  return (
+    left.providerId === right.providerId &&
+    left.mekId === right.mekId &&
+    left.mekVersion === right.mekVersion
+  );
+}
+
+/**
+ * Reads a provider's configured MEK identity when it exposes one. The wrap AAD
+ * contains the exact parent reference (contract D.4), so a per-entity EEK needs
+ * the MEK identity before `wrapKey` returns it. Providers that only resolve the
+ * version inside `wrapKey` are handled by a second wrap with the resolved AAD.
+ */
+function configuredMasterReference(
+  provider: YdbMasterKeyProvider,
+): YdbMasterKeyReference | undefined {
+  const candidate = provider as unknown as {
+    mekId?: unknown;
+    mekVersion?: unknown;
+    currentMekReference?: unknown;
+  };
+  if (
+    typeof candidate.mekId === 'string' &&
+    typeof candidate.mekVersion === 'string'
+  ) {
+    return {
+      providerId: provider.providerId,
+      mekId: candidate.mekId,
+      mekVersion: candidate.mekVersion,
+    };
+  }
+  const current = candidate.currentMekReference;
+  if (current !== null && typeof current === 'object') {
+    const reference = current as Partial<YdbMasterKeyReference>;
+    if (
+      typeof reference.mekId === 'string' &&
+      typeof reference.mekVersion === 'string'
+    ) {
+      return {
+        providerId: provider.providerId,
+        mekId: reference.mekId,
+        mekVersion: reference.mekVersion,
+      };
+    }
+  }
+  return undefined;
 }
 
 /**
  * Key materialization service (contract F.2).
  *
- * The minimal WS2 surface: exact-version and current-version TEK plaintext.
- * EEK unwrapping/creation and full write preparation belong to WS3.
+ * Resolves exact TEK generations, creates row EEKs for writes and unwraps the
+ * exact EEK referenced by a stored envelope. Plaintext EEK material is never
+ * cached; only TEK plaintext uses `YdbTekKeyCache`.
  */
 export class YdbKeyService {
   private readonly scopeName: string;
   private readonly store: YdbTekStore;
   private readonly cache: YdbTekKeyCache;
   private readonly registry: YdbEncryptionProviderRegistry;
+  private readonly generateId: () => string;
 
   constructor(deps: YdbKeyServiceDeps) {
     this.scopeName = deps.scopeName;
     this.store = deps.store;
     this.cache = deps.cache;
     this.registry = deps.registry;
+    this.generateId = deps.generateId ?? (() => uuidv4());
   }
 
   private referenceFor(
@@ -46,6 +196,445 @@ export class YdbKeyService {
       tekId: row.tekId,
       tekVersion: String(row.version),
     };
+  }
+
+  private async materializeTek(
+    reference: YdbTenantKeyReference,
+    row: TekVersionRow,
+    signal?: AbortSignal,
+  ): Promise<Uint8Array> {
+    return this.cache.getOrLoad(
+      {
+        scopeName: this.scopeName,
+        tenantName: reference.tenantName,
+        tenantPkValue: reference.tenantPrimaryKeyValue,
+        tekId: reference.tekId,
+        tekVersion: reference.tekVersion,
+        dataProviderId: row.dataProviderId,
+        keyFormatId: row.keyFormatId,
+      },
+      async () => this.unwrapTek(reference, row, signal),
+    );
+  }
+
+  /** Resolves one exact TEK generation (row + plaintext) without substitution. */
+  async resolveTekExact(
+    reference: YdbTenantKeyReference,
+    options?: { signal?: AbortSignal },
+  ): Promise<YdbResolvedTek> {
+    const row = await this.store.getTekExact(reference);
+    const material = await this.materializeTek(reference, row, options?.signal);
+    return { reference, row, material };
+  }
+
+  /**
+   * Resolves the current TEK for a write without writing key state. When the
+   * tenant has no state row yet, candidate state + version-1 rows and their
+   * plaintext material are returned for the caller's atomic transaction.
+   */
+  async prepareCurrentTekForWrite(
+    descriptor: YdbTenantDescriptor,
+    identity: YdbTenantIdentity,
+    options?: { signal?: AbortSignal },
+  ): Promise<YdbPreparedWriteTek> {
+    const state = await this.store.getStateRow(descriptor, identity);
+    if (!state) {
+      const pending = await this.store.prepareTenantKeyFamily(
+        descriptor,
+        identity,
+        options?.signal,
+      );
+      const reference: YdbTenantKeyReference = {
+        providerId: pending.row.dataProviderId,
+        tenantName: descriptor.name,
+        tenantPrimaryKeyValue: identity.primaryKeyValue,
+        tekId: pending.tekId,
+        tekVersion: '1',
+      };
+      return {
+        reference,
+        row: pending.row,
+        material: pending.material,
+        pending,
+      };
+    }
+    const row = await this.store.getTekVersionRow(
+      descriptor,
+      identity,
+      state.currentVersion,
+    );
+    if (!row || row.tekId !== state.tekId) {
+      throw new YdbEncryptionError(
+        'ENCRYPTION_KEY_NOT_FOUND',
+        `current TEK ${state.tekId}:${state.currentVersion} of tenant "${descriptor.name}" was not found`,
+        { tenant: descriptor.name, tekVersion: state.currentVersion },
+      );
+    }
+    if (row.status === 'disabled') {
+      throw new YdbEncryptionError(
+        'ENCRYPTION_CURRENT_KEY_DISABLED',
+        `current TEK ${row.tekId}:${row.version} of tenant "${descriptor.name}" is disabled; ` +
+          `rotate to create a new version`,
+        { tenant: descriptor.name, tekVersion: row.version },
+      );
+    }
+    const reference = this.referenceFor(descriptor, identity, row);
+    const material = await this.materializeTek(reference, row, options?.signal);
+    return { reference, row, material };
+  }
+
+  /**
+   * Creates one row EEK (version `1`) for an insert (contract F.2 / spec
+   * §11.3). `persistent` and `per-write` are identical on the initial insert.
+   */
+  async createEekForWrite(input: YdbCreateEekInput): Promise<YdbCreatedEek> {
+    const data = input.config.data?.write;
+    if (!data) {
+      throw new YdbEncryptionError(
+        'ENCRYPTION_MODE_INVALID',
+        `mode "${input.config.mode}" requires a data write provider to create an EEK`,
+        { entity: input.entityName },
+      );
+    }
+    const eekId = this.generateId();
+    const eekVersion = '1';
+    const reference: YdbEntityKeyReference = {
+      providerId: data.providerId,
+      entityName: input.entityName,
+      tableName: input.tableName,
+      primaryKeyValue: input.entityPk,
+      eekId,
+      eekVersion,
+    };
+
+    if (input.config.mode === 'full') {
+      if (!input.tenant || !input.tek) {
+        throw new YdbEncryptionError(
+          'ENCRYPTION_MODE_INVALID',
+          `mode "full" requires a tenant binding and the current TEK to create an EEK`,
+          { entity: input.entityName },
+        );
+      }
+      if (input.tek.keyFormatId !== data.keyFormatId) {
+        return invalidProvider(
+          `data provider "${data.providerId}" (${data.keyFormatId}) cannot wrap an EEK under ` +
+            `TEK format "${input.tek.keyFormatId}"`,
+          data.providerId,
+        );
+      }
+      return this.createTekWrappedEek(
+        input,
+        data,
+        reference,
+        eekId,
+        eekVersion,
+      );
+    }
+
+    if (input.config.mode === 'per-entity') {
+      return this.createMekWrappedEek(
+        input,
+        data,
+        reference,
+        eekId,
+        eekVersion,
+      );
+    }
+
+    throw new YdbEncryptionError(
+      'ENCRYPTION_MODE_INVALID',
+      `mode "${input.config.mode}" does not use an EEK`,
+      { entity: input.entityName, mode: input.config.mode },
+    );
+  }
+
+  private async createTekWrappedEek(
+    input: YdbCreateEekInput,
+    data: YdbDataCryptoProvider,
+    reference: YdbEntityKeyReference,
+    eekId: string,
+    eekVersion: string,
+  ): Promise<YdbCreatedEek> {
+    const tenant = input.tenant!;
+    const tek = input.tek!;
+    const generated = await data.generateKey({
+      purpose: 'eek',
+      ...(input.signal ? { signal: input.signal } : {}),
+    });
+    const keyFormatId = generated.keyFormatId;
+    if (keyFormatId !== data.keyFormatId) {
+      const zeroize = generated.keyMaterial;
+      zeroize.fill(0);
+      return invalidProvider(
+        `data provider "${data.providerId}" generated EEK format "${keyFormatId}" ` +
+          `instead of its declared "${data.keyFormatId}"`,
+        data.providerId,
+      );
+    }
+    const aad = encodeEekWrapBinding({
+      tableName: input.tableName,
+      entityName: input.entityName,
+      primaryKeyValue: input.entityPk,
+      eekId,
+      eekVersion,
+      parent: { kind: 'tek', reference: tek.reference },
+      tenant,
+      dataProviderId: data.providerId,
+      keyFormatId,
+    });
+    const wrapped = await data.wrapKey({
+      keyMaterial: generated.keyMaterial,
+      purpose: 'eek',
+      eek: { eekId, eekVersion },
+      parentTek: tek.reference,
+      parentTekMaterial: tek.material,
+      tenant,
+      entity: {
+        entityName: input.entityName,
+        tableName: input.tableName,
+        primaryKeyValue: input.entityPk,
+      },
+      keyFormatId,
+      aad,
+      ...(input.signal ? { signal: input.signal } : {}),
+    });
+    if (!equalReference(wrapped.parentTek, tek.reference)) {
+      return invalidProvider(
+        `data provider "${data.providerId}" wrapped the EEK with a different parent TEK ` +
+          `(${wrapped.parentTek.tekId}:${wrapped.parentTek.tekVersion}) than requested ` +
+          `(${tek.reference.tekId}:${tek.reference.tekVersion})`,
+        data.providerId,
+      );
+    }
+    return {
+      reference,
+      material: generated.keyMaterial,
+      wrappedKey: wrapped.wrappedKey,
+      keyFormatId,
+      wrapping: {
+        kind: 'tek',
+        reference: tek.reference,
+        ...(wrapped.algorithmId !== undefined
+          ? { algorithmId: wrapped.algorithmId }
+          : {}),
+      },
+      ...(wrapped.algorithmId !== undefined
+        ? { algorithmId: wrapped.algorithmId }
+        : {}),
+    };
+  }
+
+  private async createMekWrappedEek(
+    input: YdbCreateEekInput,
+    data: YdbDataCryptoProvider,
+    reference: YdbEntityKeyReference,
+    eekId: string,
+    eekVersion: string,
+  ): Promise<YdbCreatedEek> {
+    const master = input.config.master?.write;
+    if (!master) {
+      throw new YdbEncryptionError(
+        'ENCRYPTION_MODE_INVALID',
+        `mode "per-entity" requires a master write provider to wrap an EEK`,
+        { entity: input.entityName },
+      );
+    }
+    const generated = await data.generateKey({
+      purpose: 'eek',
+      ...(input.signal ? { signal: input.signal } : {}),
+    });
+    const keyFormatId = generated.keyFormatId;
+    if (keyFormatId !== data.keyFormatId) {
+      generated.keyMaterial.fill(0);
+      return invalidProvider(
+        `data provider "${data.providerId}" generated EEK format "${keyFormatId}" ` +
+          `instead of its declared "${data.keyFormatId}"`,
+        data.providerId,
+      );
+    }
+
+    const known = configuredMasterReference(master);
+    const provisional: YdbMasterKeyReference = known ?? {
+      providerId: master.providerId,
+      mekId: '',
+      mekVersion: '',
+    };
+    const buildAad = (mek: YdbMasterKeyReference): string =>
+      encodeEekWrapBinding({
+        tableName: input.tableName,
+        entityName: input.entityName,
+        primaryKeyValue: input.entityPk,
+        eekId,
+        eekVersion,
+        parent: { kind: 'mek', reference: mek },
+        dataProviderId: data.providerId,
+        keyFormatId,
+      });
+    const doWrap = (mek: YdbMasterKeyReference) =>
+      master.wrapKey({
+        keyMaterial: generated.keyMaterial,
+        purpose: 'eek',
+        child: { purpose: 'eek', eekId, eekVersion },
+        entity: {
+          entityName: input.entityName,
+          tableName: input.tableName,
+          primaryKeyValue: input.entityPk,
+        },
+        dataProviderId: data.providerId,
+        keyFormatId,
+        aad: buildAad(mek),
+        ...(input.signal ? { signal: input.signal } : {}),
+      });
+
+    let wrapped = await doWrap(provisional);
+    if (known !== undefined) {
+      if (!sameMasterReference(wrapped.mek, known)) {
+        generated.keyMaterial.fill(0);
+        return invalidProvider(
+          `master provider "${master.providerId}" wrapped the EEK with MEK version ` +
+            `"${wrapped.mek.mekVersion}" instead of the configured "${known.mekVersion}"`,
+          master.providerId,
+        );
+      }
+    } else {
+      // The exact MEK reference is part of the wrap AAD; rewrap with the
+      // resolved reference so the persisted envelope can authenticate it.
+      wrapped = await doWrap(wrapped.mek);
+    }
+    return {
+      reference,
+      material: generated.keyMaterial,
+      wrappedKey: wrapped.wrappedKey,
+      keyFormatId,
+      wrapping: {
+        kind: 'mek',
+        reference: wrapped.mek,
+        ...(wrapped.algorithmId !== undefined
+          ? { algorithmId: wrapped.algorithmId }
+          : {}),
+      },
+      ...(wrapped.algorithmId !== undefined
+        ? { algorithmId: wrapped.algorithmId }
+        : {}),
+    };
+  }
+
+  /**
+   * Unwraps the exact EEK referenced by a stored envelope (contract F.2).
+   * Never uses the current TEK and never caches plaintext EEK material.
+   */
+  async unwrapEek(
+    eek: YdbEnvelopeEek,
+    rowContext: YdbEekRowContext,
+    options?: { signal?: AbortSignal },
+  ): Promise<Uint8Array> {
+    const wrappedKey = decodeBase64(eek.wrappedKey, 'envelope.eek.wrappedKey');
+    if (eek.wrapping.kind === 'tek') {
+      const parent = eek.wrapping.reference;
+      const resolved = await this.resolveTekExact(parent, options);
+      if (resolved.row.keyFormatId !== eek.keyFormatId) {
+        return invalidProvider(
+          `EEK ${eek.id}:${eek.version} declares key format "${eek.keyFormatId}" but ` +
+            `TEK ${parent.tekId}:${parent.tekVersion} was generated as ` +
+            `"${resolved.row.keyFormatId}"`,
+          parent.providerId,
+        );
+      }
+      const provider = this.registry.data.get(parent.providerId);
+      if (!provider) {
+        throw new YdbEncryptionError(
+          'ENCRYPTION_PROVIDER_NOT_REGISTERED',
+          `data provider "${parent.providerId}" referenced by EEK ${eek.id}:${eek.version} ` +
+            `is not registered`,
+          { providerId: parent.providerId },
+        );
+      }
+      if (provider.keyFormatId !== eek.keyFormatId) {
+        return invalidProvider(
+          `data provider "${provider.providerId}" (${provider.keyFormatId}) cannot unwrap ` +
+            `EEK format "${eek.keyFormatId}"`,
+          provider.providerId,
+        );
+      }
+      const aad = encodeEekWrapBinding({
+        tableName: rowContext.tableName,
+        entityName: rowContext.entityName,
+        primaryKeyValue: rowContext.primaryKeyValue,
+        eekId: eek.id,
+        eekVersion: eek.version,
+        parent: { kind: 'tek', reference: parent },
+        ...(rowContext.tenant !== undefined
+          ? { tenant: rowContext.tenant }
+          : {}),
+        dataProviderId: parent.providerId,
+        keyFormatId: eek.keyFormatId,
+      });
+      return provider.unwrapKey({
+        wrappedKey,
+        parentTek: parent,
+        parentTekMaterial: resolved.material,
+        aad,
+        ...(options?.signal ? { signal: options.signal } : {}),
+      });
+    }
+
+    const parent = eek.wrapping.reference;
+    if (rowContext.tenant !== undefined) {
+      throw new YdbEncryptionError(
+        'ENCRYPTION_ENVELOPE_INVALID',
+        `per-entity EEK ${eek.id}:${eek.version} must not carry a tenant binding`,
+        { eekId: eek.id },
+      );
+    }
+    if (!rowContext.dataProviderId) {
+      return invalidProvider(
+        `per-entity EEK ${eek.id}:${eek.version} cannot be unwrapped without the ` +
+          `creating data provider id`,
+      );
+    }
+    const provider = this.registry.master.get(parent.providerId);
+    if (!provider) {
+      throw new YdbEncryptionError(
+        'ENCRYPTION_PROVIDER_NOT_REGISTERED',
+        `master provider "${parent.providerId}" referenced by EEK ${eek.id}:${eek.version} ` +
+          `is not registered`,
+        { providerId: parent.providerId },
+      );
+    }
+    const aad = encodeEekWrapBinding({
+      tableName: rowContext.tableName,
+      entityName: rowContext.entityName,
+      primaryKeyValue: rowContext.primaryKeyValue,
+      eekId: eek.id,
+      eekVersion: eek.version,
+      parent: { kind: 'mek', reference: parent },
+      dataProviderId: rowContext.dataProviderId,
+      keyFormatId: eek.keyFormatId,
+    });
+    return provider.unwrapKey({
+      wrappedKey,
+      mek: parent,
+      aad,
+      ...(options?.signal ? { signal: options.signal } : {}),
+    });
+  }
+
+  /** Inserts prepared initial key rows on the caller's executor/transaction. */
+  async insertPreparedKeyFamily(
+    prepared: PreparedTenantKeyFamily,
+    executor: import('../../core/interfaces.js').YdbExecutor,
+  ): Promise<void> {
+    await this.store.insertPreparedKeyFamily(prepared, executor);
+  }
+
+  /** Best-effort zeroization of material held by a prepared write plan. */
+  releaseWriteMaterial(material: Uint8Array | undefined): void {
+    if (material === undefined) return;
+    try {
+      material.fill(0);
+    } catch {
+      // Best effort.
+    }
   }
 
   /** Resolves the exact current TEK reference (no plaintext materialization). */

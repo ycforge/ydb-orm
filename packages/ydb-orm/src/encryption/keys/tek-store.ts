@@ -25,6 +25,20 @@ export interface TekStateRow {
   updatedAt?: Date;
 }
 
+/** Candidate key family generated before a write transaction opens. */
+export interface PreparedTenantKeyFamily {
+  descriptor: YdbTenantDescriptor;
+  tenantIdentity: YdbTenantIdentity;
+  /** Stable family id (state row `tek_id`). */
+  tekId: string;
+  /** Plaintext TEK material; the caller must zeroize it after use. */
+  material: Uint8Array;
+  /** Version row as decoded by `TekVersionRow` (version `1`). */
+  row: TekVersionRow;
+  /** Raw rows bound into the caller-controlled INSERT. */
+  rows: readonly Record<string, unknown>[];
+}
+
 /** Decoded positive TEK version row. */
 export interface TekVersionRow {
   tekId: string;
@@ -122,7 +136,7 @@ function zeroize(material: Uint8Array): void {
 }
 
 /** True for YDB claim conflicts (PK insert race / aborted transaction). */
-function isClaimConflict(error: unknown): boolean {
+export function isTekClaimConflict(error: unknown): boolean {
   let current: unknown = error;
   for (let depth = 0; depth < 4 && current; depth += 1) {
     const candidate = current as {
@@ -449,13 +463,14 @@ export class YdbTekStore {
     return row;
   }
 
-  private async wrapTek(
+  private async wrapTekCandidate(
     descriptor: YdbTenantDescriptor,
     identity: YdbTenantIdentity,
     tekId: string,
     tekVersion: string,
     signal?: AbortSignal,
   ): Promise<{
+    material: Uint8Array;
     wrappedKey: Uint8Array;
     mekProviderId: string;
     mekId: string;
@@ -463,13 +478,11 @@ export class YdbTekStore {
     keyFormatId: string;
     algorithmId?: string;
   }> {
-    let material: Uint8Array | undefined;
+    const generated = await this.data.generateKey({
+      purpose: 'tek',
+      ...(signal ? { signal } : {}),
+    });
     try {
-      const generated = await this.data.generateKey({
-        purpose: 'tek',
-        ...(signal ? { signal } : {}),
-      });
-      material = generated.keyMaterial;
       const aad = encodeTekWrapBinding({
         keyspaceName: descriptor.name,
         tenantPrimaryKeyValue: identity.primaryKeyValue,
@@ -492,6 +505,7 @@ export class YdbTekStore {
         ...(signal ? { signal } : {}),
       });
       return {
+        material: generated.keyMaterial,
         wrappedKey: wrapped.wrappedKey,
         mekProviderId: wrapped.mek.providerId,
         mekId: wrapped.mek.mekId,
@@ -501,11 +515,168 @@ export class YdbTekStore {
           ? { algorithmId: wrapped.algorithmId }
           : {}),
       };
+    } catch (error) {
+      this.zeroizeMaterial(generated.keyMaterial);
+      throw error;
+    }
+  }
+
+  private async wrapTek(
+    descriptor: YdbTenantDescriptor,
+    identity: YdbTenantIdentity,
+    tekId: string,
+    tekVersion: string,
+    signal?: AbortSignal,
+  ): Promise<{
+    wrappedKey: Uint8Array;
+    mekProviderId: string;
+    mekId: string;
+    mekVersion: string;
+    keyFormatId: string;
+    algorithmId?: string;
+  }> {
+    const candidate = await this.wrapTekCandidate(
+      descriptor,
+      identity,
+      tekId,
+      tekVersion,
+      signal,
+    );
+    try {
+      return {
+        wrappedKey: candidate.wrappedKey,
+        mekProviderId: candidate.mekProviderId,
+        mekId: candidate.mekId,
+        mekVersion: candidate.mekVersion,
+        keyFormatId: candidate.keyFormatId,
+        ...(candidate.algorithmId !== undefined
+          ? { algorithmId: candidate.algorithmId }
+          : {}),
+      };
     } finally {
       // Candidate TEK plaintext is only needed for the wrap call; zeroize it
       // on every path (generation/wrap/transaction/winner-lost failures too).
-      if (material !== undefined) this.zeroizeMaterial(material);
+      this.zeroizeMaterial(candidate.material);
     }
+  }
+
+  private buildKeyFamilyRows(
+    descriptor: YdbTenantDescriptor,
+    tenantValues: readonly unknown[],
+    tekId: string,
+    candidate: {
+      wrappedKey: Uint8Array;
+      mekProviderId: string;
+      mekId: string;
+      mekVersion: string;
+      keyFormatId: string;
+      algorithmId?: string;
+    },
+    createdAt: Date,
+  ): {
+    stateRow: Record<string, unknown>;
+    versionRow: Record<string, unknown>;
+    row: TekVersionRow;
+  } {
+    const stateRow: Record<string, unknown> = {};
+    const versionRow: Record<string, unknown> = {};
+    descriptor.primaryKey.forEach((component, index) => {
+      stateRow[component.property] = tenantValues[index];
+      versionRow[component.property] = tenantValues[index];
+    });
+    Object.assign(stateRow, {
+      [TEK_VERSION_COLUMN]: TEK_STATE_VERSION,
+      tek_id: tekId,
+      current_version: '1',
+      latest_version: '1',
+      created_at: createdAt,
+      updated_at: createdAt,
+    });
+    Object.assign(versionRow, {
+      [TEK_VERSION_COLUMN]: '1',
+      tek_id: tekId,
+      status: 'enabled',
+      wrapped_key: candidate.wrappedKey,
+      mek_provider_id: candidate.mekProviderId,
+      mek_id: candidate.mekId,
+      mek_version: candidate.mekVersion,
+      data_provider_id: this.data.providerId,
+      key_format_id: candidate.keyFormatId,
+      wrap_algorithm_id: candidate.algorithmId ?? null,
+      created_at: createdAt,
+    });
+    return {
+      stateRow,
+      versionRow,
+      row: {
+        tekId,
+        version: '1',
+        status: 'enabled',
+        wrappedKey: candidate.wrappedKey,
+        mekProviderId: candidate.mekProviderId,
+        mekId: candidate.mekId,
+        mekVersion: candidate.mekVersion,
+        dataProviderId: this.data.providerId,
+        keyFormatId: candidate.keyFormatId,
+        ...(candidate.algorithmId !== undefined
+          ? { wrapAlgorithmId: candidate.algorithmId }
+          : {}),
+        createdAt,
+      },
+    };
+  }
+
+  /**
+   * Generates a candidate state + version-1 TEK rows WITHOUT writing them.
+   * Remote generate/wrap calls happen here, before any write transaction
+   * (contract F.1 / spec §11.2). The caller inserts `rows` with
+   * `insertPreparedKeyFamily` in the transaction that also writes the data row.
+   */
+  async prepareTenantKeyFamily(
+    descriptor: YdbTenantDescriptor,
+    identity: YdbTenantIdentity,
+    signal?: AbortSignal,
+  ): Promise<PreparedTenantKeyFamily> {
+    const tenantValues = this.readTenantValues(descriptor, identity);
+    const tekId = this.generateId();
+    const candidate = await this.wrapTekCandidate(
+      descriptor,
+      identity,
+      tekId,
+      '1',
+      signal,
+    );
+    const createdAt = this.now();
+    const built = this.buildKeyFamilyRows(
+      descriptor,
+      tenantValues,
+      tekId,
+      candidate,
+      createdAt,
+    );
+    return {
+      descriptor,
+      tenantIdentity: identity,
+      tekId,
+      material: candidate.material,
+      row: built.row,
+      rows: [built.stateRow, built.versionRow],
+    };
+  }
+
+  /**
+   * Inserts prepared key rows on the caller-supplied executor/transaction.
+   * No transaction is opened here: the data row and the initial key family
+   * commit atomically (spec §11.2).
+   */
+  async insertPreparedKeyFamily(
+    prepared: PreparedTenantKeyFamily,
+    executor: YdbExecutor,
+  ): Promise<void> {
+    const insert = this.insertRows(prepared.descriptor, [...prepared.rows]);
+    const query = executor([insert.sql] as unknown as TemplateStringsArray);
+    this.bindInsert(query, insert.params);
+    await query;
   }
 
   private insertRows(
@@ -765,7 +936,7 @@ export class YdbTekStore {
         });
     } catch (error) {
       if (error instanceof YdbEncryptionError) throw error;
-      if (isClaimConflict(error)) {
+      if (isTekClaimConflict(error)) {
         fail(
           'ENCRYPTION_ROTATION_CONFLICT',
           `rotation claim for "${descriptor.name}" collided with a concurrent rotator`,
