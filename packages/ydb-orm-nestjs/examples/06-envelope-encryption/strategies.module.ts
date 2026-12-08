@@ -1,36 +1,35 @@
 /**
- * DI-слот для стратегий ротации/переноса tenant-а.
+ * Пример DI-проводки собственной реализации стратегий ротации/переноса.
  *
- * Ядро 2.0.0 выполняет построчное переписывание только через реализацию
- * `YdbEncryptionRotationStrategies`, полученную по токену
- * `YDB_ENCRYPTION_STRATEGIES`. Релиз поставляет её в составе пакета; этот
- * модуль показывает, как подставить свою реализацию (например, обёртку над
- * корпоративным job-раннером).
+ * Штатные `YdbEncryptionRotationStrategies` входят в релиз и используются
+ * менеджером/CLI по умолчанию; этот модуль нужен только если приложение хочет
+ * заменить их своей реализацией (например, обёрткой над корпоративным
+ * job-раннером или аудитом).
  *
- * Заглушка ниже намеренно не реализует операции: пример демонстрирует только
- * проводку DI и не запускает ротацию. Без внедрённой реализации менеджер
- * отвечает `ENCRYPTION_MODE_INVALID` (fail closed), а не частичной ротацией.
+ * Модуль НЕ импортируется в `AppModule` этого примера: иначе он перекрыл бы
+ * штатные стратегии шаблонными обработчиками. Показана только проводка токена
+ * `YDB_ENCRYPTION_STRATEGIES`; тела операций намеренно оставлены заглушками.
  */
 import { Module } from '@nestjs/common';
 import type { YdbEncryptionRotationStrategies } from '@ycforge/ydb-orm';
 import { getEncryptionStrategiesToken } from '@ycforge/ydb-orm-nestjs';
 
-function notIncluded(operation: string) {
+function notImplemented(operation: string) {
   return {
     createHandler: () => {
       throw new Error(
-        `${operation}: подключите реализацию YdbEncryptionRotationStrategies ` +
-          '(в релизе 2.0.0 она поставляется готовой)',
+        `${operation}: это шаблон пользовательской стратегии; ` +
+          'реализуйте операцию или не перекрывайте штатные стратегии релиза',
       );
     },
   };
 }
 
 const strategies = {
-  rotateTek: notIncluded('rotateTek'),
-  rewrapMek: notIncluded('rewrapMek'),
-  rotateEek: notIncluded('rotateEek'),
-  moveTenant: notIncluded('moveTenant'),
+  rotateTek: notImplemented('rotateTek'),
+  rewrapMek: notImplemented('rewrapMek'),
+  rotateEek: notImplemented('rotateEek'),
+  moveTenant: notImplemented('moveTenant'),
 } as unknown as YdbEncryptionRotationStrategies;
 
 @Module({
@@ -39,4 +38,4 @@ const strategies = {
   ],
   exports: [getEncryptionStrategiesToken()],
 })
-export class EncryptionStrategiesModule {}
+export class CustomEncryptionStrategiesModule {}

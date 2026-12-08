@@ -60,8 +60,10 @@ node packages/ydb-orm-nestjs/dist-examples/examples/05-health/main.js
 - `@InjectEncryptionManager()` и read-only `init({ dryRun: true })`,
   `status()`, `verify()`;
 - прозрачный перенос одной строки в другой tenant;
-- `EncryptionStrategiesModule` — DI-слот `YDB_ENCRYPTION_STRATEGIES` для
-  `YdbEncryptionRotationStrategies` (реализация ротации поставляется релизом).
+- `CustomEncryptionStrategiesModule` — пример DI-проводки собственной
+  реализации `YdbEncryptionRotationStrategies` через
+  `YDB_ENCRYPTION_STRATEGIES`; штатные стратегии релиза используются по
+  умолчанию и этот модуль в примере не подключён.
 
 ```bash
 node packages/ydb-orm-nestjs/dist-examples/examples/06-envelope-encryption/main.js

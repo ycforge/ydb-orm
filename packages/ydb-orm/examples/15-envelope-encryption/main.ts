@@ -23,9 +23,11 @@
  *     --strategy reencrypt-data --output ./retired-eek.jsonl
  *   ydb-orm encryption:tenant:move --entity Order --tenants-file ./moves.jsonl
  *
- * Массовый перенос tenant-а и ротация выполняются job-ом. Реализация
- * построчного переписывания (`YdbEncryptionRotationStrategies`) входит в
- * релиз 2.0.0 и внедряется через конфигурацию; без неё менеджер fail closed.
+ * Массовый перенос tenant-а и ротация выполняются job-ом: каждый вызов
+ * менеджера возвращает handle, а работу запускает handle.run(). Построчное
+ * переписывание выполняют штатные YdbEncryptionRotationStrategies, которые
+ * входят в релиз и используются менеджером/CLI по умолчанию; собственную
+ * реализацию можно внедрить через конфигурацию.
  */
 import {
   DEFAULT_ENCRYPTION_AUDIT_TABLE,
@@ -210,14 +212,17 @@ async function main(): Promise<void> {
         `issues=${verification.issues.length}`,
     );
 
-    // Уборка (ключи и job-записи не удаляются: это часть аудита).
+    // Уборка: EEK живёт в конверте строки и удаляется вместе с ней.
+    // TEK и job/audit-записи остаются (часть аудита и жизненного цикла ключей).
     await orders.delete(order.id);
     await invoices.delete(invoice.id);
     await devices.delete(device.id);
     await notes.delete(note.id);
     await organizations.delete(sourceOrg.id);
     await organizations.delete(targetOrg.id);
-    console.log('Данные примера удалены; TEK/EEK и audit-записи сохранены.');
+    console.log(
+      'Строки удалены вместе с embedded EEK; TEK и job/audit-записи сохранены.',
+    );
   } finally {
     driver.close();
   }
