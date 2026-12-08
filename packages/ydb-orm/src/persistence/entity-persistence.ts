@@ -142,7 +142,10 @@ import {
 } from '../encryption/blind-index/search.js';
 import { rawTenantIdentity } from '../encryption/envelope/identity.js';
 import type { ResolvedEntityEncryptionConfig } from '../encryption/config/effective-config.js';
-import { YdbTenantMoveRows } from '../encryption/move/tenant-move.js';
+import {
+  YdbTenantMoveRows,
+  type YdbCallerTransactionGuard,
+} from '../encryption/move/tenant-move.js';
 import {
   captureStoredState,
   getStoredPhysicalKey,
@@ -456,6 +459,41 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       identity === getTransactionId(active.trx) ||
       identity === getTransactionId(active.db)
     );
+  }
+  /**
+   * Registers a caller-owned transaction doom guard before the first write.
+   * Returns undefined for ORM-owned transactions (which roll back on throw).
+   */
+  private createCallerTxGuard(
+    db: YdbExecutor,
+    options: QueryOptions | undefined,
+    action: string,
+  ): YdbCallerTransactionGuard | undefined {
+    if (!this.executorInCallerTransaction(db, options)) return undefined;
+    let doomed = false;
+    let doomedFailure: unknown;
+    try {
+      getNativeTransaction(db).onCommit(() => {
+        if (doomed) {
+          throw doomedFailure instanceof Error
+            ? doomedFailure
+            : new Error(`${action} failed after the first write`);
+        }
+      });
+    } catch {
+      throw new YdbEncryptionError(
+        'ENCRYPTION_MODE_INVALID',
+        `cannot guarantee atomic ${action} for ${this.entityClass.name}: ` +
+          'a caller-owned transaction must expose its native commit hook',
+        { entity: this.entityClass.name },
+      );
+    }
+    return {
+      doom(error: unknown): void {
+        doomed = true;
+        doomedFailure = error;
+      },
+    };
   }
 
   private createEnvelopeWriter(executor: YdbExecutor): YdbEnvelopeWriter {
@@ -4992,6 +5030,13 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       fullPlaintext,
       ...(args.options?.signal ? { signal: args.options.signal } : {}),
     });
+    // Register/revalidate the caller-owned doom guard BEFORE the pending TEK
+    // insert: a missing native commit hook must fail closed before any write.
+    const callerGuard = this.createCallerTxGuard(
+      db,
+      args.options,
+      `update of ${this.entityClass.name}`,
+    );
     try {
       if (writer.hasPendingKeyFamily(plan)) {
         await writer.insertPendingKeyFamily(plan, db);
@@ -5008,7 +5053,11 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         previousTenantPk: stored?.tenantPkValue,
         ...(guard !== undefined ? { guard } : {}),
         sourceRow: row,
+        ...(callerGuard !== undefined ? { callerTxGuard: callerGuard } : {}),
       });
+    } catch (error) {
+      callerGuard?.doom(error);
+      throw error;
     } finally {
       writer.release(plan);
     }
@@ -5084,6 +5133,8 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     guard?: YdbWherePredicate;
     /** Full source row; required when a rekey must insert the destination. */
     sourceRow?: Record<string, any>;
+    /** Doom guard registered before the first write of a caller transaction. */
+    callerTxGuard?: YdbCallerTransactionGuard;
   }): Promise<Record<string, any>> {
     const meta = this.getMeta();
     const pkFields = this.getPkFields(meta);
@@ -5268,6 +5319,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       previousTenantPk: string | undefined;
       guard?: YdbWherePredicate;
       sourceRow?: Record<string, any>;
+      callerTxGuard?: YdbCallerTransactionGuard;
     },
     data: Record<string, any>,
     newPkFilter: Record<string, unknown>,
@@ -5326,34 +5378,17 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         mapToYdb(args.dbSchema[key], value, key),
       );
     });
-    // A caller-owned transaction can be committed by the caller after the
-    // destination INSERT but before the guarded source DELETE is confirmed.
-    // Doom the transaction on any post-insert failure so the SDK rolls back
-    // instead of committing a partial move (same mechanism as envelope insert).
-    const callerOwned = this.executorInCallerTransaction(db, args.options);
+    // The caller-owned guard must already exist before the first write. It is
+    // registered by the reload/bulk path (before pending TEK creation) or, as a
+    // fallback, here before the destination INSERT.
+    const guard =
+      input.callerTxGuard ??
+      this.createCallerTxGuard(
+        db,
+        args.options,
+        `tenant move of ${this.entityClass.name}`,
+      );
     let destinationWritten = false;
-    let doomed = false;
-    let doomedFailure: unknown;
-    if (callerOwned) {
-      try {
-        getNativeTransaction(db).onCommit(() => {
-          if (doomed) {
-            throw doomedFailure instanceof Error
-              ? doomedFailure
-              : new Error(
-                  'tenant move failed after the destination row was inserted',
-                );
-          }
-        });
-      } catch {
-        throw new YdbEncryptionError(
-          'ENCRYPTION_MODE_INVALID',
-          `cannot guarantee atomic tenant move for ${this.entityClass.name}: ` +
-            'a caller-owned transaction must expose its native commit hook',
-          { entity: this.entityClass.name },
-        );
-      }
-    }
 
     try {
       await this.executeQuery(insert, args.options);
@@ -5420,10 +5455,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       }
       return raw;
     } catch (error) {
-      if (callerOwned && destinationWritten) {
-        doomed = true;
-        doomedFailure = error;
-      }
+      if (destinationWritten) guard?.doom(error);
       throw error;
     }
   }
@@ -6692,6 +6724,13 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       }
       const patchValues: Record<string, any> = { ...args.data };
       writer.applyToRow(plan, patchValues);
+      // No write has happened yet in the partial path; register the guard
+      // before the single UPDATE.
+      const callerGuard = this.createCallerTxGuard(
+        db,
+        args.options,
+        `update of ${this.entityClass.name}`,
+      );
       try {
         return await this.executeEnvelopeUpdate({
           writer,
@@ -6712,7 +6751,11 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
               : null,
           previousTenantPk: tenant,
           guard,
+          ...(callerGuard !== undefined ? { callerTxGuard: callerGuard } : {}),
         });
+      } catch (error) {
+        callerGuard?.doom(error);
+        throw error;
       } finally {
         writer.release(plan);
       }
@@ -6853,6 +6896,12 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         await this.decryptLegacyRowInPlace(row, legacy, true);
       },
       captureStoredState: (row) => this.readEnvelopeState(row, meta),
+      createCallerTxGuard: (db, guardOptions) =>
+        this.createCallerTxGuard(
+          db,
+          guardOptions,
+          `tenant move of ${this.entityClass.name}`,
+        ),
       loadRow: (db, pkFilter, loadOptions) =>
         this.selectPhysicalRowByPk(
           db,
@@ -6881,6 +6930,9 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
           casOldEnvelope: input.casOldEnvelope,
           previousTenantPk: input.previousTenantPk,
           sourceRow: input.sourceRow,
+          ...(input.callerTxGuard !== undefined
+            ? { callerTxGuard: input.callerTxGuard }
+            : {}),
         });
       },
       isRetryable: (error) =>

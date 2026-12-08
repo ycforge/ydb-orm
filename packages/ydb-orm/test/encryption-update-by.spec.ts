@@ -1392,6 +1392,45 @@ describe('WS3b2 updateBy: tenant resolution and partial patches', () => {
     ).toBe(false);
   });
 
+  it('fails closed before pending TEK creation without a caller commit hook', async () => {
+    const db = createScriptedExecutor();
+    configure(db, 'full', [UbAadMove]);
+    const seeded = await seedAadMove(db);
+    const baselineCalls = db.calls.length;
+
+    db.expect(/SELECT .* FROM `ub_aad_moves`/)
+      .outsideTransaction()
+      .returnsRows({
+        uuid: seeded.row.uuid,
+        organizationId: ORG_A,
+        _ydb_enc_scheme: seeded.row._ydb_enc_scheme,
+        _ydb_envelope: seeded.row._ydb_envelope,
+      });
+    db.expect(/SELECT .* FROM `ub_aad_moves`/)
+      .outsideTransaction()
+      .returnsRows({ ...seeded.row });
+    db.expect(VERSION_SELECT).outsideTransaction().returnsRows(seeded.version);
+    db.expect(STATE_SELECT).outsideTransaction().returnsRows();
+
+    await expect(
+      UbAadMove.updateBy(
+        { uuid: seeded.row.uuid, organizationId: ORG_A } as any,
+        { organizationId: ORG_B } as any,
+        { trx: db.executor },
+      ),
+    ).rejects.toMatchObject({ code: 'ENCRYPTION_MODE_INVALID' });
+    db.assertComplete();
+    const calls = db.calls.slice(baselineCalls);
+    expect(
+      calls.some((call) =>
+        call.sql.includes('INSERT INTO `ub_org_tenant_keys`'),
+      ),
+    ).toBe(false);
+    expect(
+      calls.some((call) => call.sql.includes('INSERT INTO `ub_aad_moves`')),
+    ).toBe(false);
+  });
+
   it('re-resolves blind-index tenant domains inside each retry', async () => {
     const db = createScriptedExecutor();
     configure(db, 'full', [UbFullOrder]);

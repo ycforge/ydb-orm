@@ -628,6 +628,112 @@ describe('WS3b2 bulk tenant move: page transactions', () => {
     expect(page).toBeDefined();
   });
 
+  it('rolls back a caller-owned page when a rekey delete loses the CAS', async () => {
+    const db = createScriptedExecutor();
+    const stack = configure(db, [MvAadOrder]);
+    db.expect(STATE_SELECT).returnsRows();
+    db.expect(/INSERT INTO `mv_org_tenant_keys`/)
+      .inTransaction()
+      .returnsRows();
+    db.expect(/INSERT INTO `mv_aad_orders`/)
+      .inTransaction()
+      .returnsRows();
+    const order = new MvAadOrder();
+    order.organizationId = ORG_A;
+    order.secret = 'caller-rekey';
+    await MvAadOrder.save(order);
+    db.assertComplete();
+    const keyInsert = db.calls.find((call) =>
+      call.sql.includes('INSERT INTO `mv_org_tenant_keys`'),
+    )!;
+    const row: Record<string, any> = {
+      ...rowFromCall(
+        db.calls.find((call) =>
+          call.sql.includes('INSERT INTO `mv_aad_orders`'),
+        )!,
+      ),
+      uuid: order.uuid,
+      organizationId: ORG_A,
+    };
+    const target = await createTargetKey(db, stack, ORG_B);
+    const baselineEvents = db.transactionEvents.length;
+
+    db.expect(/SELECT `uuid`, `organizationId` FROM `mv_aad_orders`/)
+      .inTransaction()
+      .returnsRows({ uuid: row.uuid, organizationId: ORG_A });
+    db.expect(/SELECT .* FROM `mv_aad_orders`/)
+      .inTransaction()
+      .returnsRows({ ...row });
+    db.expect(VERSION_SELECT)
+      .inTransaction()
+      .returnsRows(keyParams(keyInsert, 'r1'));
+    db.expect(STATE_SELECT).inTransaction().returnsRows(target.state);
+    db.expect(VERSION_SELECT).inTransaction().returnsRows(target.version);
+    db.expect(/SELECT `uuid`, `organizationId` FROM `mv_aad_orders`/)
+      .inTransaction()
+      .returnsRows();
+    db.expect(/INSERT INTO `mv_aad_orders`/)
+      .inTransaction()
+      .returnsRows();
+    db.expect(/DELETE FROM `mv_aad_orders`/)
+      .inTransaction()
+      .returnsRows();
+
+    let caught: unknown;
+    await expect(
+      db
+        .transaction({ isolation: 'serializableReadWrite' })
+        .execute(async (trx) => {
+          const engine = getOrCreateRepository(MvAadOrder).createTenantMoveRows(
+            { trx },
+          );
+          try {
+            await engine.run({
+              from: { id: ORG_A },
+              to: { id: ORG_B },
+              batchSize: 10,
+            });
+          } catch (error) {
+            caught = error;
+          }
+          return 'caught';
+        }),
+    ).rejects.toThrow(/envelope CAS conflict/);
+    db.assertComplete();
+    expect((caught as Error).message).toContain('envelope CAS conflict');
+    expect(
+      db.calls.filter(
+        (call) =>
+          call.sql.includes('INSERT INTO `mv_aad_orders`') &&
+          call.sql.includes('VALUES ($i'),
+      ),
+    ).toHaveLength(1);
+    expect(
+      db.transactionEvents.slice(baselineEvents).map((event) => event.type),
+    ).toEqual(['begin', 'rollback']);
+    expect(
+      db.transactionEvents
+        .slice(baselineEvents)
+        .some((event) => event.type === 'commit'),
+    ).toBe(false);
+  });
+
+  it('fails closed before any write without a caller commit hook', async () => {
+    const db = createScriptedExecutor();
+    configure(db, [MvAadOrder]);
+    const repo = getOrCreateRepository(MvAadOrder);
+    const engine = repo.createTenantMoveRows({ trx: db.executor });
+    await expect(
+      engine.run({
+        from: { id: ORG_A },
+        to: { id: ORG_B },
+        batchSize: 10,
+      }),
+    ).rejects.toMatchObject({ code: 'ENCRYPTION_MODE_INVALID' });
+    db.assertComplete();
+    expect(db.calls).toHaveLength(0);
+  });
+
   it('retries a whole page from a fresh read on a CAS conflict', async () => {
     const db = createScriptedExecutor();
     const stack = configure(db, [MvOrder]);

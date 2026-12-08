@@ -52,6 +52,11 @@ import {
  * handoff in AGENTS/README of the workstream) and pass the job lease signal.
  */
 
+/** Doom guard of a caller-owned transaction (commit fails after `doom`). */
+export interface YdbCallerTransactionGuard {
+  doom(error: unknown): void;
+}
+
 /** Canonical tenant identity used in checkpoints and results. */
 export interface YdbTenantMoveIdentity {
   name: string;
@@ -131,10 +136,17 @@ export interface YdbTenantMoveRowDeps {
     previousTenantPk: string | undefined;
     /** Full selected source row; required for a PK-resident rekey. */
     sourceRow: Record<string, unknown>;
+    /** Doom guard registered before the first write of a caller transaction. */
+    callerTxGuard?: YdbCallerTransactionGuard;
     options?: QueryOptions;
   }): Promise<void>;
   /** True for CAS/transient/TEK-claim failures that allow a fresh retry. */
   isRetryable(error: unknown): boolean;
+  /** Registers a caller-owned transaction guard before any write. */
+  createCallerTxGuard?(
+    db: YdbExecutor,
+    options?: QueryOptions,
+  ): YdbCallerTransactionGuard | undefined;
   /** Invalidates cached row identities after the page commits. */
   evictRows?(
     entries: readonly {
@@ -388,6 +400,8 @@ export class YdbTenantMoveRows {
       : undefined;
     const body = async (
       db: YdbExecutor,
+      options: QueryOptions | undefined,
+      callerGuard: YdbCallerTransactionGuard | undefined,
     ): Promise<{
       moved: number;
       done: boolean;
@@ -434,7 +448,8 @@ export class YdbTenantMoveRows {
           pkFilter,
           from,
           to,
-          signalOptions,
+          options,
+          callerGuard,
         );
         if (outcome.status === 'moved') {
           moved += 1;
@@ -471,11 +486,23 @@ export class YdbTenantMoveRows {
     };
 
     if (this.deps.trx !== undefined) {
-      const result = await body(this.deps.trx);
-      await this.deps.evictRows?.(result.entries, {
-        ...(signalOptions ?? {}),
-        trx: this.deps.trx,
-      });
+      const callerOptions = { ...(signalOptions ?? {}), trx: this.deps.trx };
+      // The guard must exist before the page's first write (including pending
+      // TEK creation); fail closed when the caller transaction has no hook.
+      const callerGuard = this.deps.createCallerTxGuard?.(
+        this.deps.trx,
+        callerOptions,
+      );
+      let result: Awaited<ReturnType<typeof body>>;
+      try {
+        result = await body(this.deps.trx, callerOptions, callerGuard);
+      } catch (error) {
+        // Any page failure after a write (including a failed checkpoint) must
+        // make the caller-owned transaction uncommittable.
+        callerGuard?.doom(error);
+        throw error;
+      }
+      await this.deps.evictRows?.(result.entries, callerOptions);
       return result;
     }
 
@@ -485,7 +512,7 @@ export class YdbTenantMoveRows {
       try {
         result = await this.deps.executor
           .transaction({ isolation: 'serializableReadWrite' })
-          .execute(body);
+          .execute((trx) => body(trx, signalOptions, undefined));
         completed = true;
         break;
       } catch (error) {
@@ -598,8 +625,15 @@ export class YdbTenantMoveRows {
     from: ResolvedIdentity,
     to: ResolvedIdentity,
     options: QueryOptions | undefined,
+    callerGuard?: YdbCallerTransactionGuard,
   ): Promise<MoveResult> {
-    const row = await this.deps.loadRow(db, pkFilter, options);
+    // Forward the explicit caller-transaction marker so the rekey path can
+    // register/consult the same doom guard even outside an ambient context.
+    const writeOptions: QueryOptions | undefined =
+      this.deps.trx !== undefined && db === this.deps.trx
+        ? { ...(options ?? {}), trx: db }
+        : options;
+    const row = await this.deps.loadRow(db, pkFilter, writeOptions);
     if (!row) return { status: 'missing' };
     const current = rowTenantIdentity(this.deps, row);
     if (current === undefined) return { status: 'missing' };
@@ -624,7 +658,7 @@ export class YdbTenantMoveRows {
       const reader = this.deps.createReader(db);
       await reader.decryptRow(row, {
         includeLazy: true,
-        ...(options?.signal ? { signal: options.signal } : {}),
+        ...(writeOptions?.signal ? { signal: writeOptions.signal } : {}),
       });
     }
 
@@ -705,7 +739,7 @@ export class YdbTenantMoveRows {
       tenantSource,
       ...(stored !== undefined ? { stored } : {}),
       fullPlaintext,
-      ...(options?.signal ? { signal: options.signal } : {}),
+      ...(writeOptions?.signal ? { signal: writeOptions.signal } : {}),
     });
     try {
       if (writer.hasPendingKeyFamily(plan)) {
@@ -723,12 +757,16 @@ export class YdbTenantMoveRows {
         casOldEnvelope: oldEnvelope,
         previousTenantPk: stored?.tenantPkValue,
         sourceRow: row,
-        ...(options !== undefined ? { options } : {}),
+        ...(callerGuard !== undefined ? { callerTxGuard: callerGuard } : {}),
+        ...(writeOptions !== undefined ? { options: writeOptions } : {}),
       });
       return {
         status: 'moved',
         ...(rekeyed ? { nextPkFilter } : {}),
       };
+    } catch (error) {
+      callerGuard?.doom(error);
+      throw error;
     } finally {
       writer.release(plan);
     }
