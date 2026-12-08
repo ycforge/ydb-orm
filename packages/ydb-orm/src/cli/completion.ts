@@ -84,6 +84,15 @@ function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
+/**
+ * Escapes a command name for a zsh `_describe` candidate (`name:description`).
+ * Without escaping, `encryption:init` is split at its first colon and the
+ * completion offers only `encryption`.
+ */
+function zshDescribeName(name: string): string {
+  return name.replace(/\\/g, '\\\\').replace(/:/g, '\\:');
+}
+
 /** Path flag names completed from the filesystem. */
 const FILE_FLAGS = new Set(['--config', '--output', '--tenants-file']);
 const DIRECTORY_FLAGS = new Set(['--dir']);
@@ -143,7 +152,6 @@ function zshCommandArgs(flagNames: readonly string[]): string {
   const entries = flagNames
     .map((name) => getCliFlag(name))
     .filter((flag): flag is CliFlagDescriptor => flag !== undefined)
-    .filter((flag) => flag.name !== '--help' && flag.name !== '-h')
     .map((flag) => `            ${zshFlagArg(flag)}`);
   return entries.join(' \\\n');
 }
@@ -151,7 +159,7 @@ function zshCommandArgs(flagNames: readonly string[]): string {
 /** Zsh completion script. */
 function renderZsh(): string {
   const commands = CLI_COMMANDS.map(
-    (c) => `    ${shellQuote(`${c.name}:${c.description}`)}`,
+    (c) => `    ${shellQuote(`${zshDescribeName(c.name)}:${c.description}`)}`,
   ).join('\n');
   const commandCases = ENCRYPTION_COMMANDS.map(
     (command) => `        ${shellQuote(command.name)})
@@ -184,7 +192,7 @@ ${commands}
 ${commandCases}
         *)
           _arguments \\
-${zshCommandArgs(['--config', '--dir', '--output', '--json', '--as-applied', '--as-reverted', '--verbose'])}
+${zshCommandArgs(['--config', '--dir', '--output', '--json', '--as-applied', '--as-reverted', '--verbose', '--help', '-h'])}
           ;;
       esac
       ;;
@@ -221,16 +229,14 @@ function renderFish(): string {
   for (const name of CLI_FLAGS) {
     const flag = getCliFlag(name);
     if (!flag) continue;
-    const longName = name.replace(/^--/, '');
     const takesValue = flag.kind === 'value' ? ' -r' : '';
     const fileHint =
-      flag.pathKind === 'file'
-        ? ' -F'
-        : flag.pathKind === 'directory'
-          ? ' -F'
-          : '';
+      flag.pathKind === 'file' || flag.pathKind === 'directory' ? ' -F' : '';
+    const option = name.startsWith('--')
+      ? `-l ${name.slice(2)}`
+      : `-s ${name.slice(1)}`;
     lines.push(
-      `complete -c ydb-orm -l ${longName}${takesValue}${fileHint} -d ${shellQuote(flag.description)}`,
+      `complete -c ydb-orm ${option}${takesValue}${fileHint} -d ${shellQuote(flag.description)}`,
     );
   }
   return lines.join('\n') + '\n';
