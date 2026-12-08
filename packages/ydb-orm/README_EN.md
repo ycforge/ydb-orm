@@ -1573,7 +1573,8 @@ rewrap-eek|reencrypt-data`, `--output <path>`, `--rewrap-provider <id>`,
 
 Exit codes: `0` success/clean verification, `1` usage/config/provider/unexpected
 failure, `2` verification/decryption failure or schema drift, `3`
-pending/resumable/interrupted job, `4` lease/fencing/concurrency/key-state
+pending/resumable/interrupted job **or an incomplete verification** (`verify`
+whose scan budget ended without issues), `4` lease/fencing/concurrency/key-state
 conflict, `5` unsafe destroy or live key references.
 
 Examples:
