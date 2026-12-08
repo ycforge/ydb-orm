@@ -1819,6 +1819,17 @@ export class YdbEncryptionManager {
       dedupeIdentity,
       ...(input.signal !== undefined ? { signal: input.signal } : {}),
     });
+    if (!row.created && targetRef.tenantSource === 'async') {
+      // Atomic dedupe still protects against double registration, but a
+      // streamed source must be resumed explicitly by job id + source id:
+      // silently wrapping an existing job with a new iterable hides the
+      // persisted checkpoint.
+      stateInvalid(
+        `a streamed createMissingTek job with this source identity already exists ` +
+          `(job "${row.row.jobId}"); resume it with ` +
+          'reattach: { jobId, sourceId } instead of creating another request',
+      );
+    }
     return this.createHandle(row.row, input);
   }
 
@@ -2646,58 +2657,19 @@ export class YdbEncryptionManager {
       stateInvalid(`job "${job.jobId}" has no keyspace to create TEKs for`);
     }
     const descriptor = this.resolveDescriptor(keyspace);
-
-    if (input !== undefined) {
-      const source = input.tenants;
-      if (source === undefined) {
-        if (!descriptor.localEntity) {
-          fail(
-            'ENCRYPTION_MODE_INVALID',
-            `tenant discovery for keyspace "${descriptor.name}" requires a local tenant entity`,
-            { keyspace: descriptor.name },
-          );
-        }
-        return {
-          checkpointColumns: this.keysetOfDescriptor(descriptor),
-          handler: new CreateMissingTekHandler({
-            keyStore: this.keyStore,
-            descriptor,
-            source: 'discover',
-            ...(input.signal !== undefined ? { signal: input.signal } : {}),
-          }),
-        };
-      }
-      if (isAsyncTenants(source as never)) {
-        return {
-          checkpointColumns: this.keysetOfDescriptor(descriptor),
-          handler: new CreateMissingTekHandler({
-            keyStore: this.keyStore,
-            descriptor,
-            source: 'async',
-            iterable: source as AsyncIterable<YdbTenantIdentityInput>,
-            ...(input.signal !== undefined ? { signal: input.signal } : {}),
-          }),
-        };
-      }
-      const identities = (source as readonly YdbTenantIdentityInput[]).map(
-        (tenant) => this.resolveTenantIdentity(descriptor, tenant),
-      );
-      return {
-        checkpointColumns: this.keysetOfDescriptor(descriptor),
-        handler: new CreateMissingTekHandler({
-          keyStore: this.keyStore,
-          descriptor,
-          source: 'explicit',
-          identities,
-          ...(input.signal !== undefined ? { signal: input.signal } : {}),
-        }),
-      };
-    }
-
     const tenantSource = target.tenantSource;
+    const checkpointColumns = this.keysetOfDescriptor(descriptor);
+
     if (tenantSource === 'discover') {
+      if (!descriptor.localEntity) {
+        fail(
+          'ENCRYPTION_MODE_INVALID',
+          `tenant discovery for keyspace "${descriptor.name}" requires a local tenant entity`,
+          { keyspace: descriptor.name },
+        );
+      }
       return {
-        checkpointColumns: this.keysetOfDescriptor(descriptor),
+        checkpointColumns,
         handler: new CreateMissingTekHandler({
           keyStore: this.keyStore,
           descriptor,
@@ -2706,6 +2678,9 @@ export class YdbEncryptionManager {
       };
     }
     if (tenantSource === 'explicit') {
+      // Execution always follows the PERSISTED normalized order: a reattached
+      // or deduped submission with another order must not skip a tenant that the
+      // committed checkpoint has not reached yet.
       const persisted = target.tenants;
       if (!Array.isArray(persisted) || persisted.length === 0) {
         return stateInvalid(
@@ -2716,7 +2691,7 @@ export class YdbEncryptionManager {
         this.resolveTenantIdentity(descriptor, entry as YdbTenantIdentityInput),
       );
       return {
-        checkpointColumns: this.keysetOfDescriptor(descriptor),
+        checkpointColumns,
         handler: new CreateMissingTekHandler({
           keyStore: this.keyStore,
           descriptor,
@@ -2726,10 +2701,23 @@ export class YdbEncryptionManager {
       };
     }
     if (tenantSource === 'async') {
-      return stateInvalid(
-        `job "${job.jobId}" was created from an application AsyncIterable; ` +
-          're-supply the tenants through createMissingTek to resume it',
-      );
+      const tenants = input?.tenants;
+      if (tenants === undefined || !isAsyncTenants(tenants as never)) {
+        return stateInvalid(
+          `job "${job.jobId}" was created from an application AsyncIterable; ` +
+            're-supply the tenants with createMissingTek({ ... , reattach }) to resume it',
+        );
+      }
+      return {
+        checkpointColumns,
+        handler: new CreateMissingTekHandler({
+          keyStore: this.keyStore,
+          descriptor,
+          source: 'async',
+          iterable: tenants as AsyncIterable<YdbTenantIdentityInput>,
+          ...(input?.signal !== undefined ? { signal: input.signal } : {}),
+        }),
+      };
     }
     return stateInvalid(
       `job "${job.jobId}" has an unknown createMissingTek tenant source`,
@@ -2951,6 +2939,12 @@ class CreateMissingTekHandler implements YdbJobRunHandler {
   private iterator?: AsyncIterator<YdbTenantIdentityInput>;
   private iteratorDone = false;
   private iteratorCursorSatisfied = false;
+  /**
+   * Identities already committed (or observed before the persisted checkpoint
+   * while replaying a streamed source). Duplicates can never be committed, so
+   * reattachment can always resume unambiguously.
+   */
+  private readonly seen = new Set<string>();
   private pending?: {
     identities: YdbTenantIdentity[];
     done: boolean;
@@ -2987,6 +2981,19 @@ class CreateMissingTekHandler implements YdbJobRunHandler {
       identities: batch.identities,
       done: batch.done,
     };
+    // Reject duplicates before any write: a committed duplicate would make the
+    // canonical-PK checkpoint ambiguous on resume. The pending buffer is not
+    // marked as seen until the batch is observed as committed.
+    const batchSeen = new Set(this.seen);
+    for (const identity of batch.identities) {
+      if (batchSeen.has(identity.primaryKeyValue)) {
+        throw new Error(
+          'createMissingTek tenant source repeated an identity; streamed ' +
+            'sources must yield strictly unique tenants',
+        );
+      }
+      batchSeen.add(identity.primaryKeyValue);
+    }
     this.pending = pending;
     for (const identity of batch.identities) {
       signal?.throwIfAborted();
@@ -3026,9 +3033,10 @@ class CreateMissingTekHandler implements YdbJobRunHandler {
       // A repeated tenant makes the output checkpoint equal the input one, so
       // a failed commit could be mistaken for progress. Reject the ambiguous
       // stream instead of silently skipping or re-processing an occurrence.
-      stateInvalid(
-        `createMissingTek stream repeated tenant that is already checkpointed; ` +
-          'tenant sources must not repeat a processed identity',
+      // A poison source is a batch failure (recorded as a failed, resumable
+      // job), not a lease/state violation.
+      throw new Error(
+        'createMissingTek stream repeated a tenant that is already checkpointed',
       );
     }
     pending.produced = produced;
@@ -3064,6 +3072,9 @@ class CreateMissingTekHandler implements YdbJobRunHandler {
           identities: this.pending.identities,
           done: this.pending.done,
         };
+      }
+      for (const identity of this.pending.identities) {
+        this.seen.add(identity.primaryKeyValue);
       }
       this.pending = undefined;
     }
@@ -3359,6 +3370,21 @@ export function createEncryptionManager(
 ): { manager: YdbEncryptionManager; runtime: YdbEncryptionRuntime } {
   const scope = factory.scope ?? getDefaultOrmScope();
   const ownsRuntime = factory.runtime === undefined;
+  if (
+    factory.runtime !== undefined &&
+    getAttachedEncryptionRuntime(scope) !== factory.runtime
+  ) {
+    // A supplied runtime must already own the scope: registering a manager for
+    // an unattached runtime would immediately be stale (and would replace a
+    // working registration).
+    fail(
+      'ENCRYPTION_MODE_INVALID',
+      'the supplied encryption runtime is not attached to the requested ORM ' +
+        'scope; attach it first (configureEntities) or omit "runtime" so the ' +
+        'factory creates and attaches one',
+      { scope: scope.name },
+    );
+  }
   const runtime =
     factory.runtime ??
     createEncryptionRuntime(scope, factory.encryption, factory.legacy ?? {});

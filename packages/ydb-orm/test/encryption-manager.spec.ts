@@ -10,6 +10,7 @@ import {
   createOrmScope,
   getEncryptionManager,
   getReferencedTenantDescriptors,
+  mapToYdb,
   YdbEncryptionError,
 } from '../src/index.js';
 import type {
@@ -24,6 +25,7 @@ import type {
 } from '../src/encryption/jobs/job-runner.js';
 import type { YdbEncryptionJobRow } from '../src/encryption/jobs/job-store.js';
 import { getAttachedEncryptionRuntime } from '../src/internal.js';
+import { createEncryptionRuntime } from '../src/encryption/runtime/encryption-runtime.js';
 import { createScriptedExecutor } from './helpers/ydb-mock.js';
 import { commitError } from './helpers/ydb-responses.js';
 import { stubEncryptionStack } from './helpers/envelope-providers.js';
@@ -127,6 +129,20 @@ function cleanVerification(): YdbJobVerificationResult {
     coverageLimitations: [],
     complete: true,
   };
+}
+
+function tekJob(input: {
+  keyspace?: string;
+  target: Record<string, unknown>;
+  overrides?: Record<string, unknown>;
+}): Record<string, unknown> {
+  return jobRow({
+    kind: 'createMissingTek',
+    strategy: null,
+    keyspace: input.keyspace ?? 'mgr-org',
+    target_ref: JSON.stringify(input.target),
+    ...input.overrides,
+  });
 }
 
 function expectJobDedupeLookup(
@@ -792,7 +808,12 @@ describe('YdbEncryptionManager createMissingTek', () => {
       tenants: [{ id: ORG_ID }],
     });
 
-    const job = jobRow({ kind: 'createMissingTek', strategy: null });
+    const explicitTarget = {
+      keyspace: 'mgr-org',
+      tenantSource: 'explicit',
+      tenants: [{ name: 'mgr-org', primaryKeyValue: ORG_PK }],
+    };
+    const job = tekJob({ target: explicitTarget });
     db.expect(SELECT_JOB).outsideTransaction().returnsRows(job);
     db.expect(SELECT_JOB).outsideTransaction().returnsRows(job);
     db.expect(SELECT_JOB).inTransaction().returnsRows(job);
@@ -800,12 +821,13 @@ describe('YdbEncryptionManager createMissingTek', () => {
     db.expect(SELECT_JOB)
       .inTransaction()
       .returnsRows(
-        jobRow({
-          kind: 'createMissingTek',
-          strategy: null,
-          state: 'running',
-          fencing_token: 1n,
-          lease_owner: 'worker-1',
+        tekJob({
+          target: explicitTarget,
+          overrides: {
+            state: 'running',
+            fencing_token: 1n,
+            lease_owner: 'worker-1',
+          },
         }),
       );
     db.expect(STATE_SELECT).inTransaction().returnsRows();
@@ -816,13 +838,14 @@ describe('YdbEncryptionManager createMissingTek', () => {
     db.expect(SELECT_JOB)
       .inTransaction()
       .returnsRows(
-        jobRow({
-          kind: 'createMissingTek',
-          strategy: null,
-          state: 'running',
-          fencing_token: 1n,
-          lease_owner: 'worker-1',
-          checkpoint: ORG_PK,
+        tekJob({
+          target: explicitTarget,
+          overrides: {
+            state: 'running',
+            fencing_token: 1n,
+            lease_owner: 'worker-1',
+            checkpoint: ORG_PK,
+          },
         }),
       );
     db.expect(COMPLETE_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
@@ -853,11 +876,11 @@ describe('YdbEncryptionManager createMissingTek', () => {
 
     const handle = await manager.createMissingTek({ keyspace: 'mgr-local' });
 
-    const job = jobRow({
-      kind: 'createMissingTek',
+    const discoveryTarget = {
       keyspace: 'mgr-local',
-      strategy: null,
-    });
+      tenantSource: 'discover',
+    };
+    const job = tekJob({ keyspace: 'mgr-local', target: discoveryTarget });
     db.expect(SELECT_JOB).outsideTransaction().returnsRows(job);
     db.expect(SELECT_JOB).outsideTransaction().returnsRows(job);
     db.expect(SELECT_JOB).inTransaction().returnsRows(job);
@@ -865,13 +888,14 @@ describe('YdbEncryptionManager createMissingTek', () => {
     db.expect(SELECT_JOB)
       .inTransaction()
       .returnsRows(
-        jobRow({
-          kind: 'createMissingTek',
+        tekJob({
           keyspace: 'mgr-local',
-          strategy: null,
-          state: 'running',
-          fencing_token: 1n,
-          lease_owner: 'worker-1',
+          target: discoveryTarget,
+          overrides: {
+            state: 'running',
+            fencing_token: 1n,
+            lease_owner: 'worker-1',
+          },
         }),
       );
     db.expect(/^SELECT `id` FROM `mgr_local_orgs` ORDER BY `id` LIMIT 100$/)
@@ -888,14 +912,15 @@ describe('YdbEncryptionManager createMissingTek', () => {
     db.expect(SELECT_JOB)
       .inTransaction()
       .returnsRows(
-        jobRow({
-          kind: 'createMissingTek',
+        tekJob({
           keyspace: 'mgr-local',
-          strategy: null,
-          state: 'running',
-          fencing_token: 1n,
-          lease_owner: 'worker-1',
-          checkpoint: ORG_PK,
+          target: discoveryTarget,
+          overrides: {
+            state: 'running',
+            fencing_token: 1n,
+            lease_owner: 'worker-1',
+            checkpoint: ORG_PK,
+          },
         }),
       );
     db.expect(COMPLETE_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
@@ -926,68 +951,42 @@ describe('YdbEncryptionManager createMissingTek', () => {
       tenants: [{ id: ORG_ID }],
     });
 
-    const job = jobRow({ kind: 'createMissingTek', strategy: null });
+    const explicitTarget = {
+      keyspace: 'mgr-org',
+      tenantSource: 'explicit',
+      tenants: [{ name: 'mgr-org', primaryKeyValue: ORG_PK }],
+    };
+    const job = tekJob({ target: explicitTarget });
+    const running = (checkpoint?: string) =>
+      tekJob({
+        target: explicitTarget,
+        overrides: {
+          state: 'running',
+          fencing_token: 1n,
+          lease_owner: 'worker-1',
+          ...(checkpoint !== undefined ? { checkpoint } : {}),
+        },
+      });
     db.expect(SELECT_JOB).outsideTransaction().returnsRows(job);
     db.expect(SELECT_JOB).outsideTransaction().returnsRows(job);
     db.expect(SELECT_JOB).inTransaction().returnsRows(job);
     db.expect(CLAIM_UPDATE).inTransaction().returnsRows({ fencing_token: 1n });
-    db.expect(SELECT_JOB)
-      .inTransaction()
-      .returnsRows(
-        jobRow({
-          kind: 'createMissingTek',
-          strategy: null,
-          state: 'running',
-          fencing_token: 1n,
-          lease_owner: 'worker-1',
-        }),
-      );
+    db.expect(SELECT_JOB).inTransaction().returnsRows(running());
     // First attempt fails (transaction rolls back, no checkpoint).
     db.expect(STATE_SELECT).inTransaction().returnsRows();
     db.expect(/^INSERT INTO `mgr_org_tenant_keys`/)
       .inTransaction()
       .throws(commitError(new Error('transport lost')));
     // The runner reconciles the persisted checkpoint before retrying.
-    db.expect(SELECT_JOB)
-      .outsideTransaction()
-      .returnsRows(
-        jobRow({
-          kind: 'createMissingTek',
-          strategy: null,
-          state: 'running',
-          fencing_token: 1n,
-          lease_owner: 'worker-1',
-        }),
-      );
+    db.expect(SELECT_JOB).outsideTransaction().returnsRows(running());
     // Retry replays the same tenant and succeeds.
-    db.expect(SELECT_JOB)
-      .inTransaction()
-      .returnsRows(
-        jobRow({
-          kind: 'createMissingTek',
-          strategy: null,
-          state: 'running',
-          fencing_token: 1n,
-          lease_owner: 'worker-1',
-        }),
-      );
+    db.expect(SELECT_JOB).inTransaction().returnsRows(running());
     db.expect(STATE_SELECT).inTransaction().returnsRows();
     db.expect(/^INSERT INTO `mgr_org_tenant_keys`/)
       .inTransaction()
       .returnsRows();
     db.expect(BATCH_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
-    db.expect(SELECT_JOB)
-      .inTransaction()
-      .returnsRows(
-        jobRow({
-          kind: 'createMissingTek',
-          strategy: null,
-          state: 'running',
-          fencing_token: 1n,
-          lease_owner: 'worker-1',
-          checkpoint: ORG_PK,
-        }),
-      );
+    db.expect(SELECT_JOB).inTransaction().returnsRows(running(ORG_PK));
     db.expect(COMPLETE_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
     db.expect(INSERT_AUDIT).inTransaction().returnsRows();
 
@@ -1106,15 +1105,21 @@ describe('YdbEncryptionManager createMissingTek', () => {
       batchSize: 1,
     });
 
-    const job = jobRow({ kind: 'createMissingTek', strategy: null });
+    const streamTarget = {
+      keyspace: 'mgr-org',
+      tenantSource: 'async',
+      sourceId: 'stream-retry',
+    };
+    const job = tekJob({ target: streamTarget });
     const running = (checkpoint?: string) =>
-      jobRow({
-        kind: 'createMissingTek',
-        strategy: null,
-        state: 'running',
-        fencing_token: 1n,
-        lease_owner: 'worker-1',
-        ...(checkpoint !== undefined ? { checkpoint } : {}),
+      tekJob({
+        target: streamTarget,
+        overrides: {
+          state: 'running',
+          fencing_token: 1n,
+          lease_owner: 'worker-1',
+          ...(checkpoint !== undefined ? { checkpoint } : {}),
+        },
       });
     db.expect(SELECT_JOB).outsideTransaction().returnsRows(job);
     db.expect(SELECT_JOB).outsideTransaction().returnsRows(job);
@@ -1171,13 +1176,17 @@ describe('YdbEncryptionManager createMissingTek', () => {
     );
   });
 
-  it('rejects a streamed source that repeats an already-checkpointed tenant', async () => {
+  it('rejects nonconsecutive repeated tenants before they can commit', async () => {
     const db = createScriptedExecutor();
     const { manager } = createManagerHarness({ db });
+    const secondId = '11111111-1111-4111-8111-111111111111';
+    const secondPk = `["pk:v1",[["id","Uuid","${secondId}"]]]`;
     async function* source() {
       await Promise.resolve();
       yield { id: ORG_ID };
+      yield { id: secondId };
       yield { id: ORG_ID };
+      yield { id: '22222222-2222-4222-8222-222222222222' };
     }
     expectJobDedupeLookup(db);
     db.expect(INSERT_JOB).inTransaction().returnsRows();
@@ -1189,15 +1198,21 @@ describe('YdbEncryptionManager createMissingTek', () => {
       batchSize: 1,
     });
 
-    const job = jobRow({ kind: 'createMissingTek', strategy: null });
+    const streamTarget = {
+      keyspace: 'mgr-org',
+      tenantSource: 'async',
+      sourceId: 'stream-retry',
+    };
+    const job = tekJob({ target: streamTarget });
     const running = (checkpoint?: string) =>
-      jobRow({
-        kind: 'createMissingTek',
-        strategy: null,
-        state: 'running',
-        fencing_token: 1n,
-        lease_owner: 'worker-1',
-        ...(checkpoint !== undefined ? { checkpoint } : {}),
+      tekJob({
+        target: streamTarget,
+        overrides: {
+          state: 'running',
+          fencing_token: 1n,
+          lease_owner: 'worker-1',
+          ...(checkpoint !== undefined ? { checkpoint } : {}),
+        },
       });
     db.expect(SELECT_JOB).outsideTransaction().returnsRows(job);
     db.expect(SELECT_JOB).outsideTransaction().returnsRows(job);
@@ -1210,11 +1225,18 @@ describe('YdbEncryptionManager createMissingTek', () => {
       .inTransaction()
       .returnsRows();
     db.expect(BATCH_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
-    // The repeated tenant would produce an unchanged checkpoint: every attempt
-    // fails closed before writing, then the job is marked failed.
+    // Second tenant commits, advancing the checkpoint past it.
+    db.expect(SELECT_JOB).inTransaction().returnsRows(running(ORG_PK));
+    db.expect(STATE_SELECT).inTransaction().returnsRows();
+    db.expect(/^INSERT INTO `mgr_org_tenant_keys`/)
+      .inTransaction()
+      .returnsRows();
+    db.expect(BATCH_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
+    // The nonconsecutive duplicate is rejected before writing: every attempt
+    // fails closed, so the ambiguous occurrence is never committed.
     for (let attempt = 0; attempt < 3; attempt += 1) {
-      db.expect(SELECT_JOB).inTransaction().returnsRows(running(ORG_PK));
-      db.expect(SELECT_JOB).outsideTransaction().returnsRows(running(ORG_PK));
+      db.expect(SELECT_JOB).inTransaction().returnsRows(running(secondPk));
+      db.expect(SELECT_JOB).outsideTransaction().returnsRows(running(secondPk));
     }
     db.expect(FAIL_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
     db.expect(INSERT_AUDIT).inTransaction().returnsRows();
@@ -1227,7 +1249,7 @@ describe('YdbEncryptionManager createMissingTek', () => {
     const keyInserts = db.calls.filter((call) =>
       call.sql.startsWith('INSERT INTO `mgr_org_tenant_keys`'),
     );
-    expect(keyInserts).toHaveLength(1);
+    expect(keyInserts).toHaveLength(2);
   });
 
   it('reattaches a streamed source only with the exact job id and source identity', async () => {
@@ -1356,6 +1378,40 @@ describe('YdbEncryptionManager createMissingTek', () => {
     expect(lookups).toHaveLength(2);
   });
 
+  it('rejects a repeated streamed submission that did not request reattachment', async () => {
+    const db = createScriptedExecutor();
+    const { manager } = createManagerHarness({ db });
+    const sourceId = 'orders-stream';
+    db.expect(/^SELECT `job_id`, `kind`, .*WHERE dedupe_key = \$dedupe_key/)
+      .inTransaction()
+      .returnsRows(
+        jobRow({
+          kind: 'createMissingTek',
+          strategy: null,
+          state: 'running',
+          target_ref: JSON.stringify({
+            keyspace: 'mgr-org',
+            tenantSource: 'async',
+            sourceId,
+          }),
+        }),
+      );
+
+    await expect(
+      manager.createMissingTek({
+        keyspace: 'mgr-org',
+        tenants: (async function* () {
+          await Promise.resolve();
+          yield { id: ORG_ID };
+        })(),
+        sourceId,
+      }),
+    ).rejects.toThrow(/resume it with reattach/);
+
+    db.assertComplete();
+    expect(db.calls.some((call) => INSERT_JOB.test(call.sql))).toBe(false);
+  });
+
   it('requires a stable sourceId for a streamed source', async () => {
     const db = createScriptedExecutor();
     const { manager } = createManagerHarness({ db });
@@ -1368,6 +1424,106 @@ describe('YdbEncryptionManager createMissingTek', () => {
       manager.createMissingTek({ keyspace: 'mgr-org', tenants: stream() }),
     ).rejects.toThrow(/stable non-empty "sourceId"/);
     expect(db.calls).toHaveLength(0);
+  });
+
+  it('executes an explicit set in the persisted order, not the latest caller order', async () => {
+    const db = createScriptedExecutor();
+    const { manager } = createManagerHarness({ db });
+    const secondId = '11111111-1111-4111-8111-111111111111';
+    const secondPk = `["pk:v1",[["id","Uuid","${secondId}"]]]`;
+    const persistedTarget = {
+      keyspace: 'mgr-org',
+      tenantSource: 'explicit',
+      tenants: [
+        { name: 'mgr-org', primaryKeyValue: ORG_PK },
+        { name: 'mgr-org', primaryKeyValue: secondPk },
+      ],
+    };
+    expectJobDedupeLookup(db);
+    db.expect(INSERT_JOB).inTransaction().returnsRows();
+    db.expect(INSERT_AUDIT).inTransaction().returnsRows();
+    const created = await manager.createMissingTek({
+      keyspace: 'mgr-org',
+      tenants: [{ id: ORG_ID }, { id: secondId }],
+    });
+
+    // The same set in reverse order dedupes to the existing job.
+    db.expect(/^SELECT `job_id`, `kind`, .*WHERE dedupe_key = \$dedupe_key/)
+      .inTransaction()
+      .returnsRows(
+        tekJob({
+          target: persistedTarget,
+          overrides: { state: 'pending' },
+        }),
+      );
+    const reversed = await manager.createMissingTek({
+      keyspace: 'mgr-org',
+      tenants: [{ id: secondId }, { id: ORG_ID }],
+    });
+    expect(reversed.jobId).toBe(created.jobId);
+
+    const job = tekJob({ target: persistedTarget });
+    db.expect(SELECT_JOB).outsideTransaction().returnsRows(job);
+    db.expect(SELECT_JOB).outsideTransaction().returnsRows(job);
+    db.expect(SELECT_JOB).inTransaction().returnsRows(job);
+    db.expect(CLAIM_UPDATE).inTransaction().returnsRows({ fencing_token: 1n });
+    db.expect(SELECT_JOB)
+      .inTransaction()
+      .returnsRows(
+        tekJob({
+          target: persistedTarget,
+          overrides: {
+            state: 'running',
+            fencing_token: 1n,
+            lease_owner: 'worker-1',
+          },
+        }),
+      );
+    db.expect(STATE_SELECT).inTransaction().returnsRows();
+    db.expect(/^INSERT INTO `mgr_org_tenant_keys`/)
+      .inTransaction()
+      .returnsRows();
+    db.expect(STATE_SELECT).inTransaction().returnsRows();
+    db.expect(/^INSERT INTO `mgr_org_tenant_keys`/)
+      .inTransaction()
+      .returnsRows();
+    db.expect(BATCH_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
+    db.expect(SELECT_JOB)
+      .inTransaction()
+      .returnsRows(
+        tekJob({
+          target: persistedTarget,
+          overrides: {
+            state: 'running',
+            fencing_token: 1n,
+            lease_owner: 'worker-1',
+            checkpoint: secondPk,
+          },
+        }),
+      );
+    db.expect(COMPLETE_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
+    db.expect(INSERT_AUDIT).inTransaction().returnsRows();
+
+    const result = await reversed.run({});
+    db.assertComplete();
+    expect(result.state).toBe('completed');
+    const inserts = db.calls.filter(
+      (call) =>
+        call.scope.includes('trx') &&
+        call.sql.startsWith('INSERT INTO `mgr_org_tenant_keys`'),
+    );
+    expect(inserts).toHaveLength(2);
+    const serialized = (value: unknown) =>
+      JSON.stringify(value, (_key, item: unknown) =>
+        typeof item === 'bigint' ? item.toString() : item,
+      );
+    // Persisted order is [ORG, second]; the caller's reversed order is ignored.
+    expect(serialized(inserts[0].params.r0_id)).toBe(
+      serialized(mapToYdb('Uuid', ORG_ID)),
+    );
+    expect(serialized(inserts[1].params.r0_id)).toBe(
+      serialized(mapToYdb('Uuid', secondId)),
+    );
   });
 
   it('persists an explicit tenant list without duplicate identities', async () => {
@@ -1505,6 +1661,32 @@ describe('YdbEncryptionManager scope-owned construction', () => {
       encryption: fullOptions(),
     });
     expect(getEncryptionManager(scope)).toBeDefined();
+  });
+
+  it('rejects a supplied runtime that is not attached to the requested scope', () => {
+    const db = createScriptedExecutor();
+    const scope = createOrmScope('mgr-foreign-runtime');
+    const first = createEncryptionManager({
+      executor: db.executor,
+      scope,
+      entities: [ManagerDevice],
+      encryption: fullOptions(),
+    });
+    const runtimeBefore = getAttachedEncryptionRuntime(scope);
+    const foreign = createEncryptionRuntime(scope, fullOptions());
+
+    expect(() =>
+      createEncryptionManager({
+        executor: db.executor,
+        scope,
+        entities: [ManagerDevice],
+        runtime: foreign,
+      }),
+    ).toThrow(/not attached to the requested ORM scope/);
+
+    expect(getAttachedEncryptionRuntime(scope)).toBe(runtimeBefore);
+    expect(getEncryptionManager(scope)).toBe(first.manager);
+    void foreign.dispose();
   });
 
   it('does not replace a working runtime when factory validation fails', () => {
