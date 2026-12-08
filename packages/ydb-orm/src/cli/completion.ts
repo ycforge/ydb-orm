@@ -1,7 +1,18 @@
 /**
  * Shell-completion generation for the `ydb-orm` binary.
  * Scripts are assembled from strings, without external dependencies.
+ *
+ * Command and flag lists live in `command-catalog.ts`, so `--help` and
+ * `completion <shell>` cannot drift from the dispatch table (contract L.6).
  */
+
+import {
+  COMPLETION_FLAG_NAMES,
+  ENCRYPTION_COMMANDS,
+  encryptionCommandFlags,
+  getCliFlag,
+} from './command-catalog.js';
+import type { CliFlagDescriptor } from './command-catalog.js';
 
 /** CLI command with a description (used in completion scripts). */
 interface CliCommand {
@@ -9,8 +20,8 @@ interface CliCommand {
   description: string;
 }
 
-/** All CLI commands participating in completion. */
-export const CLI_COMMANDS: CliCommand[] = [
+/** Non-encryption CLI commands participating in completion. */
+const BASE_COMMANDS: readonly CliCommand[] = [
   { name: 'migration:create', description: 'Create an empty migration' },
   {
     name: 'migration:generate',
@@ -42,16 +53,17 @@ export const CLI_COMMANDS: CliCommand[] = [
   { name: 'completion', description: 'Print shell completion script' },
 ];
 
-/** Flags the CLI parses (see parseArgs in args.ts). */
-export const CLI_FLAGS = [
-  '--config',
-  '--dir',
-  '--output',
-  '--json',
-  '--as-applied',
-  '--as-reverted',
-  '--verbose',
+/** All CLI commands participating in completion (base + encryption). */
+export const CLI_COMMANDS: readonly CliCommand[] = [
+  ...BASE_COMMANDS,
+  ...ENCRYPTION_COMMANDS.map((command) => ({
+    name: command.name,
+    description: command.summary,
+  })),
 ];
+
+/** Flags the CLI parses (see CLI_FLAG_SPECS in command-catalog.ts). */
+export const CLI_FLAGS: readonly string[] = COMPLETION_FLAG_NAMES;
 
 /** Supported shells. */
 export const COMPLETION_SHELLS = ['bash', 'zsh', 'fish'] as const;
@@ -66,6 +78,15 @@ export function isCompletionShell(shell: string): shell is CompletionShell {
 function commandNames(): string {
   return CLI_COMMANDS.map((c) => c.name).join(' ');
 }
+
+/** Shell-safe single-quoted token. */
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+/** Path flag names completed from the filesystem. */
+const FILE_FLAGS = new Set(['--config', '--output', '--tenants-file']);
+const DIRECTORY_FLAGS = new Set(['--dir']);
 
 /** Bash completion script. */
 function renderBash(): string {
@@ -82,8 +103,12 @@ _ydb_orm() {
   fi
 
   case "\${prev}" in
-    --config|--dir)
+    ${[...FILE_FLAGS].join('|')})
       COMPREPLY=( $(compgen -f -- "\${cur}") )
+      return 0
+      ;;
+    ${[...DIRECTORY_FLAGS].join('|')})
+      COMPREPLY=( $(compgen -d -- "\${cur}") )
       return 0
       ;;
     completion)
@@ -101,10 +126,38 @@ complete -F _ydb_orm ydb-orm
 `;
 }
 
+/** One zsh `_arguments` entry for a flag. */
+function zshFlagArg(flag: CliFlagDescriptor): string {
+  const description = flag.description.replace(/'/g, `'\\''`);
+  if (flag.kind === 'boolean') {
+    return `'${flag.name}[${description}]'`;
+  }
+  let action = `:${flag.valueName ?? 'value'}:`;
+  if (flag.pathKind === 'file') action = ':file:_files';
+  if (flag.pathKind === 'directory') action = ':directory:_files -/';
+  return `'${flag.name}[${description}]${action}'`;
+}
+
+/** `_arguments` block for one command. */
+function zshCommandArgs(flagNames: readonly string[]): string {
+  const entries = flagNames
+    .map((name) => getCliFlag(name))
+    .filter((flag): flag is CliFlagDescriptor => flag !== undefined)
+    .filter((flag) => flag.name !== '--help' && flag.name !== '-h')
+    .map((flag) => `            ${zshFlagArg(flag)}`);
+  return entries.join(' \\\n');
+}
+
 /** Zsh completion script. */
 function renderZsh(): string {
   const commands = CLI_COMMANDS.map(
-    (c) => `    '${c.name}:${c.description}'`,
+    (c) => `    ${shellQuote(`${c.name}:${c.description}`)}`,
+  ).join('\n');
+  const commandCases = ENCRYPTION_COMMANDS.map(
+    (command) => `        ${shellQuote(command.name)})
+          _arguments \\
+${zshCommandArgs(encryptionCommandFlags(command))}
+          ;;`,
   ).join('\n');
   return `#compdef ydb-orm
 # zsh completion for ydb-orm
@@ -128,15 +181,10 @@ ${commands}
         completion)
           _values 'shell' ${COMPLETION_SHELLS.join(' ')}
           ;;
+${commandCases}
         *)
           _arguments \\
-            '--config[Path to CLI config]:file:_files' \\
-            '--dir[Migrations/entities directory]:directory:_files -/' \\
-            '--output[Output file for entity:diagram]:file:_files' \\
-            '--json[JSON output]' \\
-            '--as-applied[Repair: mark migration as applied]' \\
-            '--as-reverted[Repair: remove bookkeeping record]' \\
-            '--verbose[Full error stack and cause chain]'
+${zshCommandArgs(['--config', '--dir', '--output', '--json', '--as-applied', '--as-reverted', '--verbose'])}
           ;;
       esac
       ;;
@@ -162,7 +210,7 @@ function renderFish(): string {
   );
   for (const c of CLI_COMMANDS) {
     lines.push(
-      `complete -c ydb-orm -n '__fish_ydb_orm_needs_command' -a '${c.name}' -d '${c.description}'`,
+      `complete -c ydb-orm -n '__fish_ydb_orm_needs_command' -a ${shellQuote(c.name)} -d ${shellQuote(c.description)}`,
     );
   }
   lines.push('');
@@ -170,15 +218,21 @@ function renderFish(): string {
     `complete -c ydb-orm -n '__fish_seen_subcommand_from completion' -a '${COMPLETION_SHELLS.join(' ')}'`,
   );
   lines.push('');
-  lines.push(
-    "complete -c ydb-orm -l config -r -F -d 'Path to CLI config'",
-    "complete -c ydb-orm -l dir -r -F -d 'Migrations/entities directory'",
-    "complete -c ydb-orm -l output -r -F -d 'Output file for entity:diagram'",
-    "complete -c ydb-orm -l json -d 'JSON output'",
-    "complete -c ydb-orm -l as-applied -d 'Repair: mark migration as applied'",
-    "complete -c ydb-orm -l as-reverted -d 'Repair: remove bookkeeping record'",
-    "complete -c ydb-orm -l verbose -d 'Full error stack and cause chain'",
-  );
+  for (const name of CLI_FLAGS) {
+    const flag = getCliFlag(name);
+    if (!flag) continue;
+    const longName = name.replace(/^--/, '');
+    const takesValue = flag.kind === 'value' ? ' -r' : '';
+    const fileHint =
+      flag.pathKind === 'file'
+        ? ' -F'
+        : flag.pathKind === 'directory'
+          ? ' -F'
+          : '';
+    lines.push(
+      `complete -c ydb-orm -l ${longName}${takesValue}${fileHint} -d ${shellQuote(flag.description)}`,
+    );
+  }
   return lines.join('\n') + '\n';
 }
 
