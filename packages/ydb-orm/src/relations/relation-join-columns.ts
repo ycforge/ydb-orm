@@ -206,6 +206,10 @@ function resolveOwnedRelationJoin(
       entityName: owner.name,
       relationPropertyKey: relation.propertyKey,
     });
+    // Legacy explicit many-to-one semantics (contract A1/§9): an explicit join
+    // column always references the first target-PK component, even when the
+    // target has a composite key. Composite targets require the implicit
+    // relation form; this rule is intentionally not rejected here.
     const referencedProperty = targetPk[0];
     const type =
       ownerMeta.schema[databaseName] ??

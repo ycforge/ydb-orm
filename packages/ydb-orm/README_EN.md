@@ -551,6 +551,10 @@ Rules:
   `RELATION_VALUE_REQUIRED` before SQL, while a changed non-null tuple is a rekey
   error. An explicit clear on an attached instance also works when the FK columns
   were not selected: attachment is defined by the captured physical key.
+- **Composite declared FK** — a composite FK supplied only through declared
+  scalars must be complete or all-null; a mix of `null` and non-null values is
+  rejected (`RELATION_VALUE_INCOMPLETE`, or `RELATION_VALUE_REQUIRED` when a
+  primary component is `null`).
 - **Dangling reference** — when a shadow FK points to a missing row, the relation
   property stays unset (`undefined`, absent from `Object.keys()`) so a later
   `save()` cannot clear the stored FK. An explicit `null` assigned on an attached
