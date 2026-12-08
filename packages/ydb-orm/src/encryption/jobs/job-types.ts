@@ -46,6 +46,18 @@ export interface YdbCreateMissingTekInput {
   /** Default: discover local tenants from registered configured tables. */
   tenants?:
     readonly YdbTenantIdentityInput[] | AsyncIterable<YdbTenantIdentityInput>;
+  /**
+   * Stable application identity of a streamed tenant source. Required for a
+   * streamed source; it is the dedupe identity of the job and must stay stable
+   * across process restarts.
+   */
+  sourceId?: string;
+  /**
+   * Reattach a streamed source to an existing resumable job. Both the job id
+   * and the exact source identity are required; the job must be pending,
+   * running or failed.
+   */
+  reattach?: { jobId: string; sourceId: string };
   batchSize?: number;
   signal?: AbortSignal;
 }

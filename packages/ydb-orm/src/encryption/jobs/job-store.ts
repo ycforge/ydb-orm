@@ -236,6 +236,12 @@ export interface YdbJobCreateInput {
     | undefined
   >;
   /**
+   * Additional work identity appended to the dedupe key (kind/keyspace alone
+   * are not enough when one kind carries different work, e.g. createMissingTek
+   * discovery vs. an explicit tenant list vs. a streamed source).
+   */
+  dedupeIdentity?: string;
+  /**
    * Default true: a repeated create for the same kind/scope/strategy returns
    * the existing `pending`/`running` job. `completed`/`failed` never dedupe.
    */
@@ -499,6 +505,7 @@ export function buildJobDedupeKey(input: {
   tenantPk?: string;
   tableName?: string;
   strategy?: string;
+  dedupeIdentity?: string;
 }): string {
   return canonicalJson([
     input.kind,
@@ -506,6 +513,7 @@ export function buildJobDedupeKey(input: {
     input.tenantPk ?? null,
     input.tableName ?? null,
     input.strategy ?? null,
+    ...(input.dedupeIdentity !== undefined ? [input.dedupeIdentity] : []),
   ]);
 }
 
@@ -1010,6 +1018,9 @@ export class YdbJobStore {
       ...(input.tenantPk !== undefined ? { tenantPk: input.tenantPk } : {}),
       ...(input.tableName !== undefined ? { tableName: input.tableName } : {}),
       ...(input.strategy !== undefined ? { strategy: input.strategy } : {}),
+      ...(input.dedupeIdentity !== undefined
+        ? { dedupeIdentity: input.dedupeIdentity }
+        : {}),
     });
     const now = this.now();
     const row: YdbEncryptionJobRow = {
