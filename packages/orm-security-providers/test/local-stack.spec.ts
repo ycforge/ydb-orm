@@ -5,6 +5,7 @@ import {
   encodeEekWrapBinding,
   encodeFieldBinding,
   encodeTekWrapBinding,
+  YdbEncryptionProviderError,
 } from '@ycforge/ydb-orm';
 import {
   createLocalEncryptionStack,
@@ -91,6 +92,18 @@ describe('createLocalEnvelopeStack', () => {
     );
     expect(stack.master.mekId).toBe('acme.local.mek');
     expect(stack.master.mekVersion).toBe('1');
+  });
+
+  it('passes an opaque key format through and rejects an explicit null', () => {
+    const stack = createLocalEnvelopeStack(
+      options({ dataKeyFormatId: 'acme/aes-256:v1' }),
+    );
+    expect(stack.data.keyFormatId).toBe('acme/aes-256:v1');
+
+    // `??` must not turn an explicit null into the default.
+    expect(() =>
+      createLocalEnvelopeStack(options({ dataKeyFormatId: null as never })),
+    ).toThrow(YdbEncryptionProviderError);
   });
 
   it('emits the non-production warning once per stack', () => {

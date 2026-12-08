@@ -15,7 +15,7 @@ import {
   randomBytes,
   requireProviderId,
   requireRawKey,
-  requireStableId,
+  requireKeyFormatId,
   requireWellFormedString,
   zeroize,
 } from './crypto/bytes.js';
@@ -51,8 +51,12 @@ export class LocalAesGcmDataCryptoProvider implements YdbDataCryptoProvider {
 
   constructor(options: LocalAesGcmDataCryptoProviderOptions) {
     this.providerId = requireProviderId(options.providerId, 'providerId');
-    this.keyFormatId = requireStableId(
-      options.keyFormatId ?? DEFAULT_LOCAL_KEY_FORMAT_ID,
+    // The default applies only to an omitted option: an explicit null or
+    // non-string value is configuration, not a request for the default.
+    this.keyFormatId = requireKeyFormatId(
+      options.keyFormatId === undefined
+        ? DEFAULT_LOCAL_KEY_FORMAT_ID
+        : options.keyFormatId,
       'keyFormatId',
     );
   }

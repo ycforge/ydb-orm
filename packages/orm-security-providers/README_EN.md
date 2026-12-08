@@ -107,10 +107,12 @@ the caller may zeroize its own buffer afterwards.
 `keyFormatId = 'ycforge.raw-aes-256:v1'` describes the interpretation of the
 plaintext key bytes. The provider refuses to wrap an EEK declared in another
 format (`CRYPTO_INVALID_KEY_REFERENCE`); changing the format requires a new key
-generation (TEK/EEK rotation), never a reinterpretation of old bytes. A custom
-`keyFormatId` must have the stable shape
-`/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/`: empty, whitespace or otherwise
-malformed values are rejected at provider construction.
+generation (TEK/EEK rotation), never a reinterpretation of old bytes.
+`keyFormatId` is opaque operator metadata, not a provider ID: any non-empty
+string format is accepted (for example `acme/aes-256:v1`), bounded to 128
+characters, without control characters and not whitespace-only. The default
+applies only when the option is omitted; explicit `null` or non-string values
+are rejected at construction.
 
 ## Encryption and layout
 

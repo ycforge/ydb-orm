@@ -1,8 +1,5 @@
 import { YdbEncryptionProviderError } from '@ycforge/ydb-orm';
-import {
-  LocalAesGcmDataCryptoProvider,
-  DEFAULT_LOCAL_KEY_FORMAT_ID,
-} from './local-aes-gcm-data.provider.js';
+import { LocalAesGcmDataCryptoProvider } from './local-aes-gcm-data.provider.js';
 import {
   LocalHmacBlindIndexProvider,
   type LocalBlindIndexEncoding,
@@ -89,7 +86,11 @@ export function createLocalEnvelopeStack(
   });
   const data = new LocalAesGcmDataCryptoProvider({
     providerId: dataId,
-    keyFormatId: options.dataKeyFormatId ?? DEFAULT_LOCAL_KEY_FORMAT_ID,
+    // Pass an explicit value through untouched (including null, which the
+    // provider rejects): the default must apply only to an omitted option.
+    ...(options.dataKeyFormatId === undefined
+      ? {}
+      : { keyFormatId: options.dataKeyFormatId }),
   });
   const blindIndex = new LocalHmacBlindIndexProvider({
     providerId: blindIndexId,

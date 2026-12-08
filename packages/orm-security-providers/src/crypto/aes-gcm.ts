@@ -77,10 +77,13 @@ export function openAesGcm(
   const iv = sealed.subarray(0, GCM_IV_BYTES);
   const tag = sealed.subarray(sealed.byteLength - GCM_TAG_BYTES);
   const body = sealed.subarray(GCM_IV_BYTES, sealed.byteLength - GCM_TAG_BYTES);
+  // Malformed AAD is an input/configuration error, not an authentication
+  // failure: only the ORM's AAD fallback may react to CRYPTO_AUTHENTICATION_FAILED.
+  const aadBytes = encodeAad(aad);
   const chunks: Buffer[] = [];
   try {
     const decipher = createDecipheriv('aes-256-gcm', keyBytes, iv);
-    decipher.setAAD(encodeAad(aad));
+    decipher.setAAD(aadBytes);
     decipher.setAuthTag(tag);
     chunks.push(decipher.update(body));
     chunks.push(decipher.final());

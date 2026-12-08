@@ -35,7 +35,47 @@ export function requireRawKey(value: unknown, label: string): Uint8Array {
   return value;
 }
 
-/** Validates a stable, non-secret identifier (provider ID, key-format ID). */
+/** Upper bound of a persisted key-format ID. */
+export const MAX_KEY_FORMAT_ID_LENGTH = 128;
+
+/** C0, DEL and C1 control characters that must never appear in metadata. */
+function hasControlCharacter(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const unit = value.charCodeAt(index);
+    if (unit <= 0x1f || (unit >= 0x7f && unit <= 0x9f)) return true;
+  }
+  return false;
+}
+
+/**
+ * Validates a key-format ID against the key-format contract.
+ *
+ * A key-format ID is opaque operator metadata interpreted only by the provider
+ * that owns the key bytes, so it is deliberately NOT constrained to the
+ * provider-ID grammar (formats such as `acme/aes-256:v1` are valid). It must be
+ * a bounded, non-empty string that is not whitespace-only and carries no
+ * control characters.
+ */
+export function requireKeyFormatId(value: unknown, label: string): string {
+  if (
+    typeof value !== 'string' ||
+    value.length === 0 ||
+    value.length > MAX_KEY_FORMAT_ID_LENGTH ||
+    value.trim().length === 0 ||
+    hasControlCharacter(value)
+  ) {
+    throw new YdbEncryptionProviderError(
+      'CRYPTO_INVALID_KEY_REFERENCE',
+      `${label} must be a non-empty, control-character-free string of at most ${MAX_KEY_FORMAT_ID_LENGTH} characters`,
+      {
+        keyFormatIdLength: typeof value === 'string' ? value.length : 0,
+      },
+    );
+  }
+  return value;
+}
+
+/** Validates a stable, non-secret provider identifier. */
 export function requireStableId(value: unknown, label: string): string {
   if (typeof value !== 'string' || !STABLE_ID_PATTERN.test(value)) {
     throw new YdbEncryptionProviderError(

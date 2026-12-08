@@ -187,15 +187,33 @@ describe('LocalAesGcmDataCryptoProvider', () => {
     }
   });
 
-  it('rejects an empty or malformed key format id at construction', () => {
+  it('accepts opaque key format ids and rejects empty, whitespace, control or null values', () => {
+    // Key-format IDs are opaque operator metadata, not provider IDs: the
+    // format only matters to the provider that owns the key bytes.
+    for (const keyFormatId of [
+      'acme/aes-256:v1',
+      'with space inside:v1',
+      'ycforge.raw-aes-256:v1',
+    ]) {
+      expect(
+        new LocalAesGcmDataCryptoProvider({
+          providerId: PROVIDER_ID,
+          keyFormatId,
+        }).keyFormatId,
+      ).toBe(keyFormatId);
+    }
+
     for (const keyFormatId of [
       '',
-      ' ',
-      'with space',
-      '.leading',
-      'a/b',
+      '   ',
+      '\t\n',
+      'a\u0000b',
+      'a\u001fb',
+      'a\u007fb',
+      'a\u009fb',
       'x'.repeat(129),
       42,
+      null,
     ]) {
       expect(
         () =>
@@ -206,10 +224,16 @@ describe('LocalAesGcmDataCryptoProvider', () => {
       ).toThrow(YdbEncryptionProviderError);
     }
 
-    // The documented default still applies when the option is omitted.
+    // The default applies only when the option is omitted.
     expect(
       new LocalAesGcmDataCryptoProvider({ providerId: PROVIDER_ID })
         .keyFormatId,
+    ).toBe(DEFAULT_LOCAL_KEY_FORMAT_ID);
+    expect(
+      new LocalAesGcmDataCryptoProvider({
+        providerId: PROVIDER_ID,
+        keyFormatId: undefined,
+      }).keyFormatId,
     ).toBe(DEFAULT_LOCAL_KEY_FORMAT_ID);
   });
 
@@ -479,6 +503,33 @@ describe('LocalAesGcmDataCryptoProvider', () => {
         aad: 'eek-wrap-binding\u0000other',
       }),
     ).rejects.toMatchObject({ code: 'CRYPTO_AUTHENTICATION_FAILED' });
+  });
+
+  it('classifies malformed AAD as an invalid reference on decrypt', async () => {
+    const provider = createProvider();
+    const material = key();
+    const encrypted = await provider.encrypt(encryptRequest('value', material));
+
+    const error = await provider
+      .decrypt({
+        ciphertext: encrypted.ciphertext,
+        keyMaterial: material,
+        key: encrypted.key,
+        aad: '\uD800',
+        context: {
+          entityName: 'Order',
+          tableName: 'orders',
+          fieldName: 'secret',
+        },
+      })
+      .catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(YdbEncryptionProviderError);
+    // Malformed input must not trigger the ORM's authentication-only AAD
+    // fallback; it is a broken reference, not a failed authentication.
+    expect((error as YdbEncryptionProviderError).code).toBe(
+      'CRYPTO_INVALID_KEY_REFERENCE',
+    );
   });
 
   it('never leaks plaintext, key material or ciphertext through errors', async () => {
