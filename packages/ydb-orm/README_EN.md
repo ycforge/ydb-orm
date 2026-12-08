@@ -594,6 +594,9 @@ Rules:
 - **Adoption** — a declared column with the generated name and the exact referenced
   PK type is reused (and stays visible); no duplicate shadow column is created.
   A type mismatch fails with `RELATION_SHADOW_COLUMN_TYPE_MISMATCH`.
+  `{ primary: true }` applies only to generated shadow components: for an adopted
+  declared column its own `@YdbPrimaryColumn` decides PK membership, and the
+  option is ignored.
 - **Inverse side** — `@OneToMany(() => Order, { inverse: (order) => order.organization })`.
   `{ inverse }` is mandatory for a composite parent; columns come from the child
   `@ManyToOne`, no second FK list exists.
@@ -611,8 +614,13 @@ schemas and error messages stay as before.
 
 #### Upgrading
 
-- `metadata:dump` format version is now `2`. Only shadow columns gain the new
-  optional keys; declared entities keep their payload.
+- `metadata:dump` format version is now `2`. Committed v1 dumps and consumers of
+  the old shape must be regenerated with `ydb-orm metadata:dump`; v1 and v2 are
+  not interchangeable. Only shadow columns gain the new optional keys; declared
+  entities keep their payload.
+- Rename-hint behavior for metadata-built tables without shadow columns is
+  unchanged (hints are still reported). Ambiguity is possible only for a removed
+  shadow source whose previous shadow columns are not supplied.
 - `RELATION_COMPOSITE_UNSUPPORTED` is raised for one-to-one and many-to-many
   composite targets that were previously modelled incorrectly.
 - Adding/removing `{ primary: true }` on an existing table is reported as a PK
@@ -622,7 +630,7 @@ schemas and error messages stay as before.
 
 - `@YdbEntity('table')` — the table name; the class goes into the global entity registry (used by schema sync).
 - `@YdbColumn('Uuid' | 'Utf8' | 'Bytes' | 'Int32' | 'Int64' | 'Bool' | 'Double' | 'Float' | 'Date' | 'Datetime' | 'Timestamp' | 'Json' | 'JsonDocument')` — a column. Date types accept `Date`, a number (ms since the epoch), or an ISO string; **`Timestamp` precision is limited to milliseconds**: a JS `Date` stores only ms, so sub-millisecond values (micro-/nanoseconds) are not persisted — on read, the low-order YDB microseconds are lost.
-- `@YdbPrimaryColumn(type)` — a primary key column (composite PK is supported: several such columns). **A PK is required**: an entity without `@YdbPrimaryColumn` cannot be initialized — `validateEntityMetadata` (at module startup), schema sync, and runtime operations throw the error `must declare at least one primary key via @YdbPrimaryColumn`. There is no «default `uuid` PK». If a column named `uuid` of type `Uuid` is declared among the PK columns, its value is generated automatically on insert (UUID v7 by default, configurable via the `uuidVersion` option).
+- `@YdbPrimaryColumn(type)` — a primary key column (composite PK is supported: several such columns). **A PK is required**: an entity without `@YdbPrimaryColumn` cannot be initialized — `validateEntityMetadata` (at module startup), schema sync, and runtime operations throw the error `must declare at least one primary key via @YdbPrimaryColumn or a primary relation ({ primary: true })`. There is no «default `uuid` PK». If a column named `uuid` of type `Uuid` is declared among the PK columns, its value is generated automatically on insert (UUID v7 by default, configurable via the `uuidVersion` option).
 - `@YdbEncrypted({ blindIndex, lazy })` — the field is encrypted before write and decrypted after read; `blindIndex: true` (by default) adds a synthetic `{field}_bi` column for hash-based lookup. The ciphertext is stored in a `Bytes` column (raw bytes); for such fields, the type from `@YdbColumn` is ignored. With `lazy: true` decryption is deferred: the field is not decrypted on SELECT (CPU savings), the plaintext is returned by `await entity.decryptField('field')` / `await entity.decryptLazyFields()` (the result is cached on the instance); `toJSON()`/`JSON.stringify()` throw an error while lazy fields are not decrypted.
 - `@YdbSecurityAAD()` — an unencrypted field participates in AAD (can only be applied to PK columns).
 - `@YdbJson()` — the field is stored as a JSON string in `Utf8`; the ORM serializes/parses values automatically. Native `Json`/`JsonDocument` are available via `@YdbColumn('Json')` / `@YdbColumn('JsonDocument')`.
@@ -1449,7 +1457,7 @@ Without a config, the CLI reads `YDB_ENDPOINT` (or `YDB_CONNECTION_STRING`), but
 
 `migration:generate` builds a diff across all `entities` from the config: no table → `CREATE TABLE` (+ `DROP TABLE` in `down`), missing columns → `ADD COLUMN` (+ `DROP COLUMN` in `down`). Type/PK mismatches and extra columns are not changed automatically — they get into the migration as `WARNING` comments.
 
-If a mismatch looks like a rename (exactly one extra DB column and one new entity column with the same type, without PK/indexes/TTL/blind-index involvement), the generator does not silently emit ADD/DROP: a hint comment of the form `ALTER TABLE ... RENAME COLUMN ... TO ...` is added to `up()`/`down()`, and the application remains manual — YQL does not support `RENAME COLUMN` yet. On ambiguity (several candidates, key columns, encryption metadata) the previous behavior applies: `ADD COLUMN` + `WARNING`.
+If a mismatch looks like a rename (exactly one extra DB column and one new entity column with the same type, without PK/indexes/TTL/blind-index involvement), the generator does not silently emit ADD/DROP: a hint comment of the form `ALTER TABLE ... RENAME COLUMN ... TO ...` is added to `up()`/`down()`, and the application remains manual — YQL does not support `RENAME COLUMN` yet. On ambiguity (several candidates, key columns, encryption metadata) the previous behavior applies: `ADD COLUMN` + `WARNING`. Metadata-built tables without shadow columns keep rename hints. The remaining limitation: when the last shadow source was removed and `previousShadowColumns` is not supplied, the removed shadow column may look like a rename candidate, so the hint can be ambiguous and must be reviewed manually.
 
 ### Programmatic API
 

@@ -269,6 +269,9 @@ function resolveOwnedRelationJoin(
       assertNoExplicitColumnCollision(owner, relation, generated, false);
       assertNoGeneratedColumnCollision(owner, relation, generated);
       assertNoSyntheticCollision(ownerMeta, relation, owner, generated);
+      // Adoption keeps the declared column as-is: its own @YdbPrimaryColumn
+      // decides PK membership. `{ primary: true }` applies only to generated
+      // shadow components and is intentionally ignored here (spec REL-7.2).
       return {
         databaseName: generated,
         sourceProperty: generated,
