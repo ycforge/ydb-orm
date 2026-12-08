@@ -36,6 +36,29 @@ function codeFiles(dir, extensions) {
   return files;
 }
 
+/**
+ * Every module specifier referenced by a file: static `from` clauses,
+ * side-effect imports, dynamic `import()` and CommonJS `require()`.
+ */
+function importSpecifiers(source) {
+  const specifiers = [];
+  for (const match of source.matchAll(/\bfrom\s*['"]([^'"]+)['"]/g)) {
+    specifiers.push(match[1]);
+  }
+  for (const match of source.matchAll(
+    /\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g,
+  )) {
+    specifiers.push(match[1]);
+  }
+  for (const match of source.matchAll(/\bimport\s+['"]([^'"]+)['"]/g)) {
+    specifiers.push(match[1]);
+  }
+  for (const match of source.matchAll(/\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)/g)) {
+    specifiers.push(match[1]);
+  }
+  return specifiers;
+}
+
 function fail(message) {
   errors.push(message);
 }
@@ -82,8 +105,7 @@ for (const file of [
 
 for (const file of codeFiles(join(nestDir, 'src'), ['.ts', '.mts', '.cts'])) {
   const source = readFileSync(file, 'utf8');
-  for (const match of source.matchAll(/from\s+['"]([^'"]+)['"]/g)) {
-    const specifier = match[1];
+  for (const specifier of importSpecifiers(source)) {
     if (specifier.startsWith('./') || specifier.startsWith('../')) {
       // A relative import must stay inside the Nest package sources; the
       // health/ subdirectory uses ../constants.js legitimately.
@@ -134,18 +156,17 @@ if (
   fail('Nest src/index.ts must not re-export core symbols');
 }
 
-const PROVIDER_ALLOWED_SPECIFIERS = new Set([
-  '@ycforge/ydb-orm',
-  '@jest/globals',
-]);
+const PROVIDER_ALLOWED_SPECIFIERS = new Set(['@ycforge/ydb-orm']);
+
+const isProviderTestFile = (file) =>
+  relative(providersDir, file).startsWith(`test${sep}`);
 
 for (const dir of ['src', 'test', 'examples']) {
   const base = join(providersDir, dir);
   if (!existsSync(base)) continue;
   for (const file of codeFiles(base, ['.ts', '.mts', '.cts'])) {
     const source = readFileSync(file, 'utf8');
-    for (const match of source.matchAll(/from\s+['"]([^'"]+)['"]/g)) {
-      const specifier = match[1];
+    for (const specifier of importSpecifiers(source)) {
       if (specifier.startsWith('./') || specifier.startsWith('../')) {
         const target = resolve(dirname(file), specifier);
         if (!target.startsWith(providersDir + sep)) {
@@ -156,6 +177,14 @@ for (const dir of ['src', 'test', 'examples']) {
         continue;
       }
       if (specifier.startsWith('node:')) continue;
+      if (specifier === '@jest/globals') {
+        if (!isProviderTestFile(file)) {
+          fail(
+            `${relative(root, file)} may import @jest/globals only from test files`,
+          );
+        }
+        continue;
+      }
       if (PROVIDER_ALLOWED_SPECIFIERS.has(specifier)) continue;
       if (specifier.startsWith('@ycforge/ydb-orm/')) {
         fail(
