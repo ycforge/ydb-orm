@@ -185,6 +185,40 @@ class ShiftingMasterProvider {
   }
 }
 
+/**
+ * Master double without MEK identity that returns (and mutates) the SAME
+ * reference object on every wrap: comparing the second result against the
+ * first call's object would compare an object to itself.
+ */
+class ReusingReferenceMasterProvider {
+  readonly providerId = 'acme.mek-reuse:v1';
+  calls = 0;
+  private readonly reference = {
+    providerId: this.providerId,
+    mekId: 'reuse-mek',
+    mekVersion: '1',
+  };
+
+  wrapKey(request: {
+    keyMaterial: Uint8Array;
+    purpose: 'tek' | 'eek';
+  }): Promise<{
+    wrappedKey: Uint8Array;
+    mek: { providerId: string; mekId: string; mekVersion: string };
+  }> {
+    this.calls += 1;
+    if (this.calls > 1) this.reference.mekVersion = String(this.calls);
+    return Promise.resolve({
+      wrappedKey: new Uint8Array(request.keyMaterial),
+      mek: this.reference,
+    });
+  }
+
+  unwrapKey(): Promise<Uint8Array> {
+    return Promise.reject(new Error('unused'));
+  }
+}
+
 class LegacyBlindIndexProvider {
   readonly preimages: string[] = [];
 
@@ -1246,6 +1280,38 @@ describe('WS3a scripted insert/read', () => {
     db.assertComplete();
     expect(db.calls).toHaveLength(0);
     expect(master.calls).toBe(2);
+  });
+
+  it('compares a reused MEK reference against a string snapshot between wraps', async () => {
+    const db = createScriptedExecutor();
+    const stack = authenticatedStubEncryptionStack('reuse');
+    const data = new CapturingDataProvider('acme.data-reuse:v1');
+    const master = new ReusingReferenceMasterProvider();
+    configureEntities([EeEntityOrder], {
+      executor: db.executor,
+      encryption: {
+        mode: 'per-entity',
+        master: { readProviders: [master], writeProvider: master },
+        data: {
+          readProviders: [data],
+          writeProvider: data,
+        },
+        blindIndex: {
+          readProviders: [stack.blindIndex],
+          writeProvider: stack.blindIndex,
+        },
+      },
+    });
+    const order = new EeEntityOrder();
+    order.secret = 'reused-mek';
+    await expect(EeEntityOrder.save(order)).rejects.toThrow(
+      /ENCRYPTION_PROVIDER_INCOMPATIBLE/,
+    );
+    db.assertComplete();
+    expect(db.calls).toHaveLength(0);
+    expect(master.calls).toBe(2);
+    expect(data.generated).toHaveLength(1);
+    expect(data.generated[0].every((byte) => byte === 0)).toBe(true);
   });
 
   it('decrypts projected encrypted fields and name-only projections', async () => {
