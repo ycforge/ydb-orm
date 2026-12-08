@@ -1331,6 +1331,9 @@ const manager = getEncryptionManager(); // после configureEntities({ encryp
 // NestJS: @InjectEncryptionManager() manager: YdbEncryptionManager | undefined
 
 await manager.init({ dryRun: true });          // идемпотентно; true — только чтение/план
+// init() требует авторитетный schema inspector: в standalone передайте
+// configureEntities({ encryptionSchemaInspector: syncer });
+// в NestJS YdbSchemaSyncer подключён автоматически.
 await manager.status({ keyspace: 'org' });     // только чтение
 await manager.verify({ entity: 'Order' });     // только чтение
 
