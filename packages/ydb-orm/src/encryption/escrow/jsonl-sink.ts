@@ -790,9 +790,16 @@ export interface YdbJsonlRetiredEekSinkOptions {
 }
 
 interface CachedRetiredEekLine {
+  exportId: string;
   identityKey: string;
-  retryKey: string;
+  /** Exact serialized line re-emitted for this retry key. */
   line: string;
+}
+
+interface TrackedFileIdentity {
+  identityKey: string;
+  /** Number of retained retry-cache entries of this export. */
+  refs: number;
 }
 
 /**
@@ -802,16 +809,18 @@ interface CachedRetiredEekLine {
  * never overwrites an existing file. Complete record writes are serialized, so
  * concurrent `write()` calls cannot interleave chunks on the shared file
  * offset; `flush()` drains all pending writes first. At-least-once: duplicate
- * records keep the same deterministic `exportId` and the first serialized line
- * is reused, so consumers deduplicate. The caller MUST `flush()` before
- * committing the corresponding batch; a sink failure throws
- * `ENCRYPTION_ESCROW_WRITE_FAILED` and the batch must not commit.
+ * records re-emit the exact line cached for their retry key (identity + exact
+ * wrap), so consumers deduplicate. A bounded identity index, sized by the same
+ * cache, rejects conflicting duplicates while their export is retained. The
+ * caller MUST `flush()` before committing the corresponding batch; a sink
+ * failure throws `ENCRYPTION_ESCROW_WRITE_FAILED` and the batch must not commit.
  */
 export class YdbJsonlRetiredEekSink implements YdbRetiredEekSink {
   private readonly handle: YdbRetiredEekFileHandle;
   private readonly syncOnWrite: boolean;
   private readonly retryCacheEntries: number;
   private readonly retryCache = new Map<string, CachedRetiredEekLine>();
+  private readonly identityRefs = new Map<string, TrackedFileIdentity>();
   private written = 0;
   private isClosed = false;
   private queue: Promise<void> = Promise.resolve();
@@ -863,6 +872,16 @@ export class YdbJsonlRetiredEekSink implements YdbRetiredEekSink {
   /** True after `close()`. */
   get closed(): boolean {
     return this.isClosed;
+  }
+
+  /** Bounded-memory diagnostics: retained retry lines. */
+  get retryCacheSize(): number {
+    return this.retryCache.size;
+  }
+
+  /** Bounded-memory diagnostics: export identities currently indexed. */
+  get trackedIdentityCount(): number {
+    return this.identityRefs.size;
   }
 
   /**
@@ -917,20 +936,25 @@ export class YdbJsonlRetiredEekSink implements YdbRetiredEekSink {
         `retired EEK record rejected before batch commit: ${describeError(error)}`,
       );
     }
-    const cached = this.retryCache.get(record.exportId);
+    const exportId = record.exportId;
     const identityKey = retiredEekIdentityKey(record);
     const retryKey = retiredEekRetryKey(record);
+    const knownIdentity = this.identityRefs.get(exportId);
+    if (
+      knownIdentity !== undefined &&
+      knownIdentity.identityKey !== identityKey
+    ) {
+      return this.failWrite(
+        'a duplicate exportId carries conflicting record content',
+      );
+    }
+    const cached = this.retryCache.get(retryKey);
     let outgoing = line;
     if (cached !== undefined) {
-      if (cached.identityKey !== identityKey) {
-        return this.failWrite(
-          'a duplicate exportId carries conflicting record content',
-        );
-      }
-      // Reuse only the same export attempt: same identity AND exact wrap.
-      if (cached.retryKey === retryKey) outgoing = cached.line;
+      // Same retry key means the same identity and the exact same wrap.
+      outgoing = cached.line;
     } else {
-      this.remember(record.exportId, { identityKey, retryKey, line });
+      this.remember(exportId, identityKey, retryKey, line);
     }
     try {
       await this.handle.write(outgoing);
@@ -973,14 +997,44 @@ export class YdbJsonlRetiredEekSink implements YdbRetiredEekSink {
     }
   }
 
-  private remember(exportId: string, entry: CachedRetiredEekLine): void {
+  /**
+   * Retains one serialized line per retry key. Every retained line holds one
+   * identity reference; evicting the oldest line releases it, and the identity
+   * index entry disappears when its last line is gone.
+   */
+  private remember(
+    exportId: string,
+    identityKey: string,
+    retryKey: string,
+    line: string,
+  ): void {
     if (this.retryCacheEntries <= 0) return;
-    this.retryCache.set(exportId, entry);
+    if (this.retryCache.has(retryKey)) return;
+    this.claimIdentity(exportId, identityKey);
+    this.retryCache.set(retryKey, { exportId, identityKey, line });
     while (this.retryCache.size > this.retryCacheEntries) {
-      const oldest = this.retryCache.keys().next();
+      const oldest = this.retryCache.entries().next();
       if (oldest.done) return;
-      this.retryCache.delete(oldest.value);
+      const [key, entry] = oldest.value;
+      this.retryCache.delete(key);
+      this.releaseIdentity(entry.exportId);
     }
+  }
+
+  private claimIdentity(exportId: string, identityKey: string): void {
+    const tracked = this.identityRefs.get(exportId);
+    if (tracked !== undefined) {
+      tracked.refs += 1;
+      return;
+    }
+    this.identityRefs.set(exportId, { identityKey, refs: 1 });
+  }
+
+  private releaseIdentity(exportId: string): void {
+    const tracked = this.identityRefs.get(exportId);
+    if (tracked === undefined) return;
+    tracked.refs -= 1;
+    if (tracked.refs <= 0) this.identityRefs.delete(exportId);
   }
 }
 
@@ -1310,10 +1364,13 @@ export class YdbArchivalEscrowSink implements YdbRetiredEekSink {
         `retired EEK record rejected before batch commit: ${describeError(error)}`,
       );
     }
+    // Capture everything identity-related at invocation time: the caller owns
+    // the record object and may mutate it while the rewrap is pending.
+    const exportId = record.exportId;
     const identityKey = retiredEekIdentityKey(record);
-    this.claimIdentity(record.exportId, identityKey);
+    const retryKey = retiredEekRetryKey(record);
+    this.claimIdentity(exportId, identityKey);
     try {
-      const retryKey = retiredEekRetryKey(record);
       const cached = this.retryCache.get(retryKey);
       if (cached !== undefined) {
         return await this.writeDelegate(cached.output);
@@ -1321,7 +1378,7 @@ export class YdbArchivalEscrowSink implements YdbRetiredEekSink {
       let output = this.inflight.get(retryKey);
       if (output === undefined) {
         output = this.rewrap(record).then((archival) => {
-          this.remember(record.exportId, identityKey, retryKey, archival);
+          this.remember(exportId, identityKey, retryKey, archival);
           return archival;
         });
         this.inflight.set(retryKey, output);
@@ -1332,7 +1389,7 @@ export class YdbArchivalEscrowSink implements YdbRetiredEekSink {
         this.inflight.delete(retryKey);
       }
     } finally {
-      this.releaseIdentity(record.exportId);
+      this.releaseIdentity(exportId);
     }
   }
 

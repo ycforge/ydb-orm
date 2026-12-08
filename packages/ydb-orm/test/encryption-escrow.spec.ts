@@ -1162,6 +1162,37 @@ describe('algorithm metadata shape', () => {
   });
 });
 
+/** Delegate whose write() blocks until released, exposing the pending window. */
+function gatedMemorySink(): {
+  sink: YdbRetiredEekSink & { records: YdbRetiredEekRecord[] };
+  waitForPendingWrite(): Promise<void>;
+  release(): void;
+} {
+  const records: YdbRetiredEekRecord[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let entered!: () => void;
+  const enteredPromise = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  return {
+    sink: {
+      records,
+      write: async (record) => {
+        entered();
+        await gate;
+        records.push(record);
+      },
+      flush: () => Promise.resolve(),
+      close: () => Promise.resolve(),
+    },
+    waitForPendingWrite: () => enteredPromise,
+    release: () => release(),
+  };
+}
+
 describe('archival sink barriers', () => {
   function gatedKeyService(): {
     keyService: { unwrapEek(): Promise<Uint8Array> };
@@ -1270,6 +1301,64 @@ describe('archival sink barriers', () => {
     expect(flushError?.code).toBe('ENCRYPTION_ESCROW_WRITE_FAILED');
     expect(flushError?.message).not.toContain(SECRET_PLAINTEXT);
     expect(delegate.flushed).toBe(0);
+  });
+
+  it('uses the invocation exportId when the record is mutated during a pending write', async () => {
+    const fixture = await fullModeFixture();
+    const archivalMaster = new AuthenticatedStubMasterKeyProvider(
+      'acme.mek-archive:v1',
+    );
+    const delegate = gatedMemorySink();
+    const sink = new YdbArchivalEscrowSink(delegate.sink, {
+      registry: providerRegistry(fixture.data, archivalMaster),
+      keyService: staticKeyAccess(markerKey()),
+      master: archivalMaster,
+      retryCacheEntries: 0,
+    });
+    const record: YdbRetiredEekRecord = { ...fixture.record };
+
+    const write = sink.write(record);
+    await delegate.waitForPendingWrite();
+    record.exportId = 'v1:mutated-while-pending';
+    delegate.release();
+    await write;
+
+    expect(delegate.sink.records).toHaveLength(1);
+    expect(sink.retryCacheSize).toBe(0);
+    expect(sink.trackedIdentityCount).toBe(0);
+  });
+
+  it('keeps the invocation identity tracked when caching is enabled', async () => {
+    const fixture = await fullModeFixture();
+    const archivalMaster = new AuthenticatedStubMasterKeyProvider(
+      'acme.mek-archive:v1',
+    );
+    const delegate = gatedMemorySink();
+    const sink = new YdbArchivalEscrowSink(delegate.sink, {
+      registry: providerRegistry(fixture.data, archivalMaster),
+      keyService: staticKeyAccess(markerKey()),
+      master: archivalMaster,
+      retryCacheEntries: 8,
+    });
+    const record: YdbRetiredEekRecord = { ...fixture.record };
+
+    const write = sink.write(record);
+    await delegate.waitForPendingWrite();
+    record.exportId = 'v1:mutated-while-pending';
+    delegate.release();
+    await write;
+
+    // The retained identity belongs to the original exportId, so a conflicting
+    // duplicate under that id is still rejected.
+    expect(sink.retryCacheSize).toBe(1);
+    expect(sink.trackedIdentityCount).toBe(1);
+    const conflicting: YdbRetiredEekRecord = {
+      ...fixture.record,
+      fields: { secret: fixture.record.fields.secret },
+    };
+    await expect(sink.write(conflicting)).rejects.toMatchObject({
+      code: 'ENCRYPTION_ESCROW_WRITE_FAILED',
+    });
   });
 });
 
@@ -1413,5 +1502,107 @@ describe('bounded retry bookkeeping', () => {
     expect(delegate.records[0].wrappedKey).not.toBe(
       delegate.records[1].wrappedKey,
     );
+  });
+});
+
+describe('file sink retry lines', () => {
+  it('caches every wrap variant so a repeated variant is byte-identical', async () => {
+    const fixture = await fullModeFixture();
+    const harness = offsetPort(0);
+    const sink = await YdbJsonlRetiredEekSink.open({
+      path: '/virtual/wrap-variants.jsonl',
+      port: harness.port,
+    });
+    const recordB: YdbRetiredEekRecord = {
+      ...fixture.record,
+      wrappedKey: encodeBase64(
+        new Uint8Array(fixture.wrappedKey.length).fill(9),
+      ),
+    };
+    const retryB: YdbRetiredEekRecord = {
+      ...recordB,
+      exportedAt: new Date('2027-04-04T00:00:00.000Z').toISOString(),
+    };
+
+    await sink.write(fixture.record);
+    await sink.write(recordB);
+    await sink.write(retryB);
+    await sink.flush();
+
+    const lines = harness.content().trimEnd().split('\n');
+    expect(lines).toHaveLength(3);
+    expect(lines[0]).not.toBe(lines[1]);
+    // The second wrap keeps its own line: a later retry re-emits it exactly.
+    expect(lines[2]).toBe(lines[1]);
+    expect(sink.retryCacheSize).toBe(2);
+    expect(sink.trackedIdentityCount).toBe(1);
+    await sink.close();
+  });
+
+  it('keeps variant lines bounded by the retry cache size', async () => {
+    const fixture = await fullModeFixture();
+    const harness = offsetPort(0);
+    const sink = await YdbJsonlRetiredEekSink.open({
+      path: '/virtual/wrap-variants-bounded.jsonl',
+      port: harness.port,
+      retryCacheEntries: 1,
+    });
+    const recordB: YdbRetiredEekRecord = {
+      ...fixture.record,
+      wrappedKey: encodeBase64(
+        new Uint8Array(fixture.wrappedKey.length).fill(9),
+      ),
+    };
+
+    await sink.write(fixture.record);
+    await sink.write(recordB);
+    await sink.flush();
+
+    // Only the newest variant is retained; the identity stays indexed once.
+    expect(sink.retryCacheSize).toBe(1);
+    expect(sink.trackedIdentityCount).toBe(1);
+    const lines = harness.content().trimEnd().split('\n');
+    expect(lines).toHaveLength(2);
+    await sink.close();
+  });
+});
+
+describe('file sink retry bookkeeping bounds', () => {
+  it('retains no identities when line reuse is disabled', async () => {
+    const fixture = await fullModeFixture();
+    const harness = offsetPort(0);
+    const sink = await YdbJsonlRetiredEekSink.open({
+      path: '/virtual/no-line-cache.jsonl',
+      port: harness.port,
+      retryCacheEntries: 0,
+    });
+
+    for (let index = 0; index < 10; index += 1) {
+      await sink.write(recordForIndex(fixture, index));
+    }
+    await sink.flush();
+
+    expect(sink.retryCacheSize).toBe(0);
+    expect(sink.trackedIdentityCount).toBe(0);
+    await sink.close();
+  });
+
+  it('bounds the identity index by the line cache and releases evicted exports', async () => {
+    const fixture = await fullModeFixture();
+    const harness = offsetPort(0);
+    const sink = await YdbJsonlRetiredEekSink.open({
+      path: '/virtual/bounded-identities.jsonl',
+      port: harness.port,
+      retryCacheEntries: 2,
+    });
+
+    for (let index = 0; index < 6; index += 1) {
+      await sink.write(recordForIndex(fixture, index));
+    }
+    await sink.flush();
+
+    expect(sink.retryCacheSize).toBe(2);
+    expect(sink.trackedIdentityCount).toBe(2);
+    await sink.close();
   });
 });
