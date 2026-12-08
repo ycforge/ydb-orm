@@ -1,4 +1,5 @@
 import { YdbEncryptionError } from '../errors.js';
+import { YdbEncryptionProviderError } from '../providers/provider-errors.js';
 import type { YdbEncryptionProviderRegistry } from '../providers/provider-registry.js';
 import type { YdbDataKeyRef } from '../providers/data-crypto-provider.interface.js';
 import {
@@ -18,6 +19,7 @@ import type { YdbRetiredEekRecord } from './retired-eek.js';
 import {
   assertRetiredEekRecord,
   parseRetiredEekRecordLine,
+  retiredEekExportIdForParent,
 } from './jsonl-sink.js';
 import { unwrapRetiredEek, type YdbEscrowUnwrapDeps } from './unwrap.js';
 
@@ -94,7 +96,10 @@ export function parseExportedEekRecords(
   if (records.length === 0) {
     return incompatible('no exported EEK records were supplied');
   }
-  const byId = new Map<string, { record: YdbRetiredEekRecord; json: string }>();
+  const byId = new Map<
+    string,
+    { record: YdbRetiredEekRecord; representation: string }
+  >();
   for (const item of records) {
     let record: YdbRetiredEekRecord;
     if (typeof item === 'string') {
@@ -103,20 +108,36 @@ export function parseExportedEekRecords(
       assertRetiredEekRecord(item, 'ENCRYPTION_RECOVERY_INCOMPATIBLE');
       record = item;
     }
-    const json = canonicalJson(record as unknown as CanonicalJsonValue);
+    const representation = recordRepresentation(record);
     const existing = byId.get(record.exportId);
     if (existing !== undefined) {
-      if (existing.json !== json) {
+      if (existing.representation !== representation) {
         return incompatible(
-          `exportId ${record.exportId} appears twice with different content`,
-          { exportId: record.exportId },
+          'duplicate retry records share an exportId but disagree on their content',
         );
       }
       continue;
     }
-    byId.set(record.exportId, { record, json });
+    byId.set(record.exportId, { record, representation });
   }
   return [...byId.values()].map((entry) => entry.record);
+}
+
+/**
+ * Canonical form used to compare retry duplicates.
+ *
+ * A retry legitimately differs in `exportedAt` (a fresh attempt stamps a new
+ * time) and, for an archival record, in the wrapped bytes/recipient version
+ * (recipient wraps are randomized). Everything else is identity-bearing and
+ * must match; a conflicting duplicate is a corrupt or forged export file.
+ */
+function recordRepresentation(record: YdbRetiredEekRecord): string {
+  const { exportedAt: _exportedAt, ...rest } = record;
+  const representation =
+    rest.wrapping.kind === 'recipient'
+      ? { ...rest, wrappedKey: '', wrapping: { kind: 'recipient' } }
+      : rest;
+  return canonicalJson(representation as unknown as CanonicalJsonValue);
 }
 
 interface DecodedRow {
@@ -148,16 +169,19 @@ function decodeRecoveryRowEnvelope(
   try {
     envelope = decodeEnvelope(row.envelopeBytes);
   } catch (error) {
-    const detail =
-      error instanceof YdbEncryptionError ? error.message : 'invalid envelope';
-    return incompatible(`restored row envelope is unusable: ${detail}`, {
+    // The downstream envelope message can echo untrusted envelope values, so
+    // only the recognized taxonomy code is forwarded.
+    const code =
+      error instanceof YdbEncryptionError
+        ? error.code
+        : 'ENCRYPTION_ENVELOPE_INVALID';
+    return incompatible(`restored row envelope is unusable (${code})`, {
       table: row.tableName,
     });
   }
   if (envelope.mode !== row.scheme) {
     return incompatible(
-      `restored row scheme "${row.scheme}" does not match envelope mode ` +
-        `"${envelope.mode}"`,
+      'the restored row scheme column does not match the envelope mode',
       { table: row.tableName },
     );
   }
@@ -183,32 +207,28 @@ function selectRecord(
       record.entity.primaryKeyValue === primaryKeyValue,
   );
   if (matches.length === 0) {
-    return incompatible(
-      `no exported EEK matches ${tableName} pk ${primaryKeyValue}`,
-      { table: tableName },
-    );
+    return incompatible('no exported EEK matches the restored row identity', {
+      table: tableName,
+    });
   }
   const exact = matches.filter(
     (record) => record.eek.id === eek.id && record.eek.version === eek.version,
   );
   if (exact.length === 0) {
     return incompatible(
-      `the row envelope references EEK ${eek.id}:${eek.version} but no exported EEK ` +
-        `matches it`,
+      'the row envelope references an EEK generation that no export record covers',
       { table: tableName, eekId: eek.id },
     );
   }
   if (exact.length > 1) {
     return incompatible(
-      `more than one distinct exported EEK matches EEK ${eek.id}:${eek.version}`,
+      'more than one distinct exported EEK matches the row envelope generation',
       { table: tableName, eekId: eek.id },
     );
   }
   if (exact[0].eek.keyFormatId !== eek.keyFormatId) {
     return incompatible(
-      `exported EEK ${eek.id}:${eek.version} declares key format ` +
-        `"${exact[0].eek.keyFormatId}" but the row envelope declares ` +
-        `"${eek.keyFormatId}"`,
+      'the exported EEK and the row envelope disagree on the key format',
       { eekId: eek.id },
     );
   }
@@ -259,6 +279,21 @@ function prepareRecoveryRow(
     if (!sameWrapping(envelope.eek!.wrapping, record.wrapping)) {
       return incompatible(
         'the export record parent reference does not match the row envelope',
+        { table: row.tableName, eekId: decoded.eek.id },
+      );
+    }
+  } else {
+    // An archival record carries no original parent, so verify the carried
+    // exportId against the parent that is still authenticated by the restored
+    // row envelope before any unwrap. A record exported from another row or
+    // EEK generation cannot pass this check.
+    const expected = retiredEekExportIdForParent(
+      record,
+      envelope.eek!.wrapping,
+    );
+    if (expected !== record.exportId) {
+      return incompatible(
+        'the archival record exportId does not match the row envelope parent reference',
         { table: row.tableName, eekId: decoded.eek.id },
       );
     }
@@ -462,18 +497,22 @@ export async function recoverWithExportedEek(
           eekVersion: record.eek.version,
         },
       };
-      values[field.name] = await provider.decrypt({
-        ciphertext: field.ciphertext,
-        keyMaterial: eekMaterial.material,
-        key: dataKey,
-        aad,
-        context: {
-          entityName: prepared.entityName,
-          tableName: prepared.tableName,
-          fieldName: field.name,
-        },
-        ...(signal ? { signal } : {}),
-      });
+      try {
+        values[field.name] = await provider.decrypt({
+          ciphertext: field.ciphertext,
+          keyMaterial: eekMaterial.material,
+          key: dataKey,
+          aad,
+          context: {
+            entityName: prepared.entityName,
+            tableName: prepared.tableName,
+            fieldName: field.name,
+          },
+          ...(signal ? { signal } : {}),
+        });
+      } catch (error) {
+        throw mapDecryptionFailure(error, field.name);
+      }
     }
     return {
       values,
@@ -482,4 +521,47 @@ export async function recoverWithExportedEek(
   } finally {
     zeroize(eekMaterial.material);
   }
+}
+
+/**
+ * Recovery-boundary mapping of provider failures.
+ *
+ * A binding mismatch (for example a wrong supplementary AAD, tampered
+ * ciphertext or a substituted provider key) surfaces as a provider
+ * authentication failure; it must become `ENCRYPTION_RECOVERY_INCOMPATIBLE`
+ * rather than leak the provider message. Key-availability distinctions are
+ * preserved so operators still see missing vs disabled keys.
+ */
+function mapDecryptionFailure(error: unknown, field: string): unknown {
+  if (error instanceof YdbEncryptionProviderError) {
+    switch (error.code) {
+      case 'CRYPTO_AUTHENTICATION_FAILED':
+        return new YdbEncryptionError(
+          'ENCRYPTION_RECOVERY_INCOMPATIBLE',
+          'the restored ciphertext does not authenticate with the exported EEK and ' +
+            'reconstructed binding',
+          { field },
+        );
+      case 'CRYPTO_KEY_NOT_FOUND':
+        return new YdbEncryptionError(
+          'ENCRYPTION_KEY_NOT_FOUND',
+          'the key required to decrypt a restored field is unavailable',
+          { field },
+        );
+      case 'CRYPTO_KEY_DISABLED':
+        return new YdbEncryptionError(
+          'ENCRYPTION_KEY_DISABLED',
+          'the key required to decrypt a restored field is disabled',
+          { field },
+        );
+      default:
+        return error;
+    }
+  }
+  if (error instanceof YdbEncryptionError) return error;
+  return new YdbEncryptionError(
+    'ENCRYPTION_RECOVERY_INCOMPATIBLE',
+    'restored field decryption failed',
+    { field },
+  );
 }

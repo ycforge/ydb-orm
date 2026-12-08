@@ -1,6 +1,7 @@
 import 'reflect-metadata';
 import { describe, expect, it } from '@jest/globals';
 import {
+  RETIRED_EEK_EXPORT_ID_PREFIX,
   YdbKeyService,
   YdbTekKeyCache,
   YdbTekStore,
@@ -17,8 +18,10 @@ import {
 import { createScriptedExecutor } from './helpers/ydb-mock.js';
 import {
   EEK_MARKER,
+  ENTITY_PK,
   EXPORTED_AT,
   LAZY_PLAINTEXT,
+  RandomizedRecipientMasterProvider,
   SECRET_PLAINTEXT,
   fullModeFixture,
   fieldBinding,
@@ -226,6 +229,80 @@ describe('recoverWithExportedEek — archival recipient', () => {
     expect(result.values).toEqual({ secret: SECRET_PLAINTEXT });
     expect(result.eek).toEqual({ id: 'eek-01', version: '1' });
   });
+
+  it('accepts a fresh-attempt retry whose recipient rewrapped with different bytes', async () => {
+    const fixture = await fullModeFixture();
+    const recipient = new RandomizedRecipientMasterProvider();
+    const unwrapDeps = {
+      registry: providerRegistry(fixture.data, [fixture.master, recipient]),
+      keyService: staticKeyAccess(markerKey()),
+      master: recipient,
+    };
+    const first = await rewrapRetiredEekForArchival(fixture.record, unwrapDeps);
+    const second = await rewrapRetiredEekForArchival(fixture.record, {
+      ...unwrapDeps,
+      keyService: staticKeyAccess(markerKey()),
+    });
+    expect(second.wrappedKey).not.toBe(first.wrappedKey);
+    expect(second.exportId).toBe(first.exportId);
+
+    const retried = {
+      ...second,
+      exportedAt: new Date('2026-12-09T00:00:00.000Z').toISOString(),
+    };
+    const result = await recoverWithExportedEek(
+      { records: [first, retried], row: fixture.row, fields: ['secret'] },
+      { registry: providerRegistry(fixture.data, recipient) },
+    );
+    expect(result.values).toEqual({ secret: SECRET_PLAINTEXT });
+  });
+
+  it('rejects an archival record exported from a different original parent', async () => {
+    const fixture = await fullModeFixture();
+    const wrapping = fixture.record.wrapping;
+    if (wrapping.kind !== 'tek') throw new Error('fixture must be TEK-wrapped');
+    const archivalMaster = new AuthenticatedStubMasterKeyProvider(
+      'acme.mek-archive:v1',
+    );
+    const archival = await rewrapRetiredEekForArchival(fixture.record, {
+      registry: providerRegistry(fixture.data, archivalMaster),
+      keyService: staticKeyAccess(markerKey()),
+      master: archivalMaster,
+    });
+    const otherParent = buildRetiredEekRecord({
+      tenant: fixture.tenant,
+      entity: fixture.record.entity,
+      eek: fixture.record.eek,
+      wrappedKey: fixture.record.wrappedKey,
+      wrapping: {
+        kind: 'tek',
+        reference: { ...wrapping.reference, tekVersion: '9' },
+      },
+      fields: fixture.record.fields,
+      exportedAt: EXPORTED_AT,
+    });
+    const mismatched: YdbRetiredEekRecord = {
+      ...archival,
+      exportId: otherParent.exportId,
+    };
+    const keyAccess = staticKeyAccess(markerKey(), () => {
+      throw new Error('recovery must reject before unwrapping');
+    });
+
+    const error = await recoverWithExportedEek(
+      { records: [mismatched], row: fixture.row, fields: ['secret'] },
+      {
+        registry: providerRegistry(fixture.data, archivalMaster),
+        keyService: keyAccess,
+      },
+    ).then(
+      () => undefined,
+      (reason: unknown) => reason as Error & { code?: string },
+    );
+    expect(error?.code).toBe('ENCRYPTION_RECOVERY_INCOMPATIBLE');
+    expect(error?.message).not.toContain(mismatched.exportId);
+    expect(keyAccess.calls).toHaveLength(0);
+  });
 });
 
 describe('recoverWithExportedEek — fail-closed guards', () => {
@@ -423,25 +500,51 @@ describe('recoverWithExportedEek — fail-closed guards', () => {
     ).rejects.toMatchObject({ code: 'ENCRYPTION_RECOVERY_INCOMPATIBLE' });
   });
 
-  it('rejects duplicate exportIds with different content', async () => {
+  it('accepts retry duplicates that differ only in the export timestamp', async () => {
     const fixture = await fullModeFixture();
-    const conflicting: YdbRetiredEekRecord = {
+    const retried: YdbRetiredEekRecord = {
       ...fixture.record,
       exportedAt: new Date('2026-12-09T00:00:00.000Z').toISOString(),
     };
-    await expect(
-      recoverWithExportedEek(
-        {
-          records: [fixture.record, conflicting],
-          row: fixture.row,
-          fields: ['secret'],
-        },
-        {
-          registry: providerRegistry(fixture.data),
-          keyService: staticKeyAccess(markerKey()),
-        },
-      ),
-    ).rejects.toMatchObject({ code: 'ENCRYPTION_RECOVERY_INCOMPATIBLE' });
+    const result = await recoverWithExportedEek(
+      {
+        records: [fixture.record, retried],
+        row: fixture.row,
+        fields: ['secret'],
+      },
+      {
+        registry: providerRegistry(fixture.data),
+        keyService: staticKeyAccess(markerKey()),
+      },
+    );
+    expect(result.values).toEqual({ secret: SECRET_PLAINTEXT });
+  });
+
+  it('rejects duplicate exportIds whose identity-bearing content differs', async () => {
+    const fixture = await fullModeFixture();
+    const conflicting: YdbRetiredEekRecord = {
+      ...fixture.record,
+      fields: { secret: fixture.record.fields.secret },
+    };
+    const error = await recoverWithExportedEek(
+      {
+        records: [fixture.record, conflicting],
+        row: fixture.row,
+        fields: ['secret'],
+      },
+      {
+        registry: providerRegistry(fixture.data),
+        keyService: staticKeyAccess(markerKey()),
+      },
+    ).then(
+      () => undefined,
+      (reason: unknown) => reason as Error & { code?: string },
+    );
+    expect(error?.code).toBe('ENCRYPTION_RECOVERY_INCOMPATIBLE');
+    expect(error?.message).not.toContain(fixture.record.exportId);
+    expect(error?.message).not.toContain(
+      fixture.record.exportId.slice(RETIRED_EEK_EXPORT_ID_PREFIX.length, 32),
+    );
   });
 
   it('deduplicates identical JSONL retry records', async () => {
@@ -490,6 +593,83 @@ describe('recoverWithExportedEek — fail-closed guards', () => {
         fixture.tenant,
       ),
     );
+  });
+
+  it('maps a reconstructed-binding mismatch to ENCRYPTION_RECOVERY_INCOMPATIBLE', async () => {
+    const fixture = await fullModeFixture();
+    const error = await recoverWithExportedEek(
+      {
+        records: [fixture.record],
+        row: {
+          ...fixture.row,
+          supplementaryAad: { secret: 'wrong-supplementary-aad' },
+        },
+        fields: ['secret'],
+      },
+      {
+        registry: providerRegistry(fixture.data),
+        keyService: staticKeyAccess(markerKey()),
+      },
+    ).then(
+      () => undefined,
+      (reason: unknown) => reason as Error & { code?: string },
+    );
+    expect(error?.code).toBe('ENCRYPTION_RECOVERY_INCOMPATIBLE');
+    expect(error?.message).not.toContain('CRYPTO_AUTHENTICATION_FAILED');
+    expect(error?.message).not.toContain('authenticated binding');
+    expect(error?.message).not.toContain(SECRET_PLAINTEXT);
+  });
+
+  it('maps an unexpected provider failure to a sanitized recovery error', async () => {
+    const fixture = await fullModeFixture();
+    class ExplodingData extends AuthenticatedStubDataCryptoProvider {
+      override decrypt(): Promise<string> {
+        return Promise.reject(
+          new Error(`provider exploded: ${SECRET_PLAINTEXT}`),
+        );
+      }
+    }
+    const data = new ExplodingData(
+      fixture.data.providerId,
+      fixture.data.keyFormatId,
+    );
+    const error = await recoverWithExportedEek(
+      recoveryInput(fixture, ['secret']),
+      {
+        registry: providerRegistry(data),
+        keyService: staticKeyAccess(markerKey()),
+      },
+    ).then(
+      () => undefined,
+      (reason: unknown) => reason as Error & { code?: string },
+    );
+    expect(error?.code).toBe('ENCRYPTION_RECOVERY_INCOMPATIBLE');
+    expect(error?.message).not.toContain('provider exploded');
+    expect(error?.message).not.toContain(SECRET_PLAINTEXT);
+  });
+
+  it('does not echo row identity or export ids in failures', async () => {
+    const fixture = await fullModeFixture();
+    const otherRowKey =
+      '["pk:v1",[["id","Uuid","00000000-0000-4000-8000-000000000000"]]]';
+    const error = await recoverWithExportedEek(
+      {
+        records: [fixture.record],
+        row: { ...fixture.row, primaryKeyValue: otherRowKey },
+        fields: ['secret'],
+      },
+      {
+        registry: providerRegistry(fixture.data),
+        keyService: staticKeyAccess(markerKey()),
+      },
+    ).then(
+      () => undefined,
+      (reason: unknown) => reason as Error & { code?: string },
+    );
+    expect(error?.code).toBe('ENCRYPTION_RECOVERY_INCOMPATIBLE');
+    expect(error?.message).not.toContain(otherRowKey);
+    expect(error?.message).not.toContain(ENTITY_PK);
+    expect(error?.message).not.toContain(fixture.record.exportId);
   });
 
   it('never returns key material or non-requested values', async () => {

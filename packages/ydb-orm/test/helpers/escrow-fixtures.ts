@@ -11,6 +11,7 @@ import {
   type YdbEnvelopeV1,
   type YdbEnvelopeFieldKey,
   type YdbExportedEekRecoveryRow,
+  type YdbMasterKeyProvider,
   type YdbMasterKeyReference,
   type YdbRetiredEekRecord,
   type YdbTenantKeyReference,
@@ -251,9 +252,7 @@ export function fieldBinding(
 /** Registry with one data provider and zero or more master providers. */
 export function providerRegistry(
   data?: AuthenticatedStubDataCryptoProvider,
-  master?:
-    | AuthenticatedStubMasterKeyProvider
-    | readonly AuthenticatedStubMasterKeyProvider[],
+  master?: YdbMasterKeyProvider | readonly YdbMasterKeyProvider[],
 ): YdbEncryptionProviderRegistry {
   const masters =
     master === undefined ? [] : Array.isArray(master) ? master : [master];
@@ -298,6 +297,40 @@ export function expectEncryptionCode(error: unknown, code: string): void {
   const typed = error as { code?: string; message?: string };
   expect(typed.code).toBe(code);
   expect(typed.message).toContain(`${code}:`);
+}
+
+/**
+ * Archival recipient double whose wrapped bytes change on every call, modeling
+ * a real KMS: two retry attempts of the same export cannot share wrap bytes.
+ */
+export class RandomizedRecipientMasterProvider {
+  readonly providerId = 'acme.mek-archive-random:v1';
+  readonly mekId = 'random-archive-mek';
+  readonly mekVersion = '1';
+  processCalls = 0;
+  wrapCalls = 0;
+
+  wrapKey(request: {
+    keyMaterial: Uint8Array;
+  }): Promise<{ wrappedKey: Uint8Array; mek: YdbMasterKeyReference }> {
+    this.wrapCalls += 1;
+    const wrappedKey = new Uint8Array(request.keyMaterial.length + 1);
+    wrappedKey[0] = this.processCalls & 0xff;
+    this.processCalls += 1;
+    wrappedKey.set(request.keyMaterial, 1);
+    return Promise.resolve({
+      wrappedKey,
+      mek: {
+        providerId: this.providerId,
+        mekId: this.mekId,
+        mekVersion: this.mekVersion,
+      },
+    });
+  }
+
+  unwrapKey(request: { wrappedKey: Uint8Array }): Promise<Uint8Array> {
+    return Promise.resolve(request.wrappedKey.slice(1));
+  }
 }
 
 /** Deterministic exact TEK row + material for read-only key-table tests. */

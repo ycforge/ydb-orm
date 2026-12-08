@@ -396,11 +396,13 @@ export {
   parseRetiredEekExportId,
   parseRetiredEekRecordLine,
   retiredEekExportId,
+  retiredEekExportIdForParent,
   retiredEekParentReferenceJson,
   retiredEekRecordLine,
   rewrapRetiredEekForArchival,
 } from './encryption/escrow/jsonl-sink.js';
 export type {
+  YdbArchivalEscrowSinkOptions,
   YdbArchivalRewrapOptions,
   YdbJsonlRetiredEekSinkOptions,
   YdbRetiredEekExportIdInput,

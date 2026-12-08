@@ -13,6 +13,7 @@ import {
   type CanonicalJsonValue,
 } from '../envelope/canonical-json.js';
 import { encodeEekParentReference } from '../envelope/binding.js';
+import type { YdbEekWrapParent } from '../envelope/binding.js';
 import type { YdbEnvelopeFieldKeyEek } from '../envelope/types.js';
 import {
   RETIRED_EEK_FORMAT,
@@ -44,6 +45,33 @@ function fail(
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Rejects unknown and missing own properties of one schema level.
+ *
+ * The export record is a closed schema: an accidental extra property (for
+ * example a plaintext field value or a raw key buffer added by a caller) must
+ * never reach the export file, so every level is validated exactly.
+ */
+function assertExactKeys(
+  object: Record<string, unknown>,
+  allowed: readonly string[],
+  required: readonly string[],
+  where: string,
+  code: RetiredEekErrorCode,
+): void {
+  const allowedKeys = new Set(allowed);
+  for (const key of Object.keys(object)) {
+    if (!allowedKeys.has(key)) {
+      return fail(code, `${where} has an unexpected property`);
+    }
+  }
+  for (const key of required) {
+    if (!Object.hasOwn(object, key)) {
+      return fail(code, `${where}.${key} is required`);
+    }
+  }
 }
 
 function readString(
@@ -144,6 +172,13 @@ function assertWrapping(
   }
   const kind = wrapping.kind;
   if (kind === 'tek') {
+    assertExactKeys(
+      wrapping,
+      ['kind', 'reference', 'algorithmId'],
+      ['kind', 'reference'],
+      'retired EEK record.wrapping',
+      code,
+    );
     const reference = wrapping.reference;
     if (!isRecord(reference)) {
       return fail(
@@ -151,6 +186,25 @@ function assertWrapping(
         'retired EEK record.wrapping.reference must be an object',
       );
     }
+    assertExactKeys(
+      reference,
+      [
+        'providerId',
+        'tenantName',
+        'tenantPrimaryKeyValue',
+        'tekId',
+        'tekVersion',
+      ],
+      [
+        'providerId',
+        'tenantName',
+        'tenantPrimaryKeyValue',
+        'tekId',
+        'tekVersion',
+      ],
+      'record.wrapping.reference',
+      code,
+    );
     for (const key of [
       'providerId',
       'tenantName',
@@ -169,6 +223,13 @@ function assertWrapping(
     return;
   }
   if (kind === 'mek' || kind === 'recipient') {
+    assertExactKeys(
+      wrapping,
+      ['kind', 'reference', 'algorithmId'],
+      ['kind', 'reference'],
+      'retired EEK record.wrapping',
+      code,
+    );
     const reference = wrapping.reference;
     if (!isRecord(reference)) {
       return fail(
@@ -176,15 +237,19 @@ function assertWrapping(
         'retired EEK record.wrapping.reference must be an object',
       );
     }
+    assertExactKeys(
+      reference,
+      ['providerId', 'mekId', 'mekVersion'],
+      ['providerId', 'mekId', 'mekVersion'],
+      'record.wrapping.reference',
+      code,
+    );
     for (const key of ['providerId', 'mekId', 'mekVersion']) {
       readString(reference, key, 'record.wrapping.reference', code);
     }
     return;
   }
-  return fail(
-    code,
-    `retired EEK record.wrapping.kind ${JSON.stringify(kind)} is unknown`,
-  );
+  return fail(code, 'retired EEK record.wrapping.kind is unknown');
 }
 
 function assertFields(
@@ -200,6 +265,13 @@ function assertFields(
     if (!isRecord(entry)) {
       return fail(code, `retired EEK record.fields.${name} must be an object`);
     }
+    assertExactKeys(
+      entry,
+      ['providerId', 'algorithmId', 'key'],
+      ['providerId', 'key'],
+      `record.fields.${name}`,
+      code,
+    );
     readString(entry, 'providerId', `record.fields.${name}`, code);
     const key = entry.key;
     if (!isRecord(key) || key.kind !== 'eek') {
@@ -208,6 +280,13 @@ function assertFields(
         `retired EEK record.fields.${name}.key must be an "eek" key reference`,
       );
     }
+    assertExactKeys(
+      key,
+      ['kind', 'eekId', 'eekVersion'],
+      ['kind', 'eekId', 'eekVersion'],
+      `record.fields.${name}.key`,
+      code,
+    );
     readString(key, 'eekId', `record.fields.${name}.key`, code);
     readString(key, 'eekVersion', `record.fields.${name}.key`, code);
     if (key.eekId !== eek.id || key.eekVersion !== eek.version) {
@@ -233,6 +312,32 @@ export function assertRetiredEekRecord(
   if (!isRecord(value)) {
     return fail(code, 'retired EEK record must be an object');
   }
+  assertExactKeys(
+    value,
+    [
+      'format',
+      'exportId',
+      'tenant',
+      'entity',
+      'eek',
+      'wrappedKey',
+      'wrapping',
+      'fields',
+      'exportedAt',
+    ],
+    [
+      'format',
+      'exportId',
+      'entity',
+      'eek',
+      'wrappedKey',
+      'wrapping',
+      'fields',
+      'exportedAt',
+    ],
+    'retired EEK record',
+    code,
+  );
   if (value.format !== RETIRED_EEK_FORMAT) {
     return fail(
       code,
@@ -244,6 +349,13 @@ export function assertRetiredEekRecord(
   if (!isRecord(entity)) {
     return fail(code, 'retired EEK record.entity must be an object');
   }
+  assertExactKeys(
+    entity,
+    ['entityName', 'tableName', 'primaryKeyValue'],
+    ['entityName', 'tableName', 'primaryKeyValue'],
+    'record.entity',
+    code,
+  );
   for (const key of ['entityName', 'tableName', 'primaryKeyValue']) {
     readString(entity, key, 'record.entity', code);
   }
@@ -251,6 +363,13 @@ export function assertRetiredEekRecord(
   if (!isRecord(eek)) {
     return fail(code, 'retired EEK record.eek must be an object');
   }
+  assertExactKeys(
+    eek,
+    ['id', 'version', 'keyFormatId'],
+    ['id', 'version', 'keyFormatId'],
+    'record.eek',
+    code,
+  );
   for (const key of ['id', 'version', 'keyFormatId']) {
     readString(eek, key, 'record.eek', code);
   }
@@ -269,6 +388,13 @@ export function assertRetiredEekRecord(
     if (!isRecord(tenant)) {
       return fail(code, 'retired EEK record.tenant must be an object');
     }
+    assertExactKeys(
+      tenant,
+      ['name', 'primaryKeyValue'],
+      ['name', 'primaryKeyValue'],
+      'record.tenant',
+      code,
+    );
     readString(tenant, 'name', 'record.tenant', code);
     readString(tenant, 'primaryKeyValue', 'record.tenant', code);
   }
@@ -334,7 +460,11 @@ export interface YdbRetiredEekRecordInput {
   fields: Record<string, { providerId: string; key: YdbEnvelopeFieldKeyEek }>;
   /** Required for archival ('recipient') records; computed otherwise. */
   exportId?: string;
-  /** Defaults to the current time; normalized to ISO 8601 UTC. */
+  /**
+   * Defaults to the current time; normalized to ISO 8601 UTC. Required when
+   * `exportId` is supplied (retry): a retry must reuse the original timestamp
+   * so the serialized record stays byte-stable for consumers.
+   */
   exportedAt?: Date | string;
 }
 
@@ -346,6 +476,13 @@ export interface YdbRetiredEekRecordInput {
 export function buildRetiredEekRecord(
   input: YdbRetiredEekRecordInput,
 ): YdbRetiredEekRecord {
+  if (input.exportId !== undefined && input.exportedAt === undefined) {
+    return fail(
+      'ENCRYPTION_ESCROW_WRITE_FAILED',
+      'a precomputed exportId requires the original exportedAt so retries keep the ' +
+        'serialized record stable',
+    );
+  }
   const wrappedKey =
     typeof input.wrappedKey === 'string'
       ? input.wrappedKey
@@ -396,7 +533,27 @@ function toIsoTimestamp(value: Date | string | undefined): string {
 
 /** Serializes one record as a single canonical JSONL line (with trailing newline). */
 export function retiredEekRecordLine(record: YdbRetiredEekRecord): string {
+  assertRetiredEekRecord(record);
   return `${canonicalJson(record as unknown as CanonicalJsonValue)}\n`;
+}
+
+/**
+ * Deterministic J.2 export id of a record identity bound to an explicit
+ * original EEK parent. Recovery uses it to verify an archival record against
+ * the parent persisted in the restored row envelope.
+ */
+export function retiredEekExportIdForParent(
+  record: YdbRetiredEekRecord,
+  parent: YdbEekWrapParent,
+): string {
+  return retiredEekExportId({
+    keyspaceName: record.tenant?.name ?? '',
+    tableName: record.entity.tableName,
+    entityPkValue: record.entity.primaryKeyValue,
+    eekId: record.eek.id,
+    eekVersion: record.eek.version,
+    parentRefJson: encodeEekParentReference(parent),
+  });
 }
 
 /** Parses one JSONL line into a validated export record. */
@@ -427,6 +584,46 @@ export interface YdbRetiredEekFilePort {
   openExclusive(path: string, mode: number): Promise<YdbRetiredEekFileHandle>;
 }
 
+/**
+ * Minimal structural view of `fs.promises.FileHandle` used by the write loop.
+ * Exposed so short-write behavior is testable without a real sparse device.
+ */
+export interface YdbRetiredEekRawHandle {
+  write(
+    buffer: Uint8Array,
+    offset: number,
+    length: number,
+    position: number | null,
+  ): Promise<{ bytesWritten: number }>;
+}
+
+/**
+ * Writes the entire UTF-8 buffer or fails.
+ *
+ * `FileHandle.write` may write fewer bytes than requested; a partial record
+ * followed by a successful `flush()` would silently truncate the export. Loop
+ * until every byte is written and treat a stalled handle as a hard failure.
+ */
+export async function writeAllBytes(
+  handle: YdbRetiredEekRawHandle,
+  chunk: string,
+): Promise<void> {
+  const buffer = Buffer.from(chunk, 'utf8');
+  let offset = 0;
+  while (offset < buffer.length) {
+    const { bytesWritten } = await handle.write(
+      buffer,
+      offset,
+      buffer.length - offset,
+      null,
+    );
+    if (!Number.isInteger(bytesWritten) || bytesWritten <= 0) {
+      throw new Error('escrow file write made no progress');
+    }
+    offset += bytesWritten;
+  }
+}
+
 /** Default port: `open(path, 'wx', 0o600)`; never overwrites an existing file. */
 export const nodeRetiredEekFilePort: YdbRetiredEekFilePort = {
   async openExclusive(path, mode) {
@@ -439,9 +636,7 @@ export const nodeRetiredEekFilePort: YdbRetiredEekFilePort = {
       // Best effort: not every platform/filesystem supports chmod.
     }
     return {
-      write: async (chunk) => {
-        await handle.write(chunk, null, 'utf8');
-      },
+      write: (chunk) => writeAllBytes(handle, chunk),
       sync: async () => {
         await handle.sync();
       },
@@ -455,13 +650,18 @@ export const nodeRetiredEekFilePort: YdbRetiredEekFilePort = {
   },
 };
 
+/**
+ * Sanitized failure token for sink diagnostics: a recognized encryption code or
+ * the error class name. Downstream messages are never copied into public
+ * errors, so untrusted values cannot leak through a wrapped failure.
+ */
 function describeError(error: unknown): string {
-  if (error instanceof YdbEncryptionError) return error.message;
+  if (error instanceof YdbEncryptionError) return error.code;
   if (error instanceof Error) {
     const code = (error as { code?: unknown }).code;
     return typeof code === 'string' ? `${error.name} (${code})` : error.name;
   }
-  return typeof error;
+  return 'unknown error';
 }
 
 /** Options of `YdbJsonlRetiredEekSink`. */
@@ -669,8 +869,24 @@ function sameReference(
  * timestamp are preserved so retries deduplicate.
  *
  * An already archival-wrapped record is returned unchanged (idempotent retry).
+ * Any non-taxonomy failure is normalized to `ENCRYPTION_ESCROW_WRITE_FAILED`.
  */
 export async function rewrapRetiredEekForArchival(
+  record: YdbRetiredEekRecord,
+  options: YdbArchivalRewrapOptions,
+): Promise<YdbRetiredEekRecord> {
+  try {
+    return await rewrapRetiredEekForArchivalInner(record, options);
+  } catch (error) {
+    if (error instanceof YdbEncryptionError) throw error;
+    return fail(
+      'ENCRYPTION_ESCROW_WRITE_FAILED',
+      'archival rewrap failed before batch commit',
+    );
+  }
+}
+
+async function rewrapRetiredEekForArchivalInner(
   record: YdbRetiredEekRecord,
   options: YdbArchivalRewrapOptions,
 ): Promise<YdbRetiredEekRecord> {
@@ -783,30 +999,95 @@ export async function rewrapRetiredEekForArchival(
   }
 }
 
+/** Options of the archival sink decorator. */
+export interface YdbArchivalEscrowSinkOptions extends YdbArchivalRewrapOptions {
+  /**
+   * Maximum number of rewrapped records kept for byte-stable retry output
+   * (default 1024; `0` disables reuse). A fresh process may produce different
+   * archival bytes for the same exportId because recipient wraps are
+   * randomized; recovery accepts such duplicates by exportId.
+   */
+  retryCacheEntries?: number;
+}
+
 /**
  * Sink decorator that applies the archival rewrap before delegating (spec
  * §17.2). Records reach the delegate already archival-wrapped, so the original
  * TEK-wrapped bytes never land in the export file.
+ *
+ * A rewrapped record is reused for the same `exportId` while it is retained, so
+ * an in-process retry emits the identical serialized record even if the
+ * recipient provider randomizes its output. Delegate write/flush/close failures
+ * are normalized to `ENCRYPTION_ESCROW_WRITE_FAILED`.
  */
 export class YdbArchivalEscrowSink implements YdbRetiredEekSink {
   private readonly delegate: YdbRetiredEekSink;
-  private readonly options: YdbArchivalRewrapOptions;
+  private readonly options: YdbArchivalEscrowSinkOptions;
+  private readonly retryCache = new Map<string, YdbRetiredEekRecord>();
+  private readonly retryCacheEntries: number;
 
-  constructor(delegate: YdbRetiredEekSink, options: YdbArchivalRewrapOptions) {
+  constructor(
+    delegate: YdbRetiredEekSink,
+    options: YdbArchivalEscrowSinkOptions,
+  ) {
     this.delegate = delegate;
     this.options = options;
+    this.retryCacheEntries = options.retryCacheEntries ?? 1024;
   }
 
   async write(record: YdbRetiredEekRecord): Promise<void> {
-    const archival = await rewrapRetiredEekForArchival(record, this.options);
-    await this.delegate.write(archival);
+    let archival = this.retryCache.get(record.exportId);
+    if (archival === undefined) {
+      try {
+        archival = await rewrapRetiredEekForArchival(record, this.options);
+      } catch (error) {
+        if (error instanceof YdbEncryptionError) throw error;
+        return fail(
+          'ENCRYPTION_ESCROW_WRITE_FAILED',
+          'archival escrow write failed before batch commit',
+        );
+      }
+      this.remember(record.exportId, archival);
+    }
+    try {
+      await this.delegate.write(archival);
+    } catch (error) {
+      return normalizeDelegateFailure(error);
+    }
   }
 
-  flush(): Promise<void> {
-    return this.delegate.flush();
+  async flush(): Promise<void> {
+    try {
+      await this.delegate.flush();
+    } catch (error) {
+      return normalizeDelegateFailure(error);
+    }
   }
 
-  close(): Promise<void> {
-    return this.delegate.close();
+  async close(): Promise<void> {
+    try {
+      await this.delegate.close();
+    } catch (error) {
+      return normalizeDelegateFailure(error);
+    }
   }
+
+  private remember(exportId: string, record: YdbRetiredEekRecord): void {
+    if (this.retryCacheEntries <= 0) return;
+    this.retryCache.set(exportId, record);
+    while (this.retryCache.size > this.retryCacheEntries) {
+      const oldest = this.retryCache.keys().next();
+      if (oldest.done) return;
+      this.retryCache.delete(oldest.value);
+    }
+  }
+}
+
+/** Sink-boundary normalization: never let a raw delegate error escape. */
+function normalizeDelegateFailure(error: unknown): never {
+  if (error instanceof YdbEncryptionError) throw error;
+  throw new YdbEncryptionError(
+    'ENCRYPTION_ESCROW_WRITE_FAILED',
+    'escrow sink failed before batch commit',
+  );
 }
