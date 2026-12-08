@@ -18,6 +18,15 @@ export {
 } from './metadata/entity-registry.js';
 export type { YdbEntityAppScope } from './metadata/entity-registry.js';
 export { claimEntitiesForScopeWithTracking } from './core/orm-scope.js';
+export {
+  attachEncryptionRuntime,
+  getAttachedEncryptionRuntime,
+  getOrCreateEncryptionRuntime,
+} from './encryption/runtime/encryption-runtime.js';
+export type {
+  LegacyEncryptionProviders,
+  YdbEncryptionRuntime,
+} from './encryption/runtime/encryption-runtime.js';
 
 /** Minimal structural driver handle for official integrations. */
 export interface YdbOwnedDriver {

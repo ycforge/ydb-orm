@@ -10,6 +10,8 @@ import type { YdbValidationProvider } from '../validation/ydb-validate.interface
 import type { YdbQueryCacheProvider } from '../core/query-cache.js';
 import type { YdbBaseEntity } from './base-entity.js';
 import type { YdbRepository } from '../repository/ydb-repository.js';
+import type { YdbEncryptionRuntime } from '../encryption/runtime/encryption-runtime.js';
+import type { ResolvedEntityEncryptionConfig } from '../encryption/config/effective-config.js';
 
 /**
  * Snapshot of dependencies used when creating the repository.
@@ -55,6 +57,17 @@ export interface EntityRuntime {
    * process-global settings are used (legacy behavior).
    */
   transactions?: Required<YdbTransactionsSettings>;
+  /**
+   * Envelope encryption configuration of the owning ORM scope (spec §7):
+   * the scope runtime plus this entity's resolved effective config. Assigned
+   * by configuration bootstrap (standalone/NestJS) and read lazily by
+   * persistence; it is a top-level reference, not mutated in place, so the
+   * shallow snapshot contract above still holds.
+   */
+  encryption?: {
+    runtime: YdbEncryptionRuntime;
+    config: ResolvedEntityEncryptionConfig;
+  };
 }
 
 /**
