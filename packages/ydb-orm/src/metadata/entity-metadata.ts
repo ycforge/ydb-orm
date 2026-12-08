@@ -112,3 +112,10 @@ export function getYdbEntityMetadata<T>(
   metadataCache.set(target, metadata);
   return metadata;
 }
+
+/**
+ * Per-entity `@YdbEncryption` options (prototype walk — subclasses inherit the
+ * parent's frozen options). Implemented by the encryption decorator module;
+ * re-exported here as the canonical metadata accessor.
+ */
+export { getEntityEncryptionOptions } from '../encryption/decorators/entity-encryption.decorator.js';

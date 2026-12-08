@@ -459,3 +459,183 @@ describe('validateEntityMetadataIssues (structured diagnostics)', () => {
     }
   });
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Envelope encryption configuration rules (WS1 / contracts B.8, C.3)
+// ─────────────────────────────────────────────────────────────────────────────
+import { YdbTenant, YdbTenantEntity, resolveTenantBinding } from '../index.js';
+import type {
+  YdbDataCryptoProvider,
+  YdbMasterKeyProvider,
+  ResolvedEntityEncryptionConfig,
+} from '../index.js';
+
+@YdbEntity('v_reserved_columns')
+class ReservedColumns extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  uuid: string;
+
+  @YdbColumn('Utf8')
+  _ydb_envelope: string;
+}
+
+@YdbTenantEntity()
+@YdbEntity('v_tenant_orgs')
+class VTenantOrg extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  uuid: string;
+}
+
+@YdbEntity('v_tenant_orders')
+class VTenantOrder extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  uuid: string;
+
+  @YdbTenant(() => VTenantOrg)
+  organization: VTenantOrg;
+
+  @YdbEncrypted({ blindIndex: false })
+  secret: string;
+}
+
+@YdbEntity('v_two_tenant_bindings')
+class VTwoTenantBindings extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  uuid: string;
+
+  @YdbTenant(() => VTenantOrg)
+  organization: VTenantOrg;
+
+  @YdbTenant(() => VTenantOrg)
+  owner: VTenantOrg;
+}
+
+@YdbEntity('v_blind_index_entity')
+class VBlindIndexEntity extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  uuid: string;
+
+  @YdbEncrypted({ blindIndex: true })
+  secret: string;
+}
+
+const stubMaster = {
+  providerId: 'stub.master',
+} as unknown as YdbMasterKeyProvider;
+const stubData = {
+  providerId: 'stub.data',
+  keyFormatId: 'stub.format:v1',
+} as unknown as YdbDataCryptoProvider;
+
+function envelopeConfig(
+  overrides: Partial<ResolvedEntityEncryptionConfig> = {},
+): ResolvedEntityEncryptionConfig {
+  return {
+    mode: 'full',
+    eekLifetime: 'persistent',
+    master: { read: [stubMaster], write: stubMaster },
+    data: { read: [stubData], write: stubData },
+    legacy: { readFallback: false },
+    ...overrides,
+  };
+}
+
+describe('validateEntityMetadataIssues — envelope encryption', () => {
+  it('rejects user-declared _ydb_* columns', () => {
+    const issues = validateEntityMetadataIssues(ReservedColumns, ctx);
+    expect(issues.map((issue) => issue.code)).toContain(
+      'ENCRYPTION_MODE_INVALID',
+    );
+    expect(issues.map((issue) => issue.message).join('\n')).toContain(
+      'reserved "_ydb_" prefix',
+    );
+  });
+
+  it('reports a missing tenant binding for full mode', () => {
+    const issues = validateEntityMetadataIssues(ReservedColumns, {
+      ...ctx,
+      resolvedEncryptionConfig: envelopeConfig(),
+    });
+    expect(issues.map((issue) => issue.code)).toContain(
+      'ENCRYPTION_TENANT_REQUIRED',
+    );
+  });
+
+  it('accepts a resolved binding and the provider matrix', () => {
+    const issues = validateEntityMetadataIssues(VTenantOrder, {
+      encryptionProviderConfigured: false,
+      blindIndexProviderConfigured: false,
+      resolvedEncryptionConfig: envelopeConfig({
+        tenantBinding: resolveTenantBinding(VTenantOrder),
+      }),
+    });
+    expect(issues).toEqual([]);
+  });
+
+  it('reports ambiguous tenant declarations in every mode', () => {
+    const issues = validateEntityMetadataIssues(VTwoTenantBindings, ctx);
+    expect(issues.map((issue) => issue.code)).toContain(
+      'ENCRYPTION_TENANT_AMBIGUOUS',
+    );
+  });
+
+  it('requires a blind-index provider for blind-index fields in an envelope mode', () => {
+    const missing = validateEntityMetadataIssues(VBlindIndexEntity, {
+      ...ctx,
+      resolvedEncryptionConfig: envelopeConfig({ mode: 'per-entity' }),
+    });
+    expect(missing.map((issue) => issue.code)).toContain(
+      'ENCRYPTION_MODE_INVALID',
+    );
+
+    const present = validateEntityMetadataIssues(VBlindIndexEntity, {
+      ...ctx,
+      resolvedEncryptionConfig: envelopeConfig({
+        mode: 'per-entity',
+        blindIndex: { read: [], write: { providerId: 'bi' } as never },
+      }),
+    });
+    expect(present).toEqual([]);
+  });
+
+  it('skips the legacy provider-presence rules for an envelope mode', () => {
+    const issues = validateEntityMetadataIssues(VTenantOrder, {
+      encryptionProviderConfigured: false,
+      blindIndexProviderConfigured: false,
+      resolvedEncryptionConfig: envelopeConfig({
+        tenantBinding: resolveTenantBinding(VTenantOrder),
+      }),
+    });
+    expect(issues.map((issue) => issue.code)).not.toContain(
+      'ENCRYPTION_PROVIDER_MISSING',
+    );
+  });
+
+  it('keeps the legacy provider-presence rules for legacy mode', () => {
+    const issues = validateEntityMetadataIssues(VBlindIndexEntity, {
+      encryptionProviderConfigured: false,
+      blindIndexProviderConfigured: false,
+      resolvedEncryptionConfig: envelopeConfig({ mode: 'legacy' }),
+    });
+    expect(issues.map((issue) => issue.code)).toEqual(
+      expect.arrayContaining([
+        'ENCRYPTION_PROVIDER_MISSING',
+        'BLIND_INDEX_PROVIDER_MISSING',
+      ]),
+    );
+  });
+
+  it('rejects field-level encryption mode/provider overrides', () => {
+    expect(() => {
+      @YdbEntity('v_field_override')
+      // eslint-disable-next-line @typescript-eslint/no-unused-vars
+      class FieldOverride extends YdbBaseEntity {
+        @YdbPrimaryColumn('Uuid')
+        uuid: string;
+
+        @YdbEncrypted({ mode: 'full' } as never)
+        secret: string;
+      }
+    }).toThrow(/ENCRYPTION_MODE_INVALID[\s\S]*field-level option/);
+  });
+});

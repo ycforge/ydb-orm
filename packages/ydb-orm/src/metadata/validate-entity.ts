@@ -16,11 +16,21 @@ import { getYdbEntityMetadata } from './entity-metadata.js';
 import type { YdbBaseEntity } from '../entity/base-entity.js';
 import { YdbRelationError } from '../core/relation-error.js';
 import { resolveRelationJoin } from '../relations/relation-join-columns.js';
+import { YdbEncryptionError } from '../encryption/errors.js';
+import type { ResolvedEntityEncryptionConfig } from '../encryption/config/effective-config.js';
+import { getTenantBindingEntries } from '../encryption/metadata/tenant-decorators.js';
+import { resolveTenantBinding } from '../encryption/metadata/tenant-binding.js';
 
 /** Validation context: which providers are configured in the module. */
 export interface EntityValidationContext {
   encryptionProviderConfigured: boolean;
   blindIndexProviderConfigured: boolean;
+  /**
+   * Resolved effective envelope-encryption config of the entity (contract
+   * C.1). When present, mode/provider/tenant-binding rules of the new scheme
+   * are validated instead of the legacy provider-presence rules.
+   */
+  resolvedEncryptionConfig?: ResolvedEntityEncryptionConfig;
 }
 
 /** Diagnostic severity. The validation model currently distinguishes only 'error'. */
@@ -170,6 +180,22 @@ export function validateEntityMetadataIssues(
     }
   }
 
+  // Reserved synthetic names (contract B.8): the `_ydb_` prefix belongs to
+  // encryption-owned columns; a user-declared column with this prefix would be
+  // silently hidden from instances and overwritten by envelope storage.
+  for (const column of Object.keys(meta.schema)) {
+    if (column.startsWith('_ydb_')) {
+      issues.push(
+        entityIssue(
+          entity,
+          'ENCRYPTION_MODE_INVALID',
+          `column "${column}" uses the reserved "_ydb_" prefix (reserved for encryption synthetic columns)`,
+          column,
+        ),
+      );
+    }
+  }
+
   for (const aadField of meta.aadFields) {
     if (!pkFields.includes(aadField)) {
       issues.push(
@@ -214,27 +240,7 @@ export function validateEntityMetadataIssues(
     }
   }
 
-  if (meta.encryptedFields.length && !ctx.encryptionProviderConfigured) {
-    issues.push(
-      entityIssue(
-        entity,
-        'ENCRYPTION_PROVIDER_MISSING',
-        `entity has @YdbEncrypted fields, but no encryptionProvider is configured`,
-      ),
-    );
-  }
-  if (
-    meta.encryptedFields.some((ef) => ef.blindIndex) &&
-    !ctx.blindIndexProviderConfigured
-  ) {
-    issues.push(
-      entityIssue(
-        entity,
-        'BLIND_INDEX_PROVIDER_MISSING',
-        `entity has blind index fields, but no blindIndexProvider is configured`,
-      ),
-    );
-  }
+  issues.push(...validateEncryptionConfig(entity, ctx));
 
   const ttl = getYdbTtlMetadata(entity);
   if (ttl) {
@@ -309,6 +315,115 @@ export function validateEntityMetadataIssues(
 
   for (const rel of relations) {
     issues.push(...validateRelation(entity, meta.schema, rel, ctx));
+  }
+
+  return issues;
+}
+
+/**
+ * Validates the effective encryption configuration of an entity (contract
+ * C.3 / B.7). Legacy mode keeps the historical provider-presence rules; an
+ * envelope mode validates the provider matrix (a resolved config is expected
+ * to be passed by bootstrap) and the tenant binding.
+ */
+function validateEncryptionConfig(
+  entity: typeof YdbBaseEntity,
+  ctx: EntityValidationContext,
+): EntityValidationIssue[] {
+  const issues: EntityValidationIssue[] = [];
+  const meta = getYdbEntityMetadata(entity);
+  if (!meta) return issues;
+  const config = ctx.resolvedEncryptionConfig;
+
+  if (!config || config.mode === 'legacy') {
+    if (meta.encryptedFields.length && !ctx.encryptionProviderConfigured) {
+      issues.push(
+        entityIssue(
+          entity,
+          'ENCRYPTION_PROVIDER_MISSING',
+          `entity has @YdbEncrypted fields, but no encryptionProvider is configured`,
+        ),
+      );
+    }
+    if (
+      meta.encryptedFields.some((ef) => ef.blindIndex) &&
+      !ctx.blindIndexProviderConfigured
+    ) {
+      issues.push(
+        entityIssue(
+          entity,
+          'BLIND_INDEX_PROVIDER_MISSING',
+          `entity has blind index fields, but no blindIndexProvider is configured`,
+        ),
+      );
+    }
+  } else {
+    if (meta.encryptedFields.length && !config.master) {
+      issues.push(
+        entityIssue(
+          entity,
+          'ENCRYPTION_MODE_INVALID',
+          `mode "${config.mode}" has @YdbEncrypted fields but no master providers are configured (encryption.master)`,
+        ),
+      );
+    }
+    if (meta.encryptedFields.length && !config.data) {
+      issues.push(
+        entityIssue(
+          entity,
+          'ENCRYPTION_MODE_INVALID',
+          `mode "${config.mode}" has @YdbEncrypted fields but no data providers are configured (encryption.data)`,
+        ),
+      );
+    }
+    if (
+      meta.encryptedFields.some((ef) => ef.blindIndex) &&
+      !config.blindIndex
+    ) {
+      issues.push(
+        entityIssue(
+          entity,
+          'ENCRYPTION_MODE_INVALID',
+          `mode "${config.mode}" has blind-index fields but no blindIndex providers are configured (encryption.blindIndex)`,
+        ),
+      );
+    }
+  }
+
+  // Tenant binding declarations are validated for every mode: an ambiguous or
+  // malformed binding is a declaration defect even when the mode ignores it.
+  const declaresBinding = getTenantBindingEntries(entity).length > 0;
+  if (declaresBinding) {
+    try {
+      resolveTenantBinding(entity);
+    } catch (error) {
+      if (error instanceof YdbEncryptionError) {
+        issues.push(
+          entityIssue(
+            entity,
+            error.code,
+            error.message.replace(`${error.code}: `, ''),
+          ),
+        );
+      } else {
+        throw error;
+      }
+    }
+  }
+
+  if (
+    config &&
+    (config.mode === 'full' || config.mode === 'per-tenant') &&
+    !config.tenantBinding &&
+    !issues.some((issue) => issue.code === 'ENCRYPTION_TENANT_REQUIRED')
+  ) {
+    issues.push(
+      entityIssue(
+        entity,
+        'ENCRYPTION_TENANT_REQUIRED',
+        `tenant binding missing for ${entity.name}: mode "${config.mode}" requires exactly one tenant binding`,
+      ),
+    );
   }
 
   return issues;
@@ -398,9 +513,13 @@ function validateRelation(
       resolveRelationJoin(entity, rel);
     } catch (err) {
       if (err instanceof YdbRelationError) {
-        issues.push(
-          relationIssue(entity, err.code, err.message, rel.propertyKey),
-        );
+        // A second relation declaration colliding with a @YdbTenant binding is
+        // an encryption-level ambiguity (contract B.5).
+        const code =
+          err.code === 'RELATION_TENANT_BINDING_CONFLICT'
+            ? 'ENCRYPTION_TENANT_AMBIGUOUS'
+            : err.code;
+        issues.push(relationIssue(entity, code, err.message, rel.propertyKey));
       }
       // Plain resolveRelationJoinColumn errors were already reported above as
       // RELATION_JOIN_COLUMN_INVALID; rethrowing would duplicate the failure.

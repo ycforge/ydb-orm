@@ -207,6 +207,96 @@ export {
   DEFAULT_AAD_FORMAT,
 } from './encryption/aad.js';
 export type { AadFormat } from './encryption/aad.js';
+
+// Envelope encryption (MEK → TEK → EEK): configuration, provider contracts,
+// tenant metadata and the error taxonomy. Production crypto providers live in
+// @ycforge/orm-security-providers; the core only defines the contracts.
+export {
+  DEFAULT_ENCRYPTION_AUDIT_TABLE,
+  DEFAULT_ENCRYPTION_JOB_TABLE,
+} from './encryption/config/ydb-encryption-options.js';
+export type {
+  YdbEekLifetime,
+  YdbEncryptionMode,
+  YdbEncryptionOptions,
+  YdbEntityEncryptionOptions,
+} from './encryption/config/ydb-encryption-options.js';
+export type {
+  YdbEntityKeyReference,
+  YdbMasterKeyReference,
+  YdbTenantKeyReference,
+} from './encryption/envelope/references.js';
+export type {
+  YdbMasterGenerateWrappedKeyRequest,
+  YdbMasterGenerateWrappedKeyResult,
+  YdbMasterKeyProvider,
+  YdbMasterUnwrapKeyRequest,
+  YdbMasterWrapEntity,
+  YdbMasterWrapKeyRequest,
+  YdbMasterWrapKeyResult,
+  YdbMasterWrapTenant,
+  YdbMasterWrappedChild,
+} from './encryption/providers/master-key-provider.interface.js';
+export type {
+  YdbDataCryptoProvider,
+  YdbDataDecryptRequest,
+  YdbDataEncryptRequest,
+  YdbDataEncryptResult,
+  YdbDataKeyRef,
+  YdbDataUnwrapKeyRequest,
+  YdbDataWrapKeyRequest,
+  YdbDataWrapKeyResult,
+} from './encryption/providers/data-crypto-provider.interface.js';
+export type { YdbEnvelopeBlindIndexProvider } from './encryption/providers/blind-index-provider.interface.js';
+export { YdbEncryptionProviderError } from './encryption/providers/provider-errors.js';
+export type { YdbCryptoProviderErrorCode } from './encryption/providers/provider-errors.js';
+export { buildEncryptionProviderRegistry } from './encryption/providers/provider-registry.js';
+export type {
+  YdbEncryptionProviderRegistry,
+  YdbEncryptionProviderRole,
+} from './encryption/providers/provider-registry.js';
+export {
+  ENCRYPTION_ERROR_CODES,
+  YdbEncryptionError,
+} from './encryption/errors.js';
+export type { YdbEncryptionErrorCode } from './encryption/errors.js';
+export { resolveEffectiveEncryptionConfig } from './encryption/config/effective-config.js';
+export type {
+  ResolvedEntityEncryptionConfig,
+  ResolvedTenantBinding,
+  ResolvedTenantBindingColumnsItem,
+} from './encryption/config/effective-config.js';
+export {
+  YdbEncryption,
+  getEntityEncryptionOptions,
+} from './encryption/decorators/entity-encryption.decorator.js';
+export {
+  YdbExtendedTenant,
+  YdbExtendedTenantPK,
+  YdbTenant,
+  YdbTenantEntity,
+  YdbTenantKey,
+} from './encryption/metadata/tenant-decorators.js';
+export type {
+  YdbExtendedTenantOptions,
+  YdbExtendedTenantPkEntry,
+  YdbTenantBindingEntry,
+  YdbTenantBindingEntryNavigation,
+  YdbTenantBindingEntryScalar,
+  YdbTenantEntityOptions,
+  YdbTenantOptions,
+} from './encryption/metadata/tenant-decorators.js';
+export {
+  getReferencedTenantDescriptors,
+  getTenantDescriptor,
+} from './encryption/metadata/tenant-metadata.js';
+export type {
+  YdbTenantDescriptor,
+  YdbTenantDescriptorClass,
+  YdbTenantDescriptorPrimaryKey,
+} from './encryption/metadata/tenant-metadata.js';
+export { resolveTenantBinding } from './encryption/metadata/tenant-binding.js';
+
 // Test encryption stub moved to a separate package
 // @ycforge/js-dev-tools (see README). Ready-to-use KMS/HMAC providers —
 // in @ycforge/orm-security-providers.
