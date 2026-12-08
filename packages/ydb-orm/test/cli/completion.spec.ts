@@ -1,4 +1,7 @@
 import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from '@jest/globals';
 import {
   CLI_COMMANDS,
@@ -10,6 +13,8 @@ import {
   COMPLETION_FLAG_NAMES,
   ENCRYPTION_COMMANDS,
   ENCRYPTION_ONLY_FLAGS,
+  getCliFlag,
+  isEncryptionCommand,
 } from '../../src/cli/command-catalog.js';
 
 /** Shell form that lists a catalog flag (long flags vs the `-h` alias). */
@@ -82,18 +87,36 @@ function bashCompletions(script: string, words: string[]): string[] {
   return output.split('\n').filter(Boolean);
 }
 
-/** Evaluates a fish `-n` condition against the simulated command line. */
+/**
+ * Resolves the command position like the shell scripts: the first non-option
+ * token after `ydb-orm`, where a value flag consumes its following token.
+ */
+function resolveCommandPosition(words: string[]): string | undefined {
+  for (let i = 1; i < words.length; i += 1) {
+    const word = words[i];
+    if (!word.startsWith('-')) return word;
+    if (getCliFlag(word)?.kind === 'value') i += 1;
+  }
+  return undefined;
+}
+
+/** Evaluates a fish `-n` condition against the resolved command position. */
 function fishConditionAllows(
   condition: string | undefined,
   words: string[],
 ): boolean {
   if (!condition) return true;
-  const seen = /__fish_seen_subcommand_from\s+(.*)$/.exec(condition);
-  if (!seen) return true;
-  return seen[1]
-    .trim()
-    .split(/\s+/)
-    .some((name) => words.includes(name));
+  const usesEncryption = condition.includes(
+    '__fish_ydb_orm_uses_encryption_command',
+  );
+  const usesLegacy = condition.includes('__fish_ydb_orm_uses_legacy_command');
+  if (!usesEncryption && !usesLegacy) return true;
+
+  const command = resolveCommandPosition(words);
+  if (command === undefined) return false;
+  return usesEncryption
+    ? isEncryptionCommand(command)
+    : !isEncryptionCommand(command);
 }
 
 /** Simulates fish flag candidates from the generated registrations. */
@@ -111,6 +134,64 @@ function fishCompletions(script: string, words: string[]): string[] {
     if (option.startsWith(current)) result.add(option);
   }
   return [...result];
+}
+
+/** Whether a real shell binary is available for runtime completion tests. */
+function hasCommand(name: string): boolean {
+  try {
+    execFileSync(name, ['--version'], { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const FISH_AVAILABLE = hasCommand('fish');
+const ZSH_AVAILABLE = hasCommand('zsh');
+
+/** Runs the generated fish registrations through `complete -C`. */
+function fishActualCompletions(script: string, line: string): string[] {
+  const dir = mkdtempSync(join(tmpdir(), 'ydb-orm-fish-'));
+  const file = join(dir, 'completion.fish');
+  try {
+    writeFileSync(file, script);
+    const output = execFileSync(
+      'fish',
+      ['--no-config', '-c', `source '${file}'; complete -C '${line}'`],
+      { encoding: 'utf8' },
+    );
+    return output
+      .split('\n')
+      .map((entry) => entry.split('\t')[0])
+      .filter(Boolean);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Executes the zsh fallback `_arguments` branch in a real zsh with stubbed
+ * completion helpers; returns the flag specs passed to `_arguments`.
+ */
+function zshFallbackArguments(script: string, command: string): string[] {
+  const probe = [
+    '_arguments() {',
+    '  if [[ " $* " == *" -C "* ]]; then',
+    '    state=args',
+    `    line=(${command})`,
+    '    return 0',
+    '  fi',
+    '  print -l -- "$@"',
+    '}',
+    '_describe() { :; }',
+    '_values() { :; }',
+    '_files() { :; }',
+    script,
+  ].join('\n');
+  const output = execFileSync('zsh', ['-f', '-c', probe], {
+    encoding: 'utf8',
+  });
+  return output.split('\n').filter(Boolean);
 }
 
 /** The zsh fallback branch used for legacy/unknown commands. */
@@ -244,6 +325,39 @@ describe('completion command', () => {
     expect(encryption).not.toContain('--dir');
   });
 
+  it('bash resolves the command after leading options and values', () => {
+    const script = renderCompletionScript('bash');
+
+    const encryption = bashCompletions(script, [
+      'ydb-orm',
+      '--config',
+      'config.ts',
+      'encryption:init',
+      '--',
+    ]);
+    expect(encryption).toContain('--dry-run');
+
+    const inline = bashCompletions(script, [
+      'ydb-orm',
+      '--config=config.ts',
+      'encryption:init',
+      '--dry',
+    ]);
+    expect(inline).toContain('--dry-run');
+
+    const legacy = bashCompletions(script, [
+      'ydb-orm',
+      '--dir',
+      './migrations',
+      'migration:run',
+      '--',
+    ]);
+    expect(legacy).toContain('--config');
+    for (const flag of ENCRYPTION_ONLY_FLAGS) {
+      expect(legacy).not.toContain(flag);
+    }
+  });
+
   it('fish hides encryption-only flags after a legacy command', () => {
     const script = renderCompletionScript('fish');
 
@@ -262,6 +376,45 @@ describe('completion command', () => {
     expect(
       fishCompletions(script, ['ydb-orm', 'encryption:init', '--']),
     ).not.toContain('--dir');
+  });
+
+  it('fish resolves the command position after leading options', () => {
+    const script = renderCompletionScript('fish');
+
+    const encryption = fishCompletions(script, [
+      'ydb-orm',
+      '--config',
+      'config.ts',
+      'encryption:init',
+      '--dry',
+    ]);
+    expect(encryption).toContain('--dry-run');
+
+    const legacy = fishCompletions(script, [
+      'ydb-orm',
+      '--config',
+      'config.ts',
+      'migration:run',
+      '--',
+    ]);
+    expect(legacy).toContain('--config');
+    for (const flag of ENCRYPTION_ONLY_FLAGS) {
+      expect(legacy).not.toContain(flag);
+    }
+  });
+
+  it('fish ignores command-like positional values', () => {
+    const script = renderCompletionScript('fish');
+    const legacy = fishCompletions(script, [
+      'ydb-orm',
+      'migration:create',
+      'encryption:init',
+      '--',
+    ]);
+    expect(legacy).toContain('--config');
+    for (const flag of ENCRYPTION_ONLY_FLAGS) {
+      expect(legacy).not.toContain(flag);
+    }
   });
 
   it('zsh fallback branch hides encryption-only flags', () => {
@@ -324,3 +477,69 @@ describe('completion command', () => {
     expect(() => renderCompletionScript('')).toThrow(/Unknown shell/);
   });
 });
+
+const describeFish = FISH_AVAILABLE ? describe : describe.skip;
+describeFish(
+  FISH_AVAILABLE
+    ? 'fish runtime completion'
+    : 'fish runtime completion (skipped: fish not installed)',
+  () => {
+    it('resolves the command after leading options', () => {
+      const script = renderCompletionScript('fish');
+
+      const encryption = fishActualCompletions(
+        script,
+        'ydb-orm --config config.ts encryption:init --dry',
+      );
+      expect(encryption).toContain('--dry-run');
+
+      const legacy = fishActualCompletions(
+        script,
+        'ydb-orm --config config.ts migration:run -',
+      );
+      expect(legacy).toContain('--config');
+      for (const flag of ENCRYPTION_ONLY_FLAGS) {
+        expect(legacy).not.toContain(flag);
+      }
+    });
+
+    it('ignores command-like positional values', () => {
+      const legacy = fishActualCompletions(
+        renderCompletionScript('fish'),
+        'ydb-orm migration:create encryption:init -',
+      );
+      expect(legacy).toContain('--config');
+      for (const flag of ENCRYPTION_ONLY_FLAGS) {
+        expect(legacy).not.toContain(flag);
+      }
+    });
+  },
+);
+
+const describeZsh = ZSH_AVAILABLE ? describe : describe.skip;
+describeZsh(
+  ZSH_AVAILABLE
+    ? 'zsh runtime completion'
+    : 'zsh runtime completion (skipped: zsh not installed)',
+  () => {
+    it('executes the fallback branch for a legacy command', () => {
+      const args = zshFallbackArguments(
+        renderCompletionScript('zsh'),
+        'migration:run',
+      );
+      expect(args.some((arg) => arg.startsWith('--config['))).toBe(true);
+      for (const flag of ENCRYPTION_ONLY_FLAGS) {
+        expect(args.some((arg) => arg.startsWith(`${flag}[`))).toBe(false);
+      }
+    });
+
+    it('executes the encryption command branch', () => {
+      const args = zshFallbackArguments(
+        renderCompletionScript('zsh'),
+        'encryption:init',
+      );
+      expect(args.some((arg) => arg.startsWith('--dry-run['))).toBe(true);
+      expect(args.some((arg) => arg.startsWith('--dir['))).toBe(false);
+    });
+  },
+);

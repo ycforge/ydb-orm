@@ -94,11 +94,16 @@ const ENCRYPTION_FLAG_WORDS = CLI_FLAGS.filter(
   (flag) => !LEGACY_ONLY_FLAG_SET.has(flag),
 ).join(' ');
 
-/** fish condition: the command line already contains an encryption command. */
-const FISH_ENCRYPTION_CONDITION = `__fish_seen_subcommand_from ${ENCRYPTION_COMMANDS.map((command) => command.name).join(' ')}`;
+/** Value flags consume the next token when resolving the command position. */
+const VALUE_FLAG_NAMES: readonly string[] = CLI_FLAGS.filter(
+  (name) => getCliFlag(name)?.kind === 'value',
+);
 
-/** fish condition: the command line already contains a legacy command. */
-const FISH_LEGACY_CONDITION = `__fish_seen_subcommand_from ${LEGACY_COMMAND_NAMES.join(' ')}`;
+/** fish condition: the resolved command is an encryption command. */
+const FISH_ENCRYPTION_CONDITION = '__fish_ydb_orm_uses_encryption_command';
+
+/** fish condition: the resolved command is a legacy command. */
+const FISH_LEGACY_CONDITION = '__fish_ydb_orm_uses_legacy_command';
 
 /** Supported shells. */
 export const COMPLETION_SHELLS = ['bash', 'zsh', 'fish'] as const;
@@ -136,16 +141,36 @@ const DIRECTORY_FLAGS = new Set(['--dir']);
 function renderBash(): string {
   return `# bash completion for ydb-orm
 _ydb_orm() {
-  local cur prev cmd
+  local cur prev cmd i word
   COMPREPLY=()
   cur="\${COMP_WORDS[COMP_CWORD]}"
   prev="\${COMP_WORDS[COMP_CWORD-1]}"
-  cmd="\${COMP_WORDS[1]}"
 
   if [[ \${COMP_CWORD} -eq 1 ]]; then
     COMPREPLY=( $(compgen -W "${commandNames()}" -- "\${cur}") )
     return 0
   fi
+
+  # Resolve the command, skipping leading options and their values
+  # (--config config.ts encryption:init --dry). A value flag consumes the
+  # next token unless it uses the inline --flag=value form.
+  cmd=""
+  i=1
+  while [[ \${i} -lt \${COMP_CWORD} ]]; do
+    word="\${COMP_WORDS[i]}"
+    if [[ "\${word}" != -* ]]; then
+      cmd="\${word}"
+      break
+    fi
+    case "\${word}" in
+      ${VALUE_FLAG_NAMES.join('|')})
+        i=$((i + 2))
+        ;;
+      *)
+        i=$((i + 1))
+        ;;
+    esac
+  done
 
   case "\${prev}" in
     ${[...FILE_FLAGS].join('|')})
@@ -254,6 +279,36 @@ function renderFish(): string {
     '    return 0',
     '  end',
     '  return 1',
+    'end',
+    '',
+    '# The command position, skipping leading options and their values.',
+    'function __fish_ydb_orm_command',
+    '  set -l tokens (commandline -opc)',
+    '  set -l i 2',
+    '  while test $i -le (count $tokens)',
+    '    set -l word $tokens[$i]',
+    "    if not string match -q -- '-*' $word",
+    '      echo $word',
+    '      return 0',
+    '    end',
+    `    if contains -- $word ${VALUE_FLAG_NAMES.join(' ')}`,
+    '      set i (math $i + 2)',
+    '    else',
+    '      set i (math $i + 1)',
+    '    end',
+    '  end',
+    '  return 1',
+    'end',
+    '',
+    'function __fish_ydb_orm_uses_encryption_command',
+    '  set -l cmd (__fish_ydb_orm_command)',
+    '  test (count $cmd) -gt 0; and contains -- $cmd ' +
+      ENCRYPTION_COMMANDS.map((command) => command.name).join(' '),
+    'end',
+    '',
+    'function __fish_ydb_orm_uses_legacy_command',
+    '  set -l cmd (__fish_ydb_orm_command)',
+    `  test (count $cmd) -gt 0; and contains -- $cmd ${LEGACY_COMMAND_NAMES.join(' ')}`,
     'end',
     '',
   );
