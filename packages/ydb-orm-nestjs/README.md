@@ -117,6 +117,150 @@ YdbOrmModule.forFeature([ReportEntity], 'reporting'),
 `getTopicsToken(name)`, `getCoreCleanupToken(name)` и `getScopedToken(base, name)`.
 Одна сущность может принадлежать только одной активной конфигурации.
 
+## Envelope-шифрование
+
+Nest-пакет не содержит криптографии: он регистрирует scoped
+`YdbEncryptionManager`, DI-токены и lifecycle. Контракты провайдеров, режимы и
+хранение ключей описаны в [ядре](../ydb-orm/README.md#envelope-шифрование-mek--tek--eek);
+локальные провайдеры — в
+[`@ycforge/orm-security-providers`](../orm-security-providers/README.md).
+
+```ts
+import { Module } from '@nestjs/common';
+import { createLocalEnvelopeStack } from '@ycforge/orm-security-providers';
+import type { YdbEncryptionOptions } from '@ycforge/ydb-orm';
+import { YdbCoreModule, YdbOrmModule } from '@ycforge/ydb-orm-nestjs';
+
+// 32 байта каждый; в реальном приложении — из секрет-хранилища.
+const stack = createLocalEnvelopeStack({
+  masterKey,
+  hmacKey,
+  providerPrefix: 'acme.local',
+});
+
+const encryption: YdbEncryptionOptions = {
+  mode: 'per-tenant',
+  master: { readProviders: [stack.master], writeProvider: stack.master },
+  data: { readProviders: [stack.data], writeProvider: stack.data },
+  blindIndex: {
+    readProviders: [stack.blindIndex],
+    writeProvider: stack.blindIndex,
+  },
+};
+
+@Module({
+  imports: [
+    YdbCoreModule.forRootAsync({
+      useFactory: () => ({
+        endpoint: process.env.YDB_ENDPOINT!,
+        auth,
+        sync: true, // dev only
+        encryption,
+      }),
+    }),
+    YdbOrmModule.forFeature([Organization, Order]),
+  ],
+})
+export class AppModule {}
+```
+
+`forRoot`/`forRootAsync` валидирует `mode`, совместимость Legacy-провайдеров и
+`readFallback` **до** создания драйвера.
+
+### Инъекция менеджера
+
+Тип менеджера импортируется из ядра, декоратор — из Nest-пакета:
+
+```ts
+import { Injectable } from '@nestjs/common';
+import type { YdbEncryptionManager } from '@ycforge/ydb-orm';
+import { InjectEncryptionManager } from '@ycforge/ydb-orm-nestjs';
+
+@Injectable()
+export class EncryptionAdminService {
+  constructor(
+    @InjectEncryptionManager()
+    private readonly manager: YdbEncryptionManager | undefined,
+  ) {}
+
+  async report() {
+    if (!this.manager) return { mode: 'legacy' as const };
+    await this.manager.init({ dryRun: true });
+    return this.manager.status();
+  }
+}
+```
+
+- Для Legacy-конфигурации (нет `encryption` или `mode: 'legacy'`) токен
+  резолвится в `undefined`: иерархии ключей нет, bootstrap не падает.
+- Менеджер доступен и через `getEncryptionManagerToken(name)`; ядро также
+  отдаёт `getEncryptionManager(scope)`.
+- `init()`, `status()` и `verify()` — идемпотентные операции; `status`/`verify`
+  только читают БД.
+
+### Ротация и стратегии
+
+Построчное переписывание строк выполняет реализация
+`YdbEncryptionRotationStrategies`, подключаемая через DI-токен
+`YDB_ENCRYPTION_STRATEGIES` (или `getEncryptionStrategiesToken(name)`).
+
+```ts
+import { Module } from '@nestjs/common';
+import type { YdbEncryptionRotationStrategies } from '@ycforge/ydb-orm';
+import { getEncryptionStrategiesToken } from '@ycforge/ydb-orm-nestjs';
+
+@Module({
+  providers: [
+    {
+      provide: getEncryptionStrategiesToken(),
+      useValue: strategies satisfies YdbEncryptionRotationStrategies,
+    },
+  ],
+  exports: [getEncryptionStrategiesToken()],
+})
+export class EncryptionStrategiesModule {}
+```
+
+Импортируйте модуль в `YdbCoreModule.forRootAsync({ imports: [...] })`. Без
+внедрённой реализации `rotateTek`, `rewrapMek`, `rotateEek` и `moveTenant`
+завершаются `ENCRYPTION_MODE_INVALID` (fail closed), а не частичной ротацией.
+`YDB_ENCRYPTION_STRATEGIES` — тонкая DI-обёртка: она не реэкспортирует
+криптографический API ядра.
+
+### Несколько конфигураций
+
+У каждой именованной конфигурации свои провайдеры, реестр, key cache, таблицы
+ключей и job/audit-таблицы:
+
+```ts
+YdbCoreModule.forRootAsync({ useFactory: () => defaultOptions });
+YdbCoreModule.forRootAsync({
+  name: 'reporting',
+  useFactory: () => reportingOptions,
+});
+
+@Injectable()
+class ReportingAdmin {
+  constructor(
+    @InjectEncryptionManager('reporting')
+    readonly manager: YdbEncryptionManager,
+  ) {}
+}
+```
+
+Одна сущность принадлежит только одной активной конфигурации; попытка
+зарегистрировать её во второй — ошибка bootstrap. Менеджер привязан к своему
+`YdbOrmScope`: после переконфигурации scope старый экземпляр «протухает» и
+завершается ошибкой вместо использования чужого executor-а.
+
+### Lifecycle
+
+При shutdown (и при сбое bootstrap после создания драйвера) cleanup идёт в
+порядке: `encryptionRuntime.dispose()` (затирание key cache, очистка реестра и
+кэша конфигураций) → закрытие топиков → закрытие owned driver → освобождение
+ORM scope → освобождение claim имени конфигурации. Планировщик job-ов не
+запускается: job выполняет только явный `run()`.
+
 ## Health checks (Terminus)
 
 `YdbHealthIndicator` выполняет `SELECT 1;` через `YdbExecutor` конфигурации и
@@ -175,7 +319,10 @@ export class HealthController {
   `YDB_SCHEMA_SYNC`, `YDB_CORE_SCOPE`, `YDB_CORE_LIFECYCLE`, `YDB_ORM_SCOPE`,
   `YDB_CONNECTION_NAME`, `DEFAULT_CONNECTION_NAME`
 - Хелперы токенов: `getScopedToken`, `getTransactionManagerToken`,
-  `getTopicsToken`, `getCoreCleanupToken`, `getHealthIndicatorToken`
+  `getTopicsToken`, `getCoreCleanupToken`, `getHealthIndicatorToken`,
+  `getEncryptionManagerToken`, `getEncryptionStrategiesToken`
+- Envelope-шифрование: `YDB_ENCRYPTION_MANAGER`, `YDB_ENCRYPTION_STRATEGIES`,
+  `InjectEncryptionManager`
 - Health-check: `YdbHealthIndicator`, `DEFAULT_YDB_HEALTH_TIMEOUT_MS`
 - Типы: `YdbOptionsFactory`, `YdbModuleAsyncOptions`, `YdbPingCheckSettings`,
   `YdbHealthIndicatorOptions`, `YdbHealthIndicatorResult`,
@@ -201,6 +348,7 @@ const { YdbCoreModule } = await load();
 - [`examples/03-encryption`](examples/03-encryption)
 - [`examples/04-schema-sync`](examples/04-schema-sync)
 - [`examples/05-health`](examples/05-health)
+- [`examples/06-envelope-encryption`](examples/06-envelope-encryption)
 - [`examples/serverless-nest`](examples/serverless-nest)
 
 ## Переход с 1.x

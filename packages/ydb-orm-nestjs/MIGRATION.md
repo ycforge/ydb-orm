@@ -113,6 +113,54 @@ const { YdbCoreModule } = await load();
 
 Синхронный `require()` ESM-пакета не поддерживается и не обещается.
 
+## Envelope-шифрование (новое в 2.0.0)
+
+В 2.0.0 ядро получило трёхуровневое envelope-шифрование (`MEK → TEK → EEK`).
+Nest-пакет добавляет к нему только DI и lifecycle; включается оно опцией
+`encryption` в `YdbModuleOptions`:
+
+```ts
+YdbCoreModule.forRootAsync({
+  useFactory: () => ({
+    endpoint,
+    auth,
+    encryption: {
+      mode: 'full',
+      master: { readProviders: [master], writeProvider: master },
+      data: { readProviders: [data], writeProvider: data },
+    },
+  }),
+});
+```
+
+Новые токены и декораторы Nest-пакета:
+
+| API                                            | Назначение                                             |
+| ---------------------------------------------- | ------------------------------------------------------ |
+| `InjectEncryptionManager(name?)`               | инъекция scoped `YdbEncryptionManager`                 |
+| `getEncryptionManagerToken(name?)`             | токен менеджера (всегда symbol)                        |
+| `YDB_ENCRYPTION_MANAGER`                       | базовый токен менеджера                                |
+| `YDB_ENCRYPTION_STRATEGIES`                    | слот для `YdbEncryptionRotationStrategies`             |
+| `getEncryptionStrategiesToken(name?)`          | токен стратегий ротации/переноса tenant-а              |
+
+Важные правила:
+
+- **Ядро не реэкспортируется.** Тип `YdbEncryptionManager`, контракты
+  провайдеров, режимы, `YdbEncryptionError` и декораторы tenant-ов
+  импортируются из `@ycforge/ydb-orm`; из Nest-пакета — только токены и
+  `InjectEncryptionManager`.
+- **Legacy-конфигурация не ломается.** Без `encryption` (или с
+  `mode: 'legacy'`) токен менеджера резолвится в `undefined`, а не падает.
+- **Bootstrap-валидация.** `mode`, совместимость Legacy-провайдеров и
+  `readFallback` проверяются до создания драйвера.
+- **Lifecycle.** При shutdown key cache затирается до закрытия owned driver;
+  авто-планировщика job-ов нет.
+- **Именованные конфигурации.** У каждой свой менеджер, реестр, key cache и
+  таблицы ключей: `@InjectEncryptionManager('reporting')`.
+
+Подробно: [README](README.md#envelope-шифрование) и
+[ядро](../ydb-orm/README.md#envelope-шифрование-mek--tek--eek).
+
 ## Что не изменилось
 
 Поведение модулей, DI-токены (кроме источника импорта), именованные
