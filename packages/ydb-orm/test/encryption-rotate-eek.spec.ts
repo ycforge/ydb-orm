@@ -3,6 +3,7 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  readdir,
   rm,
   stat,
   writeFile,
@@ -24,7 +25,11 @@ import {
   describeEnvelopeEntityTables,
 } from '../src/encryption/runtime/entity-envelope-access.js';
 import { createScriptedExecutor } from './helpers/ydb-mock.js';
-import { RETIRED_EEK_OWNER_SUFFIX } from '../src/encryption/escrow/jsonl-sink.js';
+import {
+  RETIRED_EEK_OWNER_RECOVERY_SUFFIX,
+  RETIRED_EEK_OWNER_SUFFIX,
+  openOwnedRetiredEekSink,
+} from '../src/encryption/escrow/jsonl-sink.js';
 import {
   ManagerDocument,
   ORG_PK,
@@ -1184,6 +1189,67 @@ describe('rotateEek', () => {
     }
   });
 
+  it('creates the export when a checkpoint exists without export-bearing rows', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'rot-escrow-checkpoint-'));
+    const path = join(dir, 'checkpoint.jsonl');
+    try {
+      const db = createScriptedExecutor();
+      const harness = createRotationHarness({ db });
+      const { data, master } = providersOf(harness);
+      const fixture = await fullRow({ data });
+
+      db.expect(ROW_SELECT).inTransaction().returnsRows(fixture.row);
+      db.expect(STATE_SELECT)
+        .inTransaction()
+        .returnsRows(stateRow({ current_version: 1n, latest_version: 1n }));
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      const prepared = await prepareRotateEek(harness, db);
+      const job = rotateEekJob({
+        prepared,
+        manifest: { escrow: { outputPath: path } },
+      });
+      // A checkpoint can come from a batch that skipped every row.
+      job.checkpoint = documentPk();
+      const plan = await harness.strategies.rotateEek.createHandler({
+        context: harness.context,
+        job,
+      });
+      db.expect(ROW_SELECT).inTransaction().returnsRows(fixture.row);
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      db.expect(ROW_UPDATE).inTransaction().returnsRows({ id: DOC_A });
+      await db
+        .transaction({ isolation: 'serializableReadWrite' })
+        .execute((trx) =>
+          plan.handler.runBatch({
+            trx,
+            job,
+            batchSize: 100,
+            signal: new AbortController().signal,
+          }),
+        );
+      await plan.finalize!();
+      db.assertComplete();
+      expect(
+        (await readFile(path, 'utf8')).split('\n').filter(Boolean),
+      ).toHaveLength(1);
+      await expect(
+        stat(`${path}${RETIRED_EEK_OWNER_SUFFIX}`),
+      ).resolves.toBeDefined();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it('is idempotent when the row already carries the prepared EEK', async () => {
     const db = createScriptedExecutor();
     const harness = createRotationHarness({ db });
@@ -1413,7 +1479,7 @@ describe('rotateEek', () => {
 });
 
 describe('job-owned retired-EEK export sink', () => {
-  function sampleRecord(): YdbRetiredEekRecord {
+  function sampleRecord(eekId = 'eek-1'): YdbRetiredEekRecord {
     return buildRetiredEekRecord({
       tenant: { name: 'mgr-org', primaryKeyValue: ORG_PK },
       entity: {
@@ -1422,7 +1488,7 @@ describe('job-owned retired-EEK export sink', () => {
         primaryKeyValue: documentPk(),
       },
       eek: {
-        id: 'eek-1',
+        id: eekId,
         version: '1',
         keyFormatId: 'ycforge.stub-raw-256:v1',
       },
@@ -1440,7 +1506,7 @@ describe('job-owned retired-EEK export sink', () => {
       fields: {
         secret: {
           providerId: 'acme.data-mgr:v1',
-          key: { kind: 'eek', eekId: 'eek-1', eekVersion: '1' },
+          key: { kind: 'eek', eekId, eekVersion: '1' },
         },
       },
     });
@@ -1466,6 +1532,111 @@ describe('job-owned retired-EEK export sink', () => {
       for (const line of lines) {
         expect(parseRetiredEekRecordLine(line).exportId).toBe(record.exportId);
       }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps the initial writer append-safe when a resume handle writes first', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'rot-escrow-initial-'));
+    const path = join(dir, 'initial.jsonl');
+    try {
+      const initialRecord = sampleRecord('eek-initial');
+      const resumedRecord = sampleRecord('eek-resumed');
+      const initial = await YdbJsonlRetiredEekSink.open({ path });
+      const resume = await YdbJsonlRetiredEekSink.openAppend({ path });
+      await resume.write(resumedRecord);
+      await resume.flush();
+      // The initial writer must append as well, not write at its stale offset.
+      await initial.write(initialRecord);
+      await initial.flush();
+      await initial.close();
+      await resume.close();
+
+      const lines = (await readFile(path, 'utf8')).split('\n').filter(Boolean);
+      expect(lines).toHaveLength(2);
+      expect(
+        lines.map((line) => parseRetiredEekRecordLine(line).eek.id).sort(),
+      ).toEqual(['eek-initial', 'eek-resumed']);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('serializes empty-marker recovery and never unlinks an unverified marker', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'rot-escrow-recovery-'));
+    const path = join(dir, 'recovery.jsonl');
+    const owner = `${path}${RETIRED_EEK_OWNER_SUFFIX}`;
+    try {
+      await writeFile(path, '', { mode: 0o600 });
+      await writeFile(owner, '', { mode: 0o600 });
+      // A concurrent recovery attempt holds the lock: no unlink may happen.
+      await writeFile(`${owner}${RETIRED_EEK_OWNER_RECOVERY_SUFFIX}`, '', {
+        mode: 0o600,
+      });
+      await expect(
+        openOwnedRetiredEekSink({
+          path,
+          jobId: 'job-1',
+          allowCreate: true,
+        }),
+      ).rejects.toMatchObject({ code: 'ENCRYPTION_ESCROW_WRITE_FAILED' });
+      expect(await readFile(owner, 'utf8')).toBe('');
+
+      await rm(`${owner}${RETIRED_EEK_OWNER_RECOVERY_SUFFIX}`);
+      const sink = await openOwnedRetiredEekSink({
+        path,
+        jobId: 'job-1',
+        allowCreate: true,
+      });
+      await sink.write(sampleRecord('eek-recovered'));
+      await sink.flush();
+      await sink.close();
+
+      const published = JSON.parse(await readFile(owner, 'utf8')) as {
+        jobId?: string;
+      };
+      expect(published.jobId).toBe('job-1');
+      expect(
+        (await readFile(path, 'utf8')).split('\n').filter(Boolean),
+      ).toHaveLength(1);
+      // Atomic publication leaves no temporary/lock files behind.
+      const entries = await readdir(dir);
+      expect(entries.sort()).toEqual([
+        'recovery.jsonl',
+        'recovery.jsonl.owner',
+      ]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('never adopts an export owned by another job', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'rot-escrow-other-'));
+    const path = join(dir, 'other.jsonl');
+    try {
+      const ownerSink = await openOwnedRetiredEekSink({
+        path,
+        jobId: 'job-owner',
+        allowCreate: true,
+      });
+      await ownerSink.write(sampleRecord('eek-owner'));
+      await ownerSink.flush();
+      await ownerSink.close();
+      const before = await readFile(path, 'utf8');
+
+      await expect(
+        openOwnedRetiredEekSink({
+          path,
+          jobId: 'job-other',
+          allowCreate: true,
+        }),
+      ).rejects.toMatchObject({ code: 'ENCRYPTION_ESCROW_WRITE_FAILED' });
+      expect(await readFile(path, 'utf8')).toBe(before);
+      const published = JSON.parse(
+        await readFile(`${path}${RETIRED_EEK_OWNER_SUFFIX}`, 'utf8'),
+      ) as { jobId?: string };
+      expect(published.jobId).toBe('job-owner');
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
