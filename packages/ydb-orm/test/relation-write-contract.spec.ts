@@ -260,6 +260,33 @@ class CtrCompOwner extends YdbBaseEntity {
   target?: CtrCompTarget;
 }
 
+@YdbEntity('ctr_comp_declared')
+class CtrCompDeclared extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  uuid!: string;
+
+  @YdbColumn('Uuid')
+  targetId?: string;
+
+  @YdbColumn('Utf8')
+  targetRegionId?: string;
+
+  @ManyToOne(() => CtrCompTarget)
+  target?: CtrCompTarget;
+}
+
+@YdbEntity('ctr_comp_primary_declared')
+class CtrCompPkDeclared extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  targetId!: string;
+
+  @YdbPrimaryColumn('Utf8')
+  targetRegionId!: string;
+
+  @ManyToOne(() => CtrCompTarget)
+  target?: CtrCompTarget;
+}
+
 @YdbEntity('ctr_batch_rows')
 class CtrBatchRow extends YdbBaseEntity {
   @YdbPrimaryColumn('Uuid')
@@ -313,6 +340,8 @@ const entities = [
   CtrEncDate,
   CtrCompTarget,
   CtrCompOwner,
+  CtrCompDeclared,
+  CtrCompPkDeclared,
   CtrBatchRow,
   CtrExplicit,
 ];
@@ -1468,5 +1497,187 @@ describe('relation write contract: prepared snapshots and single-bind order', ()
     );
     expect(db.calls).toHaveLength(2);
     db.assertComplete();
+  });
+});
+
+describe('relation write contract: declared composite FK null semantics', () => {
+  function declared(overrides: Partial<CtrCompDeclared> = {}): CtrCompDeclared {
+    const entity = new CtrCompDeclared();
+    entity.uuid = ID;
+    entity.targetId = T;
+    entity.targetRegionId = 'eu';
+    Object.assign(entity, overrides);
+    return entity;
+  }
+
+  function primary(
+    overrides: Partial<CtrCompPkDeclared> = {},
+  ): CtrCompPkDeclared {
+    const entity = new CtrCompPkDeclared();
+    entity.targetId = T;
+    entity.targetRegionId = 'eu';
+    Object.assign(entity, overrides);
+    return entity;
+  }
+
+  it('rejects a mixed-null declared tuple on save() insert and update before SQL', async () => {
+    const insertDb = createScriptedExecutor();
+    CtrCompDeclared.setExecutor(insertDb.executor);
+    const inserting = new CtrCompDeclared();
+    inserting.targetId = T;
+    inserting.targetRegionId = null as any;
+
+    await expect(CtrCompDeclared.save(inserting)).rejects.toThrow(
+      /RELATION_VALUE_INCOMPLETE/,
+    );
+    expect(insertDb.calls).toHaveLength(0);
+    insertDb.assertComplete();
+
+    const updateDb = createScriptedExecutor();
+    CtrCompDeclared.setExecutor(updateDb.executor);
+
+    await expect(
+      CtrCompDeclared.save(declared({ targetRegionId: null as any })),
+    ).rejects.toThrow(/RELATION_VALUE_INCOMPLETE/);
+    expect(updateDb.calls).toHaveLength(0);
+    updateDb.assertComplete();
+  });
+
+  it('rejects a mixed-null declared tuple on insertMany() and updateBy() before SQL', async () => {
+    const batchDb = createScriptedExecutor();
+    CtrCompDeclared.setExecutor(batchDb.executor);
+
+    await expect(
+      CtrCompDeclared.insertMany([declared({ targetRegionId: null as any })]),
+    ).rejects.toThrow(/RELATION_VALUE_INCOMPLETE/);
+    expect(batchDb.calls).toHaveLength(0);
+    batchDb.assertComplete();
+
+    const patchDb = createScriptedExecutor();
+    CtrCompDeclared.setExecutor(patchDb.executor);
+
+    await expect(
+      CtrCompDeclared.updateBy({ uuid: ID }, {
+        targetId: T,
+        targetRegionId: null,
+      } as any),
+    ).rejects.toThrow(/RELATION_VALUE_INCOMPLETE/);
+    expect(patchDb.calls).toHaveLength(0);
+    patchDb.assertComplete();
+  });
+
+  it('clears an all-null non-primary declared tuple by writing typed NULLs', async () => {
+    const insertDb = createScriptedExecutor();
+    insertDb.expect(/UPSERT INTO `ctr_comp_declared`/).returns([[]]);
+    CtrCompDeclared.setExecutor(insertDb.executor);
+
+    await CtrCompDeclared.insertMany([
+      declared({ targetId: null as any, targetRegionId: null as any }),
+    ]);
+
+    const insert = insertDb.calls[0];
+    expect(insert.sql).toContain('`targetId`');
+    expect(insert.sql).toContain('`targetRegionId`');
+    expect(insert.params.targetId_0).toBeDefined();
+    expect(insert.params.targetRegionId_0).toBeDefined();
+    insertDb.assertComplete();
+
+    const updateDb = createScriptedExecutor();
+    updateDb
+      .expect(/UPDATE `ctr_comp_declared` SET/)
+      .returnsRows({ uuid: ID, targetId: null, targetRegionId: null });
+    CtrCompDeclared.setExecutor(updateDb.executor);
+
+    await CtrCompDeclared.updateBy({ uuid: ID }, {
+      targetId: null,
+      targetRegionId: null,
+    } as any);
+
+    const update = updateDb.calls[0].sql;
+    expect(update).toContain('`targetId` = $');
+    expect(update).toContain('`targetRegionId` = $');
+    updateDb.assertComplete();
+
+    const saveDb = createScriptedExecutor();
+    saveDb.expect(/SELECT .* FROM `ctr_comp_declared`/).returnsRows({
+      uuid: ID,
+      targetId: T,
+      targetRegionId: 'eu',
+    });
+    saveDb
+      .expect(/UPDATE `ctr_comp_declared`/)
+      .returnsRows({ uuid: ID, targetId: null, targetRegionId: null });
+    CtrCompDeclared.setExecutor(saveDb.executor);
+
+    const [attached] = await CtrCompDeclared.findAll({});
+    attached.targetId = null as any;
+    attached.targetRegionId = null as any;
+    await CtrCompDeclared.save(attached);
+
+    const saveSql = saveDb.calls[1].sql;
+    expect(saveSql).toContain('`targetId` = $targetId');
+    expect(saveSql).toContain('`targetRegionId` = $targetRegionId');
+    saveDb.assertComplete();
+  });
+
+  it('rejects all-null and mixed-null primary declared tuples with RELATION_VALUE_REQUIRED', async () => {
+    const insertDb = createScriptedExecutor();
+    CtrCompPkDeclared.setExecutor(insertDb.executor);
+
+    await expect(
+      CtrCompPkDeclared.save(
+        primary({ targetId: null as any, targetRegionId: null as any }),
+      ),
+    ).rejects.toThrow(/RELATION_VALUE_REQUIRED/);
+    expect(insertDb.calls).toHaveLength(0);
+    insertDb.assertComplete();
+
+    const mixedDb = createScriptedExecutor();
+    CtrCompPkDeclared.setExecutor(mixedDb.executor);
+
+    await expect(
+      CtrCompPkDeclared.save(primary({ targetId: null as any })),
+    ).rejects.toThrow(/RELATION_VALUE_REQUIRED/);
+    expect(mixedDb.calls).toHaveLength(0);
+    mixedDb.assertComplete();
+
+    const updateDb = createScriptedExecutor();
+    updateDb.expect(/SELECT .* FROM `ctr_comp_primary_declared`/).returnsRows({
+      targetId: T,
+      targetRegionId: 'eu',
+    });
+    CtrCompPkDeclared.setExecutor(updateDb.executor);
+
+    const [row] = await CtrCompPkDeclared.findAll({});
+    row.targetId = null as any;
+    row.targetRegionId = null as any;
+    await expect(CtrCompPkDeclared.save(row)).rejects.toThrow(
+      /RELATION_VALUE_REQUIRED/,
+    );
+    expect(updateDb.calls).toHaveLength(1);
+    updateDb.assertComplete();
+
+    const batchDb = createScriptedExecutor();
+    CtrCompPkDeclared.setExecutor(batchDb.executor);
+
+    await expect(
+      CtrCompPkDeclared.insertMany([
+        primary({ targetId: null as any, targetRegionId: null as any }),
+      ]),
+    ).rejects.toThrow(/RELATION_VALUE_REQUIRED/);
+    expect(batchDb.calls).toHaveLength(0);
+    batchDb.assertComplete();
+
+    const patchDb = createScriptedExecutor();
+    CtrCompPkDeclared.setExecutor(patchDb.executor);
+
+    await expect(
+      CtrCompPkDeclared.updateBy({ targetId: T, targetRegionId: 'eu' }, {
+        targetId: null,
+        targetRegionId: null,
+      } as any),
+    ).rejects.toThrow(/RELATION_VALUE_REQUIRED/);
+    expect(patchDb.calls).toHaveLength(0);
+    patchDb.assertComplete();
   });
 });

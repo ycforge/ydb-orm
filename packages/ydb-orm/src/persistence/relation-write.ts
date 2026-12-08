@@ -140,8 +140,8 @@ function assertNoConflict(
     const declared = declaredComponent(owner, column, source);
     if (!declared.present) return;
     if (
-      canonicalStoredValue(column.type, declared.stored) !==
-      canonicalStoredValue(column.type, navStored[index])
+      canonicalOrNull(column.type, declared.stored) !==
+      canonicalOrNull(column.type, navStored[index])
     ) {
       throw new YdbRelationError(
         'RELATION_VALUE_CONFLICT',
@@ -159,6 +159,15 @@ function canonicalOrNull(
   return value === null ? '\u0000null' : canonicalStoredValue(type, value);
 }
 
+/**
+ * Validates a relation supplied only through declared (adopted) scalars
+ * (contract §4). A tuple is either entirely absent, entirely present, or
+ * rejected: partially present components keep the legacy required/incomplete
+ * errors. When every component is present, an all-null tuple is a full clear
+ * for a non-primary relation (written as typed `NULL` by the scalar path), a
+ * null primary component is always `RELATION_VALUE_REQUIRED`, and a mixed
+ * null/non-null tuple is never persisted as a partial FK.
+ */
 function assertDeclaredTupleComplete(
   owner: typeof YdbBaseEntity,
   relation: RelationMetadata,
@@ -166,26 +175,54 @@ function assertDeclaredTupleComplete(
   declared: readonly { present: boolean; stored: unknown }[],
 ): void {
   const present = declared.filter((component) => component.present);
-  if (present.length === 0 || present.length === join.columns.length) return;
+  if (present.length === 0) return;
 
-  const missingColumns = join.columns.filter(
-    (_, index) => !declared[index].present,
-  );
-  const primaryMissing = missingColumns.filter((column) => column.primary);
-  if (primaryMissing.length) {
-    throw new YdbRelationError(
-      'RELATION_VALUE_REQUIRED',
-      `${where(owner, relation)}: primary relation component(s) ${primaryMissing
-        .map((column) => `"${column.databaseName}"`)
-        .join(', ')} are not supplied`,
+  if (present.length !== join.columns.length) {
+    const missingColumns = join.columns.filter(
+      (_, index) => !declared[index].present,
     );
+    const primaryMissing = missingColumns.filter((column) => column.primary);
+    if (primaryMissing.length) {
+      throw new YdbRelationError(
+        'RELATION_VALUE_REQUIRED',
+        `${where(owner, relation)}: primary relation component(s) ${primaryMissing
+          .map((column) => `"${column.databaseName}"`)
+          .join(', ')} are not supplied`,
+      );
+    }
+    throw new YdbRelationError(
+      'RELATION_VALUE_INCOMPLETE',
+      `${where(owner, relation)}: a composite foreign key must be supplied completely; ` +
+        `missing component(s) ${missingColumns
+          .map((column) => `"${column.databaseName}"`)
+          .join(', ')}`,
+    );
+  }
+
+  const nullColumns = join.columns.filter(
+    (_, index) => declared[index].stored === null,
+  );
+  if (nullColumns.length === 0) return;
+
+  if (nullColumns.length === join.columns.length) {
+    if (join.columns.some((column) => column.primary)) {
+      throw primaryClearError(
+        owner,
+        relation,
+        join.columns.filter((column) => column.primary),
+      );
+    }
+    // A complete all-null tuple is an explicit full clear on the scalar path.
+    return;
+  }
+
+  const primaryNull = nullColumns.filter((column) => column.primary);
+  if (primaryNull.length) {
+    throw primaryClearError(owner, relation, primaryNull);
   }
   throw new YdbRelationError(
     'RELATION_VALUE_INCOMPLETE',
-    `${where(owner, relation)}: a composite foreign key must be supplied completely; ` +
-      `missing component(s) ${missingColumns
-        .map((column) => `"${column.databaseName}"`)
-        .join(', ')}`,
+    `${where(owner, relation)}: a composite foreign key mixes null and non-null components`,
   );
 }
 
@@ -383,7 +420,10 @@ export function buildRelationWritePlan(
         continue;
       }
 
-      assertDeclaredTupleComplete(owner, relation, join, declaredComponents);
+      // A complete navigation object already supplies the full target PK; a
+      // declared scalar subset (e.g. one adopted component of a composite
+      // relation, the rest shadow) is only cross-checked below, never required
+      // to be complete.
       const navStored = components.map((component) => component.stored);
 
       if (primaryRelation && scope === 'patch') {

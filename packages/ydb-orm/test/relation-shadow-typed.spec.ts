@@ -489,6 +489,52 @@ describe('typed shadow relation writes and cache fidelity', () => {
     expect(db.calls).toHaveLength(0);
   });
 
+  it('accepts a complete navigation object with a partial adopted declared tuple (B10)', async () => {
+    const db = createScriptedExecutor();
+    db.expect(/UPSERT INTO `rs_mixed_owners`/).returns([[]]);
+    MixedOwner.setExecutor(db.executor);
+    const owner = new MixedOwner();
+    owner.id = OWNER;
+    owner.organizationId = STATE;
+    owner.organization = { id: STATE, region_id: 'eu' } as Organization;
+
+    await MixedOwner.insertMany([owner]);
+
+    const sql = db.calls[0].sql;
+    expect(sql).toContain('`organizationId`');
+    expect(sql).toContain('`organizationRegionId`');
+    expect((db.calls[0].params.organizationRegionId_0 as any).value).toBe('eu');
+    db.assertComplete();
+  });
+
+  it('rejects an adopted scalar conflicting with a complete navigation object (B10)', async () => {
+    const db = createScriptedExecutor();
+    MixedOwner.setExecutor(db.executor);
+    const owner = new MixedOwner();
+    owner.id = OWNER;
+    owner.organizationId = ORG_B;
+    owner.organization = { id: STATE, region_id: 'eu' } as Organization;
+
+    await expect(MixedOwner.insertMany([owner])).rejects.toThrow(
+      /RELATION_VALUE_CONFLICT: many-to-one "organization" on MixedOwner/,
+    );
+    expect(db.calls).toHaveLength(0);
+  });
+
+  it('rejects a null adopted scalar with a non-null navigation object (B10)', async () => {
+    const db = createScriptedExecutor();
+    MixedOwner.setExecutor(db.executor);
+    const owner = new MixedOwner();
+    owner.id = OWNER;
+    owner.organizationId = null as any;
+    owner.organization = { id: STATE, region_id: 'eu' } as Organization;
+
+    await expect(MixedOwner.insertMany([owner])).rejects.toThrow(
+      /RELATION_VALUE_CONFLICT: many-to-one "organization" on MixedOwner/,
+    );
+    expect(db.calls).toHaveLength(0);
+  });
+
   it('loads explicit relations from the declared scalar, not a stale navigation (R5-B2)', async () => {
     const scalarId = '11111111-1111-4111-8111-111111111111';
     const navId = '22222222-2222-4222-8222-222222222222';
@@ -854,6 +900,73 @@ describe('typed shadow relation writes and cache fidelity', () => {
     db.assertComplete();
   });
 
+  it('writes a changed adopted scalar under a canonical-equal navigation (R9)', async () => {
+    const db = createScriptedExecutor();
+    db.expect(/SELECT .* FROM `shadow_orders`/).returnsRows({
+      id: ORDER_ID,
+      title: 'old',
+      accountId: STATE,
+    });
+    db.expect(/SELECT .* FROM `shadow_accounts`/).returnsRows({
+      id: STATE,
+      label: 'main',
+    });
+    db.expect(/UPDATE `shadow_orders`/).returnsRows({
+      id: ORDER_ID,
+      title: 'old',
+      accountId: ORG_B,
+    });
+    Order.setExecutor(db.executor);
+    Account.setExecutor(db.executor);
+
+    const order = (await Order.findAll({}))[0];
+    await order.loadRelations(['account']);
+    order.accountId = ORG_B;
+    await Order.save(order);
+
+    expect(db.calls).toHaveLength(3);
+    const update = db.calls[2];
+    expect(update.sql).toContain('`accountId` = $accountId');
+    const expected = mapToYdb('Uuid', ORG_B) as any;
+    expect((update.params.accountId as any).low128).toBe(expected.low128);
+    expect((update.params.accountId as any).high128).toBe(expected.high128);
+    db.assertComplete();
+  });
+
+  it('writes the navigation tuple when the navigation is the only supplied identity (R9)', async () => {
+    const db = createScriptedExecutor();
+    db.expect(/SELECT .* FROM `shadow_orders`/).returnsRows({
+      id: ORDER_ID,
+      title: 'old',
+      accountId: STATE,
+    });
+    db.expect(/SELECT .* FROM `shadow_accounts`/).returnsRows({
+      id: STATE,
+      label: 'main',
+    });
+    db.expect(/UPDATE `shadow_orders`/).returnsRows({
+      id: ORDER_ID,
+      title: 'old',
+      accountId: ORG_B,
+    });
+    Order.setExecutor(db.executor);
+    Account.setExecutor(db.executor);
+
+    const order = (await Order.findAll({}))[0];
+    await order.loadRelations(['account']);
+    delete (order as any).accountId;
+    order.account = { id: ORG_B } as Account;
+    await Order.save(order);
+
+    expect(db.calls).toHaveLength(3);
+    const update = db.calls[2];
+    expect(update.sql).toContain('`accountId` = $accountId');
+    const expected = mapToYdb('Uuid', ORG_B) as any;
+    expect((update.params.accountId as any).low128).toBe(expected.low128);
+    expect((update.params.accountId as any).high128).toBe(expected.high128);
+    db.assertComplete();
+  });
+
   it('rejects an application object conflicting with an adopted scalar (R9)', async () => {
     const accountId = '22222222-2222-4222-8222-222222222222';
     const otherId = '33333333-3333-4333-8333-333333333333';
@@ -921,7 +1034,7 @@ describe('typed shadow relation writes and cache fidelity', () => {
     db.assertComplete();
   });
 
-  it('validates a partial adopted declared tuple even with untouched loader nav (R9)', async () => {
+  it('accepts a complete loader nav with a partial adopted declared tuple (R9)', async () => {
     const orderId = '11111111-1111-4111-8111-111111111111';
     const db = createScriptedExecutor();
     db.expect(/SELECT .* FROM `rs_mixed_adopted_owners`/).returnsRows({
@@ -935,6 +1048,12 @@ describe('typed shadow relation writes and cache fidelity', () => {
       region_id: 'eu',
       name: 'Acme',
     });
+    db.expect(/UPDATE `rs_mixed_adopted_owners`/).returnsRows({
+      id: orderId,
+      organizationId: STATE,
+      organizationRegionId: 'eu',
+      note: 'old',
+    });
     MixedAdoptedOwner.setExecutor(db.executor);
     Organization.setExecutor(db.executor);
 
@@ -942,10 +1061,13 @@ describe('typed shadow relation writes and cache fidelity', () => {
     await owner.loadRelations(['organization']);
     expect(owner.organization?.name).toBe('Acme');
 
-    await expect(MixedAdoptedOwner.save(owner)).rejects.toThrow(
-      /RELATION_VALUE_INCOMPLETE/,
-    );
-    expect(db.calls.some((call) => call.sql.startsWith('UPDATE'))).toBe(false);
+    await MixedAdoptedOwner.save(owner);
+
+    const update = db.calls[2];
+    expect(update.sql).toContain('`organizationId` = $organizationId');
+    // The untouched loader nav is canonically equal to the stored tuple, so the
+    // relation is a no-op and the shadow component is not rewritten.
+    expect(update.sql).not.toContain('organizationRegionId');
     db.assertComplete();
   });
 
