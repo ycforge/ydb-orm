@@ -3,6 +3,7 @@ import { StatusIds_StatusCode } from '@ydbjs/api/operation';
 import type { YdbExecutor } from '../../core/interfaces.js';
 import { mapToYdb } from '../../core/mapper.js';
 import { quoteIdentifier } from '../../core/sql-utils.js';
+import { resolveRetrieveLimit } from '../../core/query-limits.js';
 import { canonicalStoredValue } from '../../core/canonical-value.js';
 import type { YdbPrimitive } from '../../core/types.js';
 import type { YdbTenantIdentity } from '../jobs/job-types.js';
@@ -59,6 +60,32 @@ export interface TekVersionRow {
 /** Minimal purge hook implemented by `YdbTekKeyCache`. */
 export interface TekCachePurger {
   purge(reference: YdbTekCachePurgeReference): number;
+}
+
+/** Read-only version summary of one TEK family (status reports). */
+export interface TekFamilyVersionSummary {
+  /** Exact positive Int64 version (decimal string). */
+  version: string;
+  status: 'enabled' | 'disabled';
+  mekProviderId: string;
+  mekId: string;
+  mekVersion: string;
+  dataProviderId: string;
+  keyFormatId: string;
+  wrapAlgorithmId?: string;
+  createdAt: Date;
+  disabledAt?: Date;
+}
+
+/**
+ * Read-only listing of one TEK family of a keyspace. Deliberately carries no
+ * wrapped-key bytes: status/verify must never expose key material.
+ */
+export interface TekFamilyListing {
+  /** Canonical `pk:v1` of the tenant identity. */
+  tenantPrimaryKeyValue: string;
+  state: TekStateRow;
+  versions: TekFamilyVersionSummary[];
 }
 
 export interface YdbTekStoreDeps {
@@ -392,6 +419,115 @@ export class YdbTekStore {
     const result = (await query) as unknown as Record<string, unknown>[][];
     const rows = result[0] ?? [];
     return rows.length ? this.mapState(rows[0]) : null;
+  }
+
+  /**
+   * Read-only listing of every TEK family of one keyspace (status reports).
+   *
+   * Selects metadata columns only — never `wrapped_key` — so the result cannot
+   * leak key bytes. The scan is bounded by `limit` physical rows (default
+   * 1000, capped by the shared LIMIT semantics); a truncation is reported by
+   * the caller via the returned row count, not silently assumed complete.
+   */
+  async listTekFamilies(
+    descriptor: YdbTenantDescriptor,
+    options?: { limit?: number },
+  ): Promise<TekFamilyListing[]> {
+    const limit = resolveRetrieveLimit(options?.limit ?? 1000);
+    const columns = [
+      ...descriptor.primaryKey.map((component) => component.property),
+      TEK_VERSION_COLUMN,
+      'tek_id',
+      'status',
+      'mek_provider_id',
+      'mek_id',
+      'mek_version',
+      'data_provider_id',
+      'key_format_id',
+      'wrap_algorithm_id',
+      'current_version',
+      'latest_version',
+      'created_at',
+      'updated_at',
+      'disabled_at',
+    ];
+    const orderBy = [
+      ...descriptor.primaryKey.map((component) => component.property),
+      TEK_VERSION_COLUMN,
+    ]
+      .map(quoteIdentifier)
+      .join(', ');
+    const sql =
+      `SELECT ${columns.map(quoteIdentifier).join(', ')} ` +
+      `FROM ${quoteIdentifier(descriptor.keysTable)} ` +
+      `ORDER BY ${orderBy} LIMIT ${limit}`;
+    const result = (await this.executor([
+      sql,
+    ] as unknown as TemplateStringsArray)) as unknown as Record<
+      string,
+      unknown
+    >[][];
+    const rows = result[0] ?? [];
+
+    const families = new Map<
+      string,
+      { state?: TekStateRow; versions: TekFamilyVersionSummary[] }
+    >();
+    for (const row of rows) {
+      const values = descriptor.primaryKey.map(
+        (component) => row[component.property],
+      );
+      const key = JSON.stringify([
+        'pk:v1',
+        descriptor.primaryKey.map((component, index) => [
+          component.property,
+          component.type,
+          canonicalStoredValue(component.type, values[index]),
+        ]),
+      ]);
+      let family = families.get(key);
+      if (!family) {
+        family = { versions: [] };
+        families.set(key, family);
+      }
+      const version = toVersionString(row[TEK_VERSION_COLUMN]);
+      if (version === String(TEK_STATE_VERSION)) {
+        family.state = this.mapState(row);
+        continue;
+      }
+      family.versions.push({
+        version,
+        status: row.status === 'disabled' ? 'disabled' : 'enabled',
+        mekProviderId: String(row.mek_provider_id),
+        mekId: String(row.mek_id),
+        mekVersion: String(row.mek_version),
+        dataProviderId: String(row.data_provider_id),
+        keyFormatId: String(row.key_format_id),
+        ...(optionalString(row.wrap_algorithm_id) !== undefined
+          ? { wrapAlgorithmId: optionalString(row.wrap_algorithm_id) }
+          : {}),
+        createdAt: toDate(row.created_at),
+        ...(optionalDate(row.disabled_at) !== undefined
+          ? { disabledAt: optionalDate(row.disabled_at) }
+          : {}),
+      });
+    }
+
+    const listings: TekFamilyListing[] = [];
+    for (const [tenantPrimaryKeyValue, family] of families) {
+      if (!family.state) continue;
+      family.versions.sort((left, right) => {
+        const a = BigInt(left.version);
+        const b = BigInt(right.version);
+        return a < b ? -1 : a > b ? 1 : 0;
+      });
+      listings.push({
+        tenantPrimaryKeyValue,
+        state: family.state,
+        versions: family.versions,
+      });
+    }
+    return listings;
   }
 
   /** Reads one positive TEK version row without disabling checks. */
