@@ -16,8 +16,13 @@ import {
   ENVELOPE_COLUMN,
   ENVELOPE_SCHEME_COLUMN,
 } from '../envelope/columns.js';
+import type { YdbMasterKeyReference } from '../envelope/references.js';
 import type { YdbTenantKeyReference } from '../envelope/references.js';
-import type { YdbEnvelopeV1 } from '../envelope/types.js';
+import type {
+  YdbEnvelopeEek,
+  YdbEnvelopeFieldEntry,
+  YdbEnvelopeV1,
+} from '../envelope/types.js';
 import type { YdbEncryptionVerification } from './job-types.js';
 import {
   bindKeysetCursor,
@@ -68,6 +73,13 @@ export interface YdbEnvelopeVerificationIssue {
   detail?: string;
 }
 
+/** Full MEK reference used by `rewrapMek` verification. */
+export interface YdbEnvelopeMekExpectation {
+  providerId: string;
+  mekId: string;
+  mekVersion: string;
+}
+
 /** Reference expectations derived from the job target (contract I.7). */
 export interface YdbEnvelopeExpectation {
   /** Expected envelope mode of every row in the table. */
@@ -77,9 +89,12 @@ export interface YdbEnvelopeExpectation {
   tekVersion?: string;
   /** `rotateTek`: every TEK version must be at least this one. */
   minTekVersion?: string;
-  /** `rotateEek`: every envelope must reference exactly this EEK id. */
+  /** `rotateEek`: every envelope must reference exactly this EEK id/generation. */
   eekId?: string;
-  /** `rewrapMek`: every MEK-wrapped EEK must reference this provider. */
+  eekVersion?: string;
+  /** `rewrapMek`: compare the complete MEK reference (provider + id + version). */
+  mek?: YdbEnvelopeMekExpectation;
+  /** `rewrapMek` shorthand: provider-only comparison. */
   masterProviderId?: string;
   /** Rows without an envelope are issues (default true). */
   requireEnvelope?: boolean;
@@ -316,27 +331,9 @@ export function checkEnvelopeRow(
     if (eek && eek.wrapping.kind === 'tek') {
       checkReference(eek.wrapping.reference);
     }
-    if (expectation?.eekId !== undefined && eek?.id !== expectation.eekId) {
-      issues.push(
-        issue(
-          tableName,
-          pk,
-          'EEK_REFERENCE_MISMATCH',
-          `EEK id "${eek?.id ?? '(none)'}" does not match target "${expectation.eekId}"`,
-        ),
-      );
-    }
+    issues.push(...checkEekTarget(tableName, pk, eek, expectation));
     for (const [field, entry] of Object.entries(envelope.fields)) {
-      if (entry.key.kind !== 'eek' || entry.key.eekId !== eek?.id) {
-        issues.push(
-          issue(
-            tableName,
-            pk,
-            'FIELD_KEY_MISMATCH',
-            `field "${field}" does not reference the row EEK`,
-          ),
-        );
-      }
+      issues.push(...checkFieldEek(tableName, pk, field, entry, eek));
     }
   } else if (envelope.mode === 'per-tenant') {
     for (const [field, entry] of Object.entries(envelope.fields)) {
@@ -351,57 +348,23 @@ export function checkEnvelopeRow(
         );
         continue;
       }
-      try {
-        checkReference(entry.key.reference);
-      } catch (error) {
-        issues.push(
-          issue(
-            tableName,
-            pk,
-            'INVALID_KEY_REFERENCE',
-            error instanceof Error ? error.message : String(error),
-          ),
-        );
-      }
+      checkReference(entry.key.reference);
     }
   } else {
     const eek = envelope.eek;
     if (eek && eek.wrapping.kind === 'mek') {
-      if (
-        expectation?.masterProviderId !== undefined &&
-        eek.wrapping.reference.providerId !== expectation.masterProviderId
-      ) {
-        issues.push(
-          issue(
-            tableName,
-            pk,
-            'MEK_REFERENCE_MISMATCH',
-            `MEK provider "${eek.wrapping.reference.providerId}" does not match target "${expectation.masterProviderId}"`,
-          ),
-        );
-      }
-    }
-    if (expectation?.eekId !== undefined && eek?.id !== expectation.eekId) {
       issues.push(
-        issue(
+        ...checkMekReference(
           tableName,
           pk,
-          'EEK_REFERENCE_MISMATCH',
-          `EEK id "${eek?.id ?? '(none)'}" does not match target "${expectation.eekId}"`,
+          eek.wrapping.reference,
+          expectation,
         ),
       );
     }
+    issues.push(...checkEekTarget(tableName, pk, eek, expectation));
     for (const [field, entry] of Object.entries(envelope.fields)) {
-      if (entry.key.kind !== 'eek' || entry.key.eekId !== eek?.id) {
-        issues.push(
-          issue(
-            tableName,
-            pk,
-            'FIELD_KEY_MISMATCH',
-            `field "${field}" does not reference the row EEK`,
-          ),
-        );
-      }
+      issues.push(...checkFieldEek(tableName, pk, field, entry, eek));
     }
   }
 
@@ -422,6 +385,114 @@ export function checkEnvelopeRow(
   }
 
   return { issues, envelope };
+}
+
+/** EEK target comparison: id and generation when the job specifies them. */
+function checkEekTarget(
+  tableName: string,
+  pk: string,
+  eek: YdbEnvelopeEek | undefined,
+  expectation: YdbEnvelopeExpectation | undefined,
+): YdbEnvelopeVerificationIssue[] {
+  const found: YdbEnvelopeVerificationIssue[] = [];
+  if (expectation?.eekId !== undefined && eek?.id !== expectation.eekId) {
+    found.push(
+      issue(
+        tableName,
+        pk,
+        'EEK_REFERENCE_MISMATCH',
+        `EEK id "${eek?.id ?? '(none)'}" does not match target "${expectation.eekId}"`,
+      ),
+    );
+  }
+  if (
+    expectation?.eekVersion !== undefined &&
+    eek?.version !== expectation.eekVersion
+  ) {
+    found.push(
+      issue(
+        tableName,
+        pk,
+        'EEK_REFERENCE_MISMATCH',
+        `EEK version "${eek?.version ?? '(none)'}" does not match target "${expectation.eekVersion}"`,
+      ),
+    );
+  }
+  return found;
+}
+
+/** Every field key must name the row EEK **and** its generation. */
+function checkFieldEek(
+  tableName: string,
+  pk: string,
+  field: string,
+  entry: YdbEnvelopeFieldEntry,
+  eek: YdbEnvelopeEek | undefined,
+): YdbEnvelopeVerificationIssue[] {
+  if (entry.key.kind !== 'eek') {
+    return [
+      issue(
+        tableName,
+        pk,
+        'FIELD_KEY_MISMATCH',
+        `field "${field}" is not EEK-bound`,
+      ),
+    ];
+  }
+  if (entry.key.eekId !== eek?.id || entry.key.eekVersion !== eek?.version) {
+    return [
+      issue(
+        tableName,
+        pk,
+        'FIELD_KEY_MISMATCH',
+        `field "${field}" does not reference the row EEK generation`,
+      ),
+    ];
+  }
+  return [];
+}
+
+/**
+ * MEK target comparison: the complete reference when the job carries one
+ * (`rewrapMek`), otherwise the provider-only shorthand.
+ */
+function checkMekReference(
+  tableName: string,
+  pk: string,
+  reference: YdbMasterKeyReference,
+  expectation: YdbEnvelopeExpectation | undefined,
+): YdbEnvelopeVerificationIssue[] {
+  const found: YdbEnvelopeVerificationIssue[] = [];
+  const target = expectation?.mek;
+  if (target !== undefined) {
+    for (const field of ['providerId', 'mekId', 'mekVersion'] as const) {
+      if (reference[field] !== target[field]) {
+        found.push(
+          issue(
+            tableName,
+            pk,
+            'MEK_REFERENCE_MISMATCH',
+            `MEK ${field} "${reference[field]}" does not match target "${target[field]}"`,
+          ),
+        );
+      }
+    }
+    return found;
+  }
+  if (
+    expectation?.masterProviderId !== undefined &&
+    reference.providerId !== expectation.masterProviderId
+  ) {
+    found.push(
+      issue(
+        tableName,
+        pk,
+        'MEK_REFERENCE_MISMATCH',
+        `MEK provider "${reference.providerId}" does not match target "${expectation.masterProviderId}"`,
+      ),
+    );
+  }
+  return found;
 }
 
 function toBytes(value: unknown): Uint8Array | null {
@@ -658,12 +729,14 @@ export class YdbEnvelopeVerifier {
         });
         if (checked.issues.length === 0) {
           okRows += 1;
-        } else if (issues.length >= MAX_VERIFICATION_ISSUES) {
-          issuesTruncated = true;
         } else {
-          issues.push(
-            ...checked.issues.slice(0, MAX_VERIFICATION_ISSUES - issues.length),
-          );
+          // Set the truncation flag whenever ANY issue is dropped, even when
+          // this is the last row that produces issues.
+          const room = MAX_VERIFICATION_ISSUES - issues.length;
+          if (checked.issues.length > room) issuesTruncated = true;
+          if (room > 0) {
+            issues.push(...checked.issues.slice(0, room));
+          }
         }
       }
       if (page.done || page.rows.length === 0) {

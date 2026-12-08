@@ -42,16 +42,19 @@ const TEK_REFERENCE = {
 function fullEnvelope(options?: {
   tekVersion?: string;
   eekId?: string;
+  eekVersion?: string;
   fieldEekId?: string;
+  fieldEekVersion?: string;
 }): YdbEnvelopeV1 {
   const eekId = options?.eekId ?? 'eek-1';
+  const eekVersion = options?.eekVersion ?? '1';
   return {
     format: ENVELOPE_FORMAT,
     mode: 'full',
     tenant: { name: 'org', primaryKeyValue: TENANT_PK },
     eek: {
       id: eekId,
-      version: '1',
+      version: eekVersion,
       keyFormatId: 'ycforge.raw-aes-256:v1',
       wrappedKey: 'AAECAwQFBgcICQ==',
       wrapping: {
@@ -68,14 +71,16 @@ function fullEnvelope(options?: {
         key: {
           kind: 'eek',
           eekId: options?.fieldEekId ?? eekId,
-          eekVersion: '1',
+          eekVersion: options?.fieldEekVersion ?? eekVersion,
         },
       },
     },
   };
 }
 
-function perEntityEnvelope(mekProviderId = 'acme.mek:v1'): YdbEnvelopeV1 {
+function perEntityEnvelope(
+  mek: { providerId?: string; mekId?: string; mekVersion?: string } = {},
+): YdbEnvelopeV1 {
   return {
     format: ENVELOPE_FORMAT,
     mode: 'per-entity',
@@ -87,9 +92,9 @@ function perEntityEnvelope(mekProviderId = 'acme.mek:v1'): YdbEnvelopeV1 {
       wrapping: {
         kind: 'mek',
         reference: {
-          providerId: mekProviderId,
-          mekId: 'mek-1',
-          mekVersion: '1',
+          providerId: mek.providerId ?? 'acme.mek:v1',
+          mekId: mek.mekId ?? 'mek-1',
+          mekVersion: mek.mekVersion ?? '1',
         },
       },
     },
@@ -196,12 +201,73 @@ describe('checkEnvelopeRow (in-process envelope verification)', () => {
     ]);
   });
 
+  it('reports an EEK generation that does not match the target', () => {
+    const checked = checkEnvelopeRow({
+      tableName: 'orders',
+      pk: ROW_PK,
+      scheme: 'full',
+      envelopeBytes: encodeEnvelope(fullEnvelope()),
+      expectation: { eekId: 'eek-1', eekVersion: '2' },
+    });
+    expect(checked.issues).toEqual([
+      {
+        tableName: 'orders',
+        pk: ROW_PK,
+        code: 'EEK_REFERENCE_MISMATCH',
+        detail: 'EEK version "1" does not match target "2"',
+      },
+    ]);
+  });
+
+  it('reports a field that references another EEK generation', () => {
+    const checked = checkEnvelopeRow({
+      tableName: 'orders',
+      pk: ROW_PK,
+      scheme: 'full',
+      envelopeBytes: encodeEnvelope(fullEnvelope({ fieldEekVersion: '2' })),
+      expectation: {},
+    });
+    expect(checked.issues).toEqual([
+      {
+        tableName: 'orders',
+        pk: ROW_PK,
+        code: 'FIELD_KEY_MISMATCH',
+        detail: 'field "secret" does not reference the row EEK generation',
+      },
+    ]);
+  });
+
+  it('compares the complete MEK reference for rewrapMek targets', () => {
+    const checked = checkEnvelopeRow({
+      tableName: 'devices',
+      pk: ROW_PK,
+      scheme: 'per-entity',
+      envelopeBytes: encodeEnvelope(
+        perEntityEnvelope({ mekId: 'mek-old', mekVersion: '1' }),
+      ),
+      expectation: {
+        mek: {
+          providerId: 'acme.mek:v1',
+          mekId: 'mek-new',
+          mekVersion: '3',
+        },
+      },
+    });
+    expect(checked.issues.map((entry) => entry.detail)).toEqual([
+      'MEK mekId "mek-old" does not match target "mek-new"',
+      'MEK mekVersion "1" does not match target "3"',
+    ]);
+    expect(checked.issues.every((entry) => entry.code === 'MEK_REFERENCE_MISMATCH')).toBe(true);
+  });
+
   it('reports a MEK provider mismatch for per-entity envelopes', () => {
     const checked = checkEnvelopeRow({
       tableName: 'devices',
       pk: ROW_PK,
       scheme: 'per-entity',
-      envelopeBytes: encodeEnvelope(perEntityEnvelope('acme.mek-old:v1')),
+      envelopeBytes: encodeEnvelope(
+        perEntityEnvelope({ providerId: 'acme.mek-old:v1' }),
+      ),
       expectation: { masterProviderId: 'acme.mek:v1' },
     });
     expect(checked.issues).toEqual([
@@ -444,6 +510,43 @@ describe('YdbEnvelopeVerifier bounded keyset scan', () => {
     ]);
     expect(report.coverageLimitations).toContain(
       'Unregistered table "legacy_orders" is outside this proof.',
+    );
+  });
+
+  it('flags issue truncation even when the last row overflows the cap', async () => {
+    const rowFor = (index: number) => ({
+      id: `00000000-0000-4000-8000-${String(index).padStart(12, '0')}`,
+      _ydb_enc_scheme: 'per-tenant',
+      _ydb_envelope: encodeEnvelope(fullEnvelope({ tekVersion: '1' })),
+    });
+    // 333 rows × 3 issues = 999, then a final row with 3 issues: only one
+    // fits, so the truncation flag must be set even though the cap is hit on
+    // the last row of the scan.
+    const rows = Array.from({ length: 334 }, (_, index) => rowFor(index));
+    const db = createScriptedExecutor();
+    db.expect(/^SELECT/).returnsRows(...rows);
+
+    const verifier = new YdbEnvelopeVerifier({ executor: db.executor });
+    const report = await verifier.verify({
+      tables: [
+        {
+          ...ORDERS,
+          expectation: {
+            mode: 'full',
+            tekId: 'tek-other',
+            requireEnvelope: true,
+          },
+          encryptedFields: ['other'],
+        },
+      ],
+      batchSize: 500,
+    });
+
+    db.assertComplete();
+    expect(report.checkedRows).toBe(334);
+    expect(report.issues).toHaveLength(1000);
+    expect(report.coverageLimitations).toContain(
+      'Verification stopped recording issues after 1000; counters still reflect every scanned row.',
     );
   });
 
