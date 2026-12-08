@@ -7,3 +7,16 @@
  * re-exported here; import contracts from `@ycforge/ydb-orm` directly.
  */
 export type { LocalProviderWarningSink } from './warning.js';
+
+export {
+  LocalRawMasterKeyProvider,
+  LOCAL_RAW_MASTER_ALGORITHM_ID,
+} from './local-raw-master-key.provider.js';
+export type { LocalRawMasterKeyProviderOptions } from './local-raw-master-key.provider.js';
+
+export {
+  LocalAesGcmDataCryptoProvider,
+  DEFAULT_LOCAL_KEY_FORMAT_ID,
+  LOCAL_AES_GCM_ALGORITHM_ID,
+} from './local-aes-gcm-data.provider.js';
+export type { LocalAesGcmDataCryptoProviderOptions } from './local-aes-gcm-data.provider.js';
