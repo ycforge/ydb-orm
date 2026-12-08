@@ -16,7 +16,7 @@ import {
   parseCanonicalJson,
   type CanonicalJsonValue,
 } from '../envelope/canonical-json.js';
-import type { YdbAuditStore } from '../keys/audit-store.js';
+import type { YdbAuditEvent, YdbAuditStore } from '../keys/audit-store.js';
 import type {
   YdbEncryptionJobKind,
   YdbEncryptionJobState,
@@ -675,25 +675,14 @@ export class YdbJobStore {
 
   private async auditJob(
     executor: YdbExecutor,
-    operation:
-      'job.created' | 'job.completed' | 'job.failed' | 'job.leases-reset',
-    row: { jobId: string; kind?: string; keyspace?: string; actor?: string },
-    details: Record<string, unknown>,
+    event: YdbAuditEvent,
     signal?: AbortSignal,
   ): Promise<void> {
     if (!this.audit) return;
-    await this.audit.append(
-      {
-        operation,
-        ...(row.keyspace !== undefined ? { keyspace: row.keyspace } : {}),
-        actor: row.actor ?? `job:${row.jobId}`,
-        details,
-      },
-      {
-        trx: executor,
-        ...(signal !== undefined ? { signal } : {}),
-      },
-    );
+    await this.audit.append(event, {
+      trx: executor,
+      ...(signal !== undefined ? { signal } : {}),
+    });
   }
 
   /**
@@ -740,7 +729,13 @@ export class YdbJobStore {
           if (existing) return { row: existing, created: false };
         }
         await this.insertRow(trx, row);
-        await this.auditJob(trx, 'job.created', row, { kind: row.kind });
+        await this.auditJob(trx, {
+          operation: 'job.created',
+          jobId: row.jobId,
+          kind: row.kind,
+          ...(row.keyspace !== undefined ? { keyspace: row.keyspace } : {}),
+          actor: `job:${row.jobId}`,
+        });
         return { row, created: true };
       }, input.signal);
     } catch (error) {
@@ -1103,9 +1098,10 @@ export class YdbJobStore {
       }
       await this.auditJob(
         trx,
-        'job.completed',
-        { jobId: input.jobId },
         {
+          operation: 'job.completed',
+          jobId: input.jobId,
+          actor: `job:${input.jobId}`,
           ...(input.checkpoint !== undefined
             ? { checkpoint: input.checkpoint }
             : {}),
@@ -1155,9 +1151,12 @@ export class YdbJobStore {
       }
       await this.auditJob(
         trx,
-        'job.failed',
-        { jobId: input.jobId },
-        { errorCode: sanitized.code },
+        {
+          operation: 'job.failed',
+          jobId: input.jobId,
+          actor: `job:${input.jobId}`,
+          errorCode: sanitized.code,
+        },
         input.signal,
       );
     }, input.signal);
@@ -1189,14 +1188,11 @@ export class YdbJobStore {
       query.parameter('updated_at', mapToYdb('Timestamp', now));
       const result = (await query) as unknown as Record<string, unknown>[][];
       const resetJobs = (result[0] ?? []).length;
-      await this.auditJob(
-        trx,
-        'job.leases-reset',
-        { jobId: 'all', actor: 'sdk:resetJobLeasesAfterRestore' },
-        {
-          resetJobs,
-        },
-      );
+      await this.auditJob(trx, {
+        operation: 'job.leases-reset',
+        actor: 'sdk:resetJobLeasesAfterRestore',
+        resetJobs,
+      });
       return { jobTable: this.tableName, resetJobs };
     });
   }

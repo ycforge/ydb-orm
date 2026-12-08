@@ -6,10 +6,7 @@ import {
   buildJobDedupeKey,
   sanitizeJobError,
 } from '../src/encryption/jobs/job-store.js';
-import {
-  YdbAuditStore,
-  sanitizeAuditDetails,
-} from '../src/encryption/keys/audit-store.js';
+import { YdbAuditStore } from '../src/encryption/keys/audit-store.js';
 import { YdbJobRunner } from '../src/encryption/jobs/job-runner.js';
 import type { YdbJobRunHandler } from '../src/encryption/jobs/job-runner.js';
 import { createScriptedExecutor } from './helpers/ydb-mock.js';
@@ -782,12 +779,76 @@ describe('append-only audit (contract E.3)', () => {
     expect(value(insert.params.details)).toBe('{"kind":"rotateEek"}');
   });
 
-  it('rejects non-canonical details instead of silently rereading them', () => {
-    expect(sanitizeAuditDetails('{"b":1,"a":2}')).toBe('{"a":2,"b":1}');
-    expect(sanitizeAuditDetails(undefined)).toBeNull();
-    expect(() => sanitizeAuditDetails('{not json')).toThrow(
-      'ENCRYPTION_JOB_STATE_INVALID',
-    );
+  it('rejects arbitrary detail fields on an audit event', async () => {
+    const db = createScriptedExecutor();
+    const audit = new YdbAuditStore({
+      executor: db.executor,
+      now: () => NOW,
+      generateId: () => 'audit-1',
+    });
+
+    await expect(
+      audit.append({
+        operation: 'job.created',
+        jobId: 'job-1',
+        kind: 'rotateEek',
+        actor: 'job:job-1',
+        // A caller cannot smuggle free-form data into `details`.
+        plaintext: 'super-secret-value',
+      } as never),
+    ).rejects.toMatchObject({ code: 'ENCRYPTION_JOB_STATE_INVALID' });
+    expect(db.calls).toHaveLength(0);
+  });
+
+  it('rejects an error code that is not part of the taxonomy', async () => {
+    const db = createScriptedExecutor();
+    const audit = new YdbAuditStore({ executor: db.executor });
+    await expect(
+      audit.append({
+        operation: 'job.failed',
+        jobId: 'job-1',
+        actor: 'job:job-1',
+        errorCode: 'super-secret-value',
+      }),
+    ).rejects.toMatchObject({ code: 'ENCRYPTION_JOB_STATE_INVALID' });
+    expect(db.calls).toHaveLength(0);
+  });
+
+  it('builds details only from the allowlisted event fields', async () => {
+    const db = createScriptedExecutor();
+    const audit = new YdbAuditStore({
+      executor: db.executor,
+      now: () => NOW,
+      generateId: () => 'audit-1',
+    });
+    db.expect(/^INSERT INTO `ydb_encryption_audit`/).returnsRows();
+    db.expect(/^INSERT INTO `ydb_encryption_audit`/).returnsRows();
+    db.expect(/^INSERT INTO `ydb_encryption_audit`/).returnsRows();
+
+    await audit.append({
+      operation: 'job.completed',
+      jobId: 'job-1',
+      actor: 'job:job-1',
+      checkpoint: CHECKPOINT,
+    });
+    await audit.append({
+      operation: 'job.failed',
+      jobId: 'job-1',
+      actor: 'job:job-1',
+      errorCode: 'ENCRYPTION_JOB_LEASE_LOST',
+    });
+    await audit.append({
+      operation: 'job.leases-reset',
+      actor: 'sdk:resetJobLeasesAfterRestore',
+      resetJobs: 2,
+    });
+
+    db.assertComplete();
+    expect(db.calls.map((call) => value(call.params.details))).toEqual([
+      `{"checkpoint":${JSON.stringify(CHECKPOINT)}}`,
+      '{"errorCode":"ENCRYPTION_JOB_LEASE_LOST"}',
+      '{"resetJobs":2}',
+    ]);
   });
 });
 

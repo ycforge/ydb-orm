@@ -14,15 +14,15 @@ import { DEFAULT_ENCRYPTION_AUDIT_TABLE } from '../config/ydb-encryption-options
  *
  * The ORM has exactly one way to write the audit table: `append()`. There is
  * no update or delete path, so audit rows are immutable by construction.
- * `details` is canonical JSON of operational metadata (job id, strategy,
- * counts, transitions) and MUST NOT contain key bytes, wrapped key bytes or
- * plaintext field values — callers pass only public identifiers.
+ *
+ * `details` is NOT caller-supplied JSON: every event is a member of a closed
+ * union and its details object is built here from allowlisted, type-checked
+ * fields only. Arbitrary extra keys are rejected, so a caller cannot smuggle
+ * plaintext, key bytes or wrapped bytes into the audit trail.
  */
 
-/** One audit record before it gets an id and a timestamp. */
-export interface YdbAuditAppendInput {
-  /** `tek.create|tek.rotate|tek.disable|tek.enable|tek.destroy|mek.rewrap|eek.rotate|tenant.move|job.*`. */
-  operation: string;
+/** Fields shared by every audit event (all are public metadata). */
+export interface YdbAuditEventBase {
   keyspace?: string;
   tenantPk?: string;
   tekId?: string;
@@ -30,9 +30,32 @@ export interface YdbAuditAppendInput {
   tekVersion?: string;
   /** `cli:<command>` | `sdk:<method>` | `job:<jobId>`. */
   actor: string;
-  /** Canonical JSON details; an unknown shape is rejected, not stringified. */
-  details?: string | Record<string, unknown>;
 }
+
+/**
+ * Closed audit-event union. Extend it (with an explicit details builder) when
+ * a new operation needs auditing — never add a free-form `details` field.
+ */
+export type YdbAuditEvent =
+  | (YdbAuditEventBase & {
+      operation: 'job.created';
+      jobId: string;
+      kind: string;
+    })
+  | (YdbAuditEventBase & {
+      operation: 'job.completed';
+      jobId: string;
+      checkpoint?: string;
+    })
+  | (YdbAuditEventBase & {
+      operation: 'job.failed';
+      jobId: string;
+      errorCode: string;
+    })
+  | (YdbAuditEventBase & {
+      operation: 'job.leases-reset';
+      resetJobs: number;
+    });
 
 export interface YdbAuditStoreDeps {
   /** Executor used for standalone appends; a caller transaction overrides it. */
@@ -44,27 +67,136 @@ export interface YdbAuditStoreDeps {
 }
 
 const OPERATION_PATTERN = /^[a-z][a-z0-9]*(?:[.-][a-z0-9]+)*$/;
+const JOB_KIND_PATTERN = /^[A-Za-z][A-Za-z0-9]{0,63}$/;
+const ERROR_CODE_PATTERN = /^(?:ENCRYPTION|CRYPTO)_[A-Z0-9_]{1,96}$/;
 const INT64_MAX = 9223372036854775807n;
+
+const EVENT_KEYS: Record<YdbAuditEvent['operation'], readonly string[]> = {
+  'job.created': [
+    'operation',
+    'jobId',
+    'kind',
+    'keyspace',
+    'tenantPk',
+    'tekId',
+    'tekVersion',
+    'actor',
+  ],
+  'job.completed': [
+    'operation',
+    'jobId',
+    'checkpoint',
+    'keyspace',
+    'tenantPk',
+    'tekId',
+    'tekVersion',
+    'actor',
+  ],
+  'job.failed': [
+    'operation',
+    'jobId',
+    'errorCode',
+    'keyspace',
+    'tenantPk',
+    'tekId',
+    'tekVersion',
+    'actor',
+  ],
+  'job.leases-reset': [
+    'operation',
+    'resetJobs',
+    'keyspace',
+    'tenantPk',
+    'tekId',
+    'tekVersion',
+    'actor',
+  ],
+};
 
 function fail(detail: string): never {
   throw new YdbEncryptionError('ENCRYPTION_JOB_STATE_INVALID', detail);
 }
 
-/** Sanitizes `details` into canonical JSON (no plaintext, no key bytes). */
-export function sanitizeAuditDetails(
-  details: string | Record<string, unknown> | undefined,
-): string | null {
-  if (details === undefined) return null;
-  if (typeof details === 'string') {
-    let parsed: ReturnType<typeof parseCanonicalJson>;
-    try {
-      parsed = parseCanonicalJson(details);
-    } catch {
-      return fail('audit details must be canonical JSON');
-    }
-    return canonicalJson(parsed);
+function requireString(
+  value: unknown,
+  what: string,
+  maxLength: number,
+): string {
+  if (typeof value !== 'string' || value.length === 0) {
+    fail(`audit ${what} must be a non-empty string`);
   }
-  return canonicalJson(details as Parameters<typeof canonicalJson>[0]);
+  if (value.length > maxLength) {
+    fail(`audit ${what} exceeds ${maxLength} characters`);
+  }
+  return value;
+}
+
+/**
+ * Builds the canonical details object of one event from its allowlisted
+ * fields. Only this function shapes `details`; there is no arbitrary JSON path.
+ */
+export function buildAuditDetails(event: YdbAuditEvent): string | null {
+  switch (event.operation) {
+    case 'job.created':
+      return canonicalJson({
+        kind: requireString(event.kind, 'kind', 64),
+      });
+    case 'job.completed':
+      if (event.checkpoint === undefined) return null;
+      return canonicalJson({
+        checkpoint: requireCheckpoint(event.checkpoint),
+      });
+    case 'job.failed':
+      return canonicalJson({
+        errorCode: requireErrorCode(event.errorCode),
+      });
+    case 'job.leases-reset':
+      if (!Number.isInteger(event.resetJobs) || event.resetJobs < 0) {
+        fail('audit resetJobs must be a non-negative integer');
+      }
+      return canonicalJson({ resetJobs: event.resetJobs });
+  }
+}
+
+function requireCheckpoint(checkpoint: string): string {
+  let parsed: ReturnType<typeof parseCanonicalJson>;
+  try {
+    parsed = parseCanonicalJson(checkpoint);
+  } catch {
+    return fail('audit checkpoint must be canonical JSON');
+  }
+  if (
+    !Array.isArray(parsed) ||
+    parsed.length !== 2 ||
+    parsed[0] !== 'pk:v1' ||
+    !Array.isArray(parsed[1]) ||
+    parsed[1].length === 0 ||
+    canonicalJson(parsed) !== checkpoint
+  ) {
+    return fail('audit checkpoint must be a canonical pk:v1 tuple');
+  }
+  if (checkpoint.length > 4096) {
+    return fail('audit checkpoint exceeds 4096 characters');
+  }
+  return checkpoint;
+}
+
+function requireErrorCode(code: string): string {
+  if (typeof code !== 'string' || !ERROR_CODE_PATTERN.test(code)) {
+    return fail('audit errorCode must be a taxonomy error code');
+  }
+  return code;
+}
+
+function assertAllowedKeys(event: YdbAuditEvent): void {
+  const allowed = new Set(EVENT_KEYS[event.operation]);
+  for (const key of Object.keys(event)) {
+    if (!allowed.has(key)) {
+      fail(
+        `audit event "${event.operation}" does not allow the "${key}" field`,
+      );
+    }
+  }
 }
 
 export class YdbAuditStore {
@@ -82,32 +214,36 @@ export class YdbAuditStore {
 
   /** Appends one immutable audit row; returns its id. */
   async append(
-    input: YdbAuditAppendInput,
+    event: YdbAuditEvent,
     options?: { trx?: YdbExecutor; signal?: AbortSignal },
   ): Promise<string> {
     if (
-      typeof input.operation !== 'string' ||
-      !OPERATION_PATTERN.test(input.operation)
+      typeof event.operation !== 'string' ||
+      !OPERATION_PATTERN.test(event.operation) ||
+      !(event.operation in EVENT_KEYS)
     ) {
       fail(
-        `audit operation ${JSON.stringify(input.operation)} is not a valid operation name`,
+        `audit operation ${JSON.stringify((event as { operation?: unknown }).operation)} is not supported`,
       );
     }
-    if (typeof input.actor !== 'string' || input.actor.length === 0) {
-      fail('audit actor must be a non-empty string');
+    assertAllowedKeys(event);
+    const actor = requireString(event.actor, 'actor', 256);
+    const jobId = (event as { jobId?: unknown }).jobId;
+    if (jobId !== undefined) {
+      requireString(jobId, 'jobId', 128);
     }
     let tekVersion: string | null = null;
-    if (input.tekVersion !== undefined) {
+    if (event.tekVersion !== undefined) {
       if (
-        typeof input.tekVersion !== 'string' ||
-        !/^[1-9][0-9]*$/.test(input.tekVersion) ||
-        BigInt(input.tekVersion) > INT64_MAX
+        typeof event.tekVersion !== 'string' ||
+        !/^[1-9][0-9]*$/.test(event.tekVersion) ||
+        BigInt(event.tekVersion) > INT64_MAX
       ) {
         fail('audit tekVersion must be a canonical positive Int64 string');
       }
-      tekVersion = input.tekVersion;
+      tekVersion = event.tekVersion;
     }
-    const details = sanitizeAuditDetails(input.details);
+    const details = buildAuditDetails(event);
     const auditId = this.generateId();
     const at = this.now();
 
@@ -118,12 +254,12 @@ export class YdbAuditStore {
     const executor = options?.trx ?? this.executor;
     const query: YdbQuery = executor([sql] as unknown as TemplateStringsArray);
     query.parameter('audit_id', mapToYdb('Utf8', auditId));
-    query.parameter('operation', mapToYdb('Utf8', input.operation));
-    query.parameter('keyspace', mapToYdb('Utf8', input.keyspace ?? null));
-    query.parameter('tenant_pk', mapToYdb('Utf8', input.tenantPk ?? null));
-    query.parameter('tek_id', mapToYdb('Utf8', input.tekId ?? null));
+    query.parameter('operation', mapToYdb('Utf8', event.operation));
+    query.parameter('keyspace', mapToYdb('Utf8', event.keyspace ?? null));
+    query.parameter('tenant_pk', mapToYdb('Utf8', event.tenantPk ?? null));
+    query.parameter('tek_id', mapToYdb('Utf8', event.tekId ?? null));
     query.parameter('tek_version', mapToYdb('Int64', tekVersion));
-    query.parameter('actor', mapToYdb('Utf8', input.actor));
+    query.parameter('actor', mapToYdb('Utf8', actor));
     query.parameter('at', mapToYdb('Timestamp', at));
     query.parameter('details', mapToYdb('Utf8', details));
     if (options?.signal) {
