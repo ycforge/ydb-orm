@@ -308,6 +308,41 @@ export type {
   YdbEnvelopeTenant,
   YdbEnvelopeV1,
 } from './encryption/envelope/types.js';
+export {
+  ENCRYPTION_COLUMN_PREFIX,
+  ENVELOPE_COLUMN,
+  ENVELOPE_SCHEME_COLUMN,
+  isEncryptionSyntheticColumn,
+  isReservedEncryptionColumn,
+} from './encryption/envelope/columns.js';
+export {
+  MAX_ENVELOPE_BYTES,
+  canonicalJson,
+  parseCanonicalJson,
+} from './encryption/envelope/canonical-json.js';
+export type { CanonicalJsonValue } from './encryption/envelope/canonical-json.js';
+export {
+  decodeBase64,
+  decodeEnvelope,
+  encodeBase64,
+  encodeEnvelope,
+} from './encryption/envelope/codec.js';
+export type { YdbEnvelopeDecodeOptions } from './encryption/envelope/codec.js';
+export {
+  ENCRYPTION_BINDING_VERSION,
+  encodeBindingComponents,
+  encodeEekParentReference,
+  encodeEekWrapBinding,
+  encodeFieldBinding,
+  encodeTekWrapBinding,
+} from './encryption/envelope/binding.js';
+export type {
+  YdbEekWrapBindingInput,
+  YdbEekWrapParent,
+  YdbFieldBindingInput,
+  YdbFieldBindingKey,
+  YdbTekWrapBindingInput,
+} from './encryption/envelope/binding.js';
 export { RETIRED_EEK_FORMAT } from './encryption/escrow/retired-eek.js';
 export type {
   YdbRetiredEekRecord,
