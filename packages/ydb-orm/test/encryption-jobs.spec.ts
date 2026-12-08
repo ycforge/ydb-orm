@@ -1,0 +1,849 @@
+import 'reflect-metadata';
+import { describe, expect, it, jest } from '@jest/globals';
+import { YdbEncryptionError } from '../src/index.js';
+import {
+  YdbJobStore,
+  buildJobDedupeKey,
+  sanitizeJobError,
+} from '../src/encryption/jobs/job-store.js';
+import {
+  YdbAuditStore,
+  sanitizeAuditDetails,
+} from '../src/encryption/keys/audit-store.js';
+import { YdbJobRunner } from '../src/encryption/jobs/job-runner.js';
+import type { YdbJobRunHandler } from '../src/encryption/jobs/job-runner.js';
+import { createScriptedExecutor } from './helpers/ydb-mock.js';
+import {
+  abortedTransactionError,
+  unavailableError,
+} from './helpers/ydb-responses.js';
+
+const NOW = new Date('2026-12-08T00:00:00.000Z');
+const TENANT_PK = `["pk:v1",[["id","Uuid","0b6c2b0e-6d1c-4f07-9b2f-2f4b7a1c3d55"]]]`;
+const CHECKPOINT = `["pk:v1",[["id","Uuid","5e9d0693-5aa5-4c21-a511-b4de4cf20960"]]]`;
+
+const SELECT_JOB = /^SELECT `job_id`, `kind`, `state`, `entity_name`/;
+const INSERT_JOB = /^INSERT INTO `ydb_encryption_jobs`/;
+const CLAIM_UPDATE =
+  /^UPDATE `ydb_encryption_jobs` SET lease_owner = \$lease_owner, lease_expires_at = \$lease_expires_at, fencing_token = \$fencing_token/;
+const BATCH_UPDATE =
+  /^UPDATE `ydb_encryption_jobs` SET checkpoint = \$checkpoint, lease_expires_at/;
+const COMPLETE_UPDATE =
+  /^UPDATE `ydb_encryption_jobs` SET (checkpoint = \$checkpoint, )?state = \$state, completed_at = \$completed_at/;
+const FAIL_UPDATE =
+  /^UPDATE `ydb_encryption_jobs` SET state = \$state, error_code = \$error_code/;
+
+/** Static heartbeat timers: tests never wait for a real interval. */
+const silentTimers = {
+  setInterval: () => 'handle',
+  clearInterval: () => undefined,
+};
+
+function value(param: unknown): unknown {
+  return (param as { value?: unknown }).value;
+}
+
+function item(param: unknown): unknown {
+  return (param as { item?: unknown }).item;
+}
+
+function jobRow(
+  overrides: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return {
+    job_id: 'job-1',
+    kind: 'rotateTek',
+    state: 'pending',
+    entity_name: null,
+    table_name: null,
+    keyspace: 'org',
+    tenant_pk: TENANT_PK,
+    strategy: 'reencrypt-data',
+    target_ref: null,
+    checkpoint: null,
+    lease_owner: null,
+    lease_expires_at: null,
+    fencing_token: 0n,
+    dedupe_key: null,
+    error_code: null,
+    error_message: null,
+    created_at: NOW,
+    updated_at: NOW,
+    completed_at: null,
+    manifest: null,
+    ...overrides,
+  };
+}
+
+function createStore(db = createScriptedExecutor()) {
+  const store = new YdbJobStore({
+    executor: db.executor,
+    generateId: () => 'job-1',
+    now: () => NOW,
+  });
+  return { db, store };
+}
+
+describe('YdbJobStore.createJob', () => {
+  it('registers a pending job with an exact Int64 fencing token and canonical dedupe key', async () => {
+    const { db, store } = createStore();
+    db.expect(SELECT_JOB).inTransaction().returnsRows();
+    db.expect(INSERT_JOB).inTransaction().returnsRows();
+
+    const result = await store.createJob({
+      kind: 'rotateTek',
+      keyspace: 'org',
+      tenantPk: TENANT_PK,
+      strategy: 'reencrypt-data',
+      targetRef: {
+        keyspace: 'org',
+        tenantPk: TENANT_PK,
+        tekId: 'tek-1',
+        newVersion: '2',
+        strategy: 'reencrypt-data',
+      },
+    });
+
+    db.assertComplete();
+    expect(result.created).toBe(true);
+    expect(result.row).toMatchObject({
+      jobId: 'job-1',
+      kind: 'rotateTek',
+      state: 'pending',
+      keyspace: 'org',
+      tenantPk: TENANT_PK,
+      strategy: 'reencrypt-data',
+      fencingToken: '0',
+    });
+    expect(db.transactionOptions).toEqual([
+      { isolation: 'serializableReadWrite' },
+    ]);
+    expect(db.transactionEvents.map((event) => event.type)).toEqual([
+      'begin',
+      'commit',
+    ]);
+
+    const insert = db.calls.find((call) => INSERT_JOB.test(call.sql))!;
+    expect(insert.scope).toContain('trx');
+    expect(insert.sql).toContain(
+      '(`job_id`, `kind`, `state`, `entity_name`, `table_name`, `keyspace`, `tenant_pk`, `strategy`, `target_ref`, `checkpoint`, `lease_owner`, `lease_expires_at`, `fencing_token`, `dedupe_key`, `error_code`, `error_message`, `created_at`, `updated_at`, `completed_at`, `manifest`)',
+    );
+    expect(value(insert.params.state)).toBe('pending');
+    expect(value(insert.params.fencing_token)).toBe(0n);
+    expect(value(insert.params.job_id)).toBe('job-1');
+    expect(value(insert.params.dedupe_key)).toBe(
+      buildJobDedupeKey({
+        kind: 'rotateTek',
+        keyspace: 'org',
+        tenantPk: TENANT_PK,
+        strategy: 'reencrypt-data',
+      }),
+    );
+    expect(value(insert.params.dedupe_key)).toBe(
+      `["rotateTek","org",${JSON.stringify(TENANT_PK)},null,"reencrypt-data"]`,
+    );
+    // target_ref is canonical JSON (deterministic key order, no whitespace).
+    expect(value(insert.params.target_ref)).toBe(
+      `{"keyspace":"org","newVersion":"2","strategy":"reencrypt-data","tekId":"tek-1","tenantPk":${JSON.stringify(TENANT_PK)}}`,
+    );
+    expect(item(insert.params.lease_owner)).toBeNull();
+    expect(item(insert.params.checkpoint)).toBeNull();
+  });
+
+  it('returns the existing pending/running job instead of duplicating it', async () => {
+    const { db, store } = createStore();
+    db.expect(SELECT_JOB)
+      .inTransaction()
+      .returnsRows(jobRow({ job_id: 'job-existing', state: 'running' }));
+
+    const result = await store.createJob({
+      kind: 'rotateTek',
+      keyspace: 'org',
+      tenantPk: TENANT_PK,
+      strategy: 'reencrypt-data',
+    });
+
+    db.assertComplete();
+    expect(result.created).toBe(false);
+    expect(result.row.jobId).toBe('job-existing');
+    expect(db.calls.some((call) => INSERT_JOB.test(call.sql))).toBe(false);
+    // Completed/failed jobs are never deduped: the lookup is state-scoped.
+    const lookup = db.calls[0];
+    expect(lookup.sql).toContain('state IN ($state_pending, $state_running)');
+    expect(value(lookup.params.state_pending)).toBe('pending');
+    expect(value(lookup.params.state_running)).toBe('running');
+  });
+
+  it('skips the dedupe lookup when dedupe is disabled', async () => {
+    const { db, store } = createStore();
+    db.expect(INSERT_JOB).inTransaction().returnsRows();
+
+    const result = await store.createJob({
+      kind: 'moveTenant',
+      tableName: 'orders',
+      dedupe: false,
+    });
+
+    db.assertComplete();
+    expect(result.created).toBe(true);
+    expect(db.calls).toHaveLength(1);
+  });
+
+  it('reconciles a lost serializable create race by reading the winner', async () => {
+    const { db, store } = createStore();
+    db.expect(SELECT_JOB).inTransaction().throws(abortedTransactionError());
+    db.expect(SELECT_JOB)
+      .outsideTransaction()
+      .returnsRows(jobRow({ job_id: 'job-winner', state: 'pending' }));
+
+    const result = await store.createJob({
+      kind: 'rewrapMek',
+      keyspace: 'org',
+    });
+
+    db.assertComplete();
+    expect(result.created).toBe(false);
+    expect(result.row.jobId).toBe('job-winner');
+    expect(db.transactionEvents.map((event) => event.type)).toEqual([
+      'begin',
+      'rollback',
+    ]);
+  });
+});
+
+describe('YdbJobStore kind/strategy validation (contract I.1)', () => {
+  it.each([
+    ['rotateTek without strategy', { kind: 'rotateTek' }],
+    [
+      'rotateTek with an unknown strategy',
+      { kind: 'rotateTek', strategy: 'bogus' as never },
+    ],
+    [
+      'moveTenant with a strategy',
+      { kind: 'moveTenant', strategy: 'reencrypt-data' as never },
+    ],
+    ['an unknown kind', { kind: 'nope' }],
+  ])('rejects %s with ENCRYPTION_JOB_STATE_INVALID', async (_label, input) => {
+    const { db, store } = createStore();
+    await expect(store.createJob(input as never)).rejects.toMatchObject({
+      code: 'ENCRYPTION_JOB_STATE_INVALID',
+    });
+    // Rejected before any SQL: no job row, no key version.
+    expect(db.calls).toHaveLength(0);
+  });
+});
+
+describe('YdbJobStore state machine', () => {
+  it('claims a pending job, incrementing the fencing token exactly once', async () => {
+    const { db, store } = createStore();
+    db.expect(SELECT_JOB).inTransaction().returnsRows(jobRow());
+    db.expect(CLAIM_UPDATE).inTransaction().returnsRows({ fencing_token: 1n });
+
+    const lease = await store.claim({
+      jobId: 'job-1',
+      owner: 'worker-1',
+      leaseMs: 60_000,
+    });
+
+    db.assertComplete();
+    expect(lease.fencingToken).toBe('1');
+    expect(lease.row.state).toBe('running');
+    expect(lease.row.leaseOwner).toBe('worker-1');
+    expect(lease.leaseExpiresAt.toISOString()).toBe(
+      new Date(NOW.getTime() + 60_000).toISOString(),
+    );
+
+    const update = db.calls.find((call) => CLAIM_UPDATE.test(call.sql))!;
+    expect(value(update.params.lease_owner)).toBe('worker-1');
+    expect(value(update.params.fencing_token)).toBe(1n);
+    expect(value(update.params.expected_token)).toBe(0n);
+    expect(value(update.params.expected_state)).toBe('pending');
+    expect(value(update.params.state)).toBe('running');
+    expect(
+      (update.params.lease_expires_at as { constructor: { name: string } })
+        .constructor.name,
+    ).toBe('Timestamp');
+    // A claim clears the previous terminal markers of a resumed job.
+    expect(update.sql).toContain('completed_at = NULL');
+    expect(update.sql).toContain('error_code = NULL');
+  });
+
+  it('rejects a claim of a completed job', async () => {
+    const { db, store } = createStore();
+    db.expect(SELECT_JOB)
+      .inTransaction()
+      .returnsRows(jobRow({ state: 'completed', fencing_token: 3n }));
+
+    await expect(
+      store.claim({ jobId: 'job-1', owner: 'worker-1' }),
+    ).rejects.toMatchObject({ code: 'ENCRYPTION_JOB_STATE_INVALID' });
+    db.assertComplete();
+    expect(db.calls).toHaveLength(1);
+  });
+
+  it('rejects a claim while another worker holds a live lease', async () => {
+    const { db, store } = createStore();
+    db.expect(SELECT_JOB)
+      .inTransaction()
+      .returnsRows(
+        jobRow({
+          state: 'running',
+          lease_owner: 'worker-old',
+          lease_expires_at: new Date(NOW.getTime() + 30_000),
+          fencing_token: 1n,
+        }),
+      );
+
+    await expect(
+      store.claim({ jobId: 'job-1', owner: 'worker-new', leaseMs: 60_000 }),
+    ).rejects.toMatchObject({ code: 'ENCRYPTION_JOB_LEASE_LOST' });
+    db.assertComplete();
+  });
+
+  it('re-claims a running job whose lease expired', async () => {
+    const { db, store } = createStore();
+    db.expect(SELECT_JOB)
+      .inTransaction()
+      .returnsRows(
+        jobRow({
+          state: 'running',
+          lease_owner: 'worker-old',
+          lease_expires_at: new Date(NOW.getTime() - 1_000),
+          fencing_token: 1n,
+        }),
+      );
+    db.expect(CLAIM_UPDATE).inTransaction().returnsRows({ fencing_token: 2n });
+
+    const lease = await store.claim({ jobId: 'job-1', owner: 'worker-new' });
+
+    db.assertComplete();
+    expect(lease.fencingToken).toBe('2');
+    const update = db.calls.find((call) => CLAIM_UPDATE.test(call.sql))!;
+    expect(value(update.params.expected_token)).toBe(1n);
+  });
+
+  it('completes a running job and clears the lease and any error', async () => {
+    const { db, store } = createStore();
+    db.expect(COMPLETE_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
+
+    await store.complete({
+      jobId: 'job-1',
+      owner: 'worker-1',
+      fencingToken: '1',
+      checkpoint: CHECKPOINT,
+    });
+
+    db.assertComplete();
+    const update = db.calls[0];
+    expect(update.sql).toContain('checkpoint = $checkpoint');
+    expect(update.sql).toContain('state = $state');
+    expect(update.sql).toContain('lease_owner = NULL');
+    expect(update.sql).toContain('lease_expires_at = NULL');
+    expect(update.sql).toContain('error_code = NULL');
+    expect(update.sql).toContain(
+      'WHERE job_id = $job_id AND lease_owner = $lease_owner AND fencing_token = $fencing_token AND state = $expected_state',
+    );
+    expect(value(update.params.state)).toBe('completed');
+    expect(value(update.params.checkpoint)).toBe(CHECKPOINT);
+    expect(value(update.params.fencing_token)).toBe(1n);
+  });
+
+  it('sanitizes a failure into a flattened, 500-character message', async () => {
+    const { db, store } = createStore();
+    db.expect(FAIL_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
+
+    const long = `${'x'.repeat(700)}\nsecond line\u0000`;
+    await store.fail({
+      jobId: 'job-1',
+      owner: 'worker-1',
+      fencingToken: '1',
+      error: new Error(long),
+    });
+
+    db.assertComplete();
+    const update = db.calls[0];
+    const message = value(update.params.error_message) as string;
+    expect(message).toHaveLength(500);
+    expect(message).not.toContain('\n');
+    expect(message).not.toContain('\u0000');
+    expect(value(update.params.error_code)).toBe('UNKNOWN');
+    expect(value(update.params.state)).toBe('failed');
+    expect(update.sql).toContain('completed_at = $completed_at');
+    expect(update.sql).toContain('lease_owner = NULL');
+  });
+
+  it('keeps the structured encryption error code', () => {
+    const sanitized = sanitizeJobError(
+      new YdbEncryptionError(
+        'ENCRYPTION_JOB_LEASE_LOST',
+        'job "job-1" lease/fencing token is no longer valid',
+      ),
+    );
+    expect(sanitized.code).toBe('ENCRYPTION_JOB_LEASE_LOST');
+    expect(sanitized.message).toContain('lease/fencing token');
+  });
+
+  it('stores a malformed checkpoint only after shape validation', async () => {
+    const { db, store } = createStore();
+    await expect(
+      store.complete({
+        jobId: 'job-1',
+        owner: 'worker-1',
+        fencingToken: '1',
+        checkpoint: '{"not":"pk"}',
+      }),
+    ).rejects.toMatchObject({ code: 'ENCRYPTION_JOB_STATE_INVALID' });
+    expect(db.calls).toHaveLength(0);
+  });
+});
+
+describe('YdbJobRunner', () => {
+  it('starts no timers at construction (no autonomous scheduler)', () => {
+    const intervalSpy = jest.spyOn(globalThis, 'setInterval');
+    const db = createScriptedExecutor();
+    const store = new YdbJobStore({ executor: db.executor });
+
+    new YdbJobRunner({ store });
+    expect(intervalSpy).not.toHaveBeenCalled();
+    intervalSpy.mockRestore();
+  });
+
+  it('resumes from the persisted checkpoint and completes the job', async () => {
+    const { db, store } = createStore();
+    const seen: Array<string | undefined> = [];
+
+    db.expect(SELECT_JOB)
+      .outsideTransaction()
+      .returnsRows(
+        jobRow({ state: 'running', checkpoint: CHECKPOINT, fencing_token: 4n }),
+      );
+    db.expect(SELECT_JOB)
+      .inTransaction()
+      .returnsRows(
+        jobRow({ state: 'running', checkpoint: CHECKPOINT, fencing_token: 4n }),
+      );
+    db.expect(CLAIM_UPDATE).inTransaction().returnsRows({ fencing_token: 5n });
+    // Batch 1: guard + checkpoint commit.
+    db.expect(SELECT_JOB)
+      .inTransaction()
+      .returnsRows(
+        jobRow({
+          state: 'running',
+          checkpoint: CHECKPOINT,
+          fencing_token: 5n,
+          lease_owner: 'worker-1',
+        }),
+      );
+    db.expect(BATCH_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
+    // Batch 2: nothing left to do.
+    db.expect(SELECT_JOB)
+      .inTransaction()
+      .returnsRows(
+        jobRow({
+          state: 'running',
+          checkpoint: CHECKPOINT,
+          fencing_token: 5n,
+          lease_owner: 'worker-1',
+        }),
+      );
+    db.expect(COMPLETE_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
+
+    const handler: YdbJobRunHandler = {
+      runBatch(input) {
+        seen.push(input.checkpoint);
+        if (seen.length === 1) {
+          return Promise.resolve({
+            done: false,
+            checkpoint: CHECKPOINT,
+            rowsProcessed: 7,
+          });
+        }
+        return Promise.resolve({ done: true });
+      },
+    };
+    const runner = new YdbJobRunner({
+      store,
+      timers: silentTimers,
+      generateWorkerId: () => 'worker-1',
+    });
+    const result = await runner.run({ jobId: 'job-1', handler, batchSize: 10 });
+
+    db.assertComplete();
+    expect(seen).toEqual([CHECKPOINT, CHECKPOINT]);
+    expect(result).toMatchObject({
+      jobId: 'job-1',
+      kind: 'rotateTek',
+      state: 'completed',
+      batchesProcessed: 1,
+      rowsProcessed: 7,
+      checkpoint: CHECKPOINT,
+    });
+    const complete = db.calls.find((call) => COMPLETE_UPDATE.test(call.sql))!;
+    expect(value(complete.params.checkpoint)).toBe(CHECKPOINT);
+  });
+
+  it('reconciles an unknown commit outcome by adopting the persisted checkpoint', async () => {
+    const { db, store } = createStore();
+    const seen: Array<string | undefined> = [];
+
+    db.expect(SELECT_JOB).outsideTransaction().returnsRows(jobRow());
+    db.expect(SELECT_JOB).inTransaction().returnsRows(jobRow());
+    db.expect(CLAIM_UPDATE).inTransaction().returnsRows({ fencing_token: 1n });
+    // First attempt: data + checkpoint written, but the commit is unconfirmed.
+    db.expect(SELECT_JOB)
+      .inTransaction()
+      .returnsRows(
+        jobRow({
+          state: 'running',
+          fencing_token: 1n,
+          lease_owner: 'worker-1',
+        }),
+      );
+    db.expect(BATCH_UPDATE).inTransaction().throws(unavailableError());
+    // Reconciliation: the row now carries the committed checkpoint.
+    db.expect(SELECT_JOB)
+      .outsideTransaction()
+      .returnsRows(
+        jobRow({
+          state: 'running',
+          checkpoint: CHECKPOINT,
+          fencing_token: 1n,
+          lease_owner: 'worker-1',
+        }),
+      );
+    // Retry sees the job already at the checkpoint and finds no more work.
+    db.expect(SELECT_JOB)
+      .inTransaction()
+      .returnsRows(
+        jobRow({
+          state: 'running',
+          checkpoint: CHECKPOINT,
+          fencing_token: 1n,
+          lease_owner: 'worker-1',
+        }),
+      );
+    db.expect(COMPLETE_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
+
+    const handler: YdbJobRunHandler = {
+      runBatch(input) {
+        seen.push(input.checkpoint);
+        if (seen.length === 1) {
+          return Promise.resolve({
+            done: false,
+            checkpoint: CHECKPOINT,
+            rowsProcessed: 3,
+          });
+        }
+        return Promise.resolve({ done: true });
+      },
+    };
+    const runner = new YdbJobRunner({
+      store,
+      timers: silentTimers,
+      generateWorkerId: () => 'worker-1',
+    });
+    const result = await runner.run({ jobId: 'job-1', handler });
+
+    db.assertComplete();
+    expect(seen).toEqual([undefined, CHECKPOINT]);
+    expect(result.state).toBe('completed');
+    expect(result.checkpoint).toBe(CHECKPOINT);
+    expect(result.rowsProcessed).toBe(0);
+  });
+
+  it('fails the job after the bounded retry cap with a sanitized error', async () => {
+    const { db, store } = createStore();
+
+    db.expect(SELECT_JOB).outsideTransaction().returnsRows(jobRow());
+    db.expect(SELECT_JOB).inTransaction().returnsRows(jobRow());
+    db.expect(CLAIM_UPDATE).inTransaction().returnsRows({ fencing_token: 1n });
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      db.expect(SELECT_JOB)
+        .inTransaction()
+        .returnsRows(
+          jobRow({
+            state: 'running',
+            fencing_token: 1n,
+            lease_owner: 'worker-1',
+          }),
+        );
+      db.expect(BATCH_UPDATE).inTransaction().throws(unavailableError());
+      db.expect(SELECT_JOB)
+        .outsideTransaction()
+        .returnsRows(
+          jobRow({
+            state: 'running',
+            fencing_token: 1n,
+            lease_owner: 'worker-1',
+          }),
+        );
+    }
+    db.expect(FAIL_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
+
+    const handler: YdbJobRunHandler = {
+      runBatch: () =>
+        Promise.resolve({
+          done: false,
+          checkpoint: CHECKPOINT,
+          rowsProcessed: 1,
+        }),
+    };
+    const runner = new YdbJobRunner({
+      store,
+      timers: silentTimers,
+      generateWorkerId: () => 'worker-1',
+      maxBatchAttempts: 2,
+    });
+    const result = await runner.run({ jobId: 'job-1', handler });
+
+    db.assertComplete();
+    expect(result.state).toBe('failed');
+    expect(result.error?.code).toBe('UNKNOWN');
+    const fail = db.calls.find((call) => FAIL_UPDATE.test(call.sql))!;
+    expect(value(fail.params.error_message) as string).toContain(
+      'session unavailable',
+    );
+  });
+
+  it('stops at a batch boundary when the caller aborts and keeps the checkpoint', async () => {
+    const { db, store } = createStore();
+    const controller = new AbortController();
+    const timers = {
+      setInterval: jest.fn((_callback: () => void, _ms: number) => {
+        return 'heartbeat-handle';
+      }),
+      clearInterval: jest.fn(),
+    };
+    let batches = 0;
+
+    db.expect(SELECT_JOB).outsideTransaction().returnsRows(jobRow());
+    db.expect(SELECT_JOB).inTransaction().returnsRows(jobRow());
+    db.expect(CLAIM_UPDATE).inTransaction().returnsRows({ fencing_token: 1n });
+    db.expect(SELECT_JOB)
+      .inTransaction()
+      .returnsRows(
+        jobRow({
+          state: 'running',
+          fencing_token: 1n,
+          lease_owner: 'worker-1',
+        }),
+      );
+    db.expect(BATCH_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
+
+    const handler: YdbJobRunHandler = {
+      runBatch() {
+        batches += 1;
+        controller.abort();
+        return Promise.resolve({
+          done: false,
+          checkpoint: CHECKPOINT,
+          rowsProcessed: 2,
+        });
+      },
+    };
+    const runner = new YdbJobRunner({
+      store,
+      timers,
+      generateWorkerId: () => 'worker-1',
+    });
+    const result = await runner.run({
+      jobId: 'job-1',
+      handler,
+      signal: controller.signal,
+    });
+
+    db.assertComplete();
+    expect(batches).toBe(1);
+    expect(result.state).toBe('running');
+    expect(result.checkpoint).toBe(CHECKPOINT);
+    expect(db.calls.some((call) => COMPLETE_UPDATE.test(call.sql))).toBe(false);
+    // The heartbeat timer exists only for the lifetime of run().
+    expect(timers.setInterval).toHaveBeenCalledTimes(1);
+    expect(timers.setInterval).toHaveBeenCalledWith(
+      expect.any(Function),
+      30_000,
+    );
+    expect(timers.clearInterval).toHaveBeenCalledWith('heartbeat-handle');
+  });
+
+  it('fails the job when completion verification reports issues', async () => {
+    const { db, store } = createStore();
+    db.expect(SELECT_JOB).outsideTransaction().returnsRows(jobRow());
+    db.expect(SELECT_JOB).inTransaction().returnsRows(jobRow());
+    db.expect(CLAIM_UPDATE).inTransaction().returnsRows({ fencing_token: 1n });
+    db.expect(SELECT_JOB)
+      .inTransaction()
+      .returnsRows(
+        jobRow({
+          state: 'running',
+          fencing_token: 1n,
+          lease_owner: 'worker-1',
+        }),
+      );
+    db.expect(FAIL_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
+
+    const handler: YdbJobRunHandler = {
+      runBatch: () => Promise.resolve({ done: true }),
+      verify: () =>
+        Promise.resolve({
+          checkedRows: 2,
+          okRows: 1,
+          issues: [
+            {
+              tableName: 'orders',
+              pk: CHECKPOINT,
+              code: 'TEK_REFERENCE_MISMATCH',
+            },
+          ],
+          coverageLimitations: [],
+        }),
+    };
+    const runner = new YdbJobRunner({
+      store,
+      timers: silentTimers,
+      generateWorkerId: () => 'worker-1',
+    });
+    const result = await runner.run({ jobId: 'job-1', handler });
+
+    db.assertComplete();
+    expect(result.state).toBe('failed');
+    expect(result.error?.code).toBe('ENCRYPTION_PROVIDER_MIGRATION_INCOMPLETE');
+    expect(result.verification?.issues).toHaveLength(1);
+    // The job is not marked completed with outstanding issues.
+    expect(db.calls.some((call) => COMPLETE_UPDATE.test(call.sql))).toBe(false);
+  });
+
+  it('rejects a reserved backfillLegacy job before claiming it', async () => {
+    const { db, store } = createStore();
+    db.expect(SELECT_JOB)
+      .outsideTransaction()
+      .returnsRows(jobRow({ kind: 'backfillLegacy' }));
+    const runner = new YdbJobRunner({ store, timers: silentTimers });
+    await expect(
+      runner.run({
+        jobId: 'job-1',
+        handler: { runBatch: () => Promise.resolve({ done: true }) },
+      }),
+    ).rejects.toMatchObject({ code: 'ENCRYPTION_JOB_STATE_INVALID' });
+    db.assertComplete();
+    expect(db.calls).toHaveLength(1);
+  });
+
+  it('rejects a heartbeat interval that is not shorter than the lease', async () => {
+    const { db, store } = createStore();
+    const runner = new YdbJobRunner({ store, timers: silentTimers });
+    await expect(
+      runner.run({
+        jobId: 'job-1',
+        handler: { runBatch: () => Promise.resolve({ done: true }) },
+        heartbeatMs: 5_000,
+        leaseMs: 5_000,
+      }),
+    ).rejects.toMatchObject({ code: 'ENCRYPTION_JOB_STATE_INVALID' });
+    // Validation happens before any query.
+    expect(db.calls).toHaveLength(0);
+  });
+});
+
+describe('append-only audit (contract E.3)', () => {
+  it('writes job.created inside the creation transaction with an id actor', async () => {
+    const db = createScriptedExecutor();
+    const audit = new YdbAuditStore({
+      executor: db.executor,
+      now: () => NOW,
+      generateId: () => 'audit-1',
+    });
+    const store = new YdbJobStore({
+      executor: db.executor,
+      audit,
+      generateId: () => 'job-1',
+      now: () => NOW,
+    });
+    db.expect(SELECT_JOB).inTransaction().returnsRows();
+    db.expect(INSERT_JOB).inTransaction().returnsRows();
+    db.expect(/^INSERT INTO `ydb_encryption_audit`/)
+      .inTransaction()
+      .returnsRows();
+
+    await store.createJob({ kind: 'rotateEek', tableName: 'orders' });
+
+    db.assertComplete();
+    expect(db.transactionEvents.map((event) => event.type)).toEqual([
+      'begin',
+      'commit',
+    ]);
+    const insert = db.calls.find((call) =>
+      call.sql.startsWith('INSERT INTO `ydb_encryption_audit`'),
+    )!;
+    expect(insert.scope).toContain('trx');
+    expect(value(insert.params.audit_id)).toBe('audit-1');
+    expect(value(insert.params.operation)).toBe('job.created');
+    expect(value(insert.params.actor)).toBe('job:job-1');
+    expect(value(insert.params.details)).toBe('{"kind":"rotateEek"}');
+  });
+
+  it('rejects non-canonical details instead of silently rereading them', () => {
+    expect(sanitizeAuditDetails('{"b":1,"a":2}')).toBe('{"a":2,"b":1}');
+    expect(sanitizeAuditDetails(undefined)).toBeNull();
+    expect(() => sanitizeAuditDetails('{not json')).toThrow(
+      'ENCRYPTION_JOB_STATE_INVALID',
+    );
+  });
+});
+
+describe('YdbJobStore.list/status projection', () => {
+  it('lists jobs by kind/state/keyspace/entity with a bounded limit', async () => {
+    const { db, store } = createStore();
+    db.expect(SELECT_JOB).returnsRows(
+      jobRow({ state: 'failed', error_code: 'ENCRYPTION_JOB_LEASE_LOST' }),
+    );
+    const rows = await store.list({
+      kind: 'rotateTek',
+      state: 'failed',
+      keyspace: 'org',
+      entity: 'orders',
+      limit: 5000,
+    });
+    db.assertComplete();
+    expect(rows).toHaveLength(1);
+    const call = db.calls[0];
+    expect(call.sql).toContain(
+      'WHERE kind = $kind AND state = $state AND keyspace = $keyspace AND (entity_name = $entity OR table_name = $entity)',
+    );
+    expect(call.sql).toContain(
+      'ORDER BY created_at DESC, job_id ASC LIMIT 1000',
+    );
+    expect(call.scope).toBe('base');
+  });
+
+  it('projects a public status without lossy fencing-token conversion', async () => {
+    const { db, store } = createStore();
+    db.expect(SELECT_JOB).returnsRows(
+      jobRow({ state: 'running', fencing_token: 2n }),
+    );
+    const status = await store.status('job-1');
+    db.assertComplete();
+    expect(status).toEqual({
+      jobId: 'job-1',
+      kind: 'rotateTek',
+      state: 'running',
+      strategy: 'reencrypt-data',
+      keyspace: 'org',
+      tenantPk: TENANT_PK,
+      fencingToken: 2,
+      createdAt: NOW.toISOString(),
+      updatedAt: NOW.toISOString(),
+    });
+  });
+
+  it('rejects a status projection that would truncate an Int64 token', async () => {
+    const { db, store } = createStore();
+    db.expect(SELECT_JOB).returnsRows(
+      jobRow({ fencing_token: 9007199254740993n }),
+    );
+    await expect(store.status('job-1')).rejects.toMatchObject({
+      code: 'ENCRYPTION_JOB_STATE_INVALID',
+    });
+    db.assertComplete();
+  });
+});
