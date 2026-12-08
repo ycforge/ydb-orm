@@ -1,4 +1,4 @@
-import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 
 const root = process.cwd();
@@ -41,6 +41,7 @@ function fail(message) {
 }
 
 const coreDir = join(root, 'packages', 'ydb-orm');
+const providersDir = join(root, 'packages', 'orm-security-providers');
 const nestDir = join(root, 'packages', 'ydb-orm-nestjs');
 
 for (const file of codeFiles(join(coreDir, 'src'), ['.ts', '.mts', '.cts'])) {
@@ -50,6 +51,11 @@ for (const file of codeFiles(join(coreDir, 'src'), ['.ts', '.mts', '.cts'])) {
   }
   if (/from\s+['"]@ycforge\/ydb-orm-nestjs/.test(source)) {
     fail(`${relative(root, file)} must not import the Nest package from core`);
+  }
+  if (/from\s+['"]@ycforge\/orm-security-providers/.test(source)) {
+    fail(
+      `${relative(root, file)} must not import the security providers package from core`,
+    );
   }
 }
 for (const file of [
@@ -65,6 +71,11 @@ for (const file of [
   if (/from\s+['"]@ycforge\/ydb-orm-nestjs/.test(source)) {
     fail(
       `${relative(root, file)} must not import the Nest package from core tests/examples`,
+    );
+  }
+  if (/from\s+['"]@ycforge\/orm-security-providers/.test(source)) {
+    fail(
+      `${relative(root, file)} must not import the security providers package from core tests/examples`,
     );
   }
 }
@@ -94,6 +105,12 @@ for (const file of codeFiles(join(nestDir, 'src'), ['.ts', '.mts', '.cts'])) {
     ) {
       continue;
     }
+    if (specifier.startsWith('@ycforge/orm-security-providers')) {
+      fail(
+        `${relative(root, file)} must not import the security providers package from Nest`,
+      );
+      continue;
+    }
     if (specifier === '@nestjs/terminus') {
       fail(
         `${relative(root, file)} must not import @nestjs/terminus in published sources`,
@@ -117,6 +134,68 @@ if (
   fail('Nest src/index.ts must not re-export core symbols');
 }
 
+const PROVIDER_ALLOWED_SPECIFIERS = new Set([
+  '@ycforge/ydb-orm',
+  '@jest/globals',
+]);
+
+for (const dir of ['src', 'test', 'examples']) {
+  const base = join(providersDir, dir);
+  if (!existsSync(base)) continue;
+  for (const file of codeFiles(base, ['.ts', '.mts', '.cts'])) {
+    const source = readFileSync(file, 'utf8');
+    for (const match of source.matchAll(/from\s+['"]([^'"]+)['"]/g)) {
+      const specifier = match[1];
+      if (specifier.startsWith('./') || specifier.startsWith('../')) {
+        const target = resolve(dirname(file), specifier);
+        if (!target.startsWith(providersDir + sep)) {
+          fail(
+            `${relative(root, file)} must not import outside the security providers package: ${specifier}`,
+          );
+        }
+        continue;
+      }
+      if (specifier.startsWith('node:')) continue;
+      if (PROVIDER_ALLOWED_SPECIFIERS.has(specifier)) continue;
+      if (specifier.startsWith('@ycforge/ydb-orm/')) {
+        fail(
+          `${relative(root, file)} may only import the public @ycforge/ydb-orm API, not ${specifier}`,
+        );
+        continue;
+      }
+      fail(
+        `${relative(root, file)} imports unsupported module ${specifier} (security providers may use only node: builtins and the public @ycforge/ydb-orm API)`,
+      );
+    }
+  }
+}
+
+const providersManifest = JSON.parse(
+  readFileSync(join(providersDir, 'package.json'), 'utf8'),
+);
+if (Object.keys(providersManifest.exports ?? {}).includes('./internal')) {
+  fail('Security providers package.json must not export ./internal');
+}
+for (const group of ['peerDependencies', 'devDependencies']) {
+  if (providersManifest[group]?.['@ycforge/ydb-orm'] !== 'workspace:^') {
+    fail(
+      `Security providers package.json ${group} must use workspace:^ for @ycforge/ydb-orm`,
+    );
+  }
+}
+for (const group of ['dependencies', 'devDependencies', 'peerDependencies']) {
+  for (const name of Object.keys(providersManifest[group] ?? {})) {
+    if (name.startsWith('@nestjs/') || name === 'rxjs') {
+      fail(`Security providers package.json ${group} must not contain ${name}`);
+    }
+  }
+}
+if (providersManifest.dependencies?.['@ycforge/ydb-orm']) {
+  fail(
+    'Security providers package.json must declare @ycforge/ydb-orm as peer and dev only',
+  );
+}
+
 const codeExtensions = ['.ts', '.mts', '.cts', '.js', '.mjs', '.cjs', '.json'];
 for (const dir of [
   join(root, 'scripts'),
@@ -124,11 +203,16 @@ for (const dir of [
   join(coreDir, 'test'),
   join(coreDir, 'examples'),
   join(coreDir, 'scripts'),
+  join(providersDir, 'src'),
+  join(providersDir, 'test'),
+  join(providersDir, 'examples'),
+  join(providersDir, 'scripts'),
   join(nestDir, 'src'),
   join(nestDir, 'test'),
   join(nestDir, 'examples'),
   join(nestDir, 'scripts'),
 ]) {
+  if (!existsSync(dir)) continue;
   for (const file of codeFiles(dir, codeExtensions)) {
     const allowed =
       file.endsWith('package-smoke.mjs') ||
@@ -178,6 +262,11 @@ for (const group of ['dependencies', 'devDependencies', 'peerDependencies']) {
   for (const name of Object.keys(coreManifest[group] ?? {})) {
     if (name.startsWith('@nestjs/') || name === 'rxjs') {
       fail(`Core package.json ${group} must not contain ${name}`);
+    }
+    if (name === '@ycforge/orm-security-providers') {
+      fail(
+        `Core package.json ${group} must not depend on the security providers package`,
+      );
     }
   }
 }

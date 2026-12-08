@@ -5,12 +5,17 @@ const root = process.cwd();
 const read = (path) => JSON.parse(readFileSync(join(root, path), 'utf8'));
 
 const core = read('packages/ydb-orm/package.json');
+const providers = read('packages/orm-security-providers/package.json');
 const nest = read('packages/ydb-orm-nestjs/package.json');
 const errors = [];
 
-if (core.version !== nest.version) {
+const packages = [core, providers, nest];
+
+if (new Set(packages.map((manifest) => manifest.version)).size !== 1) {
   errors.push(
-    `Package versions must match: ${core.name}@${core.version} vs ${nest.name}@${nest.version}`,
+    `Package versions must match: ${packages
+      .map((manifest) => `${manifest.name}@${manifest.version}`)
+      .join(' vs ')}`,
   );
 }
 const version = core.version;
@@ -24,14 +29,16 @@ if (isTag && process.env.GITHUB_REF_NAME !== `v${version}`) {
   );
 }
 
-if (nest.peerDependencies?.[core.name] !== 'workspace:^') {
-  errors.push(`Nest peer ${core.name} must be workspace:^`);
-}
-if (nest.devDependencies?.[core.name] !== 'workspace:^') {
-  errors.push(`Nest devDependency ${core.name} must be workspace:^`);
+for (const dependent of [providers, nest]) {
+  if (dependent.peerDependencies?.[core.name] !== 'workspace:^') {
+    errors.push(`${dependent.name} peer ${core.name} must be workspace:^`);
+  }
+  if (dependent.devDependencies?.[core.name] !== 'workspace:^') {
+    errors.push(`${dependent.name} devDependency ${core.name} must be workspace:^`);
+  }
 }
 
-for (const manifest of [core, nest]) {
+for (const manifest of packages) {
   if (manifest.publishConfig?.access !== 'public') {
     errors.push(`${manifest.name} must set publishConfig.access=public`);
   }
@@ -44,8 +51,10 @@ const coreBin = typeof core.bin === 'string' ? core.bin : core.bin?.['ydb-orm'];
 if (coreBin !== './dist/cli/cli.js') {
   errors.push('Core package must declare the ydb-orm bin');
 }
-if (nest.bin) {
-  errors.push('Nest package must not declare bin');
+for (const manifest of [providers, nest]) {
+  if (manifest.bin) {
+    errors.push(`${manifest.name} must not declare bin`);
+  }
 }
 
 if (errors.length) {
@@ -54,6 +63,8 @@ if (errors.length) {
   process.exitCode = 1;
 } else {
   console.log(
-    `Workspace version check passed (${core.name}@${version}, ${nest.name}@${nest.version}${isTag ? `, tag ${process.env.GITHUB_REF_NAME}` : ', branch build'}).`,
+    `Workspace version check passed (${packages
+      .map((manifest) => `${manifest.name}@${manifest.version}`)
+      .join(', ')}${isTag ? `, tag ${process.env.GITHUB_REF_NAME}` : ', branch build'}).`,
   );
 }
