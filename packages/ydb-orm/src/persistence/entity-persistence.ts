@@ -2354,8 +2354,19 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
 
     const pkColumns = this.getPkFields(meta);
     for (const row of rows) {
-      // Complete record identity is always required: it authenticates every
-      // cached ciphertext regardless of field-level AAD overrides.
+      const present = meta.encryptedFields.filter(
+        (ef) =>
+          Object.hasOwn(row, ef.propertyKey) &&
+          row[ef.propertyKey] !== null &&
+          row[ef.propertyKey] !== undefined,
+      );
+      // A projection with no encrypted value carries no binding and needs no
+      // identity columns (e.g. `select: ['name']` on an encrypted entity).
+      if (!present.length) continue;
+
+      // Complete record identity is required for every cached row that does
+      // carry ciphertext: it authenticates every field binding regardless of
+      // field-level AAD overrides.
       for (const column of pkColumns) {
         if (!Object.hasOwn(row, column)) {
           throw new YdbEncryptionError(
@@ -2369,12 +2380,6 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       // Ciphertext type is validated for lazy fields too: a lazy hit is still
       // decrypted later from the cached raw row, so a plaintext leak must fail
       // at the cache boundary.
-      const present = meta.encryptedFields.filter(
-        (ef) =>
-          Object.hasOwn(row, ef.propertyKey) &&
-          row[ef.propertyKey] !== null &&
-          row[ef.propertyKey] !== undefined,
-      );
       for (const ef of present) {
         if (!(row[ef.propertyKey] instanceof Uint8Array)) {
           throw new YdbEncryptionError(
@@ -2883,11 +2888,12 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       Record<string, any>[] | undefined;
     if (cached !== undefined) {
       const rows = this.cloneCacheRows(cached);
-      this.assertCachedRowsDecryptable(rows);
       if (op === 'count' || op === 'query-count') {
         // SELECT COUNT(*) always yields exactly one row; anything else means
         // a corrupt/foreign entry under this key — fail loudly instead of
-        // leaking an array through the number-typed API.
+        // leaking an array through the number-typed API. Count hits never
+        // contain entity ciphertext/binding columns, so they are validated
+        // before entity-row checks.
         if (rows[0]?.cnt === undefined) {
           throw new Error(
             `Invalid cache entry for ${op} on ${this.entityClass.name}: ` +
@@ -2896,6 +2902,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         }
         return rows[0].cnt as T;
       }
+      this.assertCachedRowsDecryptable(rows);
       const hydrated = await this.hydrate(rows, options);
       if (op === 'find')
         return ((hydrated as unknown as unknown[])[0] ?? null) as T;

@@ -290,6 +290,45 @@ describe('query cache keeps raw ciphertext rows (WS0)', () => {
 });
 
 describe('query cache binding-column applicability', () => {
+  it('count hits on an encrypted entity do not require entity binding columns', async () => {
+    const db = createScriptedExecutor();
+    const cache = new InMemoryQueryCache();
+    configure(db.executor, cache);
+
+    db.expect(/SELECT COUNT\(\*\) AS cnt/).returnsRows({ cnt: 3 });
+    await expect(
+      CachedSecret.count({}, { cache: { ttlMs: 60_000 } }),
+    ).resolves.toBe(3);
+    // Hit: a {cnt}-only row must bypass entity-row binding validation.
+    await expect(
+      CachedSecret.count({}, { cache: { ttlMs: 60_000 } }),
+    ).resolves.toBe(3);
+    expect(cache.stats().hits).toBe(1);
+    db.assertComplete();
+  });
+
+  it('projections without encrypted columns do not require binding columns', async () => {
+    const db = createScriptedExecutor();
+    const cache = new InMemoryQueryCache();
+    configure(db.executor, cache);
+
+    db.expect('SELECT').returnsRows({ uuid: ID, name: 'n' });
+    const miss = await CachedSecret.findAll(
+      {},
+      { select: ['uuid', 'name'], cache: { ttlMs: 60_000 } },
+    );
+    expect(miss[0].name).toBe('n');
+    expect(miss[0].secret).toBeUndefined();
+
+    const hit = await CachedSecret.findAll(
+      {},
+      { select: ['uuid', 'name'], cache: { ttlMs: 60_000 } },
+    );
+    expect(hit[0].name).toBe('n');
+    expect(cache.stats().hits).toBe(1);
+    db.assertComplete();
+  });
+
   it('projected aadOverride field omits AAD columns and still hits the cache', async () => {
     const db = createScriptedExecutor();
     const cache = new InMemoryQueryCache();
