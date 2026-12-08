@@ -1,5 +1,6 @@
 import type { YdbModuleOptions, YdbOrmScope } from '@ycforge/ydb-orm';
 import type {
+  YdbEncryptionRuntime,
   YdbEntityAppScope,
   YdbOwnedDriver,
 } from '@ycforge/ydb-orm/internal';
@@ -24,6 +25,13 @@ export interface CoreModuleState {
   /** ORM configuration scope (#199): entity ownership and per-scope
    * transaction settings. Released on application shutdown. */
   readonly ormScope: YdbOrmScope;
+  /**
+   * Encryption runtime of this configuration (created during options
+   * resolution, so invalid encryption options fail before driver work). It is
+   * disposed on shutdown and after a failed bootstrap before the driver and
+   * the entity scope are released.
+   */
+  encryptionRuntime?: YdbEncryptionRuntime;
 }
 
 /**

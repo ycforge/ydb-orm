@@ -34,6 +34,13 @@ export {
 } from './constants.js';
 export type { YdbOptionsFactory, YdbModuleAsyncOptions } from './interfaces.js';
 export {
+  YDB_ENCRYPTION_MANAGER,
+  YDB_ENCRYPTION_STRATEGIES,
+  getEncryptionManagerToken,
+  getEncryptionStrategiesToken,
+  InjectEncryptionManager,
+} from './encryption/encryption.tokens.js';
+export {
   YdbHealthIndicator,
   DEFAULT_YDB_HEALTH_TIMEOUT_MS,
   getHealthIndicatorToken,

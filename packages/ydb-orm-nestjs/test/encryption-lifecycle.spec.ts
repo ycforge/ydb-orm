@@ -1,0 +1,327 @@
+import 'reflect-metadata';
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { describe, it, expect, afterEach, jest } from '@jest/globals';
+import { Test, TestingModule } from '@nestjs/testing';
+import type { Driver } from '@ydbjs/core';
+import {
+  YdbSchemaSyncer,
+  YdbTekKeyCache,
+  getEntityOrmScope,
+} from '@ycforge/ydb-orm';
+import type { YdbEncryptionRuntime } from '@ycforge/ydb-orm/internal';
+import * as nestApi from '../src/index.js';
+import {
+  YdbCoreModule,
+  YdbOrmModule,
+  YDB_QUERY,
+  getEncryptionManagerToken,
+  getTopicsToken,
+} from '../src/index.js';
+import { getEncryptionRuntimeToken } from '../src/encryption/encryption.tokens.js';
+import { createMockExecutor } from './helpers/mock-executor.js';
+import { baseOptions, encryptionOptions } from './helpers/envelope-nest.js';
+import {
+  NestEnvelopeDocument,
+  NestEnvelopeInvalidEntity,
+} from './fixtures/envelope/nest-envelope.entities.js';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const SRC_DIR = resolve(__dirname, '..', 'src');
+
+describe('NestJS: envelope encryption lifecycle (WS6a)', () => {
+  const openModules: TestingModule[] = [];
+
+  afterEach(async () => {
+    jest.restoreAllMocks();
+    for (const module of openModules.splice(0)) {
+      await module.close().catch(() => undefined);
+    }
+  });
+
+  function track(module: TestingModule): TestingModule {
+    openModules.push(module);
+    return module;
+  }
+
+  it('validates encryption options before any driver work', async () => {
+    const driverFactory = jest.fn(() => ({ close: () => undefined }));
+    await expect(
+      Test.createTestingModule({
+        imports: [
+          YdbCoreModule.forRootAsync({
+            useFactory: () => ({
+              ...baseOptions(),
+              driverFactory: driverFactory as unknown as () => Driver,
+              encryption: { mode: undefined } as never,
+            }),
+          }),
+        ],
+      }).compile(),
+    ).rejects.toThrow(/"mode" is required/);
+    expect(driverFactory).not.toHaveBeenCalled();
+
+    // readFallback without a legacy provider is the same class of bootstrap
+    // error: rejected during options resolution, no driver work.
+    const { encryption } = encryptionOptions('fallback');
+    await expect(
+      Test.createTestingModule({
+        imports: [
+          YdbCoreModule.forRootAsync({
+            name: 'fallback',
+            useFactory: () => ({
+              ...baseOptions(),
+              driverFactory: driverFactory as unknown as () => Driver,
+              encryption: {
+                ...encryption,
+                legacy: { readFallback: true },
+              },
+            }),
+          }),
+        ],
+      }).compile(),
+    ).rejects.toThrow(
+      /legacy.readFallback is enabled but no legacy encryption provider/,
+    );
+    expect(driverFactory).not.toHaveBeenCalled();
+  });
+
+  it('disposes the runtime before topics, driver and entity-scope release', async () => {
+    const events: string[] = [];
+    let scopeAtDriverClose: string | undefined;
+    const { encryption } = encryptionOptions('lifecycle');
+    const driver = {
+      close: () => {
+        events.push('driver');
+        scopeAtDriverClose = getEntityOrmScope(NestEnvelopeDocument)?.name;
+      },
+    };
+    const topics = {
+      close: () => {
+        events.push('topics');
+        return Promise.resolve();
+      },
+    };
+
+    const module = track(
+      await Test.createTestingModule({
+        imports: [
+          YdbCoreModule.forRootAsync({
+            name: 'lifecycle',
+            useFactory: () => ({
+              ...baseOptions(),
+              encryption,
+              driverFactory: () => driver as unknown as Driver,
+            }),
+          }),
+          YdbOrmModule.forFeature([NestEnvelopeDocument], 'lifecycle'),
+        ],
+      })
+        .overrideProvider(YDB_QUERY)
+        .useValue(createMockExecutor().executor)
+        .overrideProvider(getTopicsToken('lifecycle'))
+        .useValue(topics)
+        .compile(),
+    );
+    await module.init();
+
+    const runtime = module.get<YdbEncryptionRuntime>(
+      getEncryptionRuntimeToken('lifecycle'),
+    );
+    const originalDispose = runtime.dispose.bind(runtime);
+    const dispose = jest.fn(async () => {
+      events.push('encryption');
+      await originalDispose();
+    });
+    (runtime as { dispose: () => Promise<void> }).dispose = dispose;
+
+    await module.close();
+
+    expect(events).toEqual(['encryption', 'topics', 'driver']);
+    // The entity scope still owns the entities while the driver closes; the
+    // release happens afterwards.
+    expect(scopeAtDriverClose).toBe('lifecycle');
+    expect(getEntityOrmScope(NestEnvelopeDocument)).toBeUndefined();
+
+    // Repeated shutdown is a no-op.
+    await module.close();
+    expect(events).toEqual(['encryption', 'topics', 'driver']);
+    expect(dispose).toHaveBeenCalledTimes(1);
+  });
+
+  it('failed bootstrap disposes the runtime, closes the driver and frees the name', async () => {
+    const { encryption } = encryptionOptions('cleanup');
+    const disposeSpy = jest.spyOn(YdbTekKeyCache.prototype, 'dispose');
+    jest
+      .spyOn(YdbSchemaSyncer.prototype, 'sync')
+      .mockRejectedValue(new Error('schema sync exploded'));
+    const closeSpy = jest.fn(() => undefined);
+
+    const failing = track(
+      await Test.createTestingModule({
+        imports: [
+          YdbCoreModule.forRootAsync({
+            name: 'cleanup',
+            useFactory: () => ({
+              ...baseOptions(),
+              encryption,
+              sync: true,
+              driverFactory: () => ({ close: closeSpy }) as unknown as Driver,
+            }),
+          }),
+          YdbOrmModule.forFeature([NestEnvelopeDocument], 'cleanup'),
+        ],
+      })
+        .overrideProvider(YDB_QUERY)
+        .useValue(createMockExecutor().executor)
+        .compile(),
+    );
+
+    await expect(failing.init()).rejects.toThrow('schema sync exploded');
+
+    // Runtime caches are disposed, the owned driver is closed and the entity
+    // scope is released even though the bootstrap failed.
+    expect(disposeSpy).toHaveBeenCalled();
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(getEntityOrmScope(NestEnvelopeDocument)).toBeUndefined();
+
+    // The connection name is free: a repeated bootstrap with the same name
+    // succeeds in the same process.
+    jest.restoreAllMocks();
+    const retry = track(
+      await Test.createTestingModule({
+        imports: [
+          YdbCoreModule.forRootAsync({
+            name: 'cleanup',
+            useFactory: () => ({ ...baseOptions(), encryption }),
+          }),
+          YdbOrmModule.forFeature([NestEnvelopeDocument], 'cleanup'),
+        ],
+      })
+        .overrideProvider(YDB_QUERY)
+        .useValue(createMockExecutor().executor)
+        .compile(),
+    );
+    await retry.init();
+    expect(moduleManager(retry)).toBeDefined();
+  });
+
+  it('rejects an invalid entity before binding and leaves no ownership behind', async () => {
+    const { encryption } = encryptionOptions('invalid');
+    const mock = createMockExecutor();
+
+    await expect(
+      Test.createTestingModule({
+        imports: [
+          YdbCoreModule.forRootAsync({
+            name: 'invalid',
+            useFactory: () => ({ ...baseOptions(), encryption }),
+          }),
+          YdbOrmModule.forFeature([NestEnvelopeInvalidEntity], 'invalid'),
+        ],
+      })
+        .overrideProvider(YDB_QUERY)
+        .useValue(mock.executor)
+        .compile(),
+    ).rejects.toThrow(/metadata validation failed/);
+
+    expect(getEntityOrmScope(NestEnvelopeInvalidEntity)).toBeUndefined();
+    // The failed configuration is fully released: the next bootstrap with the
+    // same name is allowed.
+    const retry = track(
+      await Test.createTestingModule({
+        imports: [
+          YdbCoreModule.forRootAsync({
+            name: 'invalid',
+            useFactory: () => ({ ...baseOptions(), encryption }),
+          }),
+        ],
+      })
+        .overrideProvider(YDB_QUERY)
+        .useValue(createMockExecutor().executor)
+        .compile(),
+    );
+    await retry.init();
+  });
+
+  it('passes the encryption schema options to schema sync', async () => {
+    const { encryption } = encryptionOptions('schema');
+    const syncSpy = jest
+      .spyOn(YdbSchemaSyncer.prototype, 'sync')
+      .mockResolvedValue(undefined);
+
+    const module = track(
+      await Test.createTestingModule({
+        imports: [
+          YdbCoreModule.forRootAsync({
+            name: 'schema',
+            useFactory: () => ({
+              ...baseOptions(),
+              encryption,
+              sync: true,
+            }),
+          }),
+          YdbOrmModule.forFeature([NestEnvelopeDocument], 'schema'),
+        ],
+      })
+        .overrideProvider(YDB_QUERY)
+        .useValue(createMockExecutor().executor)
+        .compile(),
+    );
+    await module.init();
+
+    expect(syncSpy).toHaveBeenCalledTimes(1);
+    const [entities, options] = syncSpy.mock.calls[0];
+    expect(entities).toContain(NestEnvelopeDocument);
+    expect(options).toEqual({
+      encryption: {
+        mode: 'per-entity',
+        tenantDescriptors: [],
+        jobTableName: 'schema_jobs',
+        auditTableName: 'schema_audit',
+      },
+    });
+  });
+
+  it('does not re-export the core encryption API', () => {
+    const indexSource = readFileSync(resolve(SRC_DIR, 'index.ts'), 'utf8');
+    expect(indexSource).not.toMatch(/export\s+\*\s+from\s+'@ycforge\/ydb-orm'/);
+    const exportedLines = indexSource
+      .split('\n')
+      .filter((line) => line.trimStart().startsWith('export'));
+    for (const line of exportedLines) {
+      expect(line).not.toMatch(/\bYdbEncryptionManager\b/);
+      expect(line).not.toMatch(/\bYdbEncryptionRuntime\b/);
+      expect(line).not.toMatch(/\bcreateEncryptionManager\b/);
+      expect(line).not.toMatch(/\bYdbTekStore\b/);
+    }
+
+    const runtimeExports = nestApi as unknown as Record<string, unknown>;
+    expect(runtimeExports.YdbEncryptionManager).toBeUndefined();
+    expect(runtimeExports.YdbEncryptionRuntime).toBeUndefined();
+    expect(runtimeExports.getEncryptionManagerToken).toBeDefined();
+    expect(runtimeExports.InjectEncryptionManager).toBeDefined();
+    expect(runtimeExports.YDB_ENCRYPTION_MANAGER).toBeDefined();
+
+    const manifest = JSON.parse(
+      readFileSync(resolve(__dirname, '..', 'package.json'), 'utf8'),
+    ) as {
+      dependencies?: Record<string, string>;
+      peerDependencies?: Record<string, string>;
+      devDependencies?: Record<string, string>;
+    };
+    for (const group of [
+      manifest.dependencies,
+      manifest.peerDependencies,
+      manifest.devDependencies,
+    ]) {
+      expect(group?.['@ycforge/orm-security-providers']).toBeUndefined();
+    }
+  });
+});
+
+/** Manager of a fresh configuration, for a light post-retry sanity check. */
+function moduleManager(module: TestingModule): unknown {
+  return module.get(getEncryptionManagerToken('cleanup'));
+}
