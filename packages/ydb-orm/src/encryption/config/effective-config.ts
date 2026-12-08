@@ -90,15 +90,7 @@ interface ResolvedRole<P> {
   write: P;
 }
 
-function describeValue(value: unknown): string {
-  if (typeof value === 'string') return value;
-  if (value === undefined) return 'undefined';
-  try {
-    return JSON.stringify(value) ?? typeof value;
-  } catch {
-    return typeof value;
-  }
-}
+const ALLOWED_MODES = 'legacy, full, per-tenant, per-entity';
 
 function modeInvalid(detail: string, context?: Record<string, string>): never {
   throw new YdbEncryptionError('ENCRYPTION_MODE_INVALID', detail, context);
@@ -200,7 +192,8 @@ export function resolveEffectiveEncryptionConfig(
   const rawMode = (connection as { mode?: unknown }).mode;
   if (rawMode === undefined || rawMode === null) {
     return modeInvalid(
-      `"mode" is required when the connection "encryption" object is configured`,
+      `"encryption.mode" is required when the connection "encryption" object ` +
+        `is configured`,
       { entity: entity.name },
     );
   }
@@ -210,10 +203,11 @@ export function resolveEffectiveEncryptionConfig(
     rawMode !== 'per-tenant' &&
     rawMode !== 'per-entity'
   ) {
-    return modeInvalid(
-      `unknown encryption mode ${JSON.stringify(rawMode)} (expected legacy, full, per-tenant or per-entity)`,
-      { entity: entity.name, mode: describeValue(rawMode) },
-    );
+    // Never echo the supplied value (it can be secret-shaped and reaches
+    // logs through bootstrap errors).
+    return modeInvalid(`"encryption.mode" must be one of: ${ALLOWED_MODES}`, {
+      entity: entity.name,
+    });
   }
 
   const entityOptions: YdbEntityEncryptionOptions =
@@ -226,8 +220,8 @@ export function resolveEffectiveEncryptionConfig(
     mode !== 'per-entity'
   ) {
     return modeInvalid(
-      `unknown encryption mode ${JSON.stringify(entityOptions.mode)} (@YdbEncryption on ${entity.name})`,
-      { entity: entity.name, mode: describeValue(entityOptions.mode) },
+      `@YdbEncryption({ mode }) on ${entity.name} must be one of: ${ALLOWED_MODES}`,
+      { entity: entity.name },
     );
   }
   const eekLifetime: YdbEekLifetime =

@@ -33,6 +33,11 @@ export {
   getCoreCleanupToken,
 } from './constants.js';
 export type { YdbOptionsFactory, YdbModuleAsyncOptions } from './interfaces.js';
+// Contract K.2 names the manager token/decorator. The strategy token pair is a
+// deliberate, documented extension of the Nest barrel: WS4b2 supplies the
+// rotation/move implementations through DI, and omitting the token would leave
+// no supported wiring path without re-exporting core types. It carries no core
+// encryption API surface.
 export {
   YDB_ENCRYPTION_MANAGER,
   YDB_ENCRYPTION_STRATEGIES,

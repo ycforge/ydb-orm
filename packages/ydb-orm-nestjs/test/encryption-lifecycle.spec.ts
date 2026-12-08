@@ -8,15 +8,21 @@ import type { Driver } from '@ydbjs/core';
 import {
   YdbSchemaSyncer,
   YdbTekKeyCache,
+  getEncryptionManager,
   getEntityOrmScope,
 } from '@ycforge/ydb-orm';
-import type { YdbEncryptionRuntime } from '@ycforge/ydb-orm/internal';
+import {
+  getAttachedEncryptionRuntime,
+  type YdbEncryptionRuntime,
+} from '@ycforge/ydb-orm/internal';
 import * as nestApi from '../src/index.js';
 import {
   YdbCoreModule,
   YdbOrmModule,
+  YDB_ORM_SCOPE,
   YDB_QUERY,
   getEncryptionManagerToken,
+  getScopedToken,
   getTopicsToken,
 } from '../src/index.js';
 import { getEncryptionRuntimeToken } from '../src/encryption/encryption.tokens.js';
@@ -59,7 +65,7 @@ describe('NestJS: envelope encryption lifecycle (WS6a)', () => {
           }),
         ],
       }).compile(),
-    ).rejects.toThrow(/"mode" is required/);
+    ).rejects.toThrow(/"encryption\.mode" is required/);
     expect(driverFactory).not.toHaveBeenCalled();
 
     // readFallback without a legacy provider is the same class of bootstrap
@@ -85,6 +91,167 @@ describe('NestJS: envelope encryption lifecycle (WS6a)', () => {
       /legacy.readFallback is enabled but no legacy encryption provider/,
     );
     expect(driverFactory).not.toHaveBeenCalled();
+  });
+
+  it('never echoes a secret-shaped unknown mode in bootstrap errors', async () => {
+    const sentinel = 'sk-live-0123456789abcdef';
+    let message = '';
+    try {
+      await Test.createTestingModule({
+        imports: [
+          YdbCoreModule.forRootAsync({
+            useFactory: () => ({
+              ...baseOptions(),
+              encryption: { mode: sentinel } as never,
+            }),
+          }),
+        ],
+      }).compile();
+      throw new Error('expected bootstrap to fail');
+    } catch (error) {
+      message = (error as Error).message;
+    }
+
+    expect(message).toContain(
+      '"encryption.mode" must be one of: legacy, full, per-tenant, per-entity',
+    );
+    expect(message).not.toContain(sentinel);
+  });
+
+  it('executor failure cleans topics before the driver and frees the name last', async () => {
+    const events: string[] = [];
+    let markCloseStarted!: () => void;
+    const closeStarted = new Promise<void>((resolve) => {
+      markCloseStarted = resolve;
+    });
+    let releaseClose!: () => void;
+    const closeGate = new Promise<void>((resolve) => {
+      releaseClose = resolve;
+    });
+    const driver = {
+      get identity() {
+        throw new Error('executor initialization failed');
+      },
+      close: () => {
+        events.push('driver');
+        markCloseStarted();
+        return closeGate;
+      },
+    };
+    const topics = {
+      close: () => {
+        events.push('topics');
+        return Promise.resolve();
+      },
+    };
+    const { encryption } = encryptionOptions('execfail');
+
+    const compilation = Test.createTestingModule({
+      imports: [
+        YdbCoreModule.forRootAsync({
+          name: 'execfail',
+          useFactory: () => ({
+            ...baseOptions(),
+            encryption,
+            driverFactory: () => driver as unknown as Driver,
+          }),
+        }),
+      ],
+    })
+      .overrideProvider(getTopicsToken('execfail'))
+      .useValue(topics)
+      .compile();
+    const outcome = compilation.then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+
+    // The ordered cleanup has reached the gated driver close; topics were
+    // closed first and the connection name is still held.
+    await closeStarted;
+    expect(events).toEqual(['topics', 'driver']);
+    await expect(
+      Test.createTestingModule({
+        imports: [
+          YdbCoreModule.forRootAsync({
+            name: 'execfail',
+            useFactory: () => baseOptions(),
+          }),
+        ],
+      })
+        .overrideProvider(YDB_QUERY)
+        .useValue(createMockExecutor().executor)
+        .compile(),
+    ).rejects.toThrow(/Duplicate YDB module initialization/);
+
+    releaseClose();
+    const error = await outcome;
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toContain(
+      'executor initialization failed',
+    );
+
+    // Releasing the name last makes an immediate same-name retry possible.
+    const retry = track(
+      await Test.createTestingModule({
+        imports: [
+          YdbCoreModule.forRootAsync({
+            name: 'execfail',
+            useFactory: () => baseOptions(),
+          }),
+        ],
+      })
+        .overrideProvider(YDB_QUERY)
+        .useValue(createMockExecutor().executor)
+        .compile(),
+    );
+    await retry.init();
+  });
+
+  it('a default-scope re-bootstrap with identical options allocates a fresh runtime', async () => {
+    const { encryption } = encryptionOptions('restart');
+    const options = { ...baseOptions(), encryption };
+
+    const first = track(
+      await Test.createTestingModule({
+        imports: [
+          YdbCoreModule.forRootAsync({ useFactory: () => options }),
+          YdbOrmModule.forFeature([NestEnvelopeDocument]),
+        ],
+      })
+        .overrideProvider(YDB_QUERY)
+        .useValue(createMockExecutor().executor)
+        .compile(),
+    );
+    await first.init();
+    const firstRuntime = first.get<YdbEncryptionRuntime>(
+      getEncryptionRuntimeToken(),
+    );
+    const scope = first.get(getScopedToken(YDB_ORM_SCOPE, 'default'));
+    await first.close();
+    expect(getAttachedEncryptionRuntime(scope)).toBeUndefined();
+
+    const second = track(
+      await Test.createTestingModule({
+        imports: [
+          // Identical options object: without detaching, the disposed runtime
+          // would satisfy the reuse check and be handed out again.
+          YdbCoreModule.forRootAsync({ useFactory: () => options }),
+          YdbOrmModule.forFeature([NestEnvelopeDocument]),
+        ],
+      })
+        .overrideProvider(YDB_QUERY)
+        .useValue(createMockExecutor().executor)
+        .compile(),
+    );
+    await second.init();
+    const secondRuntime = second.get<YdbEncryptionRuntime>(
+      getEncryptionRuntimeToken(),
+    );
+
+    expect(getAttachedEncryptionRuntime(scope)).toBe(secondRuntime);
+    expect(secondRuntime).not.toBe(firstRuntime);
+    expect(second.get(getEncryptionManagerToken())).toBeDefined();
   });
 
   it('disposes the runtime before topics, driver and entity-scope release', async () => {
@@ -129,6 +296,11 @@ describe('NestJS: envelope encryption lifecycle (WS6a)', () => {
     const runtime = module.get<YdbEncryptionRuntime>(
       getEncryptionRuntimeToken('lifecycle'),
     );
+    const scope = module.get(getScopedToken(YDB_ORM_SCOPE, 'lifecycle'));
+    const manager = module.get(getEncryptionManagerToken('lifecycle'));
+    expect(getAttachedEncryptionRuntime(scope)).toBe(runtime);
+    expect(getEncryptionManager(scope)).toBe(manager);
+
     const originalDispose = runtime.dispose.bind(runtime);
     const dispose = jest.fn(async () => {
       events.push('encryption');
@@ -143,6 +315,14 @@ describe('NestJS: envelope encryption lifecycle (WS6a)', () => {
     // release happens afterwards.
     expect(scopeAtDriverClose).toBe('lifecycle');
     expect(getEntityOrmScope(NestEnvelopeDocument)).toBeUndefined();
+
+    // Both registrations are detached: no shutdown manager backed by a closed
+    // executor stays reachable, and a re-bootstrap cannot reuse the disposed
+    // runtime.
+    expect(getAttachedEncryptionRuntime(scope)).toBeUndefined();
+    expect(() => getEncryptionManager(scope)).toThrow(
+      /No encryption manager is attached/,
+    );
 
     // Repeated shutdown is a no-op.
     await module.close();
@@ -185,6 +365,14 @@ describe('NestJS: envelope encryption lifecycle (WS6a)', () => {
     expect(disposeSpy).toHaveBeenCalled();
     expect(closeSpy).toHaveBeenCalledTimes(1);
     expect(getEntityOrmScope(NestEnvelopeDocument)).toBeUndefined();
+
+    // The failed configuration detached both scope registrations too: the
+    // core accessor refuses a manager backed by a closed executor.
+    const failedScope = failing.get(getScopedToken(YDB_ORM_SCOPE, 'cleanup'));
+    expect(getAttachedEncryptionRuntime(failedScope)).toBeUndefined();
+    expect(() => getEncryptionManager(failedScope)).toThrow(
+      /No encryption manager is attached/,
+    );
 
     // The connection name is free: a repeated bootstrap with the same name
     // succeeds in the same process.

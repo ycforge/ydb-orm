@@ -4,6 +4,8 @@ import {
   YdbEncrypted,
   YdbEntity,
   YdbPrimaryColumn,
+  YdbTenant,
+  YdbTenantEntity,
 } from '@ycforge/ydb-orm';
 
 /**
@@ -51,4 +53,53 @@ export class NestEnvelopeBetaNote extends YdbBaseEntity {
 export class NestEnvelopeInvalidEntity extends YdbBaseEntity {
   @YdbColumn('Utf8')
   declare name: string;
+}
+
+/**
+ * Tenant-backed pair (`per-tenant` mode) of the two named configurations in
+ * the isolation suite: each keyspace has its own TEK table and audit/job
+ * tables.
+ */
+@YdbTenantEntity({
+  name: 'nest-alpha-tenant',
+  keysTable: 'nest_alpha_tenant_keys',
+})
+@YdbEntity('nest_alpha_tenants')
+export class NestAlphaTenant extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  declare id: string;
+}
+
+@YdbEntity('nest_alpha_secrets')
+export class NestAlphaSecret extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  declare id: string;
+
+  @YdbTenant(() => NestAlphaTenant)
+  declare tenant: NestAlphaTenant;
+
+  @YdbEncrypted({ blindIndex: false })
+  declare secret: string;
+}
+
+@YdbTenantEntity({
+  name: 'nest-beta-tenant',
+  keysTable: 'nest_beta_tenant_keys',
+})
+@YdbEntity('nest_beta_tenants')
+export class NestBetaTenant extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  declare id: string;
+}
+
+@YdbEntity('nest_beta_secrets')
+export class NestBetaSecret extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  declare id: string;
+
+  @YdbTenant(() => NestBetaTenant)
+  declare tenant: NestBetaTenant;
+
+  @YdbEncrypted({ blindIndex: false })
+  declare secret: string;
 }

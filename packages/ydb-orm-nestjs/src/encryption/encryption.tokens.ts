@@ -25,6 +25,12 @@ export const YDB_ENCRYPTION_RUNTIME = Symbol('YDB_ENCRYPTION_RUNTIME');
  * provide an implementation through an imported module that exports this
  * token; without it the manager's rotation and move methods fail closed
  * exactly as the core manager does.
+ *
+ * This token and `getEncryptionStrategiesToken` are a deliberate, documented
+ * extension of the K.2 barrel (which names only the manager token and
+ * decorator): they are the supported DI path for WS4b2 strategies and expose
+ * no core encryption API. The manager token itself remains the only public
+ * manager access surface.
  */
 export const YDB_ENCRYPTION_STRATEGIES = Symbol('YDB_ENCRYPTION_STRATEGIES');
 

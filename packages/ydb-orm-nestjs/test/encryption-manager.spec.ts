@@ -5,18 +5,21 @@ import { Test, TestingModule } from '@nestjs/testing';
 import {
   YdbEncryptionManager,
   YdbSchemaSyncer,
+  type YdbEncryptionProvider,
   type YdbEncryptionRotationStrategies,
 } from '@ycforge/ydb-orm';
 import { getEntityRuntime } from '@ycforge/ydb-orm/internal';
 import {
   YdbCoreModule,
   YdbOrmModule,
+  YDB_ENCRYPTION_PROVIDER,
   YDB_QUERY,
   getEncryptionManagerToken,
   getEncryptionStrategiesToken,
   getScopedToken,
   InjectEncryptionManager,
 } from '../src/index.js';
+import { getEncryptionRuntimeToken } from '../src/encryption/encryption.tokens.js';
 import { createMockExecutor } from './helpers/mock-executor.js';
 import {
   baseOptions,
@@ -25,6 +28,7 @@ import {
   expectedInternalTables,
 } from './helpers/envelope-nest.js';
 import {
+  NestEnvelopeBetaNote,
   NestEnvelopeDocument,
   NestEnvelopeReport,
 } from './fixtures/envelope/nest-envelope.entities.js';
@@ -249,6 +253,48 @@ describe('NestJS: scoped envelope encryption manager (WS6a)', () => {
     ).rejects.toThrow(/no blindIndex providers are configured/);
   });
 
+  it('resolves legacy providers from scoped DI into runtime and validation', async () => {
+    const { encryption } = encryptionOptions('legacy-di');
+    const legacy = {
+      encrypt: () => Promise.resolve(new Uint8Array([1])),
+      decrypt: () => Promise.resolve('legacy'),
+    } satisfies YdbEncryptionProvider;
+
+    const module = track(
+      await Test.createTestingModule({
+        imports: [
+          YdbCoreModule.forRootAsync({
+            name: 'legacy-di',
+            useFactory: () => ({
+              ...baseOptions(),
+              // readFallback without an option-level provider is valid only
+              // when the scoped DI override reaches bootstrap validation.
+              encryption: { ...encryption, legacy: { readFallback: true } },
+            }),
+          }),
+          YdbOrmModule.forFeature([NestEnvelopeReport], 'legacy-di'),
+        ],
+      })
+        .overrideProvider(YDB_QUERY)
+        .useValue(createMockExecutor().executor)
+        .overrideProvider(getScopedToken(YDB_ENCRYPTION_PROVIDER, 'legacy-di'))
+        .useValue(legacy)
+        .compile(),
+    );
+
+    const runtime = module.get(getEncryptionRuntimeToken('legacy-di'));
+    expect(runtime.options?.legacy?.encryptionProvider).toBe(legacy);
+    expect(runtime.options?.legacy?.readFallback).toBe(true);
+
+    // The same instance reaches the entity setter and the resolved config, so
+    // pre-driver validation and CRUD observe one legacy source.
+    const attached = getEntityRuntime(NestEnvelopeReport).encryption;
+    expect(attached?.config.legacy.encryptionProvider).toBe(legacy);
+    expect(getEntityRuntime(NestEnvelopeReport).encryptionProvider).toBe(
+      legacy,
+    );
+  });
+
   it('legacy-only configuration resolves the manager token to undefined', async () => {
     const mock = createMockExecutor();
     const module = track(
@@ -271,6 +317,6 @@ describe('NestJS: scoped envelope encryption manager (WS6a)', () => {
     ).toBeUndefined();
     // No envelope runtime was attached to a newly declared entity: the legacy
     // path is untouched.
-    expect(getEntityRuntime(NestEnvelopeReport).encryption).toBeUndefined();
+    expect(getEntityRuntime(NestEnvelopeBetaNote).encryption).toBeUndefined();
   });
 });

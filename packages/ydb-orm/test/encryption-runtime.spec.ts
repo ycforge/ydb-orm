@@ -7,6 +7,7 @@ import {
   YdbPrimaryColumn,
   YdbTenant,
   YdbTenantEntity,
+  YdbEncryptionError,
   createOrmScope,
 } from '../src/index.js';
 import type {
@@ -88,7 +89,27 @@ describe('encryption runtime setup', () => {
   it('requires an explicit mode whenever "encryption" is configured', () => {
     expect(() =>
       createEncryptionRuntime(scope, { mode: undefined } as never),
-    ).toThrow(/ENCRYPTION_MODE_INVALID[\s\S]*"mode" is required/);
+    ).toThrow(/ENCRYPTION_MODE_INVALID[\s\S]*"encryption\.mode" is required/);
+  });
+
+  it('rejects an unknown mode without echoing the supplied value', () => {
+    const sentinel = 'sk-live-0123456789abcdef';
+    let thrown: unknown;
+    try {
+      createEncryptionRuntime(scope, { mode: sentinel } as never);
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(YdbEncryptionError);
+    const message = (thrown as Error).message;
+    expect(message).toContain('ENCRYPTION_MODE_INVALID');
+    expect(message).toContain(
+      '"encryption.mode" must be one of: legacy, full, per-tenant, per-entity',
+    );
+    expect(message).not.toContain(sentinel);
+    expect(
+      JSON.stringify((thrown as YdbEncryptionError).context ?? {}),
+    ).not.toContain(sentinel);
   });
 
   it('accepts the same legacy provider in both sources', () => {

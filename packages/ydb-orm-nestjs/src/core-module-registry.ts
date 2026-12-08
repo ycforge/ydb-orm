@@ -1,4 +1,8 @@
-import type { YdbModuleOptions, YdbOrmScope } from '@ycforge/ydb-orm';
+import type {
+  YdbModuleOptions,
+  YdbOrmScope,
+  YdbTopics,
+} from '@ycforge/ydb-orm';
 import type {
   YdbEncryptionRuntime,
   YdbEntityAppScope,
@@ -32,6 +36,13 @@ export interface CoreModuleState {
    * the entity scope are released.
    */
   encryptionRuntime?: YdbEncryptionRuntime;
+  /**
+   * Topic client created by this module instance. Tracked in state so failure
+   * paths that do not depend on the topic provider (for example a failing
+   * executor factory) still close already created topic resources before the
+   * driver.
+   */
+  topics?: YdbTopics;
 }
 
 /**

@@ -1,7 +1,9 @@
 import type { Provider } from '@nestjs/common';
 import {
   createEncryptionManager,
+  type YdbBlindIndexProvider,
   type YdbEncryptionManager,
+  type YdbEncryptionProvider,
   type YdbEncryptionRotationStrategies,
   type YdbExecutor,
   type YdbModuleOptions,
@@ -9,12 +11,15 @@ import {
   type YdbSchemaSyncer,
 } from '@ycforge/ydb-orm';
 import {
+  getAttachedEncryptionRuntime,
   getOrCreateEncryptionRuntime,
   type YdbEncryptionRuntime,
 } from '@ycforge/ydb-orm/internal';
 import {
   DEFAULT_CONNECTION_NAME,
   getScopedToken,
+  YDB_BLIND_INDEX_PROVIDER,
+  YDB_ENCRYPTION_PROVIDER,
   YDB_OPTIONS,
   YDB_ORM_SCOPE,
   YDB_QUERY,
@@ -27,28 +32,64 @@ import {
   getEncryptionStrategiesToken,
 } from './encryption.tokens.js';
 
+/** Lifecycle hooks of the runtime provider (module state tracking). */
+export interface EncryptionRuntimeProviderHooks {
+  onCreated?: (runtime: YdbEncryptionRuntime) => void;
+  onError?: (error: unknown) => void;
+}
+
 /**
  * Scoped encryption runtime of a configuration (contract A.12 / K.2).
  *
- * The runtime is created — and validated, including the legacy/provider
- * coexistence rules — during options resolution, i.e. before any driver work.
+ * Provider inputs come from the SCOPED DI tokens — `YDB_ENCRYPTION_PROVIDER` /
+ * `YDB_BLIND_INDEX_PROVIDER` (which default to the option fields) — so a
+ * supported DI override reaches the runtime, the resolved per-entity config and
+ * the bootstrap validation instead of only the entity setters. Validation
+ * (mode, legacy/provider coexistence, `readFallback`) runs here, and the driver
+ * provider depends on this token: invalid encryption options fail before any
+ * driver work.
+ *
  * This provider reuses the attached runtime (same options and provider
  * references), so `forFeature` and the manager observe one instance per named
  * configuration.
  */
 export function createEncryptionRuntimeProvider(
   connectionName: string = DEFAULT_CONNECTION_NAME,
+  hooks: EncryptionRuntimeProviderHooks = {},
 ): Provider {
   return {
     provide: getEncryptionRuntimeToken(connectionName),
-    useFactory: (opts: YdbModuleOptions, scope: YdbOrmScope) =>
-      getOrCreateEncryptionRuntime(scope, opts.encryption, {
-        encryptionProvider: opts.encryptionProvider,
-        blindIndexProvider: opts.blindIndexProvider,
-      }),
+    useFactory: (
+      opts: YdbModuleOptions,
+      scope: YdbOrmScope,
+      legacyEncryptionProvider?: YdbEncryptionProvider,
+      legacyBlindIndexProvider?: YdbBlindIndexProvider,
+    ): YdbEncryptionRuntime => {
+      try {
+        const runtime = getOrCreateEncryptionRuntime(scope, opts.encryption, {
+          encryptionProvider:
+            legacyEncryptionProvider ?? opts.encryptionProvider,
+          blindIndexProvider:
+            legacyBlindIndexProvider ?? opts.blindIndexProvider,
+        });
+        hooks.onCreated?.(runtime);
+        return runtime;
+      } catch (error) {
+        hooks.onError?.(error);
+        throw error;
+      }
+    },
     inject: [
       getScopedToken(YDB_OPTIONS, connectionName),
       getScopedToken(YDB_ORM_SCOPE, connectionName),
+      {
+        token: getScopedToken(YDB_ENCRYPTION_PROVIDER, connectionName),
+        optional: true,
+      },
+      {
+        token: getScopedToken(YDB_BLIND_INDEX_PROVIDER, connectionName),
+        optional: true,
+      },
     ],
   };
 }
@@ -88,6 +129,13 @@ export function createEncryptionManagerProvider(
       // Defensive: the registry builder already rejects an envelope mode
       // without write providers during runtime creation.
       if (!runtime.registry.masterWriteId || !runtime.registry.dataWriteId) {
+        return undefined;
+      }
+      // A cleanup may have detached the runtime while the container was still
+      // instantiating providers (for example after an invalid `forFeature`
+      // entity). Do not resurrect a manager for a torn-down configuration —
+      // the original bootstrap error propagates instead.
+      if (getAttachedEncryptionRuntime(scope) !== runtime) {
         return undefined;
       }
       return createEncryptionManager({

@@ -45,7 +45,7 @@ describe('encryption option validation (shared core bootstrap)', () => {
         executor,
         encryption: { mode: undefined } as never,
       }),
-    ).toThrow(/"mode" is required/);
+    ).toThrow(/"encryption\.mode" is required/);
   });
 
   it('rejects conflicting legacy provider sources', () => {
