@@ -35,8 +35,10 @@ import {
   EXIT_ENCRYPTION_UNSAFE,
   EXIT_ENCRYPTION_VERIFICATION,
   encryptionExitCodeForErrorCode,
+  encryptionExitCodeOf,
   exitCodeOf,
 } from '../../src/cli/exit-codes.js';
+import { YdbEncryptionError } from '../../src/encryption/errors.js';
 
 const PK_TUPLE =
   '["pk:v1",[["id","Uuid","550e8400-e29b-41d4-a716-446655440000"]]]';
@@ -1032,6 +1034,11 @@ describe('command catalog (spec §20.1, contract L.1)', () => {
     expect(rotateHelp).toContain('--strategy <strategy>');
     expect(rotateHelp).toContain('Опции:');
 
+    const jobHelp = renderEncryptionCommandHelp('encryption:job:run');
+    expect(jobHelp).toContain('--job <id>');
+    expect(jobHelp).toContain('--tenants-file <path>');
+    expect(jobHelp).toContain('reattach');
+
     expect(() => renderEncryptionCommandHelp('encryption:nope')).toThrow(
       /Unknown encryption command/,
     );
@@ -1058,5 +1065,26 @@ describe('encryption exit codes (spec §20.5, contract L.5)', () => {
     ['SOMETHING_ELSE', EXIT_ENCRYPTION_ERROR],
   ])('maps %s to %i', (code, expected) => {
     expect(encryptionExitCodeForErrorCode(code)).toBe(expected);
+  });
+
+  it('derives the untagged exit code from the error code chain', () => {
+    expect(
+      encryptionExitCodeOf(
+        new YdbEncryptionError('ENCRYPTION_JOB_LEASE_LOST', 'lease lost'),
+      ),
+    ).toBe(EXIT_ENCRYPTION_CONFLICT);
+    expect(
+      encryptionExitCodeOf(
+        new Error('wrapped', {
+          cause: new YdbEncryptionError(
+            'ENCRYPTION_KEY_REFERENCED',
+            'live reference',
+          ),
+        }),
+      ),
+    ).toBe(EXIT_ENCRYPTION_UNSAFE);
+    expect(encryptionExitCodeOf(new Error('plain'))).toBe(
+      EXIT_ENCRYPTION_ERROR,
+    );
   });
 });
