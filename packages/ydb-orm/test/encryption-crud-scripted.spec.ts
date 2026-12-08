@@ -231,6 +231,26 @@ class DisabledMasterProvider extends StubMasterKeyProvider {
   }
 }
 
+class ThrowingMasterProvider extends StubMasterKeyProvider {
+  override wrapKey(): Promise<never> {
+    return Promise.reject(new Error('master wrap failed'));
+  }
+}
+
+class CapturingDataProvider extends AuthenticatedStubDataCryptoProvider {
+  readonly generated: Uint8Array[] = [];
+
+  override generateKey(request: {
+    purpose: 'tek' | 'eek';
+    signal?: AbortSignal;
+  }): Promise<{ keyMaterial: Uint8Array; keyFormatId: string }> {
+    return super.generateKey(request).then((result) => {
+      this.generated.push(result.keyMaterial);
+      return result;
+    });
+  }
+}
+
 @YdbEntity('ee_composite_orders')
 class EeCompositeOrder extends YdbBaseEntity {
   @YdbPrimaryColumn('Uuid')
@@ -1515,5 +1535,61 @@ describe('WS3a scripted insert/read', () => {
     const found = await EePlainAnchor.find({ uuid: anchor.uuid } as any);
     db.assertComplete();
     expect(found?.name).toBe('plain-anchor');
+  });
+  it('zeroizes generated EEK material when wrapping fails during preparation', async () => {
+    const db = createScriptedExecutor();
+    const data = new CapturingDataProvider('acme.data-zero:v1');
+    const master = new ThrowingMasterProvider('acme.mek-zero:v1');
+    configureEntities([EeEntityOrder], {
+      executor: db.executor,
+      encryption: {
+        mode: 'per-entity',
+        master: { readProviders: [master], writeProvider: master },
+        data: { readProviders: [data], writeProvider: data },
+        blindIndex: {
+          readProviders: [],
+          writeProvider: data as never,
+        },
+      },
+    } as never);
+    const order = new EeEntityOrder();
+    order.secret = 'wrapping-failure';
+    await expect(EeEntityOrder.save(order)).rejects.toThrow(
+      /master wrap failed/,
+    );
+    db.assertComplete();
+    expect(data.generated).toHaveLength(1);
+    expect(data.generated[0].every((byte) => byte === 0)).toBe(true);
+    expect(db.calls).toHaveLength(0);
+  });
+
+  it('zeroizes the request-local TEK copy after insert preparation', async () => {
+    const db = createScriptedExecutor();
+    const stack = configure(db, 'full', [EeFullOrder]);
+    const captured: Uint8Array[] = [];
+    const original = stack.data.encrypt.bind(stack.data);
+    jest.spyOn(stack.data, 'encrypt').mockImplementation(async (request) => {
+      captured.push(request.keyMaterial);
+      return original(request);
+    });
+    const { keyInsert } = await seedFullRow(db);
+
+    db.expect(/SELECT tek_id, current_version, latest_version/).returnsRows(
+      stateRowFromKeyInsert(keyInsert),
+    );
+    db.expect(/SELECT `key_version`, tek_id, status, wrapped_key/).returnsRows(
+      versionRowFromKeyInsert(keyInsert),
+    );
+    const order = new EeFullOrder();
+    order.organization = { id: ORG_ID } as EeOrg;
+    order.secret = 'zero-tek';
+    order.revision = 1;
+    (order as any).counter = {};
+    await expect(
+      EeFullOrder.save(order, { trx: db.executor }),
+    ).rejects.toThrow();
+    db.assertComplete();
+    expect(captured.length).toBeGreaterThanOrEqual(1);
+    expect(captured[0].every((byte) => byte === 0)).toBe(true);
   });
 });
