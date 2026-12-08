@@ -110,6 +110,8 @@ const JOB_COLUMNS = [
   'completed_at',
   'manifest',
   'verification_state',
+  'rows_processed',
+  'batches_processed',
 ] as const;
 
 type JobColumn = (typeof JOB_COLUMNS)[number];
@@ -136,6 +138,8 @@ const JOB_COLUMN_TYPES: Record<JobColumn, 'Utf8' | 'Timestamp' | 'Int64'> = {
   completed_at: 'Timestamp',
   manifest: 'Utf8',
   verification_state: 'Utf8',
+  rows_processed: 'Int64',
+  batches_processed: 'Int64',
 };
 
 /** Maximum stored length of a sanitized job error message (contract E.2). */
@@ -181,6 +185,10 @@ export interface YdbEncryptionJobRow {
   manifest?: string;
   /** Persisted completion-verification progress (canonical JSON). */
   verificationState?: string;
+  /** Committed batches so far (0 for a never-run job). */
+  batchesProcessed: number;
+  /** Committed rows processed so far (0 for a never-run job). */
+  rowsProcessed: number;
 }
 
 /** Active lease handed to a worker by `claim()`. */
@@ -211,6 +219,22 @@ export interface YdbJobCreateInput {
   targetRef?: Record<string, unknown> | string;
   /** Escrow/export metadata; never key material (contract E.2). */
   manifest?: Record<string, unknown> | string;
+  /**
+   * Runs inside the job-registration transaction, after the dedupe lookup and
+   * before the row insert (contract I.5): target key state written by this
+   * hook commits atomically with the job, and a deduped create never runs it.
+   */
+  prepare?: (context: {
+    trx: YdbExecutor;
+    jobId: string;
+    row: YdbEncryptionJobRow;
+  }) => Promise<
+    | {
+        targetRef?: Record<string, unknown>;
+        manifest?: Record<string, unknown>;
+      }
+    | undefined
+  >;
   /**
    * Default true: a repeated create for the same kind/scope/strategy returns
    * the existing `pending`/`running` job. `completed`/`failed` never dedupe.
@@ -350,6 +374,27 @@ function resolveLeaseMs(leaseMs: number | undefined): number {
     );
   }
   return leaseMs;
+}
+
+/** Decodes a persisted Int64 counter into a safe JS number (default 0). */
+function toBoundedCount(value: unknown, what: string): number {
+  if (value === null || value === undefined) return 0;
+  const text =
+    typeof value === 'bigint'
+      ? value.toString()
+      : typeof value === 'number'
+        ? String(value)
+        : typeof value === 'string'
+          ? value
+          : stateInvalid(`${what} is not an Int64 value`);
+  if (!/^[0-9]+$/.test(text)) {
+    stateInvalid(`${what} is not a non-negative Int64 value`);
+  }
+  const parsed = BigInt(text);
+  if (parsed > BigInt(Number.MAX_SAFE_INTEGER)) {
+    stateInvalid(`${what} exceeds the safe integer range`);
+  }
+  return Number(parsed);
 }
 
 /** Validates the only legal kind ⇄ strategy combinations (contract I.1). */
@@ -829,6 +874,14 @@ export class YdbJobStore {
       ...(optionalString(row.verification_state) !== undefined
         ? { verificationState: optionalString(row.verification_state) }
         : {}),
+      batchesProcessed: toBoundedCount(
+        row.batches_processed,
+        `job "${jobId}" batches_processed`,
+      ),
+      rowsProcessed: toBoundedCount(
+        row.rows_processed,
+        `job "${jobId}" rows_processed`,
+      ),
     };
   }
 
@@ -916,6 +969,10 @@ export class YdbJobStore {
           return row.manifest ?? null;
         case 'verification_state':
           return row.verificationState ?? null;
+        case 'rows_processed':
+          return row.rowsProcessed;
+        case 'batches_processed':
+          return row.batchesProcessed;
       }
     };
     for (const column of JOB_COLUMNS) {
@@ -954,12 +1011,6 @@ export class YdbJobStore {
       ...(input.tableName !== undefined ? { tableName: input.tableName } : {}),
       ...(input.strategy !== undefined ? { strategy: input.strategy } : {}),
     });
-    const targetRef = encodeJobTargetRef(
-      input.kind,
-      input.targetRef,
-      input.mode,
-    );
-    const manifest = encodeJobJsonColumn(input.manifest, 'manifest');
     const now = this.now();
     const row: YdbEncryptionJobRow = {
       jobId: this.generateId(),
@@ -972,13 +1023,15 @@ export class YdbJobStore {
       ...(input.keyspace !== undefined ? { keyspace: input.keyspace } : {}),
       ...(input.tenantPk !== undefined ? { tenantPk: input.tenantPk } : {}),
       ...(input.strategy !== undefined ? { strategy: input.strategy } : {}),
-      ...(targetRef !== null ? { targetRef } : {}),
       fencingToken: '0',
       dedupeKey,
       createdAt: now,
       updatedAt: now,
-      ...(manifest !== null ? { manifest } : {}),
+      batchesProcessed: 0,
+      rowsProcessed: 0,
     };
+    const baseTargetRef = decodeJobObject(input.targetRef, 'targetRef');
+    const baseManifest = decodeJobObject(input.manifest, 'manifest');
 
     const dedupe = input.dedupe !== false;
     try {
@@ -987,18 +1040,55 @@ export class YdbJobStore {
           const existing = await this.selectActiveByDedupe(trx, dedupeKey);
           if (existing) return { row: existing, created: false };
         }
-        await this.insertRow(trx, row);
+        const prepared = input.prepare
+          ? await input.prepare({ trx, jobId: row.jobId, row })
+          : undefined;
+        const targetRef = encodeJobTargetRef(
+          input.kind,
+          prepared?.targetRef
+            ? { ...baseTargetRef, ...prepared.targetRef }
+            : input.targetRef !== undefined
+              ? baseTargetRef
+              : undefined,
+          input.mode,
+        );
+        const manifest = encodeJobJsonColumn(
+          prepared?.manifest
+            ? { ...baseManifest, ...prepared.manifest }
+            : input.manifest !== undefined
+              ? baseManifest
+              : undefined,
+          'manifest',
+        );
+        const finalRow: YdbEncryptionJobRow = {
+          ...row,
+          ...(targetRef !== null ? { targetRef } : {}),
+          ...(manifest !== null ? { manifest } : {}),
+        };
+        await this.insertRow(trx, finalRow);
         await this.auditJob(trx, {
           operation: 'job.created',
-          jobId: row.jobId,
-          kind: row.kind,
-          ...(row.keyspace !== undefined ? { keyspace: row.keyspace } : {}),
-          actor: `job:${row.jobId}`,
+          jobId: finalRow.jobId,
+          kind: finalRow.kind,
+          ...(finalRow.keyspace !== undefined
+            ? { keyspace: finalRow.keyspace }
+            : {}),
+          actor: `job:${finalRow.jobId}`,
         });
-        return { row, created: true };
+        return { row: finalRow, created: true };
       }, input.signal);
     } catch (error) {
-      if (!dedupe || error instanceof YdbEncryptionError) throw error;
+      if (error instanceof YdbEncryptionError) throw error;
+      // An uncertain commit is reconciled by reading back persisted state: a
+      // preparation hook may already have written the target key state inside
+      // the same transaction as this row.
+      if (input.prepare !== undefined) {
+        const persisted = await this.selectRow(this.executor, row.jobId);
+        if (persisted) return { row: persisted, created: false };
+        // The registration (including the preparation hook) did not commit.
+        throw error;
+      }
+      if (!dedupe) throw error;
       // Lost a serializable create race: the winner's row is now visible.
       const winner = await this.selectActiveByDedupe(this.executor, dedupeKey);
       if (winner) return { row: winner, created: false };
@@ -1021,7 +1111,10 @@ export class YdbJobStore {
   }
 
   /** Lists jobs by the public status filter (read-only SELECT). */
-  async list(filter: YdbJobListFilter = {}): Promise<YdbEncryptionJobRow[]> {
+  async list(
+    filter: YdbJobListFilter = {},
+    options: { executor?: YdbExecutor } = {},
+  ): Promise<YdbEncryptionJobRow[]> {
     const conditions: string[] = [];
     const params: Array<{
       name: string;
@@ -1054,7 +1147,8 @@ export class YdbJobStore {
     const sql =
       `SELECT ${this.selectColumns()} FROM ${this.table()} ${where}` +
       `ORDER BY created_at DESC, job_id ASC LIMIT ${limit}`;
-    const query = this.executor([sql] as unknown as TemplateStringsArray);
+    const executor = options.executor ?? this.executor;
+    const query = executor([sql] as unknown as TemplateStringsArray);
     for (const param of params) {
       query.parameter(param.name, mapToYdb(param.type, param.value));
     }
@@ -1339,9 +1433,14 @@ export class YdbJobStore {
 
       const checkpointSql =
         outcome.checkpoint !== undefined ? 'checkpoint = $checkpoint, ' : '';
+      const batchDelta = outcome.done ? (rowsProcessed > 0 ? 1 : 0) : 1;
+      const rowsTotal = BigInt(row.rowsProcessed ?? 0) + BigInt(rowsProcessed);
+      const batchesTotal =
+        BigInt(row.batchesProcessed ?? 0) + BigInt(batchDelta);
       const sql =
         `UPDATE ${this.table()} SET ${checkpointSql}` +
-        `lease_expires_at = $lease_expires_at, updated_at = $updated_at ` +
+        `lease_expires_at = $lease_expires_at, updated_at = $updated_at, ` +
+        `rows_processed = $rows_processed, batches_processed = $batches_processed ` +
         `WHERE job_id = $job_id AND lease_owner = $lease_owner ` +
         `AND fencing_token = $fencing_token AND state = $state ` +
         `RETURNING job_id`;
@@ -1349,6 +1448,14 @@ export class YdbJobStore {
       if (outcome.checkpoint !== undefined) {
         query.parameter('checkpoint', mapToYdb('Utf8', outcome.checkpoint));
       }
+      query.parameter(
+        'rows_processed',
+        mapToYdb('Int64', rowsTotal.toString()),
+      );
+      query.parameter(
+        'batches_processed',
+        mapToYdb('Int64', batchesTotal.toString()),
+      );
       query.parameter(
         'lease_expires_at',
         mapToYdb(

@@ -34,6 +34,8 @@ export function buildJobExpectedTableSchema(
     completed_at: 'Timestamp',
     manifest: 'Utf8',
     verification_state: 'Utf8',
+    rows_processed: 'Int64',
+    batches_processed: 'Int64',
   };
   return {
     tableName,
@@ -56,6 +58,8 @@ export function buildJobExpectedTableSchema(
       'completed_at',
       'manifest',
       'verification_state',
+      'rows_processed',
+      'batches_processed',
     ],
   };
 }
