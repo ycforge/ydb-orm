@@ -98,6 +98,24 @@ export interface YdbEekUnwrapOptions {
   masterProviders?: readonly YdbMasterKeyProvider[];
 }
 
+/** Input of `rewrapEekForWrite` (contract §11.4: EEK converges to current TEK). */
+export interface YdbRewrapEekInput {
+  /** Stored EEK entry whose parent TEK is being superseded. */
+  eek: YdbEnvelopeEek;
+  /** Row context used to rebuild the exact old EEK wrap binding. */
+  rowContext: YdbEekRowContext;
+  /** Current TEK the EEK must be rewrapped under. */
+  tek: {
+    reference: YdbTenantKeyReference;
+    material: Uint8Array;
+    keyFormatId: string;
+  };
+  tenant: { name: string; primaryKeyValue: string };
+  /** Effective data read providers (old and new parent provider). */
+  dataProviders?: readonly YdbDataCryptoProvider[];
+  signal?: AbortSignal;
+}
+
 function invalidProvider(detail: string, providerId?: string): never {
   throw new YdbEncryptionError(
     'ENCRYPTION_PROVIDER_INCOMPATIBLE',
@@ -728,6 +746,98 @@ export class YdbKeyService {
     executor: import('../../core/interfaces.js').YdbExecutor,
   ): Promise<void> {
     await this.store.insertPreparedKeyFamily(prepared, executor);
+  }
+
+  /**
+   * Rewraps a stored EEK under the current TEK without changing its identity
+   * (contract §11.4: a persistent EEK converges to the current TEK parent and
+   * never regresses to an older one). Plaintext EEK material lives only for the
+   * duration of this call and is zeroized on every path.
+   */
+  async rewrapEekForWrite(input: YdbRewrapEekInput): Promise<{
+    wrappedKey: Uint8Array;
+    wrapping: YdbEnvelopeEekWrapping;
+  }> {
+    if (input.eek.wrapping.kind !== 'tek') {
+      throw new YdbEncryptionError(
+        'ENCRYPTION_ENVELOPE_INVALID',
+        `EEK ${input.eek.id}:${input.eek.version} is not wrapped by a TEK and cannot be rewrapped`,
+        { eekId: input.eek.id },
+      );
+    }
+    if (input.tek.keyFormatId !== input.eek.keyFormatId) {
+      return invalidProvider(
+        `data provider of the current TEK (${input.tek.keyFormatId}) cannot rewrap EEK ` +
+          `format "${input.eek.keyFormatId}"`,
+        input.tek.reference.providerId,
+      );
+    }
+    const providers = input.dataProviders ?? [...this.registry.data.values()];
+    const provider = providers.find(
+      (candidate) => candidate.providerId === input.tek.reference.providerId,
+    );
+    if (!provider) {
+      throw new YdbEncryptionError(
+        'ENCRYPTION_PROVIDER_NOT_REGISTERED',
+        `data provider "${input.tek.reference.providerId}" of the current TEK is not ` +
+          `registered for rewrapping EEK ${input.eek.id}:${input.eek.version}`,
+        { providerId: input.tek.reference.providerId },
+      );
+    }
+    const material = await this.unwrapEek(input.eek, input.rowContext, {
+      ...(input.signal ? { signal: input.signal } : {}),
+      ...(input.dataProviders !== undefined
+        ? { dataProviders: input.dataProviders }
+        : {}),
+    });
+    try {
+      const aad = encodeEekWrapBinding({
+        tableName: input.rowContext.tableName,
+        entityName: input.rowContext.entityName,
+        primaryKeyValue: input.rowContext.primaryKeyValue,
+        eekId: input.eek.id,
+        eekVersion: input.eek.version,
+        parent: { kind: 'tek', reference: input.tek.reference },
+        tenant: input.tenant,
+        dataProviderId: provider.providerId,
+        keyFormatId: input.eek.keyFormatId,
+      });
+      const wrapped = await provider.wrapKey({
+        keyMaterial: material,
+        purpose: 'eek',
+        eek: { eekId: input.eek.id, eekVersion: input.eek.version },
+        parentTek: input.tek.reference,
+        parentTekMaterial: input.tek.material,
+        tenant: input.tenant,
+        entity: {
+          entityName: input.rowContext.entityName,
+          tableName: input.rowContext.tableName,
+          primaryKeyValue: input.rowContext.primaryKeyValue,
+        },
+        keyFormatId: input.eek.keyFormatId,
+        aad,
+        ...(input.signal ? { signal: input.signal } : {}),
+      });
+      if (!equalReference(wrapped.parentTek, input.tek.reference)) {
+        return invalidProvider(
+          `data provider "${provider.providerId}" rewrapped EEK ` +
+            `${input.eek.id}:${input.eek.version} under a different TEK than requested`,
+          provider.providerId,
+        );
+      }
+      return {
+        wrappedKey: wrapped.wrappedKey,
+        wrapping: {
+          kind: 'tek',
+          reference: input.tek.reference,
+          ...(wrapped.algorithmId !== undefined
+            ? { algorithmId: wrapped.algorithmId }
+            : {}),
+        },
+      };
+    } finally {
+      this.releaseWriteMaterial(material);
+    }
   }
 
   /** Best-effort zeroization of material held by a prepared write plan. */
