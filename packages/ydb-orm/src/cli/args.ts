@@ -16,10 +16,15 @@ import {
   parseCanonicalJson,
 } from '../encryption/envelope/canonical-json.js';
 import type { CanonicalJsonValue } from '../encryption/envelope/canonical-json.js';
+import type { YdbPrimitive } from '../core/types.js';
 import {
+  findEncryptionCommand,
   isEncryptionCommand,
+  isEncryptionOnlyFlag,
   validateCommandFlags,
 } from './command-catalog.js';
+import type { CommandFlagIssue } from './command-catalog.js';
+import { EXIT_ENCRYPTION_UNSAFE, tagExitCode } from './exit-codes.js';
 
 /** Argument-parsing error — printed without a stack trace but with a hint. */
 export class CliArgsError extends Error {
@@ -133,6 +138,28 @@ const PROVIDER_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 /** Positive decimal TEK version (contract A.4). */
 const TEK_VERSION_PATTERN = /^[1-9][0-9]*$/;
 
+/** Int64 upper bound; compared as BigInt to avoid Number rounding. */
+const TEK_VERSION_MAX = 9223372036854775807n;
+
+/** YDB primitive tags accepted in a `pk:v1` component (core/types.ts). */
+export const PK_COMPONENT_TYPES: readonly YdbPrimitive[] = [
+  'Uuid',
+  'Utf8',
+  'Bytes',
+  'Int32',
+  'Int64',
+  'Bool',
+  'Double',
+  'Float',
+  'Date',
+  'Datetime',
+  'Timestamp',
+  'Json',
+  'JsonDocument',
+];
+
+const PK_COMPONENT_TYPE_SET = new Set<string>(PK_COMPONENT_TYPES);
+
 function isFlagLike(token: string): boolean {
   return token.startsWith('-') && token !== '-';
 }
@@ -188,9 +215,9 @@ function parseJobState(flag: string, raw: string): CliJobState {
 }
 
 function parseTekVersion(flag: string, raw: string): string {
-  if (!TEK_VERSION_PATTERN.test(raw)) {
+  if (!TEK_VERSION_PATTERN.test(raw) || BigInt(raw) > TEK_VERSION_MAX) {
     throw new CliArgsError(
-      `Option ${flag} must be a positive decimal integer (for example 2).`,
+      `Option ${flag} must be a positive decimal Int64 (for example 2).`,
     );
   }
   return raw;
@@ -248,6 +275,7 @@ function parsePkTuple(flag: string, raw: string): string {
   if (!Array.isArray(components) || components.length === 0) {
     return fail();
   }
+  const seenProperties = new Set<string>();
   for (const component of components) {
     if (
       !Array.isArray(component) ||
@@ -260,6 +288,12 @@ function parsePkTuple(flag: string, raw: string): string {
     ) {
       return fail();
     }
+    const property = component[0];
+    const type = component[1];
+    if (seenProperties.has(property) || !PK_COMPONENT_TYPE_SET.has(type)) {
+      return fail();
+    }
+    seenProperties.add(property);
   }
   return canonicalJson(parsed as CanonicalJsonValue);
 }
@@ -401,17 +435,63 @@ export function flagsOfArgs(args: CliArgs): string[] {
 }
 
 /**
- * Validates required/conflicting flag combinations for encryption commands
- * against `command-catalog.ts`. Non-encryption commands and `--help` are
- * exempt. Throws the first aggregated `CliArgsError`.
+ * Whether the only problems are missing destroy guard flags on an otherwise
+ * valid request. Such a usage error is a data-loss guard (contract L.4), so
+ * it must be tagged exit 5 rather than exit 1.
+ */
+function isDestroyGuardOnlyError(
+  commandName: string,
+  issues: readonly CommandFlagIssue[],
+): boolean {
+  if (
+    findEncryptionCommand(commandName)?.confirmation?.kind !== 'destroy' ||
+    issues.length === 0 ||
+    !issues.every((issue) => issue.kind === 'missing-flag')
+  ) {
+    return false;
+  }
+  const guardFlags = new Set(['--force', '--confirm']);
+  return issues.every((issue) => guardFlags.has(issue.flags[0] ?? ''));
+}
+
+/**
+ * Validates flag combinations before dispatch:
+ *  - encryption commands: required/conflicting flags from `command-catalog.ts`;
+ *    missing destroy guards are tagged exit 5;
+ *  - legacy commands: reject encryption-only flags, which their handlers would
+ *    otherwise ignore (for example `migration:run --dry-run` must not apply
+ *    migrations while pretending to be a dry run).
+ * `--help` is exempt: no handler runs. Throws `CliArgsError`.
  */
 export function validateParsedArgs(args: CliArgs): void {
-  if (!args.command || args.help || !isEncryptionCommand(args.command)) {
+  if (!args.command || args.help) {
     return;
   }
-  const issues = validateCommandFlags(args.command, flagsOfArgs(args));
-  if (issues.length > 0) {
-    throw new CliArgsError(issues.map((issue) => issue.message).join(' '));
+
+  const present = flagsOfArgs(args);
+
+  if (isEncryptionCommand(args.command)) {
+    const issues = validateCommandFlags(args.command, present);
+    if (issues.length === 0) return;
+
+    const error = new CliArgsError(
+      issues.map((issue) => issue.message).join(' '),
+    );
+    throw isDestroyGuardOnlyError(args.command, issues)
+      ? tagExitCode(error, EXIT_ENCRYPTION_UNSAFE)
+      : error;
+  }
+
+  const encryptionOnly = present.filter((flag) => isEncryptionOnlyFlag(flag));
+  if (encryptionOnly.length > 0) {
+    const described =
+      encryptionOnly.length === 1
+        ? `Option ${encryptionOnly[0]} is`
+        : `Options ${encryptionOnly.join(', ')} are`;
+    throw new CliArgsError(
+      `${described} only supported by encryption commands ` +
+        `(got ${args.command}).`,
+    );
   }
 }
 
@@ -464,6 +544,13 @@ export function parseArgs(argv: string[]): CliArgs {
     }
 
     if (BOOLEAN_FLAGS.has(flag)) {
+      // Zero-arity encryption flags must not silently accept `--force=false`.
+      if (
+        inlineValue !== undefined &&
+        (flag === '--force' || flag === '--dry-run')
+      ) {
+        throw new CliArgsError(`Option ${flag} does not take a value.`);
+      }
       switch (flag) {
         case '--json':
           result.json = true;
@@ -495,6 +582,17 @@ export function parseArgs(argv: string[]): CliArgs {
       `Unknown option: ${flag}. ` +
         "Run 'ydb-orm --help' to list available options.",
     );
+  }
+
+  // Encryption commands take no positional arguments. Reject them before the
+  // legacy "extra argument" path, which echoes the offending values: tenant
+  // and PK identifiers must never reach logs.
+  if (
+    rest[0] !== undefined &&
+    isEncryptionCommand(rest[0]) &&
+    rest.length > 1
+  ) {
+    throw new CliArgsError(`${rest[0]} does not accept positional arguments.`);
   }
 
   if (rest.length > 2) {
