@@ -10,8 +10,10 @@ import {
   buildExpectedTableSchema,
   checkTableSchema,
   generateCreateTableYql,
+  type ExpectedTableSchema,
   type YdbTableDescription,
 } from './schema-sync.js';
+import { planMigration } from '../migrations/migration-generator.js';
 
 @YdbEntity('rs_organizations')
 class RsOrganization extends YdbBaseEntity {
@@ -227,8 +229,50 @@ describe('schema sync: relation-owned shadow columns', () => {
     ).toThrow(/RELATION_JOIN_COLUMN_NOT_ON_SOURCE/);
   });
 
-  it('suppresses rename hints for metadata-built tables (S-M2)', () => {
+  it('reports rename hints for metadata-built tables without generated columns', () => {
     const expected = buildExpectedTableSchema(getYdbEntityMetadata(RsPlain)!);
+    const current = description(
+      {
+        id: Type_PrimitiveTypeId.UUID,
+        legacy_title: Type_PrimitiveTypeId.UTF8,
+      },
+      ['id'],
+    );
+    const check = checkTableSchema(expected, current);
+    expect(check.missingColumns).toEqual([['title', 'Utf8']]);
+    expect(check.extraColumns).toEqual(['legacy_title']);
+    expect(check.likelyRenames).toEqual([
+      { from: 'legacy_title', to: 'title' },
+    ]);
+
+    const plan = planMigration([expected], [current]);
+    expect((plan.suggestions ?? []).join('\n')).toContain(
+      'RENAME COLUMN `legacy_title` TO `title`',
+    );
+    expect(plan.up.join('\n')).not.toContain('ADD COLUMN `title`');
+  });
+
+  it('suppresses rename hints for metadata tables with generated columns', () => {
+    const expected = buildExpectedTableSchema(getYdbEntityMetadata(RsOrder)!);
+    const current = description(
+      {
+        id: Type_PrimitiveTypeId.UUID,
+        title: Type_PrimitiveTypeId.UTF8,
+        organizationId: Type_PrimitiveTypeId.UUID,
+        organizationRegionId: Type_PrimitiveTypeId.UTF8,
+        legacy_title: Type_PrimitiveTypeId.UTF8,
+      },
+      ['id'],
+    );
+    const check = checkTableSchema(expected, current);
+    expect(check.likelyRenames).toEqual([]);
+  });
+
+  it('honours an explicit allowRenameHints=false opt-out', () => {
+    const expected: ExpectedTableSchema = {
+      ...buildExpectedTableSchema(getYdbEntityMetadata(RsPlain)!),
+      allowRenameHints: false,
+    };
     const check = checkTableSchema(
       expected,
       description(
@@ -239,8 +283,6 @@ describe('schema sync: relation-owned shadow columns', () => {
         ['id'],
       ),
     );
-    expect(check.missingColumns).toEqual([['title', 'Utf8']]);
-    expect(check.extraColumns).toEqual(['legacy_title']);
     expect(check.likelyRenames).toEqual([]);
   });
 });

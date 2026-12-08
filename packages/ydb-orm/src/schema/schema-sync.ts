@@ -328,13 +328,6 @@ export function buildExpectedTableSchema(
         }
       : {}),
   };
-  // Non-enumerable so existing schema literals/JSON stay unchanged, while the
-  // rename heuristic can suppress ambiguous hints for metadata-built tables
-  // (previous shadow provenance is unavailable).
-  Object.defineProperty(schema, 'allowRenameHints', {
-    value: false,
-    enumerable: false,
-  });
   return schema;
 }
 
