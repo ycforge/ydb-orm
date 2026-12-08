@@ -2617,7 +2617,48 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     for (const row of rows) {
       const hasScheme = Object.hasOwn(row, ENVELOPE_SCHEME_COLUMN);
       const scheme = row[ENVELOPE_SCHEME_COLUMN];
-      if (hasScheme && scheme !== null && typeof scheme !== 'string') {
+      if (envelope) {
+        if (!hasScheme || scheme === undefined) {
+          throw new YdbEncryptionError(
+            'ENCRYPTION_CACHE_INVALID',
+            `cached row for enrolled table "${meta.tableName}" is missing the envelope scheme column`,
+            { table: meta.tableName, column: ENVELOPE_SCHEME_COLUMN },
+          );
+        }
+        if (scheme !== null && typeof scheme !== 'string') {
+          throw new YdbEncryptionError(
+            'ENCRYPTION_CACHE_INVALID',
+            `cached row for table "${meta.tableName}" has an invalid envelope scheme`,
+            { table: meta.tableName },
+          );
+        }
+        if (!Object.hasOwn(row, ENVELOPE_COLUMN)) {
+          throw new YdbEncryptionError(
+            'ENCRYPTION_CACHE_INVALID',
+            `cached row for enrolled table "${meta.tableName}" is missing the envelope column`,
+            { table: meta.tableName, column: ENVELOPE_COLUMN },
+          );
+        }
+        const rawEnvelope = row[ENVELOPE_COLUMN];
+        if (scheme === null) {
+          if (rawEnvelope !== null) {
+            throw new YdbEncryptionError(
+              'ENCRYPTION_CACHE_INVALID',
+              `cached row for table "${meta.tableName}" has envelope bytes without a scheme`,
+              { table: meta.tableName },
+            );
+          }
+        } else if (
+          !(rawEnvelope instanceof Uint8Array) ||
+          rawEnvelope.length === 0
+        ) {
+          throw new YdbEncryptionError(
+            'ENCRYPTION_CACHE_INVALID',
+            `cached envelope row for table "${meta.tableName}" has no envelope bytes`,
+            { table: meta.tableName },
+          );
+        }
+      } else if (hasScheme && scheme !== null && typeof scheme !== 'string') {
         throw new YdbEncryptionError(
           'ENCRYPTION_CACHE_INVALID',
           `cached row for table "${meta.tableName}" has an invalid envelope scheme`,
@@ -2626,14 +2667,6 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       }
       const envelopeRow = hasScheme && scheme !== null && scheme !== undefined;
       if (envelopeRow) {
-        const bytes = row[ENVELOPE_COLUMN];
-        if (!(bytes instanceof Uint8Array) || bytes.length === 0) {
-          throw new YdbEncryptionError(
-            'ENCRYPTION_CACHE_INVALID',
-            `cached envelope row for table "${meta.tableName}" has no envelope bytes`,
-            { table: meta.tableName },
-          );
-        }
         // Envelope rows always need complete record identity, even when the
         // projection carries no ciphertext (e.g. a name-only projection).
         for (const column of pkColumns) {
@@ -4085,6 +4118,32 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
 
       const pending = writer.hasPendingKeyFamily(plan);
       const callerOwned = this.executorInCallerTransaction(exec, options);
+      let keyRowsWritten = false;
+      let doomedFailure: unknown;
+      if (pending && callerOwned) {
+        // A caller-owned transaction can be committed by the caller after a
+        // failure between the TEK insert and the data insert. Register a
+        // before-commit guard: any post-TEK failure dooms the transaction so
+        // the SDK rolls it back instead of committing key rows alone.
+        try {
+          getNativeTransaction(exec).onCommit(() => {
+            if (doomedFailure !== undefined) {
+              throw doomedFailure instanceof Error
+                ? doomedFailure
+                : new Error(
+                    'envelope insert failed after key rows were written',
+                  );
+            }
+          });
+        } catch {
+          throw new YdbEncryptionError(
+            'ENCRYPTION_MODE_INVALID',
+            `cannot guarantee atomic TEK creation for ${this.entityClass.name}: ` +
+              'a caller-owned transaction must expose its native commit hook',
+            { entity: this.entityClass.name },
+          );
+        }
+      }
       try {
         if (!pending) {
           await this.executeQuery(buildQuery(exec), options);
@@ -4095,6 +4154,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
           const query = buildQuery(exec);
           options?.signal?.throwIfAborted();
           await writer.insertPendingKeyFamily(plan, exec);
+          keyRowsWritten = true;
           await this.executeQuery(query, options);
         } else {
           await exec
@@ -4106,6 +4166,9 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
             });
         }
       } catch (error) {
+        if (pending && callerOwned && keyRowsWritten) {
+          doomedFailure = error;
+        }
         writer.release(plan);
         if (
           pending &&

@@ -241,7 +241,7 @@ export class YdbEnvelopeReader {
       projected.push(name);
     }
     const decryptable = projected.filter((name) => !this.fieldMeta(name).lazy);
-    if (!decryptable.length) return;
+    if (!projected.length) return;
 
     const pk = entityPkTuple(this.entityClass, row);
     if (!pk) {
@@ -254,6 +254,7 @@ export class YdbEnvelopeReader {
       const raw = this.requireRawTenant(row);
       tenant = this.verifyEnvelopeTenant(envelope, raw);
     }
+    if (!decryptable.length) return;
 
     const material = await this.resolveRowMaterial(
       row,
