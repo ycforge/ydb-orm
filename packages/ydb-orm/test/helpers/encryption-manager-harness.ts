@@ -299,6 +299,8 @@ export function verifiedJobRow(
 
 export interface ManagerHarness {
   runtime: ReturnType<typeof createEncryptionRuntime>;
+  /** Provider doubles of the runtime (deterministic, no cryptography). */
+  stack: ReturnType<typeof stubEncryptionStack>;
   keyStore: YdbTekStore;
   keyService: YdbKeyServiceContract;
   jobStore: YdbJobStore;
@@ -314,6 +316,8 @@ export function createManagerHarness(options: {
   keyService?: YdbKeyServiceContract;
   schemaInspector?: YdbEncryptionSchemaInspector;
   managerOptions?: YdbEncryptionManagerOptions;
+  /** Additional registered master providers (old/new MEK rewrap tests). */
+  additionalMasters?: readonly import('../../src/index.js').YdbMasterKeyProvider[];
 }): ManagerHarness {
   const entities = options.entities ?? [ManagerDocument, ManagerLocalOrg];
   const scope = createOrmScope(
@@ -323,7 +327,7 @@ export function createManagerHarness(options: {
   const runtime = createEncryptionRuntime(scope, {
     mode: 'full',
     master: {
-      readProviders: [stack.master],
+      readProviders: [stack.master, ...(options.additionalMasters ?? [])],
       writeProvider: stack.master,
     },
     data: {
@@ -410,6 +414,7 @@ export function createManagerHarness(options: {
 
   return {
     runtime,
+    stack,
     keyStore,
     keyService,
     jobStore,
