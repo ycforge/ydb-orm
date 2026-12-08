@@ -145,22 +145,23 @@ async function main(): Promise<void> {
     }
     process.exitCode = exitCode;
     const verbose = args.verbose === true;
+    const encryptionCommand = isEncryptionCommand(args.command);
     console.error(
       formatError(error, {
         verbose,
-        // Useful environment diagnostics when verbose (#103).
+        // Useful environment diagnostics when verbose (#103). The raw argv is
+        // omitted for encryption commands: it can carry tenant identities and
+        // canonical PKs, which must never be echoed into logs (contract L.2).
         context: [
           `cwd: ${process.cwd()}`,
-          `argv: ${JSON.stringify(process.argv.slice(2))}`,
+          ...(encryptionCommand
+            ? []
+            : [`argv: ${JSON.stringify(process.argv.slice(2))}`]),
           `node: ${process.version}`,
         ],
       }),
     );
-    if (
-      !verbose &&
-      !(error instanceof CliArgsError) &&
-      !isEncryptionCommand(args.command)
-    ) {
+    if (!verbose && !(error instanceof CliArgsError) && !encryptionCommand) {
       console.error('\nRun with --verbose for the full stack trace.');
     }
   }
