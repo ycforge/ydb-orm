@@ -133,6 +133,17 @@ import { isTekClaimConflict } from '../encryption/keys/tek-store.js';
 import { readTenantBindingComponents } from '../encryption/metadata/tenant-binding.js';
 import { resolveTenantBinding } from '../encryption/metadata/tenant-binding.js';
 import {
+  analyzeBlindIndexPredicates,
+  buildEntityDomainSearchPlan,
+  buildTenantDomainSearchPlan,
+  hashBlindIndexCandidates,
+  type YdbBlindIndexSearchPlan,
+  type YdbBlindIndexTenant,
+} from '../encryption/blind-index/search.js';
+import { rawTenantIdentity } from '../encryption/envelope/identity.js';
+import type { ResolvedEntityEncryptionConfig } from '../encryption/config/effective-config.js';
+import { YdbTenantMoveRows } from '../encryption/move/tenant-move.js';
+import {
   captureStoredState,
   getStoredPhysicalKey,
   getStoredPhysicalKeyRefs,
@@ -262,6 +273,8 @@ export interface WhereBuildContext {
   effectiveConditions: number;
   /** Set when a composite related filter contributed predicates. */
   compositeFilter?: boolean;
+  /** Blind-index search plan of the current WHERE (enrolled entities only). */
+  blindIndex?: YdbBlindIndexSearchPlan;
 }
 
 /**
@@ -433,26 +446,6 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     return (
       identity === getTransactionId(active.trx) ||
       identity === getTransactionId(active.db)
-    );
-  }
-
-  /**
-   * Fail-closed guard for envelope paths deferred to WS3b2. Single-row
-   * insert/save and insertMany are implemented in WS3b1; `updateBy()` tenant
-   * resolution/full-PK moves and blind-index search resolution are not.
-   */
-  private requireNotEnvelope(operation: string, deferred: string): void {
-    if (!this.isEnvelopeEntity()) return;
-    const meta = this.getMeta();
-    // An entity with no encrypted fields has no envelope semantics: ordinary
-    // CRUD must keep working under an envelope-mode connection.
-    if (!meta.encryptedFields.length) return;
-    throw new YdbEncryptionError(
-      'ENCRYPTION_MODE_INVALID',
-      `${operation}() for envelope-encrypted entity ${this.entityClass.name} is not ` +
-        `implemented in WS3b1: ${deferred}. Use single-row insert/save for now; ` +
-        `WS3b2 replaces this guard.`,
-      { entity: this.entityClass.name, operation },
     );
   }
 
@@ -1362,18 +1355,11 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
   }
 
   /**
-   * Returns the blind index hash for an encrypted field.
+   * Returns the legacy blind index hash for an encrypted field. Enrolled
+   * entities resolve candidates through `hashBlindIndexCandidates` instead
+   * (spec §13.2/§13.3, contract H.3/H.4).
    */
   private async hashBlindIndexForWhere(field: string, value: string) {
-    if (this.isEnvelopeEntity()) {
-      throw new YdbEncryptionError(
-        'ENCRYPTION_MODE_INVALID',
-        `blind-index search for envelope-encrypted entity ${this.entityClass.name} is ` +
-          `not implemented in WS3b1: tenant-domain candidate resolution and Legacy ` +
-          `dual-search are deferred to WS3b2`,
-        { entity: this.entityClass.name, field },
-      );
-    }
     const provider = this.getBlindIndexProvider();
     if (!provider) {
       throw new Error(
@@ -1391,6 +1377,121 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       primaryKeyValue: undefined,
       aadFields: {},
     });
+  }
+
+  /**
+   * Resolves the tenant/domain/provider plan of a blind-index search
+   * (spec §13.2, contract H.4). Returns undefined when the predicate has no
+   * blind-index leaf, so ordinary reads keep their exact SQL.
+   *
+   * Tenant resolution order: fixed tenant FK values in `where`, then a
+   * projection SELECT by a complete entity PK, else
+   * `ENCRYPTION_TENANT_UNRESOLVED` before any mutation/read.
+   */
+  private async resolveBlindIndexSearchPlan(
+    where: Record<string, any>,
+    options?: QueryOptions,
+  ): Promise<YdbBlindIndexSearchPlan | undefined> {
+    const envelope = this.getEnvelopeAttachment();
+    if (!envelope) return undefined;
+    const meta = this.getMeta();
+    if (!meta.encryptedFields.some((field) => field.blindIndex))
+      return undefined;
+
+    const config = envelope.config;
+    const binding = config.tenantBinding;
+    const analysis = analyzeBlindIndexPredicates(meta, binding, where);
+    if (!analysis.present) return undefined;
+
+    if (analysis.crossTenant) {
+      throw new YdbEncryptionError(
+        'ENCRYPTION_TENANT_UNRESOLVED',
+        `cross-tenant search is not supported for ${this.entityClass.name}: ` +
+          `narrow the predicate to a single fixed tenant`,
+        { entity: this.entityClass.name },
+      );
+    }
+
+    if (config.mode === 'per-entity') {
+      return buildEntityDomainSearchPlan({
+        entityName: this.entityClass.name,
+        tableName: meta.tableName,
+        config,
+      });
+    }
+
+    let tenant: YdbBlindIndexTenant | undefined = analysis.tenants[0];
+    if (!tenant) {
+      const operands = this.fullPkOperands(meta, where);
+      if (!operands) {
+        throw new YdbEncryptionError(
+          'ENCRYPTION_TENANT_UNRESOLVED',
+          `blind-index search on ${this.entityClass.name} needs a fixed tenant ` +
+            `or the complete entity primary key`,
+          { entity: this.entityClass.name },
+        );
+      }
+      tenant = await this.selectTenantByPk(operands, options);
+      if (!tenant) {
+        throw new YdbEncryptionError(
+          'ENCRYPTION_TENANT_UNRESOLVED',
+          `blind-index search on ${this.entityClass.name} could not resolve the ` +
+            `tenant of the primary key (row not found)`,
+          { entity: this.entityClass.name },
+        );
+      }
+    }
+
+    return buildTenantDomainSearchPlan({
+      entityName: this.entityClass.name,
+      tableName: meta.tableName,
+      tenant,
+      config,
+    });
+  }
+
+  /** Projection SELECT of the tenant columns by a complete entity PK. */
+  private async selectTenantByPk(
+    operands: ReadonlyArray<{ field: string; value: unknown }>,
+    options?: QueryOptions,
+  ): Promise<YdbBlindIndexTenant | undefined> {
+    const meta = this.getMeta();
+    const envelope = this.getEnvelopeAttachment();
+    const binding =
+      envelope?.config.tenantBinding ?? resolveTenantBinding(this.entityClass);
+    if (!binding) return undefined;
+    const exec = this.getExecutor(options?.trx);
+    const dbSchema = getEntityDbSchema(meta);
+    const projection = [
+      ...operands.map((operand) => quoteIdentifier(operand.field)),
+      ...binding.columns.map((column) => quoteIdentifier(column.column)),
+    ];
+    const where = operands
+      .map((operand, index) => `${quoteIdentifier(operand.field)} = $t${index}`)
+      .join(' AND ');
+    const sql =
+      `SELECT ${projection.join(', ')} FROM ${quoteIdentifier(meta.tableName)} ` +
+      `WHERE ${where} LIMIT 1`;
+    const query = exec([sql] as unknown as TemplateStringsArray);
+    operands.forEach((operand, index) => {
+      query.parameter(
+        `t${index}`,
+        mapToYdb(
+          dbSchema[operand.field],
+          this.normalizeWhereValue(operand.field, operand.value),
+          operand.field,
+        ),
+      );
+    });
+    const rows = await this.executeQuery<Record<string, any>[][]>(
+      query,
+      options,
+    );
+    const row = rows[0]?.[0];
+    if (!row) return undefined;
+    const raw = rawTenantIdentity(binding, row);
+    if (!raw) return undefined;
+    return { name: raw.name, primaryKeyValue: raw.primaryKeyValue };
   }
 
   /**
@@ -1465,15 +1566,21 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         );
       }
       const biField = blindIndexColumnName(field);
-      const paramName = ctx.nextParam();
-      ctx.values[paramName] = await this.hashBlindIndexForWhere(
-        field,
-        String(operand),
-      );
-      ctx.keys.push(paramName);
-      ctx.dbSchema[paramName] = 'Utf8';
-      ctx.fields[paramName] = biField;
-      return `${quoteIdentifier(biField)} = $${paramName}`;
+      const candidates = ctx.blindIndex
+        ? await hashBlindIndexCandidates(ctx.blindIndex, field, String(operand))
+        : [await this.hashBlindIndexForWhere(field, String(operand))];
+      const params = candidates.map((candidate) => {
+        const paramName = ctx.nextParam();
+        ctx.values[paramName] = candidate;
+        ctx.keys.push(paramName);
+        ctx.dbSchema[paramName] = 'Utf8';
+        ctx.fields[paramName] = biField;
+        return `$${paramName}`;
+      });
+      if (params.length === 1) {
+        return `${quoteIdentifier(biField)} = ${params[0]}`;
+      }
+      return `${quoteIdentifier(biField)} IN (${params.join(', ')})`;
     }
 
     const quotedField = quoteIdentifier(field);
@@ -1800,6 +1907,15 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       nextParam: createParamAllocator('w'),
       effectiveConditions: 0,
     };
+
+    // A blind-index predicate on an enrolled entity resolves its tenant and
+    // candidate providers before the main statement (spec §13.2). Entities
+    // without such a predicate keep their exact legacy SQL.
+    const blindIndexPlan = await this.resolveBlindIndexSearchPlan(
+      where,
+      options,
+    );
+    if (blindIndexPlan !== undefined) ctx.blindIndex = blindIndexPlan;
 
     const sql = await this.buildWhereNode(
       where,
@@ -5362,11 +5478,6 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     patch: Partial<Record<string, any>>,
     options?: QueryOptions,
   ): Promise<number> {
-    this.requireNotEnvelope(
-      'updateBy',
-      'encrypted updateBy() patches need tenant resolution, full-PK tenant moves and ' +
-        'bulk-change rejection (moved to WS3b2)',
-    );
     if (!Object.keys(where).length) {
       throw new Error(
         `updateBy() on ${this.entityClass.name} requires at least one WHERE condition to prevent full-table update`,
@@ -5422,9 +5533,23 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       data[updateDateCol] = new Date();
     }
 
-    const encryptedFieldsToProcess = meta.encryptedFields.filter((ef) =>
-      Object.prototype.hasOwnProperty.call(data, ef.propertyKey),
-    );
+    if (this.isEnvelopeEntity() && meta.encryptedFields.length > 0) {
+      const outcome = await this.applyEnvelopeUpdateBy({
+        where: whereSnapshot,
+        data,
+        relationValues,
+        ...(options !== undefined ? { options } : {}),
+        exec,
+      });
+      if (outcome === 'none') return 0;
+      if (outcome === 'handled') return 1;
+    }
+
+    const encryptedFieldsToProcess = this.isEnvelopeEntity()
+      ? []
+      : meta.encryptedFields.filter((ef) =>
+          Object.prototype.hasOwnProperty.call(data, ef.propertyKey),
+        );
     if (encryptedFieldsToProcess.length) {
       const encryptionProvider = this.requireEncryptionProvider();
       for (const ef of encryptedFieldsToProcess) {
@@ -5550,49 +5675,11 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     }
 
     // The effective SET list decides what actually changes — including adopted
-    // FK columns supplied through a navigation object (I4).
-    if (meta.encryptedFields.length > 0) {
-      const aadFieldsInSet = meta.aadFields.filter((field) =>
-        setKeys.includes(field),
-      );
-      if (aadFieldsInSet.length > 0) {
-        throw new Error(
-          `updateBy() on ${this.entityClass.name} cannot change @YdbSecurityAAD ` +
-            `field(s) ${aadFieldsInSet.map((f) => `"${f}"`).join(', ')}: ` +
-            `existing encrypted values are authenticated with the current AAD ` +
-            `and would become undecryptable. Use save() to re-encrypt the entity ` +
-            `or update non-AAD fields only.`,
-        );
-      }
-    }
-
-    // I2/§5: no primary-relation component may be written by bulk update,
-    // whether supplied directly as a column or through a relation plan.
-    const relationPk = this.relationPrimaryColumns();
-    const pkInSet = setKeys.filter((key) => relationPk.includes(key));
-    if (pkInSet.length > 0) {
-      throw new Error(
-        `Cannot update primary relation of ${this.entityClass.name}: ` +
-          `primary key columns cannot be changed by updateBy() ` +
-          `(${pkInSet.map((key) => `"${key}"`).join(', ')}). ` +
-          `Delete and re-insert the row instead.`,
-      );
-    }
-
-    // §9.6: a plain declared PK component may change only when no encrypted
-    // field is bound to the key/AAD. Ciphertext (and its AAD context) is
-    // authenticated with the OLD primary key, so a bulk rekey would leave the
-    // row undecryptable.
+    // FK columns supplied through a navigation object (I4). AAD/PK changes
+    // would invalidate existing ciphertext, so they stay forbidden.
+    this.assertUpdateByBindingUnchanged(meta, setKeys);
     const pkFields = this.getPkFields(meta);
     const pkChanged = setKeys.filter((key) => pkFields.includes(key));
-    if (pkChanged.length > 0 && meta.encryptedFields.length > 0) {
-      throw new Error(
-        `updateBy() on ${this.entityClass.name} cannot change primary key ` +
-          `component(s) ${pkChanged.map((key) => `"${key}"`).join(', ')}: ` +
-          `encrypted field(s) are bound to the primary key and would become ` +
-          `undecryptable. Delete and re-insert the row instead.`,
-      );
-    }
 
     const {
       whereClause,
@@ -5703,6 +5790,544 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     const newFingerprint = this.storageFingerprint(meta, newKey);
     if (!newFingerprint) return [tableTag];
     return [this.pkTag(oldFingerprint), this.pkTag(newFingerprint)];
+  }
+
+  /** True when a WHERE carries conditions beyond PK and tenant equality. */
+  private whereHasExtraPredicates(
+    meta: YdbEntityMetadata,
+    binding: ResolvedEntityEncryptionConfig['tenantBinding'],
+    where: Record<string, any>,
+  ): boolean {
+    const allowed = new Set<string>([
+      ...this.getPkFields(meta),
+      ...(binding?.columns.map((column) => column.column) ?? []),
+    ]);
+    return Object.entries(where).some(
+      ([key, value]) => value !== undefined && !allowed.has(key),
+    );
+  }
+
+  /** A unique scalar equality operand, or undefined when not provable. */
+  private uniqueScalarEquality(raw: unknown): { value: unknown } | undefined {
+    if (raw === undefined || raw === null) return undefined;
+    let operand: unknown = raw;
+    if (this.isOperatorObject(raw)) {
+      const ops = Object.keys(raw).filter((key) => key.startsWith('$'));
+      if (ops.length !== 1 || ops[0] !== '$eq') return undefined;
+      operand = (raw as Record<string, unknown>).$eq;
+    }
+    if (operand === undefined || operand === null) return undefined;
+    if (Array.isArray(operand)) return undefined;
+    if (
+      typeof operand === 'object' &&
+      !ArrayBuffer.isView(operand) &&
+      !(operand instanceof Date)
+    ) {
+      return undefined;
+    }
+    return { value: operand };
+  }
+
+  /** Canonical tenant tuple fixed by a WHERE predicate, if complete. */
+  private whereTenantTuple(
+    binding: NonNullable<ResolvedEntityEncryptionConfig['tenantBinding']>,
+    where: Record<string, any>,
+  ): string | undefined {
+    const source: Record<string, unknown> = {};
+    const shadow = new Map<string, unknown>();
+    for (const column of binding.columns) {
+      const unique = this.uniqueScalarEquality(where[column.column]);
+      if (!unique) return undefined;
+      source[column.column] = unique.value;
+      shadow.set(column.column, unique.value);
+    }
+    setShadowValues(source, shadow);
+    try {
+      const values = readTenantBindingComponents(this.entityClass, source);
+      if (!values) return undefined;
+      return canonicalPkTuple(
+        binding.columns.map((column) => ({
+          property: column.property,
+          type: column.type,
+        })),
+        values.stored,
+      );
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Canonical tenant tuple + entity-facing values of a patch, if complete. */
+  private patchTenant(
+    binding: NonNullable<ResolvedEntityEncryptionConfig['tenantBinding']>,
+    source: Record<string, unknown>,
+  ): { tuple: string; values: Record<string, unknown> } | undefined {
+    try {
+      const values = readTenantBindingComponents(this.entityClass, source);
+      if (!values) return undefined;
+      const named: Record<string, unknown> = {};
+      binding.columns.forEach((column, index) => {
+        named[column.property] = values.values[index];
+      });
+      return {
+        tuple: canonicalPkTuple(
+          binding.columns.map((column) => ({
+            property: column.property,
+            type: column.type,
+          })),
+          values.stored,
+        ),
+        values: named,
+      };
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Lightweight projection SELECT of the envelope/binding state of one row
+   * located by its complete entity PK. Ciphertext columns are deliberately not
+   * selected: a partial `updateBy` only needs the stored envelope to reuse its
+   * EEK/TEK references.
+   */
+  private async selectEnvelopeStateByPk(
+    operands: ReadonlyArray<{ field: string; value: unknown }>,
+    binding:
+      NonNullable<ResolvedEntityEncryptionConfig['tenantBinding']> | undefined,
+    options?: QueryOptions,
+  ): Promise<Record<string, any> | null> {
+    const meta = this.getMeta();
+    const exec = this.getExecutor(options?.trx);
+    const dbSchema = getEntityDbSchema(meta);
+    const columns = new Set<string>([
+      ...operands.map((operand) => operand.field),
+      ...(binding?.columns.map((column) => column.column) ?? []),
+      ENVELOPE_SCHEME_COLUMN,
+      ENVELOPE_COLUMN,
+    ]);
+    const where = operands
+      .map((operand, index) => `${quoteIdentifier(operand.field)} = $e${index}`)
+      .join(' AND ');
+    const sql =
+      `SELECT ${[...columns].map(quoteIdentifier).join(', ')} FROM ` +
+      `${quoteIdentifier(meta.tableName)} WHERE ${where} LIMIT 1`;
+    const query = exec([sql] as unknown as TemplateStringsArray);
+    operands.forEach((operand, index) => {
+      query.parameter(
+        `e${index}`,
+        mapToYdb(
+          dbSchema[operand.field],
+          this.normalizeWhereValue(operand.field, operand.value),
+          operand.field,
+        ),
+      );
+    });
+    const rows = await this.executeQuery<Record<string, any>[][]>(
+      query,
+      options,
+    );
+    return rows[0]?.[0] ?? null;
+  }
+
+  /** Rejects AAD/PK changes that would invalidate existing ciphertext. */
+  private assertUpdateByBindingUnchanged(
+    meta: YdbEntityMetadata,
+    setKeys: readonly string[],
+  ): void {
+    // I2/§5: no primary-relation component may be written by bulk update,
+    // whether supplied directly as a column or through a relation plan.
+    const relationPk = this.relationPrimaryColumns();
+    const pkInSet = setKeys.filter((key) => relationPk.includes(key));
+    if (pkInSet.length > 0) {
+      throw new Error(
+        `Cannot update primary relation of ${this.entityClass.name}: ` +
+          `primary key columns cannot be changed by updateBy() ` +
+          `(${pkInSet.map((key) => `"${key}"`).join(', ')}). ` +
+          `Delete and re-insert the row instead.`,
+      );
+    }
+
+    if (meta.encryptedFields.length === 0) return;
+    const aadFieldsInSet = meta.aadFields.filter((field) =>
+      setKeys.includes(field),
+    );
+    if (aadFieldsInSet.length > 0) {
+      throw new Error(
+        `updateBy() on ${this.entityClass.name} cannot change @YdbSecurityAAD ` +
+          `field(s) ${aadFieldsInSet.map((f) => `"${f}"`).join(', ')}: ` +
+          `existing encrypted values are authenticated with the current AAD ` +
+          `and would become undecryptable. Use save() to re-encrypt the entity ` +
+          `or update non-AAD fields only.`,
+      );
+    }
+
+    const pkFields = this.getPkFields(meta);
+    const pkChanged = setKeys.filter((key) => pkFields.includes(key));
+    if (pkChanged.length > 0) {
+      throw new Error(
+        `updateBy() on ${this.entityClass.name} cannot change primary key ` +
+          `component(s) ${pkChanged.map((key) => `"${key}"`).join(', ')}: ` +
+          `encrypted field(s) are bound to the primary key and would become ` +
+          `undecryptable. Delete and re-insert the row instead.`,
+      );
+    }
+  }
+
+  /**
+   * Enrolled-entity `updateBy` orchestration (spec §11.6, contract G.3/H.1).
+   *
+   * Returns `none` when the complete-PK target cannot match (no rows),
+   * `handled` after an atomic move/full-reload rewrite, or `partial` after
+   * augmenting `data` with an in-place partial plan for the ordinary UPDATE
+   * tail.
+   */
+  private async applyEnvelopeUpdateBy(args: {
+    where: Record<string, any>;
+    data: Record<string, any>;
+    relationValues: ReadonlyMap<string, unknown>;
+    options?: QueryOptions;
+    exec: YdbExecutor;
+  }): Promise<'partial' | 'handled' | 'none'> {
+    const meta = this.getMeta();
+    const envelope = this.getEnvelopeAttachment();
+    if (!envelope) return 'partial';
+    const config = envelope.config;
+    const binding = config.tenantBinding;
+
+    const encryptedPatch = meta.encryptedFields.filter((field) =>
+      Object.hasOwn(args.data, field.propertyKey),
+    );
+    for (const field of encryptedPatch) {
+      if (isBinaryCiphertext(args.data[field.propertyKey])) {
+        throw new Error(
+          `updateBy() on ${this.entityClass.name} cannot set encrypted field "${field.propertyKey}" ` +
+            `from a binary value: updateBy() accepts plaintext only. ` +
+            `Decrypt the field first via decryptField("${field.propertyKey}") / decryptLazyFields(), ` +
+            `or pass an explicit plaintext value.`,
+        );
+      }
+    }
+
+    const shadowPatch = new Map(args.relationValues);
+    if (binding) {
+      for (const column of binding.columns) {
+        if (Object.hasOwn(args.data, column.column)) {
+          shadowPatch.set(column.column, args.data[column.column]);
+        }
+      }
+    }
+    const patchSource: Record<string, unknown> = { ...args.data };
+    setShadowValues(patchSource, shadowPatch);
+    const tenantTouched =
+      binding !== undefined &&
+      binding.columns.some(
+        (column) =>
+          Object.hasOwn(args.data, column.column) ||
+          args.relationValues.has(column.column),
+      );
+
+    if (!encryptedPatch.length && !tenantTouched) return 'partial';
+
+    const prospective = this.orderColumns([
+      ...new Set([
+        ...Object.keys(args.data).filter((key) =>
+          Object.hasOwn(getEntityDbSchema(meta), key),
+        ),
+        ...args.relationValues.keys(),
+      ]),
+    ]);
+    this.assertUpdateByBindingUnchanged(meta, prospective);
+
+    const operands = this.fullPkOperands(meta, args.where);
+    if (!operands) {
+      if (tenantTouched) {
+        throw new YdbEncryptionError(
+          'ENCRYPTION_TENANT_MOVE_REQUIRED',
+          `updateBy() on ${this.entityClass.name} cannot change the tenant of a ` +
+            `multi-row predicate: use moveTenant() / encryption:tenant:move`,
+          { entity: this.entityClass.name },
+        );
+      }
+      const field = encryptedPatch[0]?.propertyKey ?? 'encrypted field';
+      throw new Error(
+        `updateBy() encrypted field "${field}" requires equality on the complete primary key. Use per-row save() for bulk encryption.`,
+      );
+    }
+
+    const targetTenant = tenantTouched
+      ? this.patchTenant(binding, patchSource)
+      : undefined;
+    if (tenantTouched && targetTenant === undefined) {
+      throw new YdbEncryptionError(
+        'ENCRYPTION_TENANT_REQUIRED',
+        `updateBy() on ${this.entityClass.name} must set the complete tenant tuple ` +
+          `of "${binding.descriptor.name}"`,
+        { entity: this.entityClass.name },
+      );
+    }
+
+    const pkFilter: Record<string, any> = {};
+    for (const operand of operands) pkFilter[operand.field] = operand.value;
+    const whereTenant = binding
+      ? this.whereTenantTuple(binding, args.where)
+      : undefined;
+    const row = await this.selectEnvelopeStateByPk(
+      operands,
+      binding,
+      args.options,
+    );
+    if (!row) return 'none';
+
+    const rowTenant = binding
+      ? rawTenantIdentity(binding, row)?.primaryKeyValue
+      : undefined;
+    if (binding && config.mode !== 'per-entity' && rowTenant === undefined) {
+      throw new YdbEncryptionError(
+        'ENCRYPTION_TENANT_UNRESOLVED',
+        `updateBy() on ${this.entityClass.name} could not resolve the tenant of ` +
+          `the primary-keyed row`,
+        { entity: this.entityClass.name },
+      );
+    }
+    if (
+      whereTenant !== undefined &&
+      rowTenant !== undefined &&
+      whereTenant !== rowTenant
+    ) {
+      return 'none';
+    }
+
+    const stored = this.readEnvelopeState(row, meta);
+    const entitySource: Record<string, any> = { ...row, ...args.data };
+    setShadowValues(entitySource, shadowPatch);
+    const entityPkValue = this.pkValueForContext(meta, pkFilter);
+    if (!entityPkValue) {
+      throw new YdbEncryptionError(
+        'ENCRYPTION_MODE_INVALID',
+        `updateBy() on ${this.entityClass.name} requires the complete entity primary key`,
+        { entity: this.entityClass.name },
+      );
+    }
+
+    const moved =
+      targetTenant !== undefined &&
+      rowTenant !== undefined &&
+      targetTenant.tuple !== rowTenant;
+    const probe = this.createEnvelopeWriter(args.exec);
+    const reload = moved || probe.requiresFullReload(stored, entitySource);
+
+    // A move rewrites by PK only. If the predicate carries additional
+    // conditions, verify the loaded row still matches them before moving.
+    if (reload && this.whereHasExtraPredicates(meta, binding, args.where)) {
+      const built = await this.buildWhere(args.where, args.options);
+      if (!built.whereClause) return 'none';
+      const exec = this.getExecutor(args.options?.trx);
+      const sql =
+        `SELECT ${this.getPkFields(meta).map(quoteIdentifier).join(', ')} ` +
+        `FROM ${quoteIdentifier(meta.tableName)} ${built.whereClause} LIMIT 1`;
+      const query = exec([sql] as unknown as TemplateStringsArray);
+      this.bindNormalizedParams(
+        query,
+        built.values,
+        built.keys,
+        built.dbSchema,
+        built.fields,
+      );
+      const rows = await this.executeQuery<Record<string, any>[][]>(
+        query,
+        args.options,
+      );
+      if (!rows[0]?.length) return 'none';
+    }
+
+    const moveValues = (): Record<string, any> => {
+      const entityValues: Record<string, any> = { ...args.data };
+      for (const [column, value] of args.relationValues) {
+        entityValues[column] = value;
+      }
+      // A navigation-bound tenant is resolved through the relation object; a
+      // plain FK column does not survive the reload's source spread.
+      if (
+        binding?.kind === 'navigation' &&
+        binding.relationProperty !== undefined &&
+        targetTenant !== undefined
+      ) {
+        entityValues[binding.relationProperty] = targetTenant.values;
+      }
+      return entityValues;
+    };
+
+    if (reload) {
+      const entityValues = moveValues();
+      await this.runEnvelopeReloadUpdate(
+        {
+          entitySource,
+          entityValues,
+          aadValues: entityValues,
+          stored,
+          lazyPending: new Set<string>(),
+          pkFilter,
+          relationValues: args.relationValues,
+          suppressed: new Set<string>(),
+          dbSchema: getEntityDbSchema(meta),
+          tableName: meta.tableName,
+          exec: args.exec,
+          ...(args.options !== undefined ? { options: args.options } : {}),
+          preparedRefs: {},
+        },
+        entityPkValue,
+      );
+      return 'handled';
+    }
+
+    if (!encryptedPatch.length) return 'partial';
+
+    const writer = this.createEnvelopeWriter(args.exec);
+    const plan = await writer.prepareUpdate(args.data, {
+      entityPkValue,
+      aadSource: { ...row, ...args.data },
+      tenantSource: entitySource,
+      ...(stored !== undefined ? { stored } : {}),
+      ...(args.options?.signal ? { signal: args.options.signal } : {}),
+    });
+    if (writer.hasPendingKeyFamily(plan)) {
+      // A first TEK creation must be atomic with the data write (§11.2), which
+      // the full-reload transaction already guarantees.
+      writer.release(plan);
+      const entityValues = moveValues();
+      await this.runEnvelopeReloadUpdate(
+        {
+          entitySource,
+          entityValues,
+          aadValues: entityValues,
+          stored,
+          lazyPending: new Set<string>(),
+          pkFilter,
+          relationValues: args.relationValues,
+          suppressed: new Set<string>(),
+          dbSchema: getEntityDbSchema(meta),
+          tableName: meta.tableName,
+          exec: args.exec,
+          ...(args.options !== undefined ? { options: args.options } : {}),
+          preparedRefs: {},
+        },
+        entityPkValue,
+      );
+      return 'handled';
+    }
+    writer.applyToRow(plan, args.data);
+    writer.release(plan);
+    return 'partial';
+  }
+
+  /**
+   * Reusable bulk tenant-move row engine (contract H.2). WS4b3/WS5 call this
+   * through `YdbRepository.createTenantMoveRows()` and pass the job lease
+   * signal; no job/manager/CLI wiring lives here.
+   */
+  createTenantMoveRows(
+    options: {
+      executor?: YdbExecutor;
+      trx?: YdbExecutor;
+      signal?: AbortSignal;
+    } = {},
+  ): YdbTenantMoveRows {
+    const meta = this.getMeta();
+    const envelope = this.getEnvelopeAttachment();
+    if (!envelope) {
+      throw new YdbEncryptionError(
+        'ENCRYPTION_MODE_INVALID',
+        `tenant moves require an envelope-encrypted entity (${this.entityClass.name})`,
+        { entity: this.entityClass.name },
+      );
+    }
+    const binding = envelope.config.tenantBinding;
+    if (!binding) {
+      throw new YdbEncryptionError(
+        'ENCRYPTION_TENANT_REQUIRED',
+        `tenant moves require a tenant binding on ${this.entityClass.name}`,
+        { entity: this.entityClass.name },
+      );
+    }
+    if (envelope.config.mode === 'per-entity') {
+      throw new YdbEncryptionError(
+        'ENCRYPTION_MODE_INVALID',
+        `tenant moves are not applicable to per-entity mode (${this.entityClass.name})`,
+        { entity: this.entityClass.name },
+      );
+    }
+    const executor = options.executor ?? this.getExecutor(options.trx);
+    const dbSchema = getEntityDbSchema(meta);
+    const pkColumns = this.getPkFields(meta).map((column) => ({
+      column,
+      type: dbSchema[column],
+    }));
+    const tenantColumns = binding.columns.map((column) => ({
+      column: column.column,
+      type: column.type,
+    }));
+    const signalOptions = options.signal
+      ? { signal: options.signal }
+      : undefined;
+    const legacy = this.getEncryptionProvider();
+
+    return new YdbTenantMoveRows({
+      entityClass: this.entityClass,
+      meta,
+      config: envelope.config,
+      executor,
+      ...(options.trx !== undefined ? { trx: options.trx } : {}),
+      pkColumns,
+      tenantColumns,
+      createWriter: (db) => this.createEnvelopeWriter(db),
+      createReader: (db) => this.createEnvelopeReader(db),
+      legacyProvider: () => this.getEncryptionProvider(),
+      decryptLegacyRow: async (row) => {
+        if (!legacy) {
+          throw new YdbEncryptionError(
+            'ENCRYPTION_LEGACY_PROVIDER_MISSING',
+            `tenant move of ${this.entityClass.name} must convert a Legacy row ` +
+              `but no legacy encryption provider is configured`,
+            { entity: this.entityClass.name },
+          );
+        }
+        await this.decryptLegacyRowInPlace(row, legacy, true);
+      },
+      captureStoredState: (row) => this.readEnvelopeState(row, meta),
+      loadRow: (db, pkFilter, loadOptions) =>
+        this.selectPhysicalRowByPk(
+          db,
+          pkFilter,
+          dbSchema,
+          loadOptions ?? signalOptions,
+        ),
+      writePlan: async (input) => {
+        await this.executeEnvelopeUpdate({
+          writer: input.writer,
+          plan: input.plan,
+          args: {
+            entityValues: {},
+            pkFilter: input.pkFilter,
+            relationValues: new Map<string, unknown>(),
+            suppressed: new Set<string>(),
+            dbSchema,
+            tableName: meta.tableName,
+            ...(input.options !== undefined
+              ? { options: input.options }
+              : signalOptions !== undefined
+                ? { options: signalOptions }
+                : {}),
+          },
+          db: input.db,
+          casOldEnvelope: input.casOldEnvelope,
+          previousTenantPk: input.previousTenantPk,
+        });
+      },
+      isRetryable: (error) =>
+        error instanceof EnvelopeCasConflictError ||
+        isTekClaimConflict(error) ||
+        isTransientYdbError(error),
+    });
   }
 
   /**

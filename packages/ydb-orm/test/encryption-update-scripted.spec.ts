@@ -1015,22 +1015,22 @@ describe('WS3b1 scripted save/update', () => {
     ).toHaveLength(2);
   });
 
-  it('fails closed for envelope blind-index search (WS3b2)', async () => {
+  it('fails closed for envelope blind-index search without a tenant or full PK', async () => {
     const db = createScriptedExecutor();
     configure(db, 'full', [UeFullOrder]);
     await expect(
       UeFullOrder.find({ secret: 'search-me' } as any),
-    ).rejects.toThrow(/WS3b2/);
+    ).rejects.toThrow(/ENCRYPTION_TENANT_UNRESOLVED/);
     db.assertComplete();
     expect(db.calls).toHaveLength(0);
   });
 
-  it('fails closed for envelope updateBy (WS3b2)', async () => {
+  it('fails closed for envelope updateBy without the complete primary key', async () => {
     const db = createScriptedExecutor();
     configure(db, 'full', [UeFullOrder]);
     await expect(
       UeFullOrder.updateBy({ uuid: 'x' } as any, { secret: 'patched' } as any),
-    ).rejects.toThrow(/WS3b2/);
+    ).rejects.toThrow(/complete primary key/);
     db.assertComplete();
     expect(db.calls).toHaveLength(0);
   });

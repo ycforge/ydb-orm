@@ -1,0 +1,637 @@
+import type { YdbBaseEntity } from '../../entity/base-entity.js';
+import type { YdbEntityMetadata } from '../../metadata/entity-metadata.js';
+import type { YdbExecutor } from '../../core/interfaces.js';
+import type { YdbPrimitive } from '../../core/types.js';
+import type { QueryOptions } from '../../core/query-options.js';
+import type { YdbEncryptionProvider } from '../ydb-encryption-provider.interface.js';
+import type { ResolvedEntityEncryptionConfig } from '../config/effective-config.js';
+import type { YdbEnvelopeWriter } from '../write/envelope-persistence.js';
+import type { YdbEnvelopeWritePlan } from '../write/envelope-persistence.js';
+import type { YdbEnvelopeReader } from '../read/envelope-read.js';
+import type { StoredEnvelopeState } from '../read/envelope-state.js';
+import { ENVELOPE_COLUMN } from '../envelope/columns.js';
+import { entityPkTuple } from '../envelope/identity.js';
+import { canonicalStoredValue } from '../../core/canonical-value.js';
+import { mapToYdb } from '../../core/mapper.js';
+import { quoteIdentifier } from '../../core/sql-utils.js';
+import { executeYdbQuery } from '../../core/execute-query.js';
+import { setShadowValues } from '../../persistence/relation-shadow-store.js';
+import { YdbEncryptionError } from '../errors.js';
+import type { YdbMoveTenantInput } from '../jobs/job-types.js';
+import {
+  bindKeysetCursor,
+  buildKeysetOrderBySql,
+  buildKeysetWhereSql,
+  decodeKeysetStoredValue,
+  encodeKeysetCheckpoint,
+  parseKeysetCheckpoint,
+  resolveKeysetPageSize,
+  type YdbKeysetColumn,
+} from '../jobs/keyset.js';
+
+/**
+ * Bulk tenant-move row algorithm (spec §12.2, contract H.2).
+ *
+ * One row at a time, each in a `serializableReadWrite` transaction and
+ * CAS-guarded on the old envelope exactly like the single-row move (H.1):
+ * reload + decrypt under the old binding, resolve/create the target tenant TEK,
+ * create a new EEK for `full`, re-encrypt every field, recompute every
+ * tenant-domain blind index, atomically rewrite the tenant FK columns +
+ * synthetic columns and retry on a concurrent write.
+ *
+ * Enumeration is a bounded full-PK keyset (no `OFFSET`), so a checkpoint is an
+ * exact key comparison and resume never skips or repeats a row.
+ *
+ * The job/manager/CLI wiring is intentionally NOT here: WS4b3/WS5 construct a
+ * `YdbTenantMoveRows` through `YdbRepository.createTenantMoveRows()` (see the
+ * handoff in AGENTS/README of the workstream) and pass the job lease signal.
+ */
+
+/** Canonical tenant identity used in checkpoints and results. */
+export interface YdbTenantMoveIdentity {
+  name: string;
+  primaryKeyValue: string;
+}
+
+/** Progress of one source→target pair. */
+export interface YdbTenantMoveCheckpoint {
+  from: YdbTenantMoveIdentity;
+  to: YdbTenantMoveIdentity;
+  /** Canonical `pk:v1` of the last processed row; absent when the pair ends. */
+  lastKey?: string;
+  /** True when no further rows remain for this pair. */
+  done: boolean;
+}
+
+export interface YdbTenantMovePairResult {
+  from: YdbTenantMoveIdentity;
+  to: YdbTenantMoveIdentity;
+  moved: number;
+  lastKey?: string;
+  done: boolean;
+}
+
+export interface YdbTenantMoveRowsResult {
+  moved: number;
+  pairs: YdbTenantMovePairResult[];
+}
+
+/** Public run input: `YdbMoveTenantInput` minus the entity (bound at construction). */
+export interface YdbTenantMoveRowsRequest {
+  from?: YdbMoveTenantInput['from'];
+  to?: YdbMoveTenantInput['to'];
+  pairs?: YdbMoveTenantInput['pairs'];
+  batchSize?: number;
+  signal?: AbortSignal;
+  /** Resume one pair after its last checkpointed key. */
+  fromCheckpoint?: YdbTenantMoveCheckpoint;
+  /** Called after every committed batch and when a pair finishes. */
+  onCheckpoint?(checkpoint: YdbTenantMoveCheckpoint): void | Promise<void>;
+}
+
+export interface YdbTenantMoveRowDeps {
+  entityClass: typeof YdbBaseEntity;
+  meta: YdbEntityMetadata;
+  config: ResolvedEntityEncryptionConfig;
+  createWriter(executor: YdbExecutor): YdbEnvelopeWriter;
+  createReader(executor: YdbExecutor): YdbEnvelopeReader;
+  /** Legacy provider or undefined (a legacy row then fails closed). */
+  legacyProvider(): YdbEncryptionProvider | undefined;
+  /** Decrypts a legacy row in place, including lazy fields. */
+  decryptLegacyRow(row: Record<string, unknown>): Promise<void>;
+  /** Captures the stored envelope state of a raw row (persistence helper). */
+  captureStoredState(
+    row: Record<string, unknown>,
+  ): StoredEnvelopeState | undefined;
+  /** Loads one complete physical row by its resolved PK. */
+  loadRow(
+    db: YdbExecutor,
+    pkFilter: Record<string, unknown>,
+    options?: QueryOptions,
+  ): Promise<Record<string, unknown> | null>;
+  /** Executes the CAS-guarded tenant rewrite of one plan. */
+  writePlan(args: {
+    db: YdbExecutor;
+    writer: YdbEnvelopeWriter;
+    plan: YdbEnvelopeWritePlan;
+    pkFilter: Record<string, unknown>;
+    casOldEnvelope: Uint8Array | null;
+    previousTenantPk: string | undefined;
+    options?: QueryOptions;
+  }): Promise<void>;
+  /** True for CAS/transient/TEK-claim failures that allow a fresh retry. */
+  isRetryable(error: unknown): boolean;
+}
+
+export interface YdbTenantMoveRowsDeps extends YdbTenantMoveRowDeps {
+  executor: YdbExecutor;
+  /** Explicit caller transaction; disables per-row transactions. */
+  trx?: YdbExecutor;
+  /** Physical PK columns in keyset order. */
+  pkColumns: readonly YdbKeysetColumn[];
+  /** Physical tenant FK columns in descriptor PK order. */
+  tenantColumns: readonly YdbKeysetColumn[];
+}
+
+/** Attempts of one row move on a retryable conflict (matches single-row H.1). */
+const TENANT_MOVE_ATTEMPTS = 3;
+
+interface ResolvedIdentity {
+  identity: YdbTenantMoveIdentity;
+  /** Storage values in descriptor PK order. */
+  stored: unknown[];
+}
+
+type MoveOutcome = 'moved' | 'missing' | 'skipped';
+
+function invalid(detail: string, context?: Record<string, string>): never {
+  throw new YdbEncryptionError(
+    'ENCRYPTION_MODE_INVALID',
+    detail,
+    context ?? {},
+  );
+}
+
+export class YdbTenantMoveRows {
+  private readonly deps: YdbTenantMoveRowsDeps;
+
+  constructor(deps: YdbTenantMoveRowsDeps) {
+    this.deps = deps;
+  }
+
+  /** Moves every matching row of the requested tenant pairs. */
+  async run(input: YdbTenantMoveRowsRequest): Promise<YdbTenantMoveRowsResult> {
+    const hasPair = input.from !== undefined || input.to !== undefined;
+    if (hasPair && (input.from === undefined || input.to === undefined)) {
+      return invalid(
+        `tenant move on ${this.deps.entityClass.name} requires both "from" and "to"`,
+        { entity: this.deps.entityClass.name },
+      );
+    }
+    if (hasPair && input.pairs !== undefined) {
+      return invalid(
+        `tenant move on ${this.deps.entityClass.name} accepts either (from, to) or pairs, not both`,
+        { entity: this.deps.entityClass.name },
+      );
+    }
+    if (!hasPair && input.pairs === undefined) {
+      return invalid(
+        `tenant move on ${this.deps.entityClass.name} requires (from, to) or pairs`,
+        { entity: this.deps.entityClass.name },
+      );
+    }
+
+    const batchSize = resolveKeysetPageSize(input.batchSize);
+    const result: YdbTenantMoveRowsResult = { moved: 0, pairs: [] };
+
+    if (input.pairs !== undefined) {
+      for await (const pair of input.pairs) {
+        const pairResult = await this.runPair(
+          pair.from,
+          pair.to,
+          batchSize,
+          input,
+        );
+        result.moved += pairResult.moved;
+        result.pairs.push(pairResult);
+      }
+      return result;
+    }
+
+    const pairResult = await this.runPair(
+      input.from,
+      input.to,
+      batchSize,
+      input,
+    );
+    result.moved += pairResult.moved;
+    result.pairs.push(pairResult);
+    return result;
+  }
+
+  private async runPair(
+    fromInput: YdbMoveTenantInput['from'],
+    toInput: YdbMoveTenantInput['to'],
+    batchSize: number,
+    request: YdbTenantMoveRowsRequest,
+  ): Promise<YdbTenantMovePairResult> {
+    const from = this.resolveIdentity(fromInput);
+    const to = this.resolveIdentity(toInput);
+    if (from.identity.name !== to.identity.name) {
+      throw new YdbEncryptionError(
+        'ENCRYPTION_TENANT_BINDING_MISMATCH',
+        `tenant move on ${this.deps.entityClass.name} cannot cross keyspaces ` +
+          `("${from.identity.name}" -> "${to.identity.name}")`,
+        { entity: this.deps.entityClass.name },
+      );
+    }
+    if (from.identity.primaryKeyValue === to.identity.primaryKeyValue) {
+      throw new YdbEncryptionError(
+        'ENCRYPTION_MODE_INVALID',
+        `tenant move on ${this.deps.entityClass.name} requires different source and target tenants`,
+        { entity: this.deps.entityClass.name },
+      );
+    }
+
+    const resume = this.matchCheckpoint(request.fromCheckpoint, from, to);
+    let cursor: unknown[] | undefined = resume?.lastKey
+      ? this.decodeCheckpoint(resume.lastKey)
+      : undefined;
+    if (resume?.done === true) {
+      const done: YdbTenantMoveCheckpoint = {
+        from: from.identity,
+        to: to.identity,
+        done: true,
+        ...(resume.lastKey !== undefined ? { lastKey: resume.lastKey } : {}),
+      };
+      await request.onCheckpoint?.(done);
+      return {
+        from: from.identity,
+        to: to.identity,
+        moved: 0,
+        done: true,
+        ...(resume.lastKey !== undefined ? { lastKey: resume.lastKey } : {}),
+      };
+    }
+
+    let moved = 0;
+    for (;;) {
+      request.signal?.throwIfAborted();
+      const page = await this.readPage(from, cursor, batchSize, request);
+      if (!page.length) {
+        const checkpoint: YdbTenantMoveCheckpoint = {
+          from: from.identity,
+          to: to.identity,
+          done: true,
+          ...(cursor !== undefined
+            ? { lastKey: encodeKeysetCheckpoint(this.deps.pkColumns, cursor) }
+            : {}),
+        };
+        await request.onCheckpoint?.(checkpoint);
+        return {
+          from: from.identity,
+          to: to.identity,
+          moved,
+          done: true,
+          ...(checkpoint.lastKey !== undefined
+            ? { lastKey: checkpoint.lastKey }
+            : {}),
+        };
+      }
+
+      for (const row of page) {
+        request.signal?.throwIfAborted();
+        const pkFilter = this.pkFilterOf(row);
+        const outcome = await this.moveOne(pkFilter, from, to, request);
+        if (outcome === 'moved') moved += 1;
+      }
+
+      const last = page[page.length - 1];
+      const lastValues = this.deps.pkColumns.map(
+        (column) => last[column.column],
+      );
+      cursor = lastValues;
+      const checkpoint: YdbTenantMoveCheckpoint = {
+        from: from.identity,
+        to: to.identity,
+        done: false,
+        lastKey: encodeKeysetCheckpoint(this.deps.pkColumns, lastValues),
+      };
+      await request.onCheckpoint?.(checkpoint);
+      if (page.length < batchSize) {
+        const done: YdbTenantMoveCheckpoint = {
+          from: from.identity,
+          to: to.identity,
+          done: true,
+          lastKey: checkpoint.lastKey,
+        };
+        await request.onCheckpoint?.(done);
+        return {
+          from: from.identity,
+          to: to.identity,
+          moved,
+          done: true,
+          lastKey: checkpoint.lastKey!,
+        };
+      }
+    }
+  }
+
+  private matchCheckpoint(
+    checkpoint: YdbTenantMoveCheckpoint | undefined,
+    from: ResolvedIdentity,
+    to: ResolvedIdentity,
+  ): YdbTenantMoveCheckpoint | undefined {
+    if (!checkpoint) return undefined;
+    if (
+      checkpoint.from.primaryKeyValue !== from.identity.primaryKeyValue ||
+      checkpoint.to.primaryKeyValue !== to.identity.primaryKeyValue
+    ) {
+      return undefined;
+    }
+    return checkpoint;
+  }
+
+  private decodeCheckpoint(checkpoint: string): unknown[] {
+    return parseKeysetCheckpoint(
+      checkpoint,
+      this.deps.pkColumns.map((column) => ({
+        column: column.column,
+        type: column.type,
+      })),
+    );
+  }
+
+  private pkFilterOf(row: Record<string, unknown>): Record<string, unknown> {
+    const filter: Record<string, unknown> = {};
+    for (const column of this.deps.pkColumns) {
+      filter[column.column] = row[column.column];
+    }
+    return filter;
+  }
+
+  /** One bounded keyset page of full PKs for the source tenant. */
+  private async readPage(
+    from: ResolvedIdentity,
+    cursor: unknown[] | undefined,
+    limit: number,
+    request: YdbTenantMoveRowsRequest,
+  ): Promise<Record<string, unknown>[]> {
+    const tenantPredicate = this.deps.tenantColumns
+      .map((column, index) => `${quoteIdentifier(column.column)} = $t${index}`)
+      .join(' AND ');
+    const successor =
+      cursor !== undefined
+        ? ` AND (${buildKeysetWhereSql(this.deps.pkColumns)})`
+        : '';
+    const projection = this.deps.pkColumns
+      .map((column) => quoteIdentifier(column.column))
+      .join(', ');
+    const sql =
+      `SELECT ${projection} FROM ${quoteIdentifier(this.deps.meta.tableName)} ` +
+      `WHERE ${tenantPredicate}${successor} ` +
+      `ORDER BY ${buildKeysetOrderBySql(this.deps.pkColumns)} LIMIT ${limit}`;
+    const query = (this.deps.trx ?? this.deps.executor)([
+      sql,
+    ] as unknown as TemplateStringsArray);
+    this.deps.tenantColumns.forEach((column, index) => {
+      query.parameter(
+        `t${index}`,
+        mapToYdb(column.type, from.stored[index], column.column),
+      );
+    });
+    if (cursor !== undefined) {
+      bindKeysetCursor(query, this.deps.pkColumns, cursor);
+    }
+    const rows = await executeYdbQuery<Record<string, unknown>[][]>(
+      query,
+      request.signal ? { signal: request.signal } : undefined,
+    );
+    return rows[0] ?? [];
+  }
+
+  private async moveOne(
+    pkFilter: Record<string, unknown>,
+    from: ResolvedIdentity,
+    to: ResolvedIdentity,
+    request: YdbTenantMoveRowsRequest,
+  ): Promise<MoveOutcome> {
+    const options = request.signal ? { signal: request.signal } : undefined;
+    if (this.deps.trx !== undefined) {
+      return this.moveOnce(this.deps.trx, pkFilter, from, to, options);
+    }
+    for (let attempt = 0; attempt < TENANT_MOVE_ATTEMPTS; attempt += 1) {
+      try {
+        return await this.deps.executor
+          .transaction({ isolation: 'serializableReadWrite' })
+          .execute((trx) => this.moveOnce(trx, pkFilter, from, to, options));
+      } catch (error) {
+        if (
+          attempt + 1 < TENANT_MOVE_ATTEMPTS &&
+          this.deps.isRetryable(error)
+        ) {
+          continue;
+        }
+        if (this.deps.isRetryable(error)) {
+          throw new YdbEncryptionError(
+            'ENCRYPTION_ROTATION_CONFLICT',
+            `concurrent write conflict persisted for ${this.deps.entityClass.name} ` +
+              `after ${TENANT_MOVE_ATTEMPTS} attempts`,
+            { entity: this.deps.entityClass.name },
+          );
+        }
+        throw error;
+      }
+    }
+    return 'skipped';
+  }
+
+  private async moveOnce(
+    db: YdbExecutor,
+    pkFilter: Record<string, unknown>,
+    from: ResolvedIdentity,
+    to: ResolvedIdentity,
+    options: QueryOptions | undefined,
+  ): Promise<MoveOutcome> {
+    const row = await this.deps.loadRow(db, pkFilter, options);
+    if (!row) return 'missing';
+    const current = rowTenantIdentity(this.deps, row);
+    if (current === undefined) return 'missing';
+    if (current === to.identity.primaryKeyValue) return 'skipped';
+    if (current !== from.identity.primaryKeyValue) return 'skipped';
+
+    const stored = this.deps.captureStoredState(row);
+    if (stored === undefined || stored.scheme === null) {
+      const legacy = this.deps.legacyProvider();
+      if (!legacy) {
+        throw new YdbEncryptionError(
+          'ENCRYPTION_LEGACY_PROVIDER_MISSING',
+          `tenant move of ${this.deps.entityClass.name} must convert a Legacy row ` +
+            `but no legacy encryption provider is configured`,
+          { entity: this.deps.entityClass.name },
+        );
+      }
+      await this.deps.decryptLegacyRow(row);
+    } else {
+      const reader = this.deps.createReader(db);
+      await reader.decryptRow(row, {
+        includeLazy: true,
+        ...(options?.signal ? { signal: options.signal } : {}),
+      });
+    }
+
+    const fullPlaintext: Record<string, string | null> = {};
+    for (const field of this.deps.meta.encryptedFields) {
+      const value = row[field.propertyKey];
+      fullPlaintext[field.propertyKey] =
+        value === undefined || value === null ? null : (value as string);
+    }
+
+    const entityPkValue = entityPkTuple(this.deps.entityClass, row);
+    if (!entityPkValue) {
+      throw new YdbEncryptionError(
+        'ENCRYPTION_MODE_INVALID',
+        `tenant move of ${this.deps.entityClass.name} requires the complete entity primary key`,
+        { entity: this.deps.entityClass.name },
+      );
+    }
+
+    const targetColumns = new Map<string, unknown>();
+    const tenantSource: Record<string, unknown> = {};
+    this.deps.tenantColumns.forEach((column, index) => {
+      targetColumns.set(column.column, to.stored[index]);
+      // Declared scalar bindings read the plain property; shadow FKs read the
+      // hidden store. Set both so either binding kind resolves the new tuple.
+      tenantSource[column.column] = to.stored[index];
+    });
+    setShadowValues(tenantSource, targetColumns);
+
+    const writer = this.deps.createWriter(db);
+    const plan = await writer.prepareUpdate(tenantSource, {
+      entityPkValue,
+      aadSource: row,
+      tenantSource,
+      ...(stored !== undefined ? { stored } : {}),
+      fullPlaintext,
+      ...(options?.signal ? { signal: options.signal } : {}),
+    });
+    try {
+      if (writer.hasPendingKeyFamily(plan)) {
+        await writer.insertPendingKeyFamily(plan, db);
+      }
+      const oldEnvelope =
+        row[ENVELOPE_COLUMN] instanceof Uint8Array
+          ? row[ENVELOPE_COLUMN]
+          : null;
+      await this.deps.writePlan({
+        db,
+        writer,
+        plan,
+        pkFilter,
+        casOldEnvelope: oldEnvelope,
+        previousTenantPk: stored?.tenantPkValue,
+        ...(options !== undefined ? { options } : {}),
+      });
+      return 'moved';
+    } finally {
+      writer.release(plan);
+    }
+  }
+
+  private resolveIdentity(input: YdbMoveTenantInput['from']): ResolvedIdentity {
+    if (input === undefined) {
+      return invalid(
+        `tenant move on ${this.deps.entityClass.name} requires a tenant identity`,
+        {
+          entity: this.deps.entityClass.name,
+        },
+      );
+    }
+    const columns = this.tenantKeysetColumns();
+    const primaryKeyValue = (input as { primaryKeyValue?: unknown })
+      .primaryKeyValue;
+    if (typeof primaryKeyValue === 'string') {
+      const declaredName = (input as { name?: unknown }).name;
+      const bindingName = this.bindingName();
+      if (typeof declaredName === 'string' && declaredName !== bindingName) {
+        return invalid(
+          `tenant identity "${declaredName}" does not match binding "${bindingName}" ` +
+            `on ${this.deps.entityClass.name}`,
+          { entity: this.deps.entityClass.name },
+        );
+      }
+      const stored = parseKeysetCheckpoint(primaryKeyValue, columns);
+      return {
+        identity: {
+          name: bindingName,
+          primaryKeyValue: encodeKeysetCheckpoint(columns, stored),
+        },
+        stored,
+      };
+    }
+    const record = input as Record<string, unknown>;
+    const stored = this.bindingColumns().map((column) => {
+      const value = record[column.property];
+      if (value === undefined || value === null) {
+        return invalid(
+          `tenant identity for ${this.deps.entityClass.name} is missing "${column.property}"`,
+          { entity: this.deps.entityClass.name },
+        );
+      }
+      return value;
+    });
+    return {
+      identity: {
+        name: this.bindingName(),
+        primaryKeyValue: encodeKeysetCheckpoint(columns, stored),
+      },
+      stored,
+    };
+  }
+
+  private bindingName(): string {
+    const name = this.deps.config.tenantBinding?.descriptor.name;
+    if (!name) {
+      return invalid(
+        `tenant move requires a tenant binding on ${this.deps.entityClass.name}`,
+        { entity: this.deps.entityClass.name },
+      );
+    }
+    return name;
+  }
+
+  private bindingColumns() {
+    const binding = this.deps.config.tenantBinding;
+    if (!binding) {
+      return invalid(
+        `tenant move requires a tenant binding on ${this.deps.entityClass.name}`,
+        { entity: this.deps.entityClass.name },
+      );
+    }
+    return binding.columns;
+  }
+
+  /** Descriptor columns as keyset columns (property name + declared type). */
+  private tenantKeysetColumns(): YdbKeysetColumn[] {
+    return this.bindingColumns().map((column) => ({
+      column: column.property,
+      type: column.type,
+    }));
+  }
+}
+
+/** Canonical tenant tuple of a raw row, or undefined when incomplete. */
+function rowTenantIdentity(
+  deps: YdbTenantMoveRowsDeps,
+  row: Record<string, unknown>,
+): string | undefined {
+  const binding = deps.config.tenantBinding;
+  if (!binding) return undefined;
+  const stored: unknown[] = [];
+  for (const column of binding.columns) {
+    const value = row[column.column];
+    if (value === undefined || value === null) return undefined;
+    stored.push(value);
+  }
+  return JSON.stringify([
+    'pk:v1',
+    binding.columns.map((column, index) => [
+      column.property,
+      column.type,
+      canonicalStored(column.type, stored[index]),
+    ]),
+  ]);
+}
+
+/** Canonical storage encoding of a tenant PK component. */
+function canonicalStored(type: YdbPrimitive, value: unknown): string {
+  return canonicalStoredValue(type, value);
+}
+
+/** Decodes a canonical stored value (exported for external resume tooling). */
+export function decodeTenantMoveStoredValue(
+  type: YdbPrimitive,
+  value: string,
+): unknown {
+  return decodeKeysetStoredValue(type, value);
+}
