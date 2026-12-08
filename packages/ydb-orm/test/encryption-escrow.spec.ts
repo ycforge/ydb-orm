@@ -1272,3 +1272,146 @@ describe('archival sink barriers', () => {
     expect(delegate.flushed).toBe(0);
   });
 });
+
+describe('bounded retry bookkeeping', () => {
+  function sinkFor(
+    fixture: Awaited<ReturnType<typeof fullModeFixture>>,
+    retryCacheEntries: number,
+  ): {
+    sink: YdbArchivalEscrowSink;
+    delegate: MemorySink;
+    recipient: RandomizedRecipientMasterProvider;
+  } {
+    const recipient = new RandomizedRecipientMasterProvider();
+    const delegate = new MemorySink();
+    const sink = new YdbArchivalEscrowSink(delegate, {
+      registry: providerRegistry(fixture.data, [fixture.master, recipient]),
+      keyService: staticKeyAccess(markerKey()),
+      master: recipient,
+      retryCacheEntries,
+    });
+    return { sink, delegate, recipient };
+  }
+
+  it('does not retain identities when retry reuse is disabled', async () => {
+    const fixture = await fullModeFixture();
+    const { sink } = sinkFor(fixture, 0);
+    const records = Array.from({ length: 25 }, (_, index) =>
+      recordForIndex(fixture, index),
+    );
+
+    for (const record of records) await sink.write(record);
+
+    expect(sink.retryCacheSize).toBe(0);
+    expect(sink.trackedIdentityCount).toBe(0);
+  });
+
+  it('releases identities when a write fails', async () => {
+    const fixture = await fullModeFixture();
+    const archivalMaster = new AuthenticatedStubMasterKeyProvider(
+      'acme.mek-archive:v1',
+    );
+    const sink = new YdbArchivalEscrowSink(new MemorySink(), {
+      registry: providerRegistry(fixture.data, archivalMaster),
+      keyService: {
+        unwrapEek: () => Promise.reject(new Error('rewrap failed')),
+      },
+      master: archivalMaster,
+      retryCacheEntries: 0,
+    });
+
+    await sink.write(fixture.record).catch(() => undefined);
+
+    expect(sink.trackedIdentityCount).toBe(0);
+    expect(sink.retryCacheSize).toBe(0);
+  });
+
+  it('bounds tracked identities by the retry cache and releases evicted ones', async () => {
+    const fixture = await fullModeFixture();
+    const { sink } = sinkFor(fixture, 2);
+    const records = Array.from({ length: 5 }, (_, index) =>
+      recordForIndex(fixture, index),
+    );
+
+    for (const record of records) await sink.write(record);
+
+    expect(sink.retryCacheSize).toBe(2);
+    expect(sink.trackedIdentityCount).toBe(2);
+  });
+
+  it('keeps identity, exact-wrap and retry keys distinct', async () => {
+    const { retiredEekExactKey, retiredEekIdentityKey, retiredEekRetryKey } =
+      await import('../src/encryption/escrow/jsonl-sink.js');
+    const fixture = await fullModeFixture();
+    const variant: YdbRetiredEekRecord = {
+      ...fixture.record,
+      wrappedKey: encodeBase64(
+        new Uint8Array(fixture.wrappedKey.length).fill(7),
+      ),
+      exportedAt: new Date('2027-02-02T00:00:00.000Z').toISOString(),
+    };
+
+    // Identity and timestamp are excluded from all three keys.
+    expect(retiredEekIdentityKey(variant)).toBe(
+      retiredEekIdentityKey(fixture.record),
+    );
+    // Exact wrap and retry keys change with the wrap.
+    expect(retiredEekExactKey(variant)).not.toBe(
+      retiredEekExactKey(fixture.record),
+    );
+    expect(retiredEekRetryKey(variant)).not.toBe(
+      retiredEekRetryKey(fixture.record),
+    );
+    // A retry of the same attempt keeps both reuse keys stable.
+    const retried = {
+      ...fixture.record,
+      exportedAt: new Date('2027-03-03T00:00:00.000Z').toISOString(),
+    };
+    expect(retiredEekRetryKey(retried)).toBe(
+      retiredEekRetryKey(fixture.record),
+    );
+  });
+
+  it('writes a new line for the same identity with a different wrap', async () => {
+    const fixture = await fullModeFixture();
+    const harness = offsetPort(0);
+    const sink = await YdbJsonlRetiredEekSink.open({
+      path: '/virtual/distinct-wrap.jsonl',
+      port: harness.port,
+    });
+    const variant: YdbRetiredEekRecord = {
+      ...fixture.record,
+      wrappedKey: encodeBase64(
+        new Uint8Array(fixture.wrappedKey.length).fill(7),
+      ),
+    };
+    await sink.write(fixture.record);
+    await sink.write(variant);
+    await sink.flush();
+
+    const lines = harness.content().trimEnd().split('\n');
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).not.toBe(lines[1]);
+    await sink.close();
+  });
+
+  it('rewraps the same identity again when its wrap differs', async () => {
+    const fixture = await fullModeFixture();
+    const { sink, delegate, recipient } = sinkFor(fixture, 8);
+    const variant: YdbRetiredEekRecord = {
+      ...fixture.record,
+      wrappedKey: encodeBase64(
+        new Uint8Array(fixture.wrappedKey.length).fill(7),
+      ),
+    };
+
+    await sink.write(fixture.record);
+    await sink.write(variant);
+
+    expect(recipient.wrapCalls).toBe(2);
+    expect(delegate.records).toHaveLength(2);
+    expect(delegate.records[0].wrappedKey).not.toBe(
+      delegate.records[1].wrappedKey,
+    );
+  });
+});
