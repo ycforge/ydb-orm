@@ -39,8 +39,12 @@ describe('YdbTekKeyCache', () => {
       cache.getOrLoad(key(), loader),
     ]);
     expect(loader).toHaveBeenCalledTimes(1);
-    expect(a).toBe(b);
-    expect(b).toBe(c);
+    expect(Array.from(a)).toEqual([1, 2, 3, 4]);
+    expect(Array.from(b)).toEqual([1, 2, 3, 4]);
+    expect(Array.from(c)).toEqual([1, 2, 3, 4]);
+    // Every waiter gets an independent copy, not the cache-owned buffer.
+    expect(a).not.toBe(b);
+    expect(b).not.toBe(c);
     expect(cache.size).toBe(1);
   });
 
@@ -76,12 +80,16 @@ describe('YdbTekKeyCache', () => {
       Promise.resolve(material(2)),
     );
     // Touch version 1 so version 2 becomes the LRU candidate.
-    expect(cache.peek(key({ tekVersion: '1' }))).toBe(first);
+    expect(Array.from(cache.peek(key({ tekVersion: '1' }))!)).toEqual([
+      1, 2, 3, 4,
+    ]);
     await cache.getOrLoad(key({ tekVersion: '3' }), () =>
       Promise.resolve(material(3)),
     );
     expect(cache.size).toBe(2);
-    expect(cache.peek(key({ tekVersion: '1' }))).toBe(first);
+    expect(Array.from(cache.peek(key({ tekVersion: '1' }))!)).toEqual([
+      1, 2, 3, 4,
+    ]);
     expect(cache.peek(key({ tekVersion: '2' }))).toBeUndefined();
     expect(Array.from(first)).toEqual([1, 2, 3, 4]);
   });
@@ -134,18 +142,56 @@ describe('YdbTekKeyCache', () => {
     const right = new YdbTekKeyCache();
     const leftMaterial = material(1);
     await left.getOrLoad(key(), () => Promise.resolve(leftMaterial));
-    expect(left.peek(key())).toBe(leftMaterial);
+    expect(Array.from(left.peek(key())!)).toEqual([1, 2, 3, 4]);
     expect(right.peek(key())).toBeUndefined();
   });
 
-  it('zeroizes buffers on dispose and never throws', async () => {
+  it('never mutates a caller-held copy when an entry is evicted or purged', async () => {
+    const cache = new YdbTekKeyCache({ maxEntries: 1 });
+    const held = await cache.getOrLoad(key({ tekVersion: '1' }), () =>
+      Promise.resolve(material(10)),
+    );
+    await cache.getOrLoad(key({ tekVersion: '2' }), () =>
+      Promise.resolve(material(20)),
+    );
+    expect(Array.from(held)).toEqual([10, 11, 12, 13]);
+    expect(cache.peek(key({ tekVersion: '1' }))).toBeUndefined();
+
+    const heldPurged = await cache.getOrLoad(key({ tekVersion: '2' }), () =>
+      Promise.resolve(material(30)),
+    );
+    cache.purgeTenant('org');
+    expect(Array.from(heldPurged)).toEqual([20, 21, 22, 23]);
+  });
+
+  it('discards an in-flight load invalidated by purge or dispose', async () => {
+    let resolveLoader: (value: Uint8Array) => void = () => undefined;
+    const deferred = new Promise<Uint8Array>((resolve) => {
+      resolveLoader = resolve;
+    });
     const cache = new YdbTekKeyCache();
-    const materialA = material(10);
-    await cache.getOrLoad(key({ tekVersion: '1' }), () =>
-      Promise.resolve(materialA),
+    const loading = cache.getOrLoad(key(), () => deferred);
+    cache.purgeAll();
+    resolveLoader(material(1));
+    expect(Array.from(await loading)).toEqual([1, 2, 3, 4]);
+    // The invalidated result must not repopulate the cache.
+    expect(cache.size).toBe(0);
+
+    const db = new YdbTekKeyCache();
+    const loadingAfterDispose = db.getOrLoad(key(), () => deferred);
+    await db.dispose();
+    resolveLoader(material(2));
+    expect(Array.from(await loadingAfterDispose)).toEqual([1, 2, 3, 4]);
+    expect(db.size).toBe(0);
+  });
+
+  it('dispose never mutates caller-held material and never throws', async () => {
+    const cache = new YdbTekKeyCache();
+    const held = await cache.getOrLoad(key({ tekVersion: '1' }), () =>
+      Promise.resolve(material(10)),
     );
     await cache.dispose();
-    expect(Array.from(materialA)).toEqual([0, 0, 0, 0]);
+    expect(Array.from(held)).toEqual([10, 11, 12, 13]);
     expect(cache.size).toBe(0);
     await expect(cache.dispose()).resolves.toBeUndefined();
   });

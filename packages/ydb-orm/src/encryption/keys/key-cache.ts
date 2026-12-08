@@ -39,6 +39,7 @@ interface CacheEntry {
   tenantPkValue: string;
   tekId: string;
   tekVersion: string;
+  /** Internal copy; never handed to callers. */
   material: Uint8Array;
   expiresAt: number;
 }
@@ -59,13 +60,18 @@ function zeroize(material: Uint8Array): void {
   }
 }
 
+function copy(material: Uint8Array): Uint8Array {
+  return new Uint8Array(material);
+}
+
 /**
  * In-process, per-ORM-scope bounded LRU cache for plaintext TEK material
  * (spec §14.1, contract F.3).
  *
- * Only TEK plaintext is cached; MEK and EEK plaintext are never stored here
- * and there is no opt-in for them in this release. Concurrent misses for one
- * key share a single loader call (singleflight).
+ * Only TEK plaintext is cached; MEK and EEK plaintext are never stored here.
+ * The cache owns an internal copy of every key and returns an independent copy
+ * to every caller, so eviction/purge zeroization can never mutate a buffer a
+ * caller still holds.
  */
 export class YdbTekKeyCache {
   private readonly enabled: boolean;
@@ -74,6 +80,11 @@ export class YdbTekKeyCache {
   private readonly now: () => number;
   private readonly entries = new Map<string, CacheEntry>();
   private readonly inflight = new Map<string, Promise<Uint8Array>>();
+  /**
+   * Monotonic generation. Purges/dispose bump it; an in-flight load started in
+   * an older generation must not repopulate the cache after invalidation.
+   */
+  private generation = 0;
 
   constructor(options: YdbTekKeyCacheOptions = {}) {
     this.enabled = options.enabled ?? true;
@@ -119,10 +130,10 @@ export class YdbTekKeyCache {
     // LRU touch: reinsert as the newest entry.
     this.entries.delete(key);
     this.entries.set(key, entry);
-    return entry.material;
+    return copy(entry.material);
   }
 
-  /** Returns a cached entry without loading (tests/observability). */
+  /** Returns a copy of a cached entry without loading (tests/observability). */
   peek(key: YdbTekCacheKey): Uint8Array | undefined {
     if (!this.enabled) return undefined;
     return this.read(buildTekCacheKey(key));
@@ -130,7 +141,8 @@ export class YdbTekKeyCache {
 
   /**
    * Returns the cached plaintext or resolves it through `loader` exactly once
-   * per concurrent miss.
+   * per concurrent miss. Every caller (including singleflight waiters) gets an
+   * independent copy.
    */
   async getOrLoad(
     key: YdbTekCacheKey,
@@ -138,29 +150,33 @@ export class YdbTekKeyCache {
   ): Promise<Uint8Array> {
     const cacheKey = buildTekCacheKey(key);
     if (!this.enabled) {
-      return loader();
+      return copy(await loader());
     }
     const cached = this.read(cacheKey);
     if (cached) return cached;
 
     const pending = this.inflight.get(cacheKey);
-    if (pending) return pending;
+    if (pending) return copy(await pending);
 
+    const loadGeneration = this.generation;
     const promise = (async () => {
       try {
-        const material = await loader();
-        const expiresAt = this.now() + this.ttlMs;
-        this.entries.set(cacheKey, {
-          key: cacheKey,
-          tenantName: key.tenantName,
-          tenantPkValue: key.tenantPkValue,
-          tekId: key.tekId,
-          tekVersion: key.tekVersion,
-          material,
-          expiresAt,
-        });
-        this.evictExcess();
-        return material;
+        const loaded = await loader();
+        // Install only if no purge/dispose invalidated this generation while
+        // the loader was pending.
+        if (loadGeneration === this.generation) {
+          this.entries.set(cacheKey, {
+            key: cacheKey,
+            tenantName: key.tenantName,
+            tenantPkValue: key.tenantPkValue,
+            tekId: key.tekId,
+            tekVersion: key.tekVersion,
+            material: copy(loaded),
+            expiresAt: this.now() + this.ttlMs,
+          });
+          this.evictExcess();
+        }
+        return copy(loaded);
       } finally {
         this.inflight.delete(cacheKey);
       }
@@ -192,6 +208,8 @@ export class YdbTekKeyCache {
       this.purgeEntry(cacheKey);
       removed += 1;
     }
+    // Any pending load may belong to the purged family: discard its result.
+    this.generation += 1;
     return removed;
   }
 
@@ -207,6 +225,7 @@ export class YdbTekKeyCache {
   purgeAll(): void {
     for (const entry of this.entries.values()) zeroize(entry.material);
     this.entries.clear();
+    this.generation += 1;
   }
 
   /**
@@ -219,6 +238,7 @@ export class YdbTekKeyCache {
     } catch {
       // dispose() must never throw during shutdown.
       this.entries.clear();
+      this.generation += 1;
     }
     return Promise.resolve();
   }
