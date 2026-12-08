@@ -18,7 +18,10 @@ import {
   StubBlindIndexProvider,
   authenticatedStubEncryptionStack,
 } from './helpers/envelope-providers.js';
-import { encodeTenantDomainPreimage } from '../src/encryption/blind-index/domain.js';
+import {
+  encodeEntityDomainPreimage,
+  encodeTenantDomainPreimage,
+} from '../src/encryption/blind-index/domain.js';
 import type { YdbEnvelopeBlindIndexProvider } from '../src/index.js';
 
 /**
@@ -508,6 +511,68 @@ describe('WS3b2 blind index: tenant domains', () => {
         tenantHash('acme.bi-full:v1', ORG_A, 'right'),
       ].sort(),
     );
+  });
+
+  it('pins the H.3 domain preimage formats byte-for-byte', () => {
+    const pk = tenantPk(ORG_A);
+    expect(pk).toHaveLength(64);
+    expect(encodeTenantDomainPreimage('org', pk, 'top-secret')).toBe(
+      'bd1:3:org:64:["pk:v1",[["id","Uuid","0b6c2b0e-6d1c-4f07-9b2f-2f4b7a1c3d55"]]]:10:top-secret',
+    );
+    expect(encodeEntityDomainPreimage('tbl', 'top-secret')).toBe(
+      'bd1e:3:tbl:10:top-secret',
+    );
+    // Lengths are JavaScript UTF-16 code units, not bytes.
+    expect(encodeEntityDomainPreimage('tbl', 'пароль')).toBe(
+      'bd1e:3:tbl:6:пароль',
+    );
+    expect(encodeEntityDomainPreimage('tbl', '🔐')).toBe('bd1e:3:tbl:2:🔐');
+    expect(encodeTenantDomainPreimage('орг', pk, 'секрет')).toBe(
+      `bd1:3:орг:64:${pk}:6:секрет`,
+    );
+  });
+
+  it('rejects a mixed $or where one blind-index branch has no tenant', async () => {
+    const db = createScriptedExecutor();
+    configure(db, 'full', [BiFullOrder]);
+    await expect(
+      BiFullOrder.find({
+        $or: [
+          { organizationId: ORG_A, secret: 'fixed' },
+          { secret: 'unfixed' },
+        ],
+      } as any),
+    ).rejects.toMatchObject({ code: 'ENCRYPTION_TENANT_UNRESOLVED' });
+    db.assertComplete();
+    expect(db.calls).toHaveLength(0);
+  });
+
+  it('resolves a mixed $or through a globally fixed complete PK', async () => {
+    const db = createScriptedExecutor();
+    configure(db, 'full', [BiFullOrder]);
+    db.expect(/SELECT `uuid`, `organizationId` FROM `bi_full_orders`/)
+      .outsideTransaction()
+      .returnsRows({
+        uuid: '11111111-1111-4111-8111-111111111111',
+        organizationId: ORG_A,
+      });
+    db.expect(/SELECT .* FROM `bi_full_orders`/)
+      .outsideTransaction()
+      .returnsRows();
+    await BiFullOrder.find({
+      uuid: '11111111-1111-4111-8111-111111111111',
+      $or: [{ organizationId: ORG_A, secret: 'fixed' }, { secret: 'unfixed' }],
+    } as any);
+    db.assertComplete();
+    const search = db.calls.at(-1)!;
+    const hashes = paramValues(search).filter(
+      (value) => typeof value === 'string' && value.includes('bd1:'),
+    );
+    expect(hashes).toHaveLength(2);
+    for (const hash of hashes) {
+      expect(hash).toContain(`bd1:6:bi-org:64:`);
+      expect(hash).toContain(ORG_A);
+    }
   });
 
   it('rejects a cross-tenant $or before any SQL', async () => {

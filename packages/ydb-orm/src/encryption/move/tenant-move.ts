@@ -12,6 +12,10 @@ import type { StoredEnvelopeState } from '../read/envelope-state.js';
 import { ENVELOPE_COLUMN } from '../envelope/columns.js';
 import { entityPkTuple } from '../envelope/identity.js';
 import { canonicalStoredValue } from '../../core/canonical-value.js';
+import {
+  getPhysicalPrimaryKeys,
+  getShadowJoinColumns,
+} from '../../relations/relation-join-columns.js';
 import { mapToYdb } from '../../core/mapper.js';
 import { quoteIdentifier } from '../../core/sql-utils.js';
 import { executeYdbQuery } from '../../core/execute-query.js';
@@ -85,8 +89,15 @@ export interface YdbTenantMoveRowsRequest {
   signal?: AbortSignal;
   /** Resume one pair after its last checkpointed key. */
   fromCheckpoint?: YdbTenantMoveCheckpoint;
-  /** Called after every committed batch and when a pair finishes. */
-  onCheckpoint?(checkpoint: YdbTenantMoveCheckpoint): void | Promise<void>;
+  /**
+   * Called inside the page transaction after every row of the page was
+   * rewritten and before it commits. Persist the checkpoint through the
+   * supplied `trx` so data changes and the checkpoint commit together.
+   */
+  onCheckpoint?(
+    checkpoint: YdbTenantMoveCheckpoint,
+    context?: { trx?: YdbExecutor },
+  ): void | Promise<void>;
 }
 
 export interface YdbTenantMoveRowDeps {
@@ -121,6 +132,11 @@ export interface YdbTenantMoveRowDeps {
   }): Promise<void>;
   /** True for CAS/transient/TEK-claim failures that allow a fresh retry. */
   isRetryable(error: unknown): boolean;
+  /** Invalidates cached row identities after the page commits. */
+  evictRows?(
+    pkFilters: readonly Record<string, unknown>[],
+    options?: QueryOptions,
+  ): Promise<void>;
 }
 
 export interface YdbTenantMoveRowsDeps extends YdbTenantMoveRowDeps {
@@ -150,6 +166,33 @@ function invalid(detail: string, context?: Record<string, string>): never {
     detail,
     context ?? {},
   );
+}
+
+/** Canonical `pk:v1` tuple of a raw row; storage values are used verbatim. */
+function storagePkValue(
+  entityClass: typeof YdbBaseEntity,
+  meta: YdbEntityMetadata,
+  row: Record<string, unknown>,
+): string | undefined {
+  const schema: Record<string, YdbPrimitive> = { ...meta.schema };
+  for (const column of getShadowJoinColumns(entityClass)) {
+    schema[column.databaseName] = column.type;
+  }
+  const fields = [...getPhysicalPrimaryKeys(meta)];
+  if (
+    fields.length === 0 ||
+    fields.some((field) => row[field] === undefined || row[field] === null)
+  ) {
+    return undefined;
+  }
+  return JSON.stringify([
+    'pk:v1',
+    fields.map((field) => [
+      field,
+      schema[field],
+      canonicalStoredValue(schema[field], row[field]),
+    ]),
+  ]);
 }
 
 export class YdbTenantMoveRows {
@@ -257,64 +300,155 @@ export class YdbTenantMoveRows {
     let moved = 0;
     for (;;) {
       request.signal?.throwIfAborted();
-      const page = await this.readPage(from, cursor, batchSize, request);
-      if (!page.length) {
-        const checkpoint: YdbTenantMoveCheckpoint = {
-          from: from.identity,
-          to: to.identity,
-          done: true,
-          ...(cursor !== undefined
-            ? { lastKey: encodeKeysetCheckpoint(this.deps.pkColumns, cursor) }
-            : {}),
-        };
-        await request.onCheckpoint?.(checkpoint);
+      const page = await this.runPage(cursor, from, to, batchSize, request);
+      moved += page.moved;
+      if (page.done) {
         return {
           from: from.identity,
           to: to.identity,
           moved,
           done: true,
-          ...(checkpoint.lastKey !== undefined
-            ? { lastKey: checkpoint.lastKey }
-            : {}),
+          ...(page.lastKey !== undefined ? { lastKey: page.lastKey } : {}),
+        };
+      }
+      cursor = page.cursor;
+    }
+  }
+
+  /**
+   * One keyset page, one transaction: the page is re-read from `cursor` inside
+   * the transaction, every row is rewritten through the same executor, and the
+   * checkpoint callback runs before commit. A retryable conflict or a failed
+   * checkpoint rolls the whole page back and rereads it from scratch.
+   */
+  private async runPage(
+    cursor: unknown[] | undefined,
+    from: ResolvedIdentity,
+    to: ResolvedIdentity,
+    batchSize: number,
+    request: YdbTenantMoveRowsRequest,
+  ): Promise<{
+    moved: number;
+    done: boolean;
+    cursor?: unknown[];
+    lastKey?: string;
+  }> {
+    const signalOptions = request.signal
+      ? { signal: request.signal }
+      : undefined;
+    const body = async (
+      db: YdbExecutor,
+    ): Promise<{
+      moved: number;
+      done: boolean;
+      cursor?: unknown[];
+      lastKey?: string;
+      pkFilters: Record<string, unknown>[];
+    }> => {
+      const page = await this.readPage(db, from, cursor, batchSize, request);
+      if (!page.length) {
+        const lastKey =
+          cursor !== undefined
+            ? encodeKeysetCheckpoint(this.deps.pkColumns, cursor)
+            : undefined;
+        await request.onCheckpoint?.(
+          {
+            from: from.identity,
+            to: to.identity,
+            done: true,
+            ...(lastKey !== undefined ? { lastKey } : {}),
+          },
+          { trx: db },
+        );
+        return {
+          moved: 0,
+          done: true,
+          ...(lastKey ? { lastKey } : {}),
+          pkFilters: [],
         };
       }
 
+      let moved = 0;
+      const pkFilters: Record<string, unknown>[] = [];
       for (const row of page) {
         request.signal?.throwIfAborted();
         const pkFilter = this.pkFilterOf(row);
-        const outcome = await this.moveOne(pkFilter, from, to, request);
-        if (outcome === 'moved') moved += 1;
+        const outcome = await this.moveOnce(
+          db,
+          pkFilter,
+          from,
+          to,
+          signalOptions,
+        );
+        if (outcome === 'moved') {
+          moved += 1;
+          pkFilters.push(pkFilter);
+        }
       }
 
-      const last = page[page.length - 1];
       const lastValues = this.deps.pkColumns.map(
-        (column) => last[column.column],
+        (column) => page[page.length - 1][column.column],
       );
-      cursor = lastValues;
-      const checkpoint: YdbTenantMoveCheckpoint = {
-        from: from.identity,
-        to: to.identity,
-        done: false,
-        lastKey: encodeKeysetCheckpoint(this.deps.pkColumns, lastValues),
+      const done = page.length < batchSize;
+      const lastKey = encodeKeysetCheckpoint(this.deps.pkColumns, lastValues);
+      await request.onCheckpoint?.(
+        {
+          from: from.identity,
+          to: to.identity,
+          done,
+          lastKey,
+        },
+        { trx: db },
+      );
+      return {
+        moved,
+        done,
+        cursor: lastValues,
+        lastKey,
+        pkFilters,
       };
-      await request.onCheckpoint?.(checkpoint);
-      if (page.length < batchSize) {
-        const done: YdbTenantMoveCheckpoint = {
-          from: from.identity,
-          to: to.identity,
-          done: true,
-          lastKey: checkpoint.lastKey,
-        };
-        await request.onCheckpoint?.(done);
-        return {
-          from: from.identity,
-          to: to.identity,
-          moved,
-          done: true,
-          lastKey: checkpoint.lastKey!,
-        };
+    };
+
+    if (this.deps.trx !== undefined) {
+      const result = await body(this.deps.trx);
+      await this.deps.evictRows?.(result.pkFilters, {
+        ...(signalOptions ?? {}),
+        trx: this.deps.trx,
+      });
+      return result;
+    }
+
+    for (let attempt = 0; attempt < TENANT_MOVE_ATTEMPTS; attempt += 1) {
+      try {
+        const result = await this.deps.executor
+          .transaction({ isolation: 'serializableReadWrite' })
+          .execute(body);
+        await this.deps.evictRows?.(result.pkFilters, signalOptions);
+        return result;
+      } catch (error) {
+        if (
+          attempt + 1 < TENANT_MOVE_ATTEMPTS &&
+          this.deps.isRetryable(error)
+        ) {
+          continue;
+        }
+        if (this.deps.isRetryable(error)) {
+          throw new YdbEncryptionError(
+            'ENCRYPTION_ROTATION_CONFLICT',
+            `concurrent write conflict persisted for ${this.deps.entityClass.name} ` +
+              `after ${TENANT_MOVE_ATTEMPTS} attempts`,
+            { entity: this.deps.entityClass.name },
+          );
+        }
+        throw error;
       }
     }
+    throw new YdbEncryptionError(
+      'ENCRYPTION_ROTATION_CONFLICT',
+      `concurrent write conflict persisted for ${this.deps.entityClass.name} after ` +
+        `${TENANT_MOVE_ATTEMPTS} attempts`,
+      { entity: this.deps.entityClass.name },
+    );
   }
 
   private matchCheckpoint(
@@ -352,6 +486,7 @@ export class YdbTenantMoveRows {
 
   /** One bounded keyset page of full PKs for the source tenant. */
   private async readPage(
+    db: YdbExecutor,
     from: ResolvedIdentity,
     cursor: unknown[] | undefined,
     limit: number,
@@ -371,9 +506,7 @@ export class YdbTenantMoveRows {
       `SELECT ${projection} FROM ${quoteIdentifier(this.deps.meta.tableName)} ` +
       `WHERE ${tenantPredicate}${successor} ` +
       `ORDER BY ${buildKeysetOrderBySql(this.deps.pkColumns)} LIMIT ${limit}`;
-    const query = (this.deps.trx ?? this.deps.executor)([
-      sql,
-    ] as unknown as TemplateStringsArray);
+    const query = db([sql] as unknown as TemplateStringsArray);
     this.deps.tenantColumns.forEach((column, index) => {
       query.parameter(
         `t${index}`,
@@ -388,42 +521,6 @@ export class YdbTenantMoveRows {
       request.signal ? { signal: request.signal } : undefined,
     );
     return rows[0] ?? [];
-  }
-
-  private async moveOne(
-    pkFilter: Record<string, unknown>,
-    from: ResolvedIdentity,
-    to: ResolvedIdentity,
-    request: YdbTenantMoveRowsRequest,
-  ): Promise<MoveOutcome> {
-    const options = request.signal ? { signal: request.signal } : undefined;
-    if (this.deps.trx !== undefined) {
-      return this.moveOnce(this.deps.trx, pkFilter, from, to, options);
-    }
-    for (let attempt = 0; attempt < TENANT_MOVE_ATTEMPTS; attempt += 1) {
-      try {
-        return await this.deps.executor
-          .transaction({ isolation: 'serializableReadWrite' })
-          .execute((trx) => this.moveOnce(trx, pkFilter, from, to, options));
-      } catch (error) {
-        if (
-          attempt + 1 < TENANT_MOVE_ATTEMPTS &&
-          this.deps.isRetryable(error)
-        ) {
-          continue;
-        }
-        if (this.deps.isRetryable(error)) {
-          throw new YdbEncryptionError(
-            'ENCRYPTION_ROTATION_CONFLICT',
-            `concurrent write conflict persisted for ${this.deps.entityClass.name} ` +
-              `after ${TENANT_MOVE_ATTEMPTS} attempts`,
-            { entity: this.deps.entityClass.name },
-          );
-        }
-        throw error;
-      }
-    }
-    return 'skipped';
   }
 
   private async moveOnce(
@@ -486,10 +583,27 @@ export class YdbTenantMoveRows {
     });
     setShadowValues(tenantSource, targetColumns);
 
+    // A tenant FK may participate in the entity PK: authenticate and wrap the
+    // rewritten row under the NEW complete key tuple.
+    const newPkRow: Record<string, unknown> = { ...row };
+    for (const [column, value] of targetColumns) {
+      newPkRow[column] = value;
+    }
+    const effectivePkValue =
+      storagePkValue(this.deps.entityClass, this.deps.meta, newPkRow) ??
+      entityPkValue;
+
+    // A tenant FK may also be a supplementary AAD field: authenticate the
+    // rewritten row against the target FK, not the source row.
+    const aadSource: Record<string, unknown> = { ...row };
+    for (const [column, value] of targetColumns) {
+      aadSource[column] = value;
+    }
+
     const writer = this.deps.createWriter(db);
     const plan = await writer.prepareUpdate(tenantSource, {
-      entityPkValue,
-      aadSource: row,
+      entityPkValue: effectivePkValue,
+      aadSource,
       tenantSource,
       ...(stored !== undefined ? { stored } : {}),
       fullPlaintext,

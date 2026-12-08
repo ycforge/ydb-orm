@@ -27,6 +27,11 @@ import {
   rawTenantIdentity,
   type RawTenantIdentity,
 } from '../envelope/identity.js';
+import { canonicalStoredValue } from '../../core/canonical-value.js';
+import {
+  getPhysicalPrimaryKeys,
+  getShadowJoinColumns,
+} from '../../relations/relation-join-columns.js';
 import type { YdbKeyService } from '../keys/key-service.js';
 import type { YdbResolvedTek } from '../keys/key-service.js';
 import type { YdbDataKeyRef } from '../providers/data-crypto-provider.interface.js';
@@ -76,6 +81,42 @@ export function computeEnvelopeLazyFingerprint(input: {
     input.providerId,
     ...key,
     input.supplementaryAad,
+  ]);
+}
+
+/**
+ * Canonical `pk:v1` tuple of a raw database row, using storage values (enum
+ * ordinals, raw bytes, dates) instead of entity-facing labels. A cached or
+ * freshly selected row must authenticate against the same tuple its writer
+ * produced; `entityPkTuple` interprets enum PK columns as labels and cannot be
+ * used before hydration.
+ */
+function rawEntityPkValue(
+  entityClass: typeof YdbBaseEntity,
+  meta: YdbEntityMetadata,
+  row: Record<string, unknown>,
+): string | undefined {
+  const schema: Record<string, string> = { ...meta.schema };
+  for (const column of getShadowJoinColumns(entityClass)) {
+    schema[column.databaseName] = column.type;
+  }
+  const fields = [...getPhysicalPrimaryKeys(meta)];
+  if (
+    fields.length === 0 ||
+    fields.some((field) => row[field] === undefined || row[field] === null)
+  ) {
+    return undefined;
+  }
+  return JSON.stringify([
+    'pk:v1',
+    fields.map((field) => [
+      field,
+      schema[field],
+      canonicalStoredValue(
+        schema[field] as import('../../core/types.js').YdbPrimitive,
+        row[field],
+      ),
+    ]),
   ]);
 }
 
@@ -245,7 +286,9 @@ export class YdbEnvelopeReader {
     );
     if (!projected.length) return;
 
-    const pk = entityPkTuple(this.entityClass, row);
+    const pk =
+      rawEntityPkValue(this.entityClass, this.meta, row) ??
+      entityPkTuple(this.entityClass, row);
     if (!pk) {
       return invalid(
         `row of ${this.entityClass.name} has an incomplete primary key`,

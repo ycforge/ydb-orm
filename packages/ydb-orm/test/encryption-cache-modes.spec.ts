@@ -463,6 +463,46 @@ describe('WS3b2 cache mode matrix', () => {
     });
   });
 
+  it('fails ENCRYPTION_CACHE_INVALID when a hit has a null binding value', async () => {
+    const db = createScriptedExecutor();
+    const cache = new InMemoryQueryCache();
+    configureEnvelope(db, 'full', CmFull, cache);
+    const seeded = await seed(db, CmFull, 'full', 'cm_full');
+
+    db.expect(/SELECT .* FROM `cm_full`/).returnsRows({ ...seeded.row });
+    db.expect(VERSION_SELECT).returnsRows(seeded.version!);
+    await CmFull.find({ uuid: seeded.row.uuid });
+    db.assertComplete();
+
+    entryForRow(cache, seeded.row.uuid)!.value = [
+      { ...seeded.row, organizationId: null },
+    ];
+    await expect(CmFull.find({ uuid: seeded.row.uuid })).rejects.toMatchObject({
+      code: 'ENCRYPTION_CACHE_INVALID',
+    });
+    db.assertComplete();
+  });
+
+  it('fails ENCRYPTION_CACHE_INVALID when the cached primary key is null', async () => {
+    const db = createScriptedExecutor();
+    const cache = new InMemoryQueryCache();
+    configureEnvelope(db, 'full', CmFull, cache);
+    const seeded = await seed(db, CmFull, 'full', 'cm_full');
+
+    db.expect(/SELECT .* FROM `cm_full`/).returnsRows({ ...seeded.row });
+    db.expect(VERSION_SELECT).returnsRows(seeded.version!);
+    await CmFull.find({ uuid: seeded.row.uuid });
+    db.assertComplete();
+
+    entryForRow(cache, seeded.row.uuid)!.value = [
+      { ...seeded.row, uuid: null },
+    ];
+    await expect(CmFull.find({ uuid: seeded.row.uuid })).rejects.toMatchObject({
+      code: 'ENCRYPTION_CACHE_INVALID',
+    });
+    db.assertComplete();
+  });
+
   it('fails ENCRYPTION_CACHE_INVALID when a hit lacks binding columns', async () => {
     const db = createScriptedExecutor();
     const cache = new InMemoryQueryCache();

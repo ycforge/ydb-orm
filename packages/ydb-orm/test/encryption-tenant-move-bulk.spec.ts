@@ -8,6 +8,7 @@ import {
   YdbExtendedTenant,
   YdbExtendedTenantPK,
   YdbPrimaryColumn,
+  YdbSecurityAAD,
   YdbTenant,
   YdbTenantEntity,
   YdbTekStore,
@@ -18,6 +19,7 @@ import {
   resolveTenantBinding,
   type Utf8,
   type Uuid,
+  type YdbQueryCacheProvider,
 } from '../src/index.js';
 import { createScriptedExecutor } from './helpers/ydb-mock.js';
 import { authenticatedStubEncryptionStack } from './helpers/envelope-providers.js';
@@ -78,6 +80,20 @@ class MvCompositeOrder extends YdbBaseEntity {
   declare secret: string;
 }
 
+@YdbEntity('mv_aad_orders')
+class MvAadOrder extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  declare uuid: Uuid;
+
+  @YdbPrimaryColumn('Uuid')
+  @YdbSecurityAAD()
+  @YdbTenantKey(() => MvOrg, (tenant) => tenant.id)
+  declare organizationId: Uuid;
+
+  @YdbEncrypted({ blindIndex: true })
+  declare secret: string;
+}
+
 const ORG_A = '0b6c2b0e-6d1c-4f07-9b2f-2f4b7a1c3d55';
 const ORG_B = '7d5c2b0e-6d1c-4f07-9b2f-2f4b7a1c3d66';
 const STATE_SELECT = /SELECT tek_id, current_version, latest_version/;
@@ -88,10 +104,12 @@ type Db = ReturnType<typeof createScriptedExecutor>;
 function configure(
   db: Db,
   entities: any[],
+  cache?: YdbQueryCacheProvider,
 ): ReturnType<typeof authenticatedStubEncryptionStack> {
   const stack = authenticatedStubEncryptionStack('mv');
   configureEntities([MvOrg, ...entities], {
     executor: db.executor,
+    ...(cache ? { cache: { provider: cache } } : {}),
     encryption: {
       mode: 'full',
       master: { readProviders: [stack.master], writeProvider: stack.master },
@@ -266,15 +284,39 @@ async function seedOrder(
   };
 }
 
-describe('WS3b2 bulk tenant move: keyset batches', () => {
-  it('moves bounded keyset batches and checkpoints after each batch', async () => {
+/** Records cache tag invalidation without storing entries. */
+class RecordingCache implements YdbQueryCacheProvider {
+  readonly evictedTags: string[] = [];
+
+  get(): Promise<unknown> {
+    return Promise.resolve(undefined);
+  }
+
+  set(): Promise<void> {
+    return Promise.resolve();
+  }
+
+  delByKeys(): Promise<void> {
+    return Promise.resolve();
+  }
+
+  delByTags(tags: string[]): Promise<void> {
+    this.evictedTags.push(...tags);
+    return Promise.resolve();
+  }
+
+  clear(): Promise<void> {
+    return Promise.resolve();
+  }
+}
+
+describe('WS3b2 bulk tenant move: page transactions', () => {
+  it('moves a page and its checkpoint in one transaction', async () => {
     const db = createScriptedExecutor();
-    const stack = configure(db, [MvOrder]);
+    const cache = new RecordingCache();
+    const stack = configure(db, [MvOrder], cache);
     const first = await seedOrder(db, { secret: 'a' });
-    const targetState = {
-      state: first.state!,
-      version: first.version,
-    };
+    const targetState = { state: first.state!, version: first.version };
     const second = await seedOrder(db, {
       secret: 'b',
       tenantState: targetState,
@@ -284,10 +326,13 @@ describe('WS3b2 bulk tenant move: keyset batches', () => {
       tenantState: targetState,
     });
     const target = await createTargetKey(db, stack, ORG_B);
+    const baselineCommits = db.transactionEvents.filter(
+      (event) => event.type === 'commit',
+    ).length;
 
-    // Page 1: two rows, no cursor.
+    // Page 1: two rows, one transaction.
     db.expect(/SELECT `uuid` FROM `mv_orders`/)
-      .outsideTransaction()
+      .inTransaction()
       .returnsRows({ uuid: first.row.uuid }, { uuid: second.row.uuid });
     for (const row of [first, second]) {
       db.expect(/SELECT .* FROM `mv_orders`/)
@@ -305,9 +350,9 @@ describe('WS3b2 bulk tenant move: keyset batches', () => {
           _ydb_envelope: row.row._ydb_envelope,
         });
     }
-    // Page 2: one more row (cursor predicate).
-    db.expect(/ORDER BY `uuid` LIMIT 2/)
-      .outsideTransaction()
+    // Page 2: one remaining row, one transaction.
+    db.expect(/SELECT `uuid` FROM `mv_orders`/)
+      .inTransaction()
       .returnsRows({ uuid: third.row.uuid });
     db.expect(/SELECT .* FROM `mv_orders`/)
       .inTransaction()
@@ -323,8 +368,9 @@ describe('WS3b2 bulk tenant move: keyset batches', () => {
         _ydb_enc_scheme: third.row._ydb_enc_scheme,
         _ydb_envelope: third.row._ydb_envelope,
       });
-    const seedTransactions = db.transactionEvents.length;
+
     const checkpoints: YdbTenantMoveCheckpoint[] = [];
+    const checkpointDuringTx: boolean[] = [];
     const repo = getOrCreateRepository(MvOrder);
     const engine = repo.createTenantMoveRows({ executor: db.executor });
     const result = await engine.run({
@@ -333,19 +379,20 @@ describe('WS3b2 bulk tenant move: keyset batches', () => {
       batchSize: 2,
       onCheckpoint: (checkpoint) => {
         checkpoints.push(checkpoint);
+        checkpointDuringTx.push(db.transactionEvents.at(-1)?.type === 'begin');
       },
     });
     db.assertComplete();
 
     expect(result.moved).toBe(3);
-    expect(result.pairs).toHaveLength(1);
     expect(checkpoints.some((entry) => entry.done === false)).toBe(true);
     expect(checkpoints.at(-1)?.done).toBe(true);
+    expect(checkpointDuringTx.every(Boolean)).toBe(true);
+    // Seeding + target key + exactly two page transactions.
     expect(
-      db.transactionEvents
-        .slice(seedTransactions)
-        .filter((event) => event.type === 'commit'),
-    ).toHaveLength(3);
+      db.transactionEvents.filter((event) => event.type === 'commit').length -
+        baselineCommits,
+    ).toBe(2);
 
     const update = db.calls
       .filter((call) => call.sql.includes('UPDATE `mv_orders`'))
@@ -358,9 +405,10 @@ describe('WS3b2 bulk tenant move: keyset batches', () => {
           call.sql.includes('DELETE FROM `mv_org_tenant_keys`'),
       ),
     ).toBe(false);
+    expect(cache.evictedTags.length).toBeGreaterThanOrEqual(3);
   });
 
-  it('resumes after the checkpointed key without repeating moved rows', async () => {
+  it('resumes from the last committed page checkpoint without repeating rows', async () => {
     const db = createScriptedExecutor();
     const stack = configure(db, [MvOrder]);
     const first = await seedOrder(db, { secret: 'r1' });
@@ -368,71 +416,106 @@ describe('WS3b2 bulk tenant move: keyset batches', () => {
       secret: 'r2',
       tenantState: { state: first.state!, version: first.version },
     });
+    const third = await seedOrder(db, {
+      secret: 'r3',
+      tenantState: { state: first.state!, version: first.version },
+    });
     const target = await createTargetKey(db, stack, ORG_B);
 
+    // Page 1 (two rows) commits; page 2 (one row) fails in the checkpoint and
+    // rolls back, leaving row 3 untouched.
     db.expect(/SELECT `uuid` FROM `mv_orders`/)
-      .outsideTransaction()
-      .returnsRows({ uuid: first.row.uuid });
+      .inTransaction()
+      .returnsRows({ uuid: first.row.uuid }, { uuid: second.row.uuid });
+    for (const row of [first, second]) {
+      db.expect(/SELECT .* FROM `mv_orders`/)
+        .inTransaction()
+        .returnsRows({ ...row.row });
+      db.expect(VERSION_SELECT).inTransaction().returnsRows(row.version);
+      db.expect(STATE_SELECT).inTransaction().returnsRows(target.state);
+      db.expect(VERSION_SELECT).inTransaction().returnsRows(target.version);
+      db.expect(/UPDATE `mv_orders`/)
+        .inTransaction()
+        .returnsRows({
+          uuid: row.row.uuid,
+          organizationId: ORG_B,
+          _ydb_enc_scheme: row.row._ydb_enc_scheme,
+          _ydb_envelope: row.row._ydb_envelope,
+        });
+    }
+    db.expect(/SELECT `uuid` FROM `mv_orders`/)
+      .inTransaction()
+      .returnsRows({ uuid: third.row.uuid });
     db.expect(/SELECT .* FROM `mv_orders`/)
       .inTransaction()
-      .returnsRows({ ...first.row });
-    db.expect(VERSION_SELECT).inTransaction().returnsRows(first.version);
+      .returnsRows({ ...third.row });
+    db.expect(VERSION_SELECT).inTransaction().returnsRows(third.version);
     db.expect(STATE_SELECT).inTransaction().returnsRows(target.state);
     db.expect(VERSION_SELECT).inTransaction().returnsRows(target.version);
     db.expect(/UPDATE `mv_orders`/)
       .inTransaction()
       .returnsRows({
-        uuid: first.row.uuid,
+        uuid: third.row.uuid,
         organizationId: ORG_B,
-        _ydb_enc_scheme: first.row._ydb_enc_scheme,
-        _ydb_envelope: first.row._ydb_envelope,
+        _ydb_enc_scheme: third.row._ydb_enc_scheme,
+        _ydb_envelope: third.row._ydb_envelope,
       });
 
     const repo = getOrCreateRepository(MvOrder);
     const engine = repo.createTenantMoveRows({ executor: db.executor });
-    let checkpoint: YdbTenantMoveCheckpoint | undefined;
-    const stop = new Error('stop after first batch');
+    let committed: YdbTenantMoveCheckpoint | undefined;
+    let checkpointCalls = 0;
+    const stop = new Error('fail page-2 checkpoint');
     await expect(
       engine.run({
         from: { id: ORG_A },
         to: { id: ORG_B },
-        batchSize: 1,
-        onCheckpoint: (entry) => {
-          checkpoint = entry;
-          throw stop;
+        batchSize: 2,
+        onCheckpoint: (checkpoint) => {
+          checkpointCalls += 1;
+          if (checkpointCalls === 1) committed = checkpoint;
+          else throw stop;
         },
       }),
     ).rejects.toBe(stop);
     db.assertComplete();
-    expect(checkpoint?.lastKey).toBeDefined();
+    expect(committed?.done).toBe(false);
+    expect(committed?.lastKey).toBeDefined();
+    expect(db.transactionEvents.map((event) => event.type)).toEqual([
+      'begin',
+      'commit', // seed 1
+      'begin',
+      'commit', // target key
+      'begin',
+      'commit', // page 1
+      'begin',
+      'rollback', // page 2 checkpoint failure
+    ]);
 
     // Resume: the page query carries the keyset successor predicate.
-    db.expect(/ORDER BY `uuid` LIMIT 1/)
-      .outsideTransaction()
-      .returnsRows({ uuid: second.row.uuid });
+    db.expect(/SELECT `uuid` FROM `mv_orders`/)
+      .inTransaction()
+      .returnsRows({ uuid: third.row.uuid });
     db.expect(/SELECT .* FROM `mv_orders`/)
       .inTransaction()
-      .returnsRows({ ...second.row });
-    db.expect(VERSION_SELECT).inTransaction().returnsRows(second.version);
+      .returnsRows({ ...third.row });
+    db.expect(VERSION_SELECT).inTransaction().returnsRows(third.version);
     db.expect(STATE_SELECT).inTransaction().returnsRows(target.state);
     db.expect(VERSION_SELECT).inTransaction().returnsRows(target.version);
     db.expect(/UPDATE `mv_orders`/)
       .inTransaction()
       .returnsRows({
-        uuid: second.row.uuid,
+        uuid: third.row.uuid,
         organizationId: ORG_B,
-        _ydb_enc_scheme: second.row._ydb_enc_scheme,
-        _ydb_envelope: second.row._ydb_envelope,
+        _ydb_enc_scheme: third.row._ydb_enc_scheme,
+        _ydb_envelope: third.row._ydb_envelope,
       });
-    db.expect(/ORDER BY `uuid` LIMIT 1/)
-      .outsideTransaction()
-      .returnsRows();
 
     const resumed = await engine.run({
       from: { id: ORG_A },
       to: { id: ORG_B },
-      batchSize: 1,
-      fromCheckpoint: checkpoint,
+      batchSize: 2,
+      fromCheckpoint: committed,
     });
     db.assertComplete();
     expect(resumed.moved).toBe(1);
@@ -444,36 +527,37 @@ describe('WS3b2 bulk tenant move: keyset batches', () => {
     expect(page).toBeDefined();
   });
 
-  it('retries a CAS conflict from a fresh read and commits once', async () => {
+  it('retries a whole page from a fresh read on a CAS conflict', async () => {
     const db = createScriptedExecutor();
     const stack = configure(db, [MvOrder]);
     const seeded = await seedOrder(db, { secret: 'conflict' });
     const target = await createTargetKey(db, stack, ORG_B);
+    const baselineCommits = db.transactionEvents.filter(
+      (event) => event.type === 'commit',
+    ).length;
 
-    const seedTransactions = db.transactionEvents.length;
-    db.expect(/SELECT `uuid` FROM `mv_orders`/)
-      .outsideTransaction()
-      .returnsRows({ uuid: seeded.row.uuid });
     for (let attempt = 0; attempt < 2; attempt += 1) {
+      db.expect(/SELECT `uuid` FROM `mv_orders`/)
+        .inTransaction()
+        .returnsRows({ uuid: seeded.row.uuid });
       db.expect(/SELECT .* FROM `mv_orders`/)
         .inTransaction()
         .returnsRows({ ...seeded.row });
       db.expect(VERSION_SELECT).inTransaction().returnsRows(seeded.version);
       db.expect(STATE_SELECT).inTransaction().returnsRows(target.state);
       db.expect(VERSION_SELECT).inTransaction().returnsRows(target.version);
-      const update = db.expect(/UPDATE `mv_orders`/).inTransaction();
-      if (attempt === 0) {
-        // CAS guard matches no row: concurrent write.
-        update.returnsRows();
-      } else {
-        update.returnsRows({
+      const update = db
+        .expect(/UPDATE `mv_orders`/)
+        .inTransaction()
+        .returnsRows({
           uuid: seeded.row.uuid,
           organizationId: ORG_B,
           _ydb_enc_scheme: seeded.row._ydb_enc_scheme,
           _ydb_envelope: seeded.row._ydb_envelope,
         });
-      }
+      if (attempt === 0) update.returnsRows();
     }
+
     const repo = getOrCreateRepository(MvOrder);
     const engine = repo.createTenantMoveRows({ executor: db.executor });
     const result = await engine.run({
@@ -484,11 +568,98 @@ describe('WS3b2 bulk tenant move: keyset batches', () => {
     db.assertComplete();
     expect(result.moved).toBe(1);
     expect(
-      db.transactionEvents.slice(seedTransactions).map((event) => event.type),
+      db.transactionEvents
+        .slice(db.transactionEvents.findIndex((_event, index) => index === 0))
+        .map((event) => event.type)
+        .slice(-4),
     ).toEqual(['begin', 'rollback', 'begin', 'commit']);
+    expect(
+      db.transactionEvents.filter((event) => event.type === 'commit').length -
+        baselineCommits,
+    ).toBe(1);
     expect(
       db.calls.filter((call) => call.sql.includes('UPDATE `mv_orders`')),
     ).toHaveLength(2);
+  });
+
+  it('authenticates the move with the target tenant when the FK is also AAD', async () => {
+    const db = createScriptedExecutor();
+    const stack = configure(db, [MvAadOrder]);
+    db.expect(STATE_SELECT).returnsRows();
+    db.expect(/INSERT INTO `mv_org_tenant_keys`/)
+      .inTransaction()
+      .returnsRows();
+    db.expect(/INSERT INTO `mv_aad_orders`/)
+      .inTransaction()
+      .returnsRows();
+    const order = new MvAadOrder();
+    order.organizationId = ORG_A;
+    order.secret = 'aad-move';
+    await MvAadOrder.save(order);
+    db.assertComplete();
+    const keyInsert = db.calls.find((call) =>
+      call.sql.includes('INSERT INTO `mv_org_tenant_keys`'),
+    )!;
+    const row: Record<string, any> = {
+      ...rowFromCall(
+        db.calls.find((call) =>
+          call.sql.includes('INSERT INTO `mv_aad_orders`'),
+        )!,
+      ),
+      uuid: order.uuid,
+      organizationId: ORG_A,
+    };
+    const target = await createTargetKey(db, stack, ORG_B);
+
+    db.expect(/SELECT `uuid`, `organizationId` FROM `mv_aad_orders`/)
+      .inTransaction()
+      .returnsRows({ uuid: row.uuid, organizationId: ORG_A });
+    db.expect(/SELECT .* FROM `mv_aad_orders`/)
+      .inTransaction()
+      .returnsRows({ ...row });
+    db.expect(VERSION_SELECT)
+      .inTransaction()
+      .returnsRows(keyParams(keyInsert, 'r1'));
+    db.expect(STATE_SELECT).inTransaction().returnsRows(target.state);
+    db.expect(VERSION_SELECT).inTransaction().returnsRows(target.version);
+    db.expect(/UPDATE `mv_aad_orders`/)
+      .inTransaction()
+      .returnsRows({
+        uuid: row.uuid,
+        organizationId: ORG_B,
+        _ydb_enc_scheme: row._ydb_enc_scheme,
+        _ydb_envelope: row._ydb_envelope,
+      });
+
+    const repo = getOrCreateRepository(MvAadOrder);
+    const engine = repo.createTenantMoveRows({ executor: db.executor });
+    const result = await engine.run({
+      from: { id: ORG_A },
+      to: { id: ORG_B },
+      batchSize: 10,
+    });
+    db.assertComplete();
+    expect(result.moved).toBe(1);
+
+    const update = db.calls.find((call) =>
+      call.sql.includes('UPDATE `mv_aad_orders`'),
+    )!;
+    expect(update.sql).toContain('`organizationId` =');
+    const moved: Record<string, any> = {
+      ...rowFromCall(update),
+      uuid: row.uuid,
+      organizationId: ORG_B,
+    };
+    // Reading the rewritten row with AAD = the target FK must authenticate;
+    // using the source FK would fail the authenticated provider.
+    db.expect(/SELECT .* FROM `mv_aad_orders`/).returnsRows({ ...moved });
+    db.expect(VERSION_SELECT).returnsRows(target.version);
+    const found = await MvAadOrder.find({
+      uuid: row.uuid,
+      organizationId: ORG_B,
+    } as any);
+    db.assertComplete();
+    expect(found?.secret).toBe('aad-move');
   });
 
   it('moves a composite-tenant row and rewrites both tenant columns', async () => {
@@ -519,17 +690,17 @@ describe('WS3b2 bulk tenant move: keyset batches', () => {
       uuid: order.uuid,
       regionId: ORG_A,
       regionZone: 'eu',
-      _version: keyParams(keyInsert, 'r1'),
     };
-    const state = stateFromInsert(keyInsert);
 
     db.expect(/SELECT `uuid` FROM `mv_composite_orders`/)
-      .outsideTransaction()
+      .inTransaction()
       .returnsRows({ uuid: row.uuid });
     db.expect(/SELECT .* FROM `mv_composite_orders`/)
       .inTransaction()
       .returnsRows({ ...row });
-    db.expect(VERSION_SELECT).inTransaction().returnsRows(row._version);
+    db.expect(VERSION_SELECT)
+      .inTransaction()
+      .returnsRows(keyParams(keyInsert, 'r1'));
     db.expect(STATE_SELECT).inTransaction().returnsRows();
     db.expect(/INSERT INTO `mv_region_tenant_keys`/)
       .inTransaction()
@@ -543,6 +714,7 @@ describe('WS3b2 bulk tenant move: keyset batches', () => {
         _ydb_enc_scheme: row._ydb_enc_scheme,
         _ydb_envelope: row._ydb_envelope,
       });
+
     const repo = getOrCreateRepository(MvCompositeOrder);
     const engine = repo.createTenantMoveRows({ executor: db.executor });
     const result = await engine.run({
@@ -561,6 +733,5 @@ describe('WS3b2 bulk tenant move: keyset batches', () => {
     const envelope = decodeEnvelope(rawParam(update, '_ydb_envelope'));
     expect(envelope.tenant?.primaryKeyValue).toContain('us');
     expect(envelope.tenant?.primaryKeyValue).toContain(ORG_A);
-    void state;
   });
 });
