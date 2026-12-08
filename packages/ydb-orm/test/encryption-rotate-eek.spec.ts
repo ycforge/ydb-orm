@@ -1,11 +1,21 @@
 import 'reflect-metadata';
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  stat,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, jest } from '@jest/globals';
 import {
+  YdbJsonlRetiredEekSink,
+  buildRetiredEekRecord,
   decodeEnvelope,
   parseRetiredEekRecordLine,
+  retiredEekRecordLine,
   type YdbRetiredEekRecord,
   type YdbRetiredEekSink,
 } from '../src/index.js';
@@ -917,6 +927,263 @@ describe('rotateEek', () => {
     }
   });
 
+  it('recovers a zero-length export left by an interrupted initialization', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'rot-escrow-interrupted-'));
+    const path = join(dir, 'interrupted.jsonl');
+    try {
+      // Crash after exclusive creation, before ownership publication.
+      await writeFile(path, '', { mode: 0o600 });
+      const db = createScriptedExecutor();
+      const harness = createRotationHarness({ db });
+      const { data, master } = providersOf(harness);
+      const fixture = await fullRow({ data });
+
+      db.expect(ROW_SELECT).inTransaction().returnsRows(fixture.row);
+      db.expect(STATE_SELECT)
+        .inTransaction()
+        .returnsRows(stateRow({ current_version: 1n, latest_version: 1n }));
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      const prepared = await prepareRotateEek(harness, db);
+      const job = rotateEekJob({
+        prepared,
+        manifest: { escrow: { outputPath: path } },
+      });
+      const plan = await harness.strategies.rotateEek.createHandler({
+        context: harness.context,
+        job,
+      });
+      db.expect(ROW_SELECT).inTransaction().returnsRows(fixture.row);
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      db.expect(ROW_UPDATE).inTransaction().returnsRows({ id: DOC_A });
+      await db
+        .transaction({ isolation: 'serializableReadWrite' })
+        .execute((trx) =>
+          plan.handler.runBatch({
+            trx,
+            job,
+            batchSize: 100,
+            signal: new AbortController().signal,
+          }),
+        );
+      await plan.finalize!();
+      db.assertComplete();
+      expect(
+        (await readFile(path, 'utf8')).split('\n').filter(Boolean),
+      ).toHaveLength(1);
+      await expect(
+        stat(`${path}${RETIRED_EEK_OWNER_SUFFIX}`),
+      ).resolves.toBeDefined();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('recovers an interrupted ownership marker publication for an empty export', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'rot-escrow-marker-'));
+    const path = join(dir, 'marker.jsonl');
+    try {
+      await writeFile(path, '', { mode: 0o600 });
+      // Zero-length marker: the publication crashed before its content.
+      await writeFile(`${path}${RETIRED_EEK_OWNER_SUFFIX}`, '', {
+        mode: 0o600,
+      });
+      const db = createScriptedExecutor();
+      const harness = createRotationHarness({ db });
+      const { data, master } = providersOf(harness);
+      const fixture = await fullRow({ data });
+
+      db.expect(ROW_SELECT).inTransaction().returnsRows(fixture.row);
+      db.expect(STATE_SELECT)
+        .inTransaction()
+        .returnsRows(stateRow({ current_version: 1n, latest_version: 1n }));
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      const prepared = await prepareRotateEek(harness, db);
+      const job = rotateEekJob({
+        prepared,
+        manifest: { escrow: { outputPath: path } },
+      });
+      const plan = await harness.strategies.rotateEek.createHandler({
+        context: harness.context,
+        job,
+      });
+      db.expect(ROW_SELECT).inTransaction().returnsRows(fixture.row);
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      db.expect(ROW_UPDATE).inTransaction().returnsRows({ id: DOC_A });
+      await db
+        .transaction({ isolation: 'serializableReadWrite' })
+        .execute((trx) =>
+          plan.handler.runBatch({
+            trx,
+            job,
+            batchSize: 100,
+            signal: new AbortController().signal,
+          }),
+        );
+      await plan.finalize!();
+      db.assertComplete();
+      const owner = JSON.parse(
+        await readFile(`${path}${RETIRED_EEK_OWNER_SUFFIX}`, 'utf8'),
+      ) as { jobId?: string };
+      expect(owner.jobId).toBe('job-1');
+      expect(
+        (await readFile(path, 'utf8')).split('\n').filter(Boolean),
+      ).toHaveLength(1);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects an interrupted marker when the export already holds records', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'rot-escrow-marker-data-'));
+    const path = join(dir, 'marker-data.jsonl');
+    try {
+      await writeFile(path, '{"foreign":true}\n', { mode: 0o600 });
+      await writeFile(`${path}${RETIRED_EEK_OWNER_SUFFIX}`, '', {
+        mode: 0o600,
+      });
+      const db = createScriptedExecutor();
+      const harness = createRotationHarness({ db });
+      const { data, master } = providersOf(harness);
+      const fixture = await fullRow({ data });
+
+      db.expect(ROW_SELECT).inTransaction().returnsRows(fixture.row);
+      db.expect(STATE_SELECT)
+        .inTransaction()
+        .returnsRows(stateRow({ current_version: 1n, latest_version: 1n }));
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      const prepared = await prepareRotateEek(harness, db);
+      const job = rotateEekJob({
+        prepared,
+        manifest: { escrow: { outputPath: path } },
+      });
+      const plan = await harness.strategies.rotateEek.createHandler({
+        context: harness.context,
+        job,
+      });
+      db.expect(ROW_SELECT).inTransaction().returnsRows(fixture.row);
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      await expect(
+        db.transaction({ isolation: 'serializableReadWrite' }).execute((trx) =>
+          plan.handler.runBatch({
+            trx,
+            job,
+            batchSize: 100,
+            signal: new AbortController().signal,
+          }),
+        ),
+      ).rejects.toMatchObject({ code: 'ENCRYPTION_ESCROW_WRITE_FAILED' });
+      db.assertComplete();
+      expect(db.calls.some((call) => ROW_UPDATE.test(call.sql))).toBe(false);
+      expect(await readFile(path, 'utf8')).toBe('{"foreign":true}\n');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('allows a failed-job retry to create its export after a transient error', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'rot-escrow-retry-'));
+    const path = join(dir, 'retry.jsonl');
+    try {
+      // A directory at the export path makes the first attempt fail.
+      await mkdir(path);
+      const db = createScriptedExecutor();
+      const harness = createRotationHarness({ db });
+      const { data, master } = providersOf(harness);
+      const fixture = await fullRow({ data });
+
+      db.expect(ROW_SELECT).inTransaction().returnsRows(fixture.row);
+      db.expect(STATE_SELECT)
+        .inTransaction()
+        .returnsRows(stateRow({ current_version: 1n, latest_version: 1n }));
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      const prepared = await prepareRotateEek(harness, db);
+      const job = rotateEekJob({
+        prepared,
+        manifest: { escrow: { outputPath: path } },
+      });
+      const plan = await harness.strategies.rotateEek.createHandler({
+        context: harness.context,
+        job,
+      });
+      db.expect(ROW_SELECT).inTransaction().returnsRows(fixture.row);
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      await expect(
+        db.transaction({ isolation: 'serializableReadWrite' }).execute((trx) =>
+          plan.handler.runBatch({
+            trx,
+            job,
+            batchSize: 100,
+            signal: new AbortController().signal,
+          }),
+        ),
+      ).rejects.toMatchObject({ code: 'ENCRYPTION_ESCROW_WRITE_FAILED' });
+      db.assertComplete();
+      expect(db.calls.some((call) => ROW_UPDATE.test(call.sql))).toBe(false);
+
+      // The runner marks the job failed; after the environment is fixed the
+      // retry must still be allowed to create its export (no committed rows).
+      (job as unknown as { state: string }).state = 'failed';
+      await rm(path, { recursive: true, force: true });
+      const retryFixture = await fullRow({ data });
+      db.expect(ROW_SELECT).inTransaction().returnsRows(retryFixture.row);
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      db.expect(ROW_UPDATE).inTransaction().returnsRows({ id: DOC_A });
+      await db
+        .transaction({ isolation: 'serializableReadWrite' })
+        .execute((trx) =>
+          plan.handler.runBatch({
+            trx,
+            job,
+            batchSize: 100,
+            signal: new AbortController().signal,
+          }),
+        );
+      await plan.finalize!();
+      db.assertComplete();
+      expect(
+        (await readFile(path, 'utf8')).split('\n').filter(Boolean),
+      ).toHaveLength(1);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it('is idempotent when the row already carries the prepared EEK', async () => {
     const db = createScriptedExecutor();
     const harness = createRotationHarness({ db });
@@ -1142,5 +1409,78 @@ describe('rotateEek', () => {
       ),
     ).rejects.toMatchObject({ code: 'ENCRYPTION_ROTATION_CONFLICT' });
     db.assertComplete();
+  });
+});
+
+describe('job-owned retired-EEK export sink', () => {
+  function sampleRecord(): YdbRetiredEekRecord {
+    return buildRetiredEekRecord({
+      tenant: { name: 'mgr-org', primaryKeyValue: ORG_PK },
+      entity: {
+        entityName: 'ManagerDocument',
+        tableName: 'mgr_documents',
+        primaryKeyValue: documentPk(),
+      },
+      eek: {
+        id: 'eek-1',
+        version: '1',
+        keyFormatId: 'ycforge.stub-raw-256:v1',
+      },
+      wrappedKey: new Uint8Array([1, 2, 3, 4]),
+      wrapping: {
+        kind: 'tek',
+        reference: {
+          providerId: 'acme.data-mgr:v1',
+          tenantName: 'mgr-org',
+          tenantPrimaryKeyValue: ORG_PK,
+          tekId: 'tek-1',
+          tekVersion: '1',
+        },
+      },
+      fields: {
+        secret: {
+          providerId: 'acme.data-mgr:v1',
+          key: { kind: 'eek', eekId: 'eek-1', eekVersion: '1' },
+        },
+      },
+    });
+  }
+
+  it('appends atomically across concurrent resume handles (O_APPEND)', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'rot-escrow-append-'));
+    const path = join(dir, 'append.jsonl');
+    try {
+      const record = sampleRecord();
+      await writeFile(path, retiredEekRecordLine(record), { mode: 0o600 });
+      const first = await YdbJsonlRetiredEekSink.openAppend({ path });
+      const second = await YdbJsonlRetiredEekSink.openAppend({ path });
+      await first.write(record);
+      await second.write(record);
+      await first.flush();
+      await second.flush();
+      await first.close();
+      await second.close();
+
+      const lines = (await readFile(path, 'utf8')).split('\n').filter(Boolean);
+      expect(lines).toHaveLength(3);
+      for (const line of lines) {
+        expect(parseRetiredEekRecordLine(line).exportId).toBe(record.exportId);
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('never creates a missing export on resume', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'rot-escrow-missing-'));
+    try {
+      const path = join(dir, 'missing.jsonl');
+      await expect(
+        YdbJsonlRetiredEekSink.openAppend({ path }),
+      ).rejects.toMatchObject({ code: 'ENCRYPTION_ESCROW_WRITE_FAILED' });
+      await expect(stat(path)).rejects.toThrow();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
