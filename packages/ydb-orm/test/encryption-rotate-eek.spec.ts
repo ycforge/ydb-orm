@@ -1,5 +1,5 @@
 import 'reflect-metadata';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, jest } from '@jest/globals';
@@ -68,7 +68,10 @@ function rotateEekJob(input: {
 async function prepareRotateEek(
   harness: ReturnType<typeof createRotationHarness>,
   db: ReturnType<typeof createScriptedExecutor>,
-): Promise<{ targetRef?: Record<string, unknown> }> {
+): Promise<{
+  targetRef?: Record<string, unknown>;
+  manifest?: Record<string, unknown>;
+}> {
   const prepared = await prepareInTransaction(db, (trx) =>
     Promise.resolve(
       harness.strategies.rotateEek.prepareJob!({
@@ -229,7 +232,10 @@ describe('rotateEek', () => {
       .inTransaction()
       .returnsRows(tekVersionRow({ master, version: '1' }).row);
     const prepared = await prepareRotateEek(harness, db);
-    const job = rotateEekJob({ prepared });
+    const job = rotateEekJob({
+      prepared,
+      manifest: { escrow: { sink: true } },
+    });
     const plan = await harness.strategies.rotateEek.createHandler({
       context: harness.context,
       job,
@@ -336,6 +342,8 @@ describe('rotateEek', () => {
         prepared: secondPrepared,
         manifest,
       });
+      // A job that already committed a batch reopens its export for append.
+      (resumedJob as { rowsProcessed: number }).rowsProcessed = 2;
       const resumedPlan = await harness.strategies.rotateEek.createHandler({
         context: harness.context,
         job: resumedJob,
@@ -445,6 +453,249 @@ describe('rotateEek', () => {
     expect(closed).toBe(true);
   });
 
+  it('persists manager default escrow at registration and resumes without it', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'rot-escrow-defaults-'));
+    const path = join(dir, 'defaults.jsonl');
+    try {
+      const db = createScriptedExecutor();
+      const registering = createRotationHarness({
+        db,
+        managerOptions: { escrow: { outputPath: path } },
+      });
+      const { data, master } = providersOf(registering);
+      const fixture = await fullRow({ data });
+
+      db.expect(ROW_SELECT).inTransaction().returnsRows(fixture.row);
+      db.expect(STATE_SELECT)
+        .inTransaction()
+        .returnsRows(stateRow({ current_version: 1n, latest_version: 1n }));
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      const prepared = await prepareRotateEek(registering, db);
+      db.assertComplete();
+      // The effective (default) escrow intent is persisted at registration.
+      expect(prepared.manifest).toMatchObject({
+        escrow: { outputPath: path, sink: false },
+      });
+
+      // A different process without defaults resumes from the persisted intent.
+      const resuming = createRotationHarness({ db });
+      const resumedJob = rotateEekJob({
+        prepared,
+        manifest: prepared.manifest,
+      });
+      const plan = await resuming.strategies.rotateEek.createHandler({
+        context: resuming.context,
+        job: resumedJob,
+      });
+      db.expect(ROW_SELECT).inTransaction().returnsRows(fixture.row);
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      db.expect(ROW_UPDATE).inTransaction().returnsRows({ id: DOC_A });
+      await db
+        .transaction({ isolation: 'serializableReadWrite' })
+        .execute((trx) =>
+          plan.handler.runBatch({
+            trx,
+            job: resumedJob,
+            batchSize: 100,
+            signal: new AbortController().signal,
+          }),
+        );
+      await plan.finalize!();
+      db.assertComplete();
+      const lines = (await readFile(path, 'utf8'))
+        .split('\n')
+        .filter((line) => line.length > 0);
+      expect(lines).toHaveLength(1);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not export because of resume defaults when the job has no escrow intent', async () => {
+    const db = createScriptedExecutor();
+    const registering = createRotationHarness({ db });
+    const { data, master } = providersOf(registering);
+    const fixture = await fullRow({ data });
+
+    db.expect(ROW_SELECT).inTransaction().returnsRows(fixture.row);
+    db.expect(STATE_SELECT)
+      .inTransaction()
+      .returnsRows(stateRow({ current_version: 1n, latest_version: 1n }));
+    db.expect(VERSION_SELECT)
+      .inTransaction()
+      .returnsRows(tekVersionRow({ master, version: '1' }).row);
+    const prepared = await prepareRotateEek(registering, db);
+    db.assertComplete();
+    expect(prepared.manifest).toMatchObject({ escrow: null });
+
+    let writes = 0;
+    const sink: YdbRetiredEekSink = {
+      write: () => {
+        writes += 1;
+        return Promise.resolve();
+      },
+      flush: () => Promise.resolve(),
+      close: () => Promise.resolve(),
+    };
+    const resuming = createRotationHarness({
+      db,
+      managerOptions: { escrow: { sink } },
+    });
+    const job = rotateEekJob({
+      prepared,
+      manifest: prepared.manifest,
+    });
+    const plan = await resuming.strategies.rotateEek.createHandler({
+      context: resuming.context,
+      job,
+    });
+    db.expect(ROW_SELECT).inTransaction().returnsRows(fixture.row);
+    db.expect(VERSION_SELECT)
+      .inTransaction()
+      .returnsRows(tekVersionRow({ master, version: '1' }).row);
+    db.expect(VERSION_SELECT)
+      .inTransaction()
+      .returnsRows(tekVersionRow({ master, version: '1' }).row);
+    db.expect(VERSION_SELECT)
+      .inTransaction()
+      .returnsRows(tekVersionRow({ master, version: '1' }).row);
+    db.expect(ROW_UPDATE).inTransaction().returnsRows({ id: DOC_A });
+    await db
+      .transaction({ isolation: 'serializableReadWrite' })
+      .execute((trx) =>
+        plan.handler.runBatch({
+          trx,
+          job,
+          batchSize: 100,
+          signal: new AbortController().signal,
+        }),
+      );
+    await plan.finalize!();
+    db.assertComplete();
+    expect(writes).toBe(0);
+  });
+
+  it('resume defaults cannot move a persisted export path', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'rot-escrow-path-'));
+    const persisted = join(dir, 'persisted.jsonl');
+    const other = join(dir, 'other.jsonl');
+    try {
+      const db = createScriptedExecutor();
+      const { data, master } = providersOf(createRotationHarness({ db }));
+      const fixture = await fullRow({ data });
+      const registering = createRotationHarness({ db });
+      db.expect(ROW_SELECT).inTransaction().returnsRows(fixture.row);
+      db.expect(STATE_SELECT)
+        .inTransaction()
+        .returnsRows(stateRow({ current_version: 1n, latest_version: 1n }));
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      const prepared = await prepareRotateEek(registering, db);
+      db.assertComplete();
+
+      const resuming = createRotationHarness({
+        db,
+        managerOptions: { escrow: { outputPath: other } },
+      });
+      const job = rotateEekJob({
+        prepared,
+        manifest: { escrow: { outputPath: persisted } },
+      });
+      const plan = await resuming.strategies.rotateEek.createHandler({
+        context: resuming.context,
+        job,
+      });
+      db.expect(ROW_SELECT).inTransaction().returnsRows(fixture.row);
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      db.expect(ROW_UPDATE).inTransaction().returnsRows({ id: DOC_A });
+      await db
+        .transaction({ isolation: 'serializableReadWrite' })
+        .execute((trx) =>
+          plan.handler.runBatch({
+            trx,
+            job,
+            batchSize: 100,
+            signal: new AbortController().signal,
+          }),
+        );
+      await plan.finalize!();
+      db.assertComplete();
+      await expect(stat(persisted)).resolves.toBeDefined();
+      await expect(stat(other)).rejects.toThrow();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses to append to an unrelated existing file on the first run', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'rot-escrow-foreign-'));
+    const path = join(dir, 'foreign.jsonl');
+    try {
+      await writeFile(path, '{"foreign":true}\n', { mode: 0o600 });
+      const db = createScriptedExecutor();
+      const harness = createRotationHarness({ db });
+      const { data, master } = providersOf(harness);
+      const fixture = await fullRow({ data });
+
+      db.expect(ROW_SELECT).inTransaction().returnsRows(fixture.row);
+      db.expect(STATE_SELECT)
+        .inTransaction()
+        .returnsRows(stateRow({ current_version: 1n, latest_version: 1n }));
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      const prepared = await prepareRotateEek(harness, db);
+      const job = rotateEekJob({
+        prepared,
+        manifest: { escrow: { outputPath: path } },
+      });
+      const plan = await harness.strategies.rotateEek.createHandler({
+        context: harness.context,
+        job,
+      });
+      // The row is read (never written) before the job-owned file is opened.
+      db.expect(ROW_SELECT).inTransaction().returnsRows(fixture.row);
+      db.expect(VERSION_SELECT)
+        .inTransaction()
+        .returnsRows(tekVersionRow({ master, version: '1' }).row);
+      await expect(
+        db.transaction({ isolation: 'serializableReadWrite' }).execute((trx) =>
+          plan.handler.runBatch({
+            trx,
+            job,
+            batchSize: 100,
+            signal: new AbortController().signal,
+          }),
+        ),
+      ).rejects.toMatchObject({ code: 'ENCRYPTION_ESCROW_WRITE_FAILED' });
+      db.assertComplete();
+      expect(db.calls.some((call) => ROW_UPDATE.test(call.sql))).toBe(false);
+      // The unrelated file is untouched.
+      expect(await readFile(path, 'utf8')).toBe('{"foreign":true}\n');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it('is idempotent when the row already carries the prepared EEK', async () => {
     const db = createScriptedExecutor();
     const harness = createRotationHarness({ db });
@@ -526,7 +777,10 @@ describe('rotateEek', () => {
       .inTransaction()
       .returnsRows(tekVersionRow({ master, version: '1' }).row);
     const prepared = await prepareRotateEek(harness, db);
-    const job = rotateEekJob({ prepared });
+    const job = rotateEekJob({
+      prepared,
+      manifest: { escrow: { sink: true } },
+    });
     const plan = await harness.strategies.rotateEek.createHandler({
       context: harness.context,
       job,
@@ -591,7 +845,10 @@ describe('rotateEek', () => {
       .inTransaction()
       .returnsRows(tekVersionRow({ master, version: '1' }).row);
     const prepared = await prepareRotateEek(harness, db);
-    const job = rotateEekJob({ prepared });
+    const job = rotateEekJob({
+      prepared,
+      manifest: { escrow: { sink: true } },
+    });
     const plan = await harness.strategies.rotateEek.createHandler({
       context: harness.context,
       job,

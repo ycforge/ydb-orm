@@ -2,6 +2,7 @@ import 'reflect-metadata';
 import { describe, expect, it } from '@jest/globals';
 import {
   decodeEnvelope,
+  encodeBase64,
   encodeEnvelope,
   YdbEncryptionError,
   YdbEncryptionProviderError,
@@ -11,6 +12,7 @@ import { createScriptedExecutor } from './helpers/ydb-mock.js';
 import {
   INSERT_JOB,
   DATA_PROVIDER_ID,
+  ManagerDevice,
   ManagerDocument,
   ManagerLocalOrg,
   ORG_PK,
@@ -420,6 +422,104 @@ describe('YdbEncryptionManager.verify (read-only)', () => {
     expect(report.issues.map((issue) => issue.code)).toContain(
       'TEK_REFERENCE_MISMATCH',
     );
+  });
+
+  it('applies the exact destination MEK reference for rewrapMek targets', async () => {
+    const db = createScriptedExecutor();
+    const { manager } = createManagerHarness({
+      db,
+      entities: [ManagerDevice],
+      keyService: fakeKeyService(
+        new YdbEncryptionError('ENCRYPTION_KEY_DISABLED', 'x'),
+      ),
+    });
+    const deviceId = '9a1b2c3d-4e5f-4a6b-8c7d-e8f9a0b1c2d3';
+    const perEntityEnvelope = (mekVersion: string) =>
+      encodeEnvelope({
+        format: 'ydb-orm.envelope/v1',
+        mode: 'per-entity',
+        eek: {
+          id: 'eek-1',
+          version: '1',
+          keyFormatId: 'ycforge.stub-raw-256:v1',
+          wrappedKey: encodeBase64(new Uint8Array([1, 2, 3, 4])),
+          wrapping: {
+            kind: 'mek',
+            reference: {
+              providerId: 'acme.mek-mgr:v1',
+              mekId: 'mek-1',
+              mekVersion,
+            },
+          },
+        },
+        fields: {
+          secret: {
+            providerId: DATA_PROVIDER_ID,
+            key: { kind: 'eek', eekId: 'eek-1', eekVersion: '1' },
+          },
+        },
+      });
+    const rewrapJob = (mekVersion: string) =>
+      jobRow({
+        kind: 'rewrapMek',
+        target_ref: JSON.stringify({
+          mekProviderId: 'acme.mek-mgr:v1',
+          mekId: 'mek-1',
+          mekVersion,
+        }),
+      });
+    const devicePage =
+      /^SELECT `id`, `_ydb_enc_scheme`, `_ydb_envelope`, `secret` FROM `mgr_devices` ORDER BY `id` LIMIT 100$/;
+    const jobSelect =
+      /^SELECT `job_id`, `kind`, `state`, .*WHERE job_id = \$job_id$/;
+
+    db.expect(jobSelect).returnsRows(rewrapJob('3'));
+    db.expect(devicePage).returnsRows({
+      id: deviceId,
+      secret: new Uint8Array([1, 2, 3]),
+      _ydb_enc_scheme: 'per-entity',
+      _ydb_envelope: perEntityEnvelope('1'),
+    });
+    const stale = await manager.verify({ jobId: 'job-1' });
+    db.assertComplete();
+    // Provider matches but the generation is the old one: the exact reference
+    // is part of the public expectation, not just the provider id.
+    expect(stale.issues.map((issue) => issue.code)).toContain(
+      'MEK_REFERENCE_MISMATCH',
+    );
+
+    db.expect(jobSelect).returnsRows(rewrapJob('3'));
+    db.expect(devicePage).returnsRows({
+      id: deviceId,
+      secret: new Uint8Array([1, 2, 3]),
+      _ydb_enc_scheme: 'per-entity',
+      _ydb_envelope: perEntityEnvelope('3'),
+    });
+    const current = await manager.verify({ jobId: 'job-1' });
+    db.assertComplete();
+    expect(current.issues.map((issue) => issue.code)).not.toContain(
+      'MEK_REFERENCE_MISMATCH',
+    );
+  });
+
+  it('rejects a rewrapMek target without the exact MEK reference', async () => {
+    const db = createScriptedExecutor();
+    const { manager } = createManagerHarness({
+      db,
+      entities: [ManagerDevice],
+    });
+    db.expect(
+      /^SELECT `job_id`, `kind`, `state`, .*WHERE job_id = \$job_id$/,
+    ).returnsRows(
+      jobRow({
+        kind: 'rewrapMek',
+        target_ref: JSON.stringify({ mekProviderId: 'acme.mek-mgr:v1' }),
+      }),
+    );
+    await expect(manager.verify({ jobId: 'job-1' })).rejects.toThrow(
+      /missing the exact destination MEK reference/,
+    );
+    db.assertComplete();
   });
 
   it('rejects a rotateTek target without tenant or generation', async () => {

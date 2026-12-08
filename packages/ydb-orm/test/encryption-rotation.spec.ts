@@ -1,5 +1,5 @@
 import 'reflect-metadata';
-import { describe, expect, it } from '@jest/globals';
+import { describe, expect, it, jest } from '@jest/globals';
 import {
   createEncryptionManager,
   createOrmScope,
@@ -13,7 +13,12 @@ import {
   describeEnvelopeEntityTables,
 } from '../src/encryption/runtime/entity-envelope-access.js';
 import type { YdbEncryptionJobRow } from '../src/encryption/jobs/job-store.js';
-import { REWRAP_EEK_WARNING } from '../src/encryption/jobs/job-store.js';
+import {
+  REWRAP_EEK_WARNING,
+  type YdbJobStore,
+} from '../src/encryption/jobs/job-store.js';
+import type { YdbJobRunHandler } from '../src/encryption/jobs/job-runner.js';
+import { YdbJobRunner } from '../src/encryption/jobs/job-runner.js';
 import { createEncryptionRotationStrategies } from '../src/encryption/rotate/rotation-strategies.js';
 import { createScriptedExecutor } from './helpers/ydb-mock.js';
 import { stubEncryptionStack } from './helpers/envelope-providers.js';
@@ -21,8 +26,11 @@ import {
   ManagerDocument,
   ManagerLocalOrg,
   ORG_ID,
+  COMPLETE_UPDATE,
+  INSERT_AUDIT,
   SELECT_JOB,
   jobRow,
+  verifiedJobRow,
 } from './helpers/encryption-manager-harness.js';
 import {
   DOC_A,
@@ -619,6 +627,152 @@ describe('rotateTek target pinning and completion gate', () => {
     expect(disabled.issues.map((issue) => issue.code)).toContain(
       'TARGET_KEY_DISABLED',
     );
+  });
+});
+
+describe('rotateTek completion revalidation', () => {
+  it('revalidates the target key inside the fenced completion transaction', async () => {
+    const db = createScriptedExecutor();
+    const harness = createRotationHarness({ db });
+    const { master } = providersOf(harness);
+    const job = runningJob({
+      strategy: 'rewrap-eek',
+      mode: 'full',
+      tekVersion: '2',
+    });
+    const plan = await harness.strategies.rotateTek.createHandler({
+      context: harness.context,
+      job,
+    });
+    const versionRow = tekVersionRow({ master, version: '2' }).row;
+    const assert = async (context: {
+      trx: import('../src/core/interfaces.js').YdbExecutor;
+      job: YdbEncryptionJobRow;
+    }): Promise<void> => {
+      await plan.handler.assertCompletion!(context);
+    };
+
+    db.expect(SELECT_JOB).inTransaction().returnsRows(verifiedJobRow());
+    db.expect(STATE_SELECT)
+      .inTransaction()
+      .returnsRows(stateRow({ current_version: 2n, latest_version: 2n }));
+    db.expect(VERSION_META_SELECT).inTransaction().returnsRows(versionRow);
+    db.expect(COMPLETE_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
+    db.expect(INSERT_AUDIT).inTransaction().returnsRows();
+    await harness.jobStore.complete({
+      jobId: 'job-1',
+      owner: 'worker-1',
+      fencingToken: '0',
+      assert,
+    });
+    db.assertComplete();
+
+    // The pointer moved between the verification scan and completion.
+    const completedBefore = db.calls.filter((call) =>
+      COMPLETE_UPDATE.test(call.sql),
+    ).length;
+    db.expect(SELECT_JOB).inTransaction().returnsRows(verifiedJobRow());
+    db.expect(STATE_SELECT)
+      .inTransaction()
+      .returnsRows(stateRow({ current_version: 3n, latest_version: 3n }));
+    await expect(
+      harness.jobStore.complete({
+        jobId: 'job-1',
+        owner: 'worker-1',
+        fencingToken: '0',
+        assert,
+      }),
+    ).rejects.toMatchObject({ code: 'ENCRYPTION_ROTATION_CONFLICT' });
+    db.assertComplete();
+    expect(
+      db.calls.filter((call) => COMPLETE_UPDATE.test(call.sql)),
+    ).toHaveLength(completedBefore);
+    expect(db.transactionEvents.map((event) => event.type)).toEqual([
+      'begin',
+      'commit',
+      'begin',
+      'rollback',
+    ]);
+  });
+
+  it('forwards the handler completion assertion through the runner', async () => {
+    const assertCompletion = jest.fn(() => Promise.resolve());
+    const handler: YdbJobRunHandler = {
+      runBatch: () => Promise.resolve({ done: true }),
+      verify: () =>
+        Promise.resolve({
+          checkedRows: 0,
+          okRows: 0,
+          issues: [],
+          coverageLimitations: [],
+          complete: true,
+        }),
+      assertCompletion,
+    };
+    const row = decodedJob({
+      strategy: 'reencrypt-data',
+      mode: 'full',
+      tekVersion: '2',
+      fencingToken: '1',
+    });
+    const completeCalls: Array<{
+      assert?: (context: {
+        trx: import('../src/core/interfaces.js').YdbExecutor;
+        job: YdbEncryptionJobRow;
+      }) => Promise<void>;
+    }> = [];
+    const store = {
+      get: () => Promise.resolve(row),
+      claim: () =>
+        Promise.resolve({
+          jobId: 'job-1',
+          owner: 'worker-1',
+          fencingToken: '1',
+          leaseExpiresAt: new Date(),
+          row,
+        }),
+      commitBatch: async (input: {
+        write: (context: {
+          trx: import('../src/core/interfaces.js').YdbExecutor;
+          job: YdbEncryptionJobRow;
+        }) => Promise<{ done: boolean }>;
+      }) => {
+        await input.write({
+          trx: {} as import('../src/core/interfaces.js').YdbExecutor,
+          job: row,
+        });
+        return { done: true };
+      },
+      saveVerificationState: () => Promise.resolve(),
+      complete: async (input: {
+        assert?: (context: {
+          trx: import('../src/core/interfaces.js').YdbExecutor;
+          job: YdbEncryptionJobRow;
+        }) => Promise<void>;
+      }) => {
+        completeCalls.push(input);
+        await input.assert?.({
+          trx: {} as import('../src/core/interfaces.js').YdbExecutor,
+          job: row,
+        });
+      },
+      fail: () => Promise.reject(new Error('unexpected job failure')),
+    } as unknown as YdbJobStore;
+    const runner = new YdbJobRunner({
+      store,
+      timers: { setInterval: () => 1, clearInterval: () => undefined },
+      generateWorkerId: () => 'worker-1',
+    });
+
+    const result = await runner.run({
+      jobId: 'job-1',
+      handler,
+      checkpointColumns: [{ column: 'id', type: 'Uuid' }],
+    });
+    expect(result.state).toBe('completed');
+    expect(completeCalls).toHaveLength(1);
+    expect(completeCalls[0].assert).toBeDefined();
+    expect(assertCompletion).toHaveBeenCalledTimes(1);
   });
 });
 
