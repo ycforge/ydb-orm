@@ -23,14 +23,15 @@ import type {
   YdbJobVerificationResult,
 } from '../src/encryption/jobs/job-runner.js';
 import type { YdbEncryptionJobRow } from '../src/encryption/jobs/job-store.js';
+import { getAttachedEncryptionRuntime } from '../src/internal.js';
 import { createScriptedExecutor } from './helpers/ydb-mock.js';
 import { commitError } from './helpers/ydb-responses.js';
 import { stubEncryptionStack } from './helpers/envelope-providers.js';
 import {
-  ACTIVE_TEK_JOB_SCAN,
   BATCH_UPDATE,
   CLAIM_UPDATE,
   COMPLETE_UPDATE,
+  FAIL_UPDATE,
   INSERT_AUDIT,
   INSERT_JOB,
   ManagerDevice,
@@ -128,11 +129,12 @@ function cleanVerification(): YdbJobVerificationResult {
   };
 }
 
-function expectNoActiveTekJobs(
+function expectJobDedupeLookup(
   db: ReturnType<typeof createScriptedExecutor>,
 ): void {
-  db.expect(ACTIVE_TEK_JOB_SCAN).returnsRows();
-  db.expect(ACTIVE_TEK_JOB_SCAN).returnsRows();
+  db.expect(/^SELECT `job_id`, `kind`, .*WHERE dedupe_key = \$dedupe_key/)
+    .inTransaction()
+    .returnsRows();
 }
 
 interface StrategyDouble {
@@ -781,7 +783,7 @@ describe('YdbEncryptionManager createMissingTek', () => {
   it('creates the initial TEK family inside the fenced batch transaction', async () => {
     const db = createScriptedExecutor();
     const { manager } = createManagerHarness({ db });
-    expectNoActiveTekJobs(db);
+    expectJobDedupeLookup(db);
     db.expect(INSERT_JOB).inTransaction().returnsRows();
     db.expect(INSERT_AUDIT).inTransaction().returnsRows();
 
@@ -845,10 +847,7 @@ describe('YdbEncryptionManager createMissingTek', () => {
   it('discovers local tenants and creates their families in the batch transaction', async () => {
     const db = createScriptedExecutor();
     const { manager } = createManagerHarness({ db });
-    expectNoActiveTekJobs(db);
-    db.expect(/^SELECT `job_id`, `kind`, .*WHERE dedupe_key = \$dedupe_key/)
-      .inTransaction()
-      .returnsRows();
+    expectJobDedupeLookup(db);
     db.expect(INSERT_JOB).inTransaction().returnsRows();
     db.expect(INSERT_AUDIT).inTransaction().returnsRows();
 
@@ -918,7 +917,7 @@ describe('YdbEncryptionManager createMissingTek', () => {
   it('replays the same batch after a retryable failure', async () => {
     const db = createScriptedExecutor();
     const { manager } = createManagerHarness({ db });
-    expectNoActiveTekJobs(db);
+    expectJobDedupeLookup(db);
     db.expect(INSERT_JOB).inTransaction().returnsRows();
     db.expect(INSERT_AUDIT).inTransaction().returnsRows();
 
@@ -1008,14 +1007,14 @@ describe('YdbEncryptionManager createMissingTek', () => {
   it('does not dedupe explicit tenant lists with different work', async () => {
     const db = createScriptedExecutor();
     const { manager } = createManagerHarness({ db });
-    expectNoActiveTekJobs(db);
+    expectJobDedupeLookup(db);
     db.expect(INSERT_JOB).inTransaction().returnsRows();
     db.expect(INSERT_AUDIT).inTransaction().returnsRows();
     await manager.createMissingTek({
       keyspace: 'mgr-org',
       tenants: [{ id: ORG_ID }],
     });
-    expectNoActiveTekJobs(db);
+    expectJobDedupeLookup(db);
     db.expect(INSERT_JOB).inTransaction().returnsRows();
     db.expect(INSERT_AUDIT).inTransaction().returnsRows();
     await manager.createMissingTek({
@@ -1024,11 +1023,51 @@ describe('YdbEncryptionManager createMissingTek', () => {
     });
 
     db.assertComplete();
+    const dedupeLookups = db.calls.filter((call) =>
+      call.sql.includes('dedupe_key = $dedupe_key'),
+    );
+    expect(dedupeLookups).toHaveLength(2);
     expect(
-      db.calls.filter((call) => call.sql.includes('dedupe_key = $dedupe_key')),
-    ).toHaveLength(0);
+      (dedupeLookups[0].params.dedupe_key as { value?: string }).value,
+    ).not.toBe(
+      (dedupeLookups[1].params.dedupe_key as { value?: string }).value,
+    );
     expect(db.calls.filter((call) => INSERT_JOB.test(call.sql))).toHaveLength(
       2,
+    );
+  });
+
+  it('atomically dedupes equivalent explicit tenant sets regardless of order', async () => {
+    const db = createScriptedExecutor();
+    const { manager } = createManagerHarness({ db });
+    const first = [
+      { id: ORG_ID },
+      { id: '11111111-1111-4111-8111-111111111111' },
+    ];
+    expectJobDedupeLookup(db);
+    db.expect(INSERT_JOB).inTransaction().returnsRows();
+    db.expect(INSERT_AUDIT).inTransaction().returnsRows();
+    const created = await manager.createMissingTek({
+      keyspace: 'mgr-org',
+      tenants: first,
+    });
+
+    // Same set in another order: the atomic dedupe lookup returns the winner,
+    // so no second job is registered.
+    db.expect(/^SELECT `job_id`, `kind`, .*WHERE dedupe_key = \$dedupe_key/)
+      .inTransaction()
+      .returnsRows(
+        jobRow({ kind: 'createMissingTek', strategy: null, state: 'pending' }),
+      );
+    const same = await manager.createMissingTek({
+      keyspace: 'mgr-org',
+      tenants: [...first].reverse(),
+    });
+
+    db.assertComplete();
+    expect(same.jobId).toBe(created.jobId);
+    expect(db.calls.filter((call) => INSERT_JOB.test(call.sql))).toHaveLength(
+      1,
     );
   });
 
@@ -1057,12 +1096,13 @@ describe('YdbEncryptionManager createMissingTek', () => {
       yield { id: ORG_ID };
       yield { id: '11111111-1111-4111-8111-111111111111' };
     }
-    expectNoActiveTekJobs(db);
+    expectJobDedupeLookup(db);
     db.expect(INSERT_JOB).inTransaction().returnsRows();
     db.expect(INSERT_AUDIT).inTransaction().returnsRows();
     const handle = await manager.createMissingTek({
       keyspace: 'mgr-org',
       tenants: source(),
+      sourceId: 'stream-retry',
       batchSize: 1,
     });
 
@@ -1131,35 +1171,104 @@ describe('YdbEncryptionManager createMissingTek', () => {
     );
   });
 
-  it('reattaches a streamed source to the existing active job id', async () => {
+  it('rejects a streamed source that repeats an already-checkpointed tenant', async () => {
     const db = createScriptedExecutor();
     const { manager } = createManagerHarness({ db });
+    async function* source() {
+      await Promise.resolve();
+      yield { id: ORG_ID };
+      yield { id: ORG_ID };
+    }
+    expectJobDedupeLookup(db);
+    db.expect(INSERT_JOB).inTransaction().returnsRows();
+    db.expect(INSERT_AUDIT).inTransaction().returnsRows();
+    const handle = await manager.createMissingTek({
+      keyspace: 'mgr-org',
+      tenants: source(),
+      sourceId: 'stream-duplicate',
+      batchSize: 1,
+    });
+
+    const job = jobRow({ kind: 'createMissingTek', strategy: null });
+    const running = (checkpoint?: string) =>
+      jobRow({
+        kind: 'createMissingTek',
+        strategy: null,
+        state: 'running',
+        fencing_token: 1n,
+        lease_owner: 'worker-1',
+        ...(checkpoint !== undefined ? { checkpoint } : {}),
+      });
+    db.expect(SELECT_JOB).outsideTransaction().returnsRows(job);
+    db.expect(SELECT_JOB).outsideTransaction().returnsRows(job);
+    db.expect(SELECT_JOB).inTransaction().returnsRows(job);
+    db.expect(CLAIM_UPDATE).inTransaction().returnsRows({ fencing_token: 1n });
+    // First tenant commits normally.
+    db.expect(SELECT_JOB).inTransaction().returnsRows(running());
+    db.expect(STATE_SELECT).inTransaction().returnsRows();
+    db.expect(/^INSERT INTO `mgr_org_tenant_keys`/)
+      .inTransaction()
+      .returnsRows();
+    db.expect(BATCH_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
+    // The repeated tenant would produce an unchanged checkpoint: every attempt
+    // fails closed before writing, then the job is marked failed.
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      db.expect(SELECT_JOB).inTransaction().returnsRows(running(ORG_PK));
+      db.expect(SELECT_JOB).outsideTransaction().returnsRows(running(ORG_PK));
+    }
+    db.expect(FAIL_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
+    db.expect(INSERT_AUDIT).inTransaction().returnsRows();
+
+    const result = await handle.run();
+
+    db.assertComplete();
+    expect(result.state).toBe('failed');
+    expect(result.error?.code).toBe('ENCRYPTION_JOB_STATE_INVALID');
+    const keyInserts = db.calls.filter((call) =>
+      call.sql.startsWith('INSERT INTO `mgr_org_tenant_keys`'),
+    );
+    expect(keyInserts).toHaveLength(1);
+  });
+
+  it('reattaches a streamed source only with the exact job id and source identity', async () => {
+    const db = createScriptedExecutor();
+    const { manager } = createManagerHarness({ db });
+    const sourceId = 'orders-stream-2026-12';
     const first = (async function* () {
       await Promise.resolve();
       yield { id: ORG_ID };
     })();
-    expectNoActiveTekJobs(db);
+    expectJobDedupeLookup(db);
     db.expect(INSERT_JOB).inTransaction().returnsRows();
     db.expect(INSERT_AUDIT).inTransaction().returnsRows();
     const created = await manager.createMissingTek({
       keyspace: 'mgr-org',
       tenants: first,
+      sourceId,
     });
 
-    db.expect(ACTIVE_TEK_JOB_SCAN).returnsRows(
-      jobRow({
-        kind: 'createMissingTek',
-        strategy: null,
-        target_ref: '{"keyspace":"mgr-org","tenantSource":"async"}',
-      }),
-    );
-    db.expect(ACTIVE_TEK_JOB_SCAN).returnsRows();
+    // A failed job is resumable and therefore reattachable.
+    db.expect(SELECT_JOB)
+      .outsideTransaction()
+      .returnsRows(
+        jobRow({
+          kind: 'createMissingTek',
+          strategy: null,
+          state: 'failed',
+          target_ref: JSON.stringify({
+            keyspace: 'mgr-org',
+            tenantSource: 'async',
+            sourceId,
+          }),
+        }),
+      );
     const reattached = await manager.createMissingTek({
       keyspace: 'mgr-org',
       tenants: (async function* () {
         await Promise.resolve();
         yield { id: ORG_ID };
       })(),
+      reattach: { jobId: created.jobId, sourceId },
     });
 
     db.assertComplete();
@@ -1169,10 +1278,102 @@ describe('YdbEncryptionManager createMissingTek', () => {
     );
   });
 
+  it('rejects reattachment with a mismatched source identity or completed job', async () => {
+    const db = createScriptedExecutor();
+    const { manager } = createManagerHarness({ db });
+    const stream = async function* () {
+      await Promise.resolve();
+      yield { id: ORG_ID };
+    };
+    db.expect(SELECT_JOB)
+      .outsideTransaction()
+      .returnsRows(
+        jobRow({
+          kind: 'createMissingTek',
+          strategy: null,
+          target_ref:
+            '{"keyspace":"mgr-org","tenantSource":"async","sourceId":"other"}',
+        }),
+      );
+    await expect(
+      manager.createMissingTek({
+        keyspace: 'mgr-org',
+        tenants: stream(),
+        reattach: { jobId: 'job-1', sourceId: 'expected' },
+      }),
+    ).rejects.toThrow(/source identity does not match/);
+
+    db.expect(SELECT_JOB)
+      .outsideTransaction()
+      .returnsRows(
+        jobRow({
+          kind: 'createMissingTek',
+          strategy: null,
+          state: 'completed',
+          target_ref:
+            '{"keyspace":"mgr-org","tenantSource":"async","sourceId":"expected"}',
+        }),
+      );
+    await expect(
+      manager.createMissingTek({
+        keyspace: 'mgr-org',
+        tenants: stream(),
+        reattach: { jobId: 'job-1', sourceId: 'expected' },
+      }),
+    ).rejects.toThrow(/cannot be reattached/);
+    db.assertComplete();
+  });
+
+  it('never shares one job between two different streamed sources', async () => {
+    const db = createScriptedExecutor();
+    const { manager } = createManagerHarness({ db });
+    const stream = async function* () {
+      await Promise.resolve();
+      yield { id: ORG_ID };
+    };
+    expectJobDedupeLookup(db);
+    db.expect(INSERT_JOB).inTransaction().returnsRows();
+    db.expect(INSERT_AUDIT).inTransaction().returnsRows();
+    const first = await manager.createMissingTek({
+      keyspace: 'mgr-org',
+      tenants: stream(),
+      sourceId: 'stream-a',
+    });
+    expectJobDedupeLookup(db);
+    db.expect(INSERT_JOB).inTransaction().returnsRows();
+    db.expect(INSERT_AUDIT).inTransaction().returnsRows();
+    const second = await manager.createMissingTek({
+      keyspace: 'mgr-org',
+      tenants: stream(),
+      sourceId: 'stream-b',
+    });
+
+    db.assertComplete();
+    expect(second.jobId).not.toBe(first.jobId);
+    const lookups = db.calls.filter((call) =>
+      call.sql.includes('dedupe_key = $dedupe_key'),
+    );
+    expect(lookups).toHaveLength(2);
+  });
+
+  it('requires a stable sourceId for a streamed source', async () => {
+    const db = createScriptedExecutor();
+    const { manager } = createManagerHarness({ db });
+    const stream = async function* () {
+      await Promise.resolve();
+      yield { id: ORG_ID };
+    };
+
+    await expect(
+      manager.createMissingTek({ keyspace: 'mgr-org', tenants: stream() }),
+    ).rejects.toThrow(/stable non-empty "sourceId"/);
+    expect(db.calls).toHaveLength(0);
+  });
+
   it('persists an explicit tenant list without duplicate identities', async () => {
     const db = createScriptedExecutor();
     const { manager } = createManagerHarness({ db });
-    expectNoActiveTekJobs(db);
+    expectJobDedupeLookup(db);
     db.expect(INSERT_JOB).inTransaction().returnsRows();
     db.expect(INSERT_AUDIT).inTransaction().returnsRows();
 
@@ -1269,7 +1470,7 @@ describe('YdbEncryptionManager scope-owned construction', () => {
     );
   });
 
-  it('is wired by configureEntities({ encryption }) and detached on reconfigure', () => {
+  it('is wired by configureEntities({ encryption }) and detached on reconfigure', async () => {
     const db = createScriptedExecutor();
     const scope = createOrmScope('mgr-configure');
     configureEntities([ManagerDocument], {
@@ -1295,6 +1496,8 @@ describe('YdbEncryptionManager scope-owned construction', () => {
     expect(() => getEncryptionManager(scope)).toThrow(
       /No encryption manager is attached/,
     );
+    // An already-issued manager must not keep using the replaced executor.
+    await expect(manager.status()).rejects.toThrow(/is stale/);
 
     configureEntities([ManagerDocument], {
       executor: db.executor,
@@ -1302,6 +1505,31 @@ describe('YdbEncryptionManager scope-owned construction', () => {
       encryption: fullOptions(),
     });
     expect(getEncryptionManager(scope)).toBeDefined();
+  });
+
+  it('does not replace a working runtime when factory validation fails', () => {
+    const db = createScriptedExecutor();
+    const scope = createOrmScope('mgr-atomic');
+    const first = createEncryptionManager({
+      executor: db.executor,
+      scope,
+      entities: [ManagerDevice],
+      encryption: fullOptions(),
+    });
+    const runtimeBefore = getAttachedEncryptionRuntime(scope);
+    expect(runtimeBefore).toBe(first.runtime);
+
+    expect(() =>
+      createEncryptionManager({
+        executor: db.executor,
+        scope,
+        entities: [ManagerDevice],
+        encryption: { mode: 'legacy' } as never,
+      }),
+    ).toThrow(/master and data write providers/);
+
+    expect(getAttachedEncryptionRuntime(scope)).toBe(runtimeBefore);
+    expect(getEncryptionManager(scope)).toBe(first.manager);
   });
 });
 

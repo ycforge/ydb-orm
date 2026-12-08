@@ -33,6 +33,7 @@ import {
   type ExpectedTableSchema,
   type YdbTableDescription,
 } from '../../schema/schema-sync.js';
+import { createHash } from 'node:crypto';
 import { YdbEncryptionError, isYdbEncryptionError } from '../errors.js';
 import { isKnownEncryptionErrorCode } from '../error-codes.js';
 import {
@@ -334,6 +335,8 @@ export interface YdbEncryptionManagerOptions {
 export interface YdbEncryptionManagerDeps {
   executor: YdbExecutor;
   runtime: YdbEncryptionRuntime;
+  /** ORM scope owning the runtime (set by scope-owned construction). */
+  scope?: YdbOrmScope;
   entities: readonly (typeof YdbBaseEntity)[];
   keyStore: YdbTekStore;
   keyService: YdbKeyService;
@@ -564,6 +567,7 @@ async function assertLocalTenantRow(
 export class YdbEncryptionManager {
   private readonly executor: YdbExecutor;
   private readonly runtime: YdbEncryptionRuntime;
+  private readonly scope?: YdbOrmScope;
   private readonly entities: readonly (typeof YdbBaseEntity)[];
   private readonly keyStore: YdbTekStore;
   private readonly keyService: YdbKeyService;
@@ -578,6 +582,7 @@ export class YdbEncryptionManager {
   constructor(deps: YdbEncryptionManagerDeps) {
     this.executor = deps.executor;
     this.runtime = deps.runtime;
+    this.scope = deps.scope;
     this.entities = deps.entities;
     this.keyStore = deps.keyStore;
     this.keyService = deps.keyService;
@@ -588,6 +593,21 @@ export class YdbEncryptionManager {
     this.strategies = deps.strategies;
     this.schemaInspector = deps.schemaInspector;
     this.options = deps.options ?? {};
+  }
+
+  /**
+   * Scope-owned managers are bound to the runtime they were built with: every
+   * use fails closed after the scope is reconfigured with another runtime, so an
+   * already-issued handle cannot keep using a replaced executor.
+   */
+  private assertRuntimeCurrent(): void {
+    if (this.scope === undefined) return;
+    if (getAttachedEncryptionRuntime(this.scope) === this.runtime) return;
+    throw new Error(
+      `The encryption manager of ORM scope "${this.scope.name}" is stale: the scope ` +
+        'was reconfigured with another encryption runtime. Obtain a new manager via ' +
+        'getEncryptionManager() or createEncryptionManager(...).',
+    );
   }
 
   private get context(): YdbEncryptionStrategyContext {
@@ -618,6 +638,7 @@ export class YdbEncryptionManager {
   async init(
     options: YdbEncryptionInitOptions = {},
   ): Promise<YdbEncryptionInitResult> {
+    this.assertRuntimeCurrent();
     const inspector = this.schemaInspector;
     if (!inspector) {
       fail(
@@ -774,6 +795,7 @@ export class YdbEncryptionManager {
   async status(
     query: YdbEncryptionStatusQuery = {},
   ): Promise<YdbEncryptionStatus> {
+    this.assertRuntimeCurrent();
     const limit = resolveRetrieveLimit(query.limit ?? DEFAULT_STATUS_LIMIT);
     const mode = this.runtime.options?.mode ?? 'legacy';
     const descriptors = getReferencedTenantDescriptors(this.entities);
@@ -937,6 +959,7 @@ export class YdbEncryptionManager {
   async verify(
     query: YdbEncryptionVerifyQuery = {},
   ): Promise<YdbEncryptionVerifyReport> {
+    this.assertRuntimeCurrent();
     const scope = query.jobId
       ? await this.resolveJobVerificationScope(query.jobId)
       : {};
@@ -950,6 +973,12 @@ export class YdbEncryptionManager {
       unverifiedRows: 0,
     };
     if (tables.length === 0) {
+      if (query.jobId !== undefined) {
+        // A filtered-out job target must never look like a clean empty scan.
+        stateInvalid(
+          `the target of job "${query.jobId}" is excluded by the verification filter`,
+        );
+      }
       report.coverageLimitations.push(
         'No enrolled entity table matched the verification filter.',
       );
@@ -957,7 +986,19 @@ export class YdbEncryptionManager {
       return report;
     }
 
-    const limit = resolveKeysetPageSize(query.batchSize ?? 100);
+    if (scope.rowPk !== undefined) {
+      if (query.checkpoint !== undefined) {
+        stateInvalid('exact-row verification is not resumable');
+      }
+      if (tables.length !== 1) {
+        stateInvalid(
+          'exact-row verification requires exactly one registered target table',
+        );
+      }
+    }
+    const limit = resolveKeysetPageSize(
+      scope.rowPk !== undefined ? 1 : (query.batchSize ?? 100),
+    );
     const maxBatches = query.maxBatches ?? MAX_VERIFICATION_PAGES;
     if (!Number.isInteger(maxBatches) || maxBatches < 1) {
       stateInvalid(
@@ -1053,7 +1094,9 @@ export class YdbEncryptionManager {
         if (rowIssues === 0) report.okRows += 1;
       }
 
-      if (page.done) {
+      if (page.done || scope.rowPk !== undefined) {
+        // An exact-PK target is a single-page lookup: the empty continuation
+        // page can never turn a found row into a missing one.
         tableIndex += 1;
         cursor = undefined;
       } else {
@@ -1481,21 +1524,37 @@ export class YdbEncryptionManager {
             `job "${job.jobId}" target is missing the tenant identity`,
           );
         }
-        scope.tenantPk = this.readTargetTenant(target.tenant, job.jobId);
+        const tenant = this.readTargetTenant(target.tenant, job.jobId);
+        if (tenant.name !== keyspace) {
+          stateInvalid(
+            `job "${job.jobId}" target tenant keyspace "${tenant.name}" does not ` +
+              `match keyspace "${keyspace}"`,
+          );
+        }
+        const tekVersion =
+          target.tekVersion !== undefined
+            ? targetString(target.tekVersion, 'tekVersion')
+            : undefined;
+        const minTekVersion =
+          target.minTekVersion !== undefined
+            ? targetString(target.minTekVersion, 'minTekVersion')
+            : undefined;
+        for (const [field, value] of [
+          ['tekVersion', tekVersion],
+          ['minTekVersion', minTekVersion],
+        ] as const) {
+          if (value !== undefined && !isPositiveInt64String(value)) {
+            stateInvalid(
+              `job "${job.jobId}" target "${field}" is not a positive Int64 version`,
+            );
+          }
+        }
+        scope.tenantPk = tenant.primaryKeyValue;
         scope.expectation = {
           mode: mode as 'full' | 'per-tenant' | 'per-entity',
           tekId: targetString(target.tekId, 'tekId'),
-          ...(target.tekVersion !== undefined
-            ? { tekVersion: targetString(target.tekVersion, 'tekVersion') }
-            : {}),
-          ...(target.minTekVersion !== undefined
-            ? {
-                minTekVersion: targetString(
-                  target.minTekVersion,
-                  'minTekVersion',
-                ),
-              }
-            : {}),
+          ...(tekVersion !== undefined ? { tekVersion } : {}),
+          ...(minTekVersion !== undefined ? { minTekVersion } : {}),
         };
         break;
       }
@@ -1588,9 +1647,20 @@ export class YdbEncryptionManager {
             `job "${job.jobId}" targets entity "${table.entity.name}" without a tenant binding`,
           );
         }
+        const tenantKeyspace = table.config.tenantBinding.descriptor.name;
         const destinations: string[] = [];
+        const addDestination = (value: unknown): void => {
+          const destination = this.readTargetTenant(value, job.jobId);
+          if (destination.name !== tenantKeyspace) {
+            stateInvalid(
+              `job "${job.jobId}" destination tenant keyspace "${destination.name}" ` +
+                `does not match the target keyspace "${tenantKeyspace}"`,
+            );
+          }
+          destinations.push(destination.primaryKeyValue);
+        };
         if (target.to !== undefined) {
-          destinations.push(this.readTargetTenant(target.to, job.jobId));
+          addDestination(target.to);
         } else if (Array.isArray(target.pairs)) {
           for (const pair of target.pairs) {
             if (
@@ -1601,7 +1671,7 @@ export class YdbEncryptionManager {
               stateInvalid(`job "${job.jobId}" target pair must be an object`);
             }
             const record = pair as Record<string, unknown>;
-            destinations.push(this.readTargetTenant(record.to, job.jobId));
+            addDestination(record.to);
           }
         } else {
           stateInvalid(
@@ -1614,7 +1684,7 @@ export class YdbEncryptionManager {
           );
         }
         scope.tableNames = new Set([table.meta.tableName, table.entity.name]);
-        scope.keyspace = table.config.tenantBinding.descriptor.name;
+        scope.keyspace = tenantKeyspace;
         scope.tenantPks = [...new Set(destinations)];
         break;
       }
@@ -1642,7 +1712,10 @@ export class YdbEncryptionManager {
     return parsed as Record<string, unknown>;
   }
 
-  private readTargetTenant(value: unknown, jobId: string): string {
+  private readTargetTenant(
+    value: unknown,
+    jobId: string,
+  ): { name: string; primaryKeyValue: string } {
     if (value === null || typeof value !== 'object' || Array.isArray(value)) {
       return stateInvalid(`job "${jobId}" target "tenant" must be an object`);
     }
@@ -1660,7 +1733,7 @@ export class YdbEncryptionManager {
       record.primaryKeyValue,
       this.keysetOfDescriptor(descriptor),
     );
-    return record.primaryKeyValue;
+    return { name: record.name, primaryKeyValue: record.primaryKeyValue };
   }
 
   // ───────────────────────────────────────────────────────────────────────────
@@ -1671,12 +1744,15 @@ export class YdbEncryptionManager {
   async createMissingTek(
     input: YdbCreateMissingTekInput,
   ): Promise<YdbEncryptionJobHandle> {
+    this.assertRuntimeCurrent();
     const descriptor = this.resolveDescriptor(input.keyspace);
+    if (input.reattach !== undefined) {
+      return this.reattachCreateMissingTek(input, descriptor);
+    }
+
     const discovery = input.tenants === undefined;
     let targetRef: Record<string, unknown>;
-    let dedupe: boolean;
-    let source: 'discover' | 'async' | 'explicit';
-    let identities: YdbTenantIdentity[] | undefined;
+    let dedupeIdentity: string;
 
     if (discovery) {
       if (!descriptor.localEntity) {
@@ -1687,22 +1763,26 @@ export class YdbEncryptionManager {
           { keyspace: descriptor.name },
         );
       }
-      source = 'discover';
-      targetRef = { keyspace: descriptor.name, tenantSource: source };
-      dedupe = true;
+      targetRef = { keyspace: descriptor.name, tenantSource: 'discover' };
+      dedupeIdentity = 'discover';
     } else if (isAsyncTenants(input.tenants as never)) {
-      source = 'async';
-      targetRef = { keyspace: descriptor.name, tenantSource: source };
-      dedupe = false;
+      const sourceId = this.requireSourceId(input.sourceId);
+      targetRef = {
+        keyspace: descriptor.name,
+        tenantSource: 'async',
+        sourceId,
+      };
+      // Only the same streamed source identity dedupes: different streams of
+      // one keyspace must never share a job.
+      dedupeIdentity = `async:${sourceId}`;
     } else {
-      source = 'explicit';
       const list = input.tenants as readonly YdbTenantIdentityInput[];
       const unique = new Map<string, YdbTenantIdentity>();
       for (const tenant of list) {
         const identity = this.resolveTenantIdentity(descriptor, tenant);
         unique.set(identity.primaryKeyValue, identity);
       }
-      identities = [...unique.values()];
+      const identities = [...unique.values()];
       if (identities.length > MAX_PERSISTED_TENANTS) {
         fail(
           'ENCRYPTION_MODE_INVALID',
@@ -1724,95 +1804,124 @@ export class YdbEncryptionManager {
       }
       targetRef = {
         keyspace: descriptor.name,
-        tenantSource: source,
+        tenantSource: 'explicit',
         tenants: identities,
       };
-      dedupe = false;
-    }
-
-    // Reattach an equivalent active job so a streamed source stays resumable by
-    // the same job id instead of stranding the original job.
-    const active = await this.findActiveCreateMissingTekJob(
-      descriptor,
-      source,
-      identities,
-    );
-    if (active) {
-      return this.createHandle(active, input);
+      // Atomic dedupe identity of the exact tenant SET: equivalent submissions
+      // (including a concurrent race) share one job, different lists never do.
+      dedupeIdentity = `explicit:${this.tenantSetFingerprint(identities)}`;
     }
 
     const row = await this.jobStore.createJob({
       kind: 'createMissingTek',
       keyspace: descriptor.name,
       targetRef,
-      dedupe,
+      dedupeIdentity,
       ...(input.signal !== undefined ? { signal: input.signal } : {}),
     });
     return this.createHandle(row.row, input);
   }
 
-  /**
-   * Finds an equivalent active `createMissingTek` job of this keyspace:
-   * discovery by source, explicit by the exact canonical tenant list, streamed
-   * by source (the application re-supplies the iterable). Two matches fail
-   * closed instead of guessing which job owns the work.
-   */
-  private async findActiveCreateMissingTekJob(
-    descriptor: YdbTenantDescriptor,
-    source: 'discover' | 'async' | 'explicit',
-    identities: readonly YdbTenantIdentity[] | undefined,
-  ): Promise<YdbEncryptionJobRow | null> {
-    const matches: YdbEncryptionJobRow[] = [];
-    for (const state of ['pending', 'running'] as const) {
-      const rows = await this.jobStore.list({
-        kind: 'createMissingTek',
-        state,
-        keyspace: descriptor.name,
-        limit: MAX_JOB_SCAN_ROWS,
-      });
-      for (const row of rows) {
-        const target = this.readJobTarget(row);
-        if (target.tenantSource !== source) continue;
-        if (source === 'explicit') {
-          const persisted = target.tenants;
-          if (!Array.isArray(persisted)) continue;
-          const expected = (identities ?? []).map(
-            (identity) => identity.primaryKeyValue,
-          );
-          const found = persisted.map((entry) =>
-            entry !== null &&
-            typeof entry === 'object' &&
-            typeof (entry as { primaryKeyValue?: unknown }).primaryKeyValue ===
-              'string'
-              ? (entry as { primaryKeyValue: string }).primaryKeyValue
-              : undefined,
-          );
-          if (
-            found.length !== expected.length ||
-            found.some((value, index) => value !== expected[index])
-          ) {
-            continue;
-          }
-        }
-        matches.push(row);
-      }
-    }
-    if (matches.length > 1) {
-      return stateInvalid(
-        `tenant keyspace "${descriptor.name}" has ${matches.length} active ` +
-          `createMissingTek jobs with equivalent input; finish one before creating another`,
+  private requireSourceId(value: string | undefined): string {
+    if (typeof value !== 'string' || value.trim().length === 0) {
+      fail(
+        'ENCRYPTION_MODE_INVALID',
+        'a streamed createMissingTek source requires a stable non-empty "sourceId"',
       );
     }
-    return matches[0] ?? null;
+    if (value.length > 256) {
+      fail(
+        'ENCRYPTION_MODE_INVALID',
+        'createMissingTek "sourceId" must be at most 256 characters',
+      );
+    }
+    return value;
+  }
+
+  /** Deterministic fingerprint of a tenant set (order-independent). */
+  private tenantSetFingerprint(
+    identities: readonly YdbTenantIdentity[],
+  ): string {
+    const sorted = identities
+      .map((identity) => identity.primaryKeyValue)
+      .sort();
+    return createHash('sha256')
+      .update(JSON.stringify(sorted), 'utf8')
+      .digest('hex');
+  }
+
+  /**
+   * Reattaches a streamed source to one existing job. Both the job id and the
+   * stable source identity must match; pending, running AND resumable failed
+   * jobs are accepted.
+   */
+  private async reattachCreateMissingTek(
+    input: YdbCreateMissingTekInput,
+    descriptor: YdbTenantDescriptor,
+  ): Promise<YdbEncryptionJobHandle> {
+    const reattach = input.reattach!;
+    if (
+      input.tenants === undefined ||
+      !isAsyncTenants(input.tenants as never)
+    ) {
+      fail(
+        'ENCRYPTION_MODE_INVALID',
+        'createMissingTek reattachment requires the streamed (AsyncIterable) tenant source',
+      );
+    }
+    const sourceId = this.requireSourceId(reattach.sourceId);
+    if (input.sourceId !== undefined && input.sourceId !== sourceId) {
+      fail(
+        'ENCRYPTION_MODE_INVALID',
+        'createMissingTek "sourceId" differs from the reattachment source identity',
+      );
+    }
+    if (typeof reattach.jobId !== 'string' || reattach.jobId.length === 0) {
+      fail(
+        'ENCRYPTION_MODE_INVALID',
+        'createMissingTek reattachment requires a non-empty jobId',
+      );
+    }
+    const job = await this.jobStore.requireJob(reattach.jobId);
+    if (job.kind !== 'createMissingTek') {
+      stateInvalid(
+        `job "${job.jobId}" is a ${job.kind} job, not createMissingTek`,
+      );
+    }
+    if (job.keyspace !== descriptor.name) {
+      stateInvalid(
+        `job "${job.jobId}" belongs to keyspace "${job.keyspace ?? '?'}", not ` +
+          `"${descriptor.name}"`,
+      );
+    }
+    const target = this.readJobTarget(job);
+    if (target.tenantSource !== 'async') {
+      stateInvalid(
+        `job "${job.jobId}" was not created from a streamed tenant source`,
+      );
+    }
+    if (target.sourceId !== sourceId) {
+      stateInvalid(
+        `job "${job.jobId}" source identity does not match the supplied "sourceId"`,
+      );
+    }
+    if (!['pending', 'running', 'failed'].includes(job.state)) {
+      stateInvalid(
+        `job "${job.jobId}" is ${job.state} and cannot be reattached`,
+      );
+    }
+    return this.createHandle(job, input);
   }
 
   /** Disables one TEK version; never promotes an older version. */
   async disableTek(input: YdbTekReferenceInput): Promise<void> {
+    this.assertRuntimeCurrent();
     await this.applyTekStatus(input, 'disabled');
   }
 
   /** Re-enables an old TEK version; never makes it current. */
   async enableTek(input: YdbTekReferenceInput): Promise<void> {
+    this.assertRuntimeCurrent();
     await this.applyTekStatus(input, 'enabled');
   }
 
@@ -1867,6 +1976,7 @@ export class YdbEncryptionManager {
    * delete instead of being missed.
    */
   async destroyTek(input: YdbDestroyTekInput): Promise<YdbDestroyTekResult> {
+    this.assertRuntimeCurrent();
     const { descriptor, identity } = this.resolveTekReference(input);
     return this.keyStore.destroyTek({
       descriptor,
@@ -2124,6 +2234,7 @@ export class YdbEncryptionManager {
   async resetJobLeasesAfterRestore(
     input: YdbResetJobLeasesInput,
   ): Promise<YdbResetJobLeasesResult> {
+    this.assertRuntimeCurrent();
     return this.jobStore.resetJobLeasesAfterRestore(input);
   }
 
@@ -2132,6 +2243,7 @@ export class YdbEncryptionManager {
   // ───────────────────────────────────────────────────────────────────────────
 
   async rotateTek(input: YdbRotateTekInput): Promise<YdbEncryptionJobHandle> {
+    this.assertRuntimeCurrent();
     const strategy = this.requireStrategy('rotateTek', 'rotateTek');
     const descriptor = this.resolveDescriptor(input.keyspace);
     const identity = this.resolveTenantIdentity(descriptor, input.tenant);
@@ -2162,6 +2274,7 @@ export class YdbEncryptionManager {
   async rewrapMek(
     input: YdbRewrapMekInput = {},
   ): Promise<YdbEncryptionJobHandle> {
+    this.assertRuntimeCurrent();
     const strategy = this.requireStrategy('rewrapMek', 'rewrapMek');
     const keyspaces = input.keyspaces?.map(
       (ref) => this.resolveDescriptor(ref).name,
@@ -2208,6 +2321,7 @@ export class YdbEncryptionManager {
   }
 
   async rotateEek(input: YdbRotateEekInput): Promise<YdbEncryptionJobHandle> {
+    this.assertRuntimeCurrent();
     const strategy = this.requireStrategy('rotateEek', 'rotateEek');
     const table = this.requireEntityTable(input.entity);
     if (!table.enrolled || table.config.mode === 'legacy') {
@@ -2241,6 +2355,7 @@ export class YdbEncryptionManager {
   }
 
   async moveTenant(input: YdbMoveTenantInput): Promise<YdbEncryptionJobHandle> {
+    this.assertRuntimeCurrent();
     const strategy = this.requireStrategy('moveTenant', 'moveTenant');
     const table = this.requireEntityTable(input.entity);
     const binding = table.config.tenantBinding;
@@ -2398,6 +2513,7 @@ export class YdbEncryptionManager {
 
   /** Returns a handle for an existing job (CLI `encryption:job:run`). */
   async getJobHandle(jobId: string): Promise<YdbEncryptionJobHandle> {
+    this.assertRuntimeCurrent();
     return this.createHandle(await this.jobStore.requireJob(jobId), undefined);
   }
 
@@ -2414,6 +2530,7 @@ export class YdbEncryptionManager {
     input: unknown,
     signal?: AbortSignal,
   ): Promise<YdbEncryptionJobRunResult> {
+    this.assertRuntimeCurrent();
     const job = await this.jobStore.requireJob(jobId);
     const effectiveSignal = signal ?? this.signal;
     let plan: YdbEncryptionStrategyPlan;
@@ -2453,6 +2570,7 @@ export class YdbEncryptionManager {
 
   /** @internal Current status/result projection of one job. */
   async jobStatus(jobId: string): Promise<YdbEncryptionJobStatus> {
+    this.assertRuntimeCurrent();
     return this.jobStore.status(jobId);
   }
 
@@ -2462,6 +2580,7 @@ export class YdbEncryptionManager {
    * job reports zeros with its pending state.
    */
   async jobResult(jobId: string): Promise<YdbEncryptionJobRunResult> {
+    this.assertRuntimeCurrent();
     const row = await this.jobStore.requireJob(jobId);
     let verification: YdbEncryptionVerification | undefined;
     if (row.verificationState !== undefined) {
@@ -2899,6 +3018,19 @@ class CreateMissingTekHandler implements YdbJobRunHandler {
     const rowsProcessed = batch.identities.length;
     const produced =
       batch.identities[batch.identities.length - 1]?.primaryKeyValue;
+    if (
+      produced !== undefined &&
+      produced === input.checkpoint &&
+      rowsProcessed > 0
+    ) {
+      // A repeated tenant makes the output checkpoint equal the input one, so
+      // a failed commit could be mistaken for progress. Reject the ambiguous
+      // stream instead of silently skipping or re-processing an occurrence.
+      stateInvalid(
+        `createMissingTek stream repeated tenant that is already checkpointed; ` +
+          'tenant sources must not repeat a processed identity',
+      );
+    }
     pending.produced = produced;
     if (batch.done) {
       return {
@@ -3226,69 +3358,79 @@ export function createEncryptionManager(
   factory: YdbEncryptionManagerFactoryOptions,
 ): { manager: YdbEncryptionManager; runtime: YdbEncryptionRuntime } {
   const scope = factory.scope ?? getDefaultOrmScope();
-  let runtime = factory.runtime;
-  if (!runtime) {
-    runtime = createEncryptionRuntime(
+  const ownsRuntime = factory.runtime === undefined;
+  const runtime =
+    factory.runtime ??
+    createEncryptionRuntime(scope, factory.encryption, factory.legacy ?? {});
+  try {
+    // Validate and construct everything BEFORE touching the scope's attached
+    // runtime/manager: a failed call must not replace or dispose a working
+    // configuration.
+    const masterId = runtime.registry.masterWriteId;
+    const dataId = runtime.registry.dataWriteId;
+    const master = masterId ? runtime.registry.master.get(masterId) : undefined;
+    const data = dataId ? runtime.registry.data.get(dataId) : undefined;
+    if (!master || !data) {
+      fail(
+        'ENCRYPTION_MODE_INVALID',
+        'createEncryptionManager requires registered master and data write providers',
+        { scope: runtime.scopeName },
+      );
+    }
+    const keyStore = new YdbTekStoreImpl({
+      executor: factory.executor,
+      master,
+      data,
+      resolveDescriptor: (name) => runtime.getTenantDescriptor(name),
+      auditTableName: runtime.auditTableName,
+      keyCache: runtime.keyCache,
+    });
+    const keyService = new YdbKeyServiceImpl({
+      scopeName: runtime.scopeName,
+      store: keyStore,
+      cache: runtime.keyCache,
+      registry: runtime.registry,
+    });
+    const audit = new YdbAuditStoreImpl({
+      executor: factory.executor,
+      tableName: runtime.auditTableName,
+    });
+    const jobStore = new YdbJobStoreImpl({
+      executor: factory.executor,
+      tableName: runtime.jobTableName,
+      audit,
+    });
+    const jobRunner = new YdbJobRunnerImpl({ store: jobStore });
+    const verifier = new YdbEnvelopeVerifier({ executor: factory.executor });
+    const manager = new YdbEncryptionManager({
+      executor: factory.executor,
+      runtime,
       scope,
-      factory.encryption,
-      factory.legacy ?? {},
-    );
-    attachEncryptionRuntime(scope, runtime);
+      entities: factory.entities,
+      keyStore,
+      keyService,
+      jobStore,
+      jobRunner,
+      verifier,
+      audit,
+      ...(factory.strategies !== undefined
+        ? { strategies: factory.strategies }
+        : {}),
+      ...(factory.schemaInspector !== undefined
+        ? { schemaInspector: factory.schemaInspector }
+        : {}),
+      ...(factory.options !== undefined ? { options: factory.options } : {}),
+    });
+    // Attach only after every validation/construction step succeeded.
+    if (ownsRuntime) {
+      attachEncryptionRuntime(scope, runtime);
+    }
+    attachEncryptionManager(scope, manager, runtime);
+    return { manager, runtime };
+  } catch (error) {
+    if (ownsRuntime) {
+      void runtime.dispose().catch(() => undefined);
+    }
+    throw error;
   }
-  const masterId = runtime.registry.masterWriteId;
-  const dataId = runtime.registry.dataWriteId;
-  const master = masterId ? runtime.registry.master.get(masterId) : undefined;
-  const data = dataId ? runtime.registry.data.get(dataId) : undefined;
-  if (!master || !data) {
-    fail(
-      'ENCRYPTION_MODE_INVALID',
-      'createEncryptionManager requires registered master and data write providers',
-      { scope: runtime.scopeName },
-    );
-  }
-  const keyStore = new YdbTekStoreImpl({
-    executor: factory.executor,
-    master,
-    data,
-    resolveDescriptor: (name) => runtime.getTenantDescriptor(name),
-    auditTableName: runtime.auditTableName,
-    keyCache: runtime.keyCache,
-  });
-  const keyService = new YdbKeyServiceImpl({
-    scopeName: runtime.scopeName,
-    store: keyStore,
-    cache: runtime.keyCache,
-    registry: runtime.registry,
-  });
-  const audit = new YdbAuditStoreImpl({
-    executor: factory.executor,
-    tableName: runtime.auditTableName,
-  });
-  const jobStore = new YdbJobStoreImpl({
-    executor: factory.executor,
-    tableName: runtime.jobTableName,
-    audit,
-  });
-  const jobRunner = new YdbJobRunnerImpl({ store: jobStore });
-  const verifier = new YdbEnvelopeVerifier({ executor: factory.executor });
-  const manager = new YdbEncryptionManager({
-    executor: factory.executor,
-    runtime,
-    entities: factory.entities,
-    keyStore,
-    keyService,
-    jobStore,
-    jobRunner,
-    verifier,
-    audit,
-    ...(factory.strategies !== undefined
-      ? { strategies: factory.strategies }
-      : {}),
-    ...(factory.schemaInspector !== undefined
-      ? { schemaInspector: factory.schemaInspector }
-      : {}),
-    ...(factory.options !== undefined ? { options: factory.options } : {}),
-  });
-  attachEncryptionManager(scope, manager, runtime);
-  return { manager, runtime };
 }

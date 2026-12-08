@@ -37,7 +37,7 @@ const JOBS_SQL =
 const VERIFY_PAGE =
   /^SELECT `id`, `_ydb_enc_scheme`, `_ydb_envelope`, `secret`, `lazySecret`, `orgId` FROM `mgr_documents` ORDER BY `id` LIMIT 100$/;
 const VERIFY_ROW_PAGE =
-  /^SELECT `id`, `_ydb_enc_scheme`, `_ydb_envelope`, `secret`, `lazySecret`, `orgId` FROM `mgr_documents` WHERE `id` = \$f0 ORDER BY `id` LIMIT 100$/;
+  /^SELECT `id`, `_ydb_enc_scheme`, `_ydb_envelope`, `secret`, `lazySecret`, `orgId` FROM `mgr_documents` WHERE `id` = \$f0 ORDER BY `id` LIMIT 1$/;
 const LOCAL_SCHEME_PAGE =
   /^SELECT `id`, `_ydb_enc_scheme`, `_ydb_envelope` FROM `mgr_local_orgs` ORDER BY `id` LIMIT 2$/;
 
@@ -633,6 +633,146 @@ describe('YdbEncryptionManager.verify (read-only)', () => {
     const page = db.calls.find((call) => VERIFY_ROW_PAGE.test(call.sql))!;
     expect(page.sql).toContain('`id` = $f0');
     expect(page.params.f0).toBeDefined();
+  });
+
+  it('treats an exact-PK verification as one page regardless of batchSize', async () => {
+    const db = createScriptedExecutor();
+    const { manager } = createManagerHarness({
+      db,
+      entities: [ManagerDocument],
+      keyService: fakeKeyService(
+        new YdbEncryptionError('ENCRYPTION_KEY_DISABLED', 'x'),
+      ),
+    });
+    db.expect(
+      /^SELECT `job_id`, `kind`, `state`, .*WHERE job_id = \$job_id$/,
+    ).returnsRows(
+      jobRow({
+        kind: 'rotateEek',
+        entity_name: 'ManagerDocument',
+        table_name: 'mgr_documents',
+        target_ref: `{"tableName":"mgr_documents","pk":${JSON.stringify(DOC_PK)}}`,
+      }),
+    );
+    db.expect(VERIFY_ROW_PAGE).returnsRows(documentRow());
+
+    const report = await manager.verify({
+      jobId: 'job-1',
+      batchSize: 1,
+      maxBatches: 1,
+    });
+
+    db.assertComplete();
+    expect(report.complete).toBe(true);
+    expect(report.checkpoint).toBeUndefined();
+    expect(report.checkedRows).toBe(1);
+    expect(
+      report.issues.some((issue) => issue.code === 'TARGET_ROW_MISSING'),
+    ).toBe(false);
+  });
+
+  it('rejects a verification filter that excludes the job target', async () => {
+    const db = createScriptedExecutor();
+    const { manager } = createManagerHarness({
+      db,
+      entities: [ManagerDocument],
+    });
+    db.expect(
+      /^SELECT `job_id`, `kind`, `state`, .*WHERE job_id = \$job_id$/,
+    ).returnsRows(
+      jobRow({
+        kind: 'rotateEek',
+        entity_name: 'ManagerDocument',
+        table_name: 'mgr_documents',
+        target_ref: `{"tableName":"mgr_documents","pk":${JSON.stringify(DOC_PK)}}`,
+      }),
+    );
+
+    await expect(
+      manager.verify({ jobId: 'job-1', entity: 'mgr_other' }),
+    ).rejects.toThrow(/excluded by the verification filter/);
+    db.assertComplete();
+  });
+
+  it('rejects a rotateTek target generation that is not a positive Int64', async () => {
+    const db = createScriptedExecutor();
+    const { manager } = createManagerHarness({
+      db,
+      entities: [ManagerDocument],
+    });
+    db.expect(
+      /^SELECT `job_id`, `kind`, `state`, .*WHERE job_id = \$job_id$/,
+    ).returnsRows(
+      jobRow({
+        kind: 'rotateTek',
+        target_ref: JSON.stringify({
+          keyspace: 'mgr-org',
+          mode: 'full',
+          tekId: 'tek-1',
+          tekVersion: '0',
+          tenant: { name: 'mgr-org', primaryKeyValue: ORG_PK },
+        }),
+      }),
+    );
+
+    await expect(manager.verify({ jobId: 'job-1' })).rejects.toThrow(
+      /positive Int64 version/,
+    );
+    db.assertComplete();
+  });
+
+  it('rejects a rotateTek tenant of another keyspace', async () => {
+    const db = createScriptedExecutor();
+    const { manager } = createManagerHarness({
+      db,
+      entities: [ManagerDocument, ManagerLocalOrg],
+    });
+    db.expect(
+      /^SELECT `job_id`, `kind`, `state`, .*WHERE job_id = \$job_id$/,
+    ).returnsRows(
+      jobRow({
+        kind: 'rotateTek',
+        target_ref: JSON.stringify({
+          keyspace: 'mgr-org',
+          mode: 'full',
+          tekId: 'tek-1',
+          tekVersion: '2',
+          tenant: { name: 'mgr-local', primaryKeyValue: ORG_PK },
+        }),
+      }),
+    );
+
+    await expect(manager.verify({ jobId: 'job-1' })).rejects.toThrow(
+      /does not match keyspace/,
+    );
+    db.assertComplete();
+  });
+
+  it('rejects a moveTenant destination of another keyspace', async () => {
+    const db = createScriptedExecutor();
+    const { manager } = createManagerHarness({
+      db,
+      entities: [ManagerDocument, ManagerLocalOrg],
+    });
+    db.expect(
+      /^SELECT `job_id`, `kind`, `state`, .*WHERE job_id = \$job_id$/,
+    ).returnsRows(
+      jobRow({
+        kind: 'moveTenant',
+        entity_name: 'ManagerDocument',
+        table_name: 'mgr_documents',
+        keyspace: 'mgr-org',
+        target_ref: JSON.stringify({
+          tableName: 'mgr_documents',
+          to: { name: 'mgr-local', primaryKeyValue: ORG_PK },
+        }),
+      }),
+    );
+
+    await expect(manager.verify({ jobId: 'job-1' })).rejects.toThrow(
+      /destination tenant keyspace/,
+    );
+    db.assertComplete();
   });
 
   it('fails closed on a malformed persisted job target', async () => {
