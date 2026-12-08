@@ -93,6 +93,15 @@ export interface YdbJobRunHandler {
    * resumable instead of completing it.
    */
   verify?(input: YdbJobVerificationInput): Promise<YdbJobVerificationResult>;
+  /**
+   * Final guarded check inside the fenced completion transaction, before the
+   * terminal UPDATE. A job target that changed between the verification scan
+   * and completion must fail the completion (I.2/I.7).
+   */
+  assertCompletion?(input: {
+    trx: YdbExecutor;
+    job: YdbEncryptionJobRow;
+  }): void | Promise<void>;
 }
 
 /** Injectable timer API: tests drive heartbeats without real waiting. */
@@ -432,6 +441,13 @@ export class YdbJobRunner {
         fencingToken: lease.fencingToken,
         ...(checkpoint !== undefined ? { checkpoint } : {}),
         checkpointColumns: options.checkpointColumns,
+        ...(options.handler.assertCompletion !== undefined
+          ? {
+              assert: async (context) => {
+                await options.handler.assertCompletion!(context);
+              },
+            }
+          : {}),
       });
       return this.summarize(job, {
         batchesProcessed,
@@ -822,6 +838,10 @@ export class YdbJobRunner {
     fencingToken: string;
     checkpoint?: string;
     checkpointColumns: JobCheckpointColumns;
+    assert?: (context: {
+      trx: YdbExecutor;
+      job: YdbEncryptionJobRow;
+    }) => Promise<void>;
   }): Promise<void> {
     try {
       await this.store.complete(input);

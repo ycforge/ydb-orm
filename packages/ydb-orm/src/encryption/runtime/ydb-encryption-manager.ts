@@ -1642,21 +1642,22 @@ export class YdbEncryptionManager {
               { providerId },
             );
           }
+          // The destination reference is exact: providerId + mekId +
+          // mekVersion are all persisted at registration. A job target
+          // without them cannot prove a MEK rewrap and fails closed.
+          if (target.mekId === undefined || target.mekVersion === undefined) {
+            stateInvalid(
+              `job "${job.jobId}" target is missing the exact destination MEK reference`,
+            );
+          }
           scope.expectation = {
             ...(scope.expectation ?? {}),
             masterProviderId: providerId,
-            ...(target.mekId !== undefined
-              ? {
-                  mek: {
-                    providerId,
-                    mekId: targetString(target.mekId, 'mekId'),
-                    mekVersion: targetString(
-                      target.mekVersion ?? '',
-                      'mekVersion',
-                    ),
-                  },
-                }
-              : {}),
+            mek: {
+              providerId,
+              mekId: targetString(target.mekId, 'mekId'),
+              mekVersion: targetString(target.mekVersion, 'mekVersion'),
+            },
           };
         }
         break;
@@ -2321,7 +2322,7 @@ export class YdbEncryptionManager {
       manifest: {
         keyspace: descriptor.name,
         strategy: input.strategy,
-        escrow: this.escrowManifest(input.escrow),
+        escrow: this.escrowManifest(input.escrow ?? this.options.escrow),
       },
       prepare: this.prepareHook(strategy, input),
       ...(input.signal !== undefined ? { signal: input.signal } : {}),
@@ -2404,7 +2405,7 @@ export class YdbEncryptionManager {
         pk,
       },
       manifest: {
-        escrow: this.escrowManifest(input.escrow),
+        escrow: this.escrowManifest(input.escrow ?? this.options.escrow),
       },
       prepare: this.prepareHook(strategy, input),
       ...(input.signal !== undefined ? { signal: input.signal } : {}),

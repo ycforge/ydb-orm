@@ -883,23 +883,6 @@ export class YdbJsonlRetiredEekSink implements YdbRetiredEekSink {
   }
 
   /**
-   * Opens a job-owned export: creates it exclusively on the first run and
-   * appends on a resume/retry (the file already exists then). Only the
-   * job-persisted path reaches this method; the CLI keeps using `open` with its
-   * strict no-overwrite rule.
-   */
-  static async openOrAppend(
-    options: YdbJsonlRetiredEekSinkOptions,
-  ): Promise<YdbJsonlRetiredEekSink> {
-    try {
-      return await YdbJsonlRetiredEekSink.open(options);
-    } catch {
-      // An existing export is the resume case; append keeps completed records.
-      return YdbJsonlRetiredEekSink.openAppend(options);
-    }
-  }
-
-  /**
    * Reopens an existing export for append (job resume, contract J.3). The
    * at-least-once contract allows duplicate records on a retry; consumers
    * deduplicate by `exportId`, and the file stays `0600`.

@@ -803,10 +803,32 @@ function manifestEscrow(manifest: Record<string, unknown>): ManifestEscrow {
   };
 }
 
+/**
+ * Effective escrow settings persisted at registration (contract I.5).
+ *
+ * Manager defaults are resolved HERE, not at run time: a job registered with
+ * only manager-level escrow still records the intent, and a resumed process
+ * can never change the output path or archival recipient of a registered job.
+ */
+function effectiveEscrowManifest(
+  input: YdbEscrowOptions | undefined,
+  defaults: YdbEscrowOptions | undefined,
+): Record<string, unknown> | null {
+  const chosen = input ?? defaults;
+  if (chosen === undefined) return null;
+  return {
+    ...(chosen.outputPath !== undefined
+      ? { outputPath: chosen.outputPath }
+      : {}),
+    ...(chosen.rewrapWith !== undefined
+      ? { rewrapWith: chosen.rewrapWith }
+      : {}),
+    sink: chosen.sink !== undefined,
+  };
+}
+
 /** Normalizes any sink failure to the J.3 at-least-once error code. */
-function escrowWriteFailed(
-  operation: 'write' | 'flush' | 'close',
-): YdbEncryptionError {
+function escrowWriteFailed(operation: 'write' | 'flush'): YdbEncryptionError {
   return new YdbEncryptionError(
     'ENCRYPTION_ESCROW_WRITE_FAILED',
     `retired-EEK sink ${operation} failed before the batch commit`,
@@ -814,12 +836,12 @@ function escrowWriteFailed(
 }
 
 /**
- * Resolves the escrow sink of one run.
+ * Resolves the escrow sink of one run from the PERSISTED intent.
  *
- * A job can be resumed by id without the original call input: a persisted
- * output path is reopened for append, and a custom sink is attached through
- * `YdbEncryptionManagerOptions.escrow.sink`. Without either attachment the run
- * fails closed rather than silently skipping the promised export.
+ * Resume/manager options only attach the sink a persisted manifest requires;
+ * they never enable escrow for a job registered without it or move the export
+ * to another path/recipient. A persisted output path is created exclusively on
+ * the first run and appended on a resume.
  */
 async function resolveEscrow(
   job: YdbEncryptionJobRow,
@@ -827,45 +849,37 @@ async function resolveEscrow(
   defaultEscrow: YdbEscrowOptions | undefined,
 ): Promise<EscrowRuntime | undefined> {
   const manifest = manifestEscrow(readJobManifest(job));
-  const effective =
-    input ??
-    defaultEscrow ??
-    (manifest.outputPath !== undefined
-      ? { outputPath: manifest.outputPath }
-      : undefined);
-  if (effective === undefined) {
-    if (manifest.sink) {
-      return fail(
-        'ENCRYPTION_ESCROW_WRITE_FAILED',
-        `job "${job.jobId}" was registered with a retired-EEK sink; resume it in a ` +
-          'process that attaches the sink (YdbEncryptionManagerOptions.escrow.sink) ' +
-          'or pass the original escrow options',
-        { jobId: job.jobId },
-      );
-    }
-    return undefined;
-  }
-  const rewrapWith = effective.rewrapWith ?? manifest.rewrapWith;
-  if (effective.sink !== undefined) {
-    return {
-      sink: effective.sink,
-      ...(rewrapWith !== undefined ? { rewrapWith } : {}),
-    };
-  }
-  if (effective.outputPath !== undefined) {
-    // The path is job-owned: create it on the first run, append on a resume.
-    const sink = await YdbJsonlRetiredEekSink.openOrAppend({
-      path: effective.outputPath,
-    });
+  if (!manifest.sink) return undefined;
+  const rewrapWith = manifest.rewrapWith;
+  if (manifest.outputPath !== undefined) {
+    const resumed =
+      job.rowsProcessed > 0 ||
+      job.checkpoint !== undefined ||
+      job.state === 'failed';
+    const sink = resumed
+      ? await YdbJsonlRetiredEekSink.openAppend({ path: manifest.outputPath })
+      : await YdbJsonlRetiredEekSink.open({ path: manifest.outputPath });
     return {
       sink,
       ...(rewrapWith !== undefined ? { rewrapWith } : {}),
     };
   }
-  return fail(
-    'ENCRYPTION_ESCROW_WRITE_FAILED',
-    'an escrow configuration requires a retired-EEK sink or an output path',
-  );
+  // Custom (streaming) sink: a resumed process must attach one; there is no
+  // file to reopen.
+  const attached = input?.sink ?? defaultEscrow?.sink;
+  if (attached === undefined) {
+    return fail(
+      'ENCRYPTION_ESCROW_WRITE_FAILED',
+      `job "${job.jobId}" was registered with a retired-EEK sink; resume it in a ` +
+        'process that attaches the sink (YdbEncryptionManagerOptions.escrow.sink) ' +
+        'or pass the original escrow options',
+      { jobId: job.jobId },
+    );
+  }
+  return {
+    sink: attached,
+    ...(rewrapWith !== undefined ? { rewrapWith } : {}),
+  };
 }
 
 function resolveArchivalProvider(
@@ -1016,6 +1030,10 @@ class TekRotationStrategy implements YdbEncryptionStrategy<YdbRotateTekInput> {
       },
       manifest: {
         tekId: next.tekId,
+        escrow: effectiveEscrowManifest(
+          request.input.escrow,
+          request.context.defaultEscrow,
+        ),
       },
     };
   }
@@ -1415,6 +1433,18 @@ class TekRotationHandler implements YdbJobRunHandler {
     } finally {
       await closeEscrowSink(escrow.sink);
     }
+  }
+
+  /**
+   * Final target validation inside the fenced completion transaction: the
+   * pointer can move between the verification scan and completion.
+   */
+  async assertCompletion(input: {
+    trx: YdbExecutor;
+    job: YdbEncryptionJobRow;
+  }): Promise<void> {
+    void input.job;
+    await this.requireTargetState(input.trx);
   }
 
   /** Completion gate: the target key family/version must still be usable. */
@@ -2616,7 +2646,13 @@ class EekRotationStrategy implements YdbEncryptionStrategy<YdbRotateEekInput> {
             }
           : {}),
       },
-      manifest: { eekId: created.reference.eekId },
+      manifest: {
+        eekId: created.reference.eekId,
+        escrow: effectiveEscrowManifest(
+          request.input.escrow,
+          request.context.defaultEscrow,
+        ),
+      },
     };
   }
 

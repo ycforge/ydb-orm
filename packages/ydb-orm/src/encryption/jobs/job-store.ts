@@ -1525,6 +1525,12 @@ export class YdbJobStore {
     checkpoint?: string;
     /** Required when a checkpoint is supplied. */
     checkpointColumns?: JobCheckpointColumns;
+    /**
+     * Last guarded check before the terminal UPDATE, in this same fenced
+     * transaction (for example "the rotation target key is still current").
+     * A thrown error rolls the completion back.
+     */
+    assert?: (context: YdbJobBatchContext) => Promise<void>;
     signal?: AbortSignal;
   }): Promise<void> {
     if (input.checkpoint !== undefined) {
@@ -1563,6 +1569,9 @@ export class YdbJobStore {
         );
       }
       assertCompletionProof(row, row.checkpoint);
+      if (input.assert !== undefined) {
+        await input.assert({ trx, job: row });
+      }
 
       const checkpointSql =
         input.checkpoint !== undefined ? 'checkpoint = $checkpoint, ' : '';
