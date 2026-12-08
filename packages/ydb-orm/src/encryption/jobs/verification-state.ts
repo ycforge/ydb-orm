@@ -61,6 +61,11 @@ export interface YdbVerificationProgress {
   checkedRows: number;
   okRows: number;
   issues: YdbEncryptionVerification['issues'];
+  /**
+   * Findings that did not fit in the persisted record (or were already
+   * omitted by an earlier save). A scan with omissions is never clean.
+   */
+  omittedIssues?: number;
   coverageLimitations: string[];
 }
 
@@ -80,6 +85,7 @@ function buildState(
   progress: YdbVerificationProgress,
   issues: YdbEncryptionVerification['issues'],
   format: string,
+  omittedIssues: number,
 ): Record<string, unknown> {
   return {
     format,
@@ -92,42 +98,78 @@ function buildState(
     checkedRows: progress.checkedRows,
     okRows: progress.okRows,
     issues,
+    ...(omittedIssues > 0 ? { omittedIssues } : {}),
     coverageLimitations: progress.coverageLimitations,
   };
 }
 
 /**
- * Encodes verification progress for the job row. Oversized findings are
- * compacted deterministically (details first, then the issue tail DROPPED —
- * the runner's in-memory report keeps them for the current call) so persisting
- * progress can never block a job.
+ * Encodes verification progress for the job row.
+ *
+ * Oversized findings are compacted deterministically, but the resume cursor is
+ * reserved first: findings are dropped (details first, then whole findings from
+ * the tail) only until the record fits, and the count of omitted findings is
+ * persisted so the loss is never silent. A dirty scan stays dirty even when no
+ * finding fits, and the runner's in-memory report always keeps the current
+ * call's findings.
  */
 export function encodeVerificationProgress(
   progress: YdbVerificationProgress,
 ): string {
   const format = VERIFICATION_STATE_FORMAT;
+  const priorOmitted = progress.omittedIssues ?? 0;
+  if (!isCount(priorOmitted)) {
+    return stateInvalid('verification state omitted count is invalid');
+  }
+  const all = progress.issues;
+
   const full = canonicalJson(
-    buildState(progress, progress.issues, format) as CanonicalJsonValue,
+    buildState(progress, all, format, priorOmitted) as CanonicalJsonValue,
   );
   if (byteLength(full) <= MAX_VERIFICATION_STATE_BYTES) return full;
 
-  const withoutDetails = progress.issues.map((entry) => ({
+  const compact = all.map((entry) => ({
     tableName: entry.tableName,
     pk: entry.pk,
     code: entry.code,
   }));
   const compacted = canonicalJson(
-    buildState(progress, withoutDetails, format) as CanonicalJsonValue,
+    buildState(progress, compact, format, priorOmitted) as CanonicalJsonValue,
   );
   if (byteLength(compacted) <= MAX_VERIFICATION_STATE_BYTES) return compacted;
 
-  const capped = withoutDetails.slice(0, MAX_PERSISTED_ISSUES);
-  const bounded = canonicalJson(
-    buildState(progress, capped, format) as CanonicalJsonValue,
-  );
-  if (byteLength(bounded) <= MAX_VERIFICATION_STATE_BYTES) return bounded;
+  // Reserve the fixed part (cursor, counters, fingerprint, coverage notes) and
+  // fit as many whole compact findings as the remaining budget allows. Every
+  // candidate below includes the cursor, so it can never be dropped to make
+  // room for findings.
+  const dirty = !progress.clean || all.length > 0 || priorOmitted > 0;
+  const boundedProgress: YdbVerificationProgress = dirty
+    ? { ...progress, clean: false }
+    : progress;
+  const limit = Math.min(compact.length, MAX_PERSISTED_ISSUES);
+  let best: string | undefined;
+  let low = 0;
+  let high = limit;
+  while (low <= high) {
+    const count = Math.floor((low + high) / 2);
+    const candidate = canonicalJson(
+      buildState(
+        boundedProgress,
+        compact.slice(0, count),
+        format,
+        priorOmitted + all.length - count,
+      ) as CanonicalJsonValue,
+    );
+    if (byteLength(candidate) <= MAX_VERIFICATION_STATE_BYTES) {
+      best = candidate;
+      low = count + 1;
+    } else {
+      high = count - 1;
+    }
+  }
+  if (best !== undefined) return best;
   return stateInvalid(
-    'verification state exceeds the persisted bound even after compaction',
+    'verification state exceeds the persisted bound even after omitting findings',
   );
 }
 
@@ -212,6 +254,7 @@ export function parseVerificationProgress(
     'checkedRows',
     'okRows',
     'issues',
+    'omittedIssues',
     'coverageLimitations',
   ]);
   for (const key of Object.keys(record)) {
@@ -255,7 +298,13 @@ export function parseVerificationProgress(
     stateInvalid('verification state has too many issues');
   }
   const issues = record.issues.map((entry, index) => readIssue(entry, index));
-  if (record.clean !== (issues.length === 0)) {
+  const omittedIssues = record.omittedIssues ?? 0;
+  if (!isCount(omittedIssues)) {
+    stateInvalid('verification state omitted count is invalid');
+  }
+  // A record is clean only when every finding is accounted for: an omitted
+  // finding keeps the scan dirty even when no finding fits the budget.
+  if (record.clean !== (issues.length === 0 && omittedIssues === 0)) {
     stateInvalid('verification state clean flag disagrees with its findings');
   }
   if (!Array.isArray(record.coverageLimitations)) {
@@ -282,6 +331,7 @@ export function parseVerificationProgress(
       ? { checkpointFingerprint: record.checkpointFingerprint }
       : {}),
     ...(record.cursor !== undefined ? { cursor: record.cursor } : {}),
+    ...(omittedIssues > 0 ? { omittedIssues } : {}),
   };
   // Reject equivalent-but-not-canonical spellings (whitespace, key order).
   if (
@@ -290,6 +340,7 @@ export function parseVerificationProgress(
         progress,
         progress.issues,
         VERIFICATION_STATE_FORMAT,
+        omittedIssues,
       ) as CanonicalJsonValue,
     ) !== value
   ) {

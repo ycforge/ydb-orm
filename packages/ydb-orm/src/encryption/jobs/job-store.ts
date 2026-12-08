@@ -1414,7 +1414,18 @@ export class YdbJobStore {
           input.jobId,
         );
       }
-      assertCompletionProof(row, input.checkpoint ?? row.checkpoint);
+      // The row's checkpoint is the only authoritative data position: a caller
+      // must not complete a job by re-supplying an older checkpoint that its
+      // proof still matches (that would also roll the row back).
+      if (
+        input.checkpoint !== undefined &&
+        input.checkpoint !== row.checkpoint
+      ) {
+        return stateInvalid(
+          `job "${input.jobId}" completion checkpoint does not match the persisted checkpoint`,
+        );
+      }
+      assertCompletionProof(row, row.checkpoint);
 
       const checkpointSql =
         input.checkpoint !== undefined ? 'checkpoint = $checkpoint, ' : '';

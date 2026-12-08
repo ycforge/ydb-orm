@@ -12,6 +12,7 @@ import {
   checkpointFingerprint,
 } from '../src/encryption/keys/audit-store.js';
 import {
+  MAX_VERIFICATION_STATE_BYTES,
   encodeVerificationProgress,
   parseVerificationProgress,
   verificationCheckpointFingerprint,
@@ -31,6 +32,8 @@ import {
 const NOW = new Date('2026-12-08T00:00:00.000Z');
 const TENANT_PK = `["pk:v1",[["id","Uuid","0b6c2b0e-6d1c-4f07-9b2f-2f4b7a1c3d55"]]]`;
 const CHECKPOINT = `["pk:v1",[["id","Uuid","5e9d0693-5aa5-4c21-a511-b4de4cf20960"]]]`;
+/** A checkpoint strictly after CHECKPOINT: the row advanced past the proof. */
+const ADVANCED_CHECKPOINT = `["pk:v1",[["id","Uuid","99999999-9999-4999-8999-999999999999"]]]`;
 const CHECKPOINT_COLUMNS = [{ column: 'id', type: 'Uuid' as const }];
 
 const SELECT_JOB = /^SELECT `job_id`, `kind`, `state`, `entity_name`/;
@@ -682,6 +685,85 @@ describe('YdbJobStore state machine', () => {
     ).rejects.toMatchObject({ code: 'ENCRYPTION_JOB_STATE_INVALID' });
     db.assertComplete();
     expect(db.calls.some((call) => COMPLETE_UPDATE.test(call.sql))).toBe(false);
+  });
+
+  it('rejects a supplied checkpoint that differs from the persisted checkpoint', async () => {
+    const { db, store } = createStore();
+    // The persisted checkpoint advanced past the proof the caller wants to
+    // reuse: supplying the older (proof-matching) checkpoint must not complete
+    // the job nor roll the row back to it.
+    db.expect(SELECT_JOB)
+      .inTransaction()
+      .returnsRows(
+        jobRow({
+          state: 'running',
+          checkpoint: ADVANCED_CHECKPOINT,
+          fencing_token: 1n,
+          lease_owner: 'worker-1',
+          verification_state: verifiedState({ checkpoint: CHECKPOINT }),
+        }),
+      );
+
+    await expect(
+      store.complete({
+        jobId: 'job-1',
+        owner: 'worker-1',
+        fencingToken: '1',
+        checkpoint: CHECKPOINT,
+        checkpointColumns: CHECKPOINT_COLUMNS,
+      }),
+    ).rejects.toMatchObject({ code: 'ENCRYPTION_JOB_STATE_INVALID' });
+
+    // A supplied checkpoint is never authoritative, even when the proof is
+    // bound to it: the row's checkpoint is the only valid target.
+    db.expect(SELECT_JOB)
+      .inTransaction()
+      .returnsRows(
+        jobRow({
+          state: 'running',
+          checkpoint: CHECKPOINT,
+          fencing_token: 1n,
+          lease_owner: 'worker-1',
+          verification_state: verifiedState({
+            checkpoint: ADVANCED_CHECKPOINT,
+          }),
+        }),
+      );
+
+    await expect(
+      store.complete({
+        jobId: 'job-1',
+        owner: 'worker-1',
+        fencingToken: '1',
+        checkpoint: ADVANCED_CHECKPOINT,
+        checkpointColumns: CHECKPOINT_COLUMNS,
+      }),
+    ).rejects.toMatchObject({ code: 'ENCRYPTION_JOB_STATE_INVALID' });
+
+    db.assertComplete();
+    expect(db.calls.some((call) => COMPLETE_UPDATE.test(call.sql))).toBe(false);
+  });
+
+  it('validates the proof against the persisted checkpoint when none is supplied', async () => {
+    const { db, store } = createStore();
+    db.expect(SELECT_JOB)
+      .inTransaction()
+      .returnsRows(
+        verifiedJobRow({ checkpoint: CHECKPOINT, fencingToken: 1n }),
+      );
+    db.expect(COMPLETE_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
+
+    await store.complete({
+      jobId: 'job-1',
+      owner: 'worker-1',
+      fencingToken: '1',
+    });
+
+    db.assertComplete();
+    const update = db.calls.find((call) => COMPLETE_UPDATE.test(call.sql))!;
+    // No checkpoint was supplied, so the update must not rewrite it.
+    expect(update.sql).not.toContain('checkpoint = $checkpoint');
+    expect(value(update.params.state)).toBe('completed');
   });
 
   it('never persists plaintext or arbitrary error messages', async () => {
@@ -1804,6 +1886,81 @@ describe('YdbJobRunner', () => {
     expect(db.calls.some((call) => COMPLETE_UPDATE.test(call.sql))).toBe(false);
   });
 
+  it('fails a completed scan whose findings were all omitted from the state', async () => {
+    const { db, store } = createStore();
+    // A prior save kept the scan complete and dirty but could not fit any
+    // finding; the omitted count is the only remaining evidence of dirtiness.
+    const omitted = encodeVerificationProgress({
+      checkpointFingerprint: verificationCheckpointFingerprint(CHECKPOINT),
+      complete: true,
+      clean: false,
+      checkedRows: 5,
+      okRows: 2,
+      issues: [],
+      omittedIssues: 3,
+      coverageLimitations: [],
+    });
+
+    db.expect(SELECT_JOB)
+      .outsideTransaction()
+      .returnsRows(
+        jobRow({
+          state: 'running',
+          checkpoint: CHECKPOINT,
+          fencing_token: 1n,
+          verification_state: omitted,
+        }),
+      );
+    db.expect(SELECT_JOB)
+      .inTransaction()
+      .returnsRows(
+        jobRow({
+          state: 'running',
+          checkpoint: CHECKPOINT,
+          fencing_token: 1n,
+          verification_state: omitted,
+        }),
+      );
+    db.expect(CLAIM_UPDATE).inTransaction().returnsRows({ fencing_token: 2n });
+    db.expect(SELECT_JOB)
+      .inTransaction()
+      .returnsRows(
+        jobRow({
+          state: 'running',
+          checkpoint: CHECKPOINT,
+          fencing_token: 2n,
+          lease_owner: 'worker-1',
+        }),
+      );
+    db.expect(TERMINAL_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
+    db.expect(FAIL_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
+
+    let verifyCalls = 0;
+    const runner = new YdbJobRunner({
+      store,
+      timers: silentTimers,
+      generateWorkerId: () => 'worker-1',
+    });
+    const result = await runner.run({
+      jobId: 'job-1',
+      checkpointColumns: CHECKPOINT_COLUMNS,
+      handler: {
+        runBatch: () => Promise.resolve({ done: true }),
+        verify: () => {
+          verifyCalls += 1;
+          return Promise.resolve(cleanVerification());
+        },
+      },
+    });
+
+    db.assertComplete();
+    expect(verifyCalls).toBe(0);
+    // Omitted findings keep the scan dirty: the job fails instead of completing.
+    expect(result.state).toBe('failed');
+    expect(result.error?.code).toBe('ENCRYPTION_PROVIDER_MIGRATION_INCOMPLETE');
+    expect(db.calls.some((call) => COMPLETE_UPDATE.test(call.sql))).toBe(false);
+  });
+
   it('resumes a verification scan across run() calls from the persisted cursor', async () => {
     const { db, store } = createStore();
     const cursors: Array<string | undefined> = [];
@@ -2668,6 +2825,73 @@ describe('verification state persistence (contract I.7)', () => {
     // Resume state is never truncated: the next page needs the exact cursor.
     expect(parsed.cursor).toBe(longCursor);
     expect(parsed.issues[0]?.pk).toBe(longPk);
+  });
+
+  it('reserves the cursor and keeps whole findings when long PKs fill the budget', () => {
+    const longCursor = `{"nextTable":"orders","pk":${JSON.stringify(
+      `["pk:v1",[["id","Utf8","${'c'.repeat(12000)}"]]]`,
+    )}}`;
+    const issues = Array.from({ length: 300 }, (_, index) => ({
+      tableName: 'orders',
+      pk: `["pk:v1",[["id","Utf8","${index}-${'p'.repeat(4000)}"]]]`,
+      code: 'ENVELOPE_MISSING',
+    }));
+
+    const state = encodeVerificationProgress({
+      cursor: longCursor,
+      complete: false,
+      clean: false,
+      checkedRows: issues.length,
+      okRows: 0,
+      issues,
+      coverageLimitations: [],
+    });
+
+    // The record fits the persisted bound instead of failing the save.
+    expect(Buffer.byteLength(state)).toBeLessThanOrEqual(
+      MAX_VERIFICATION_STATE_BYTES,
+    );
+    const parsed = parseVerificationProgress(state);
+    // The resume pointer always survives compaction.
+    expect(parsed.cursor).toBe(longCursor);
+    // Retained findings are whole, ordered and accounted for.
+    expect(parsed.issues.length).toBeGreaterThan(0);
+    expect(parsed.issues.length).toBeLessThan(issues.length);
+    expect(parsed.issues[0]).toEqual(issues[0]);
+    expect(parsed.issues.at(-1)).toEqual(issues[parsed.issues.length - 1]);
+    expect(parsed.omittedIssues).toBe(issues.length - parsed.issues.length);
+    // Findings were dropped, so the scan stays dirty.
+    expect(parsed.clean).toBe(false);
+    // Canonical re-encoding is stable and keeps the omission count.
+    expect(
+      parseVerificationProgress(encodeVerificationProgress(parsed)),
+    ).toEqual(parsed);
+  });
+
+  it('keeps the dirty flag and reports every omitted finding when none fit', () => {
+    const issues = Array.from({ length: 2 }, (_, index) => ({
+      tableName: 'orders',
+      pk: `["pk:v1",[["id","Utf8","${index}-${'z'.repeat(
+        MAX_VERIFICATION_STATE_BYTES,
+      )}"]]]`,
+      code: 'ENVELOPE_MISSING',
+    }));
+
+    const state = encodeVerificationProgress({
+      complete: true,
+      clean: false,
+      checkedRows: 2,
+      okRows: 0,
+      issues,
+      coverageLimitations: [],
+    });
+
+    const parsed = parseVerificationProgress(state);
+    // Not a single finding fits, but the persisted state still proves dirtiness.
+    expect(parsed.issues).toEqual([]);
+    expect(parsed.clean).toBe(false);
+    expect(parsed.omittedIssues).toBe(2);
+    expect(parsed.complete).toBe(true);
   });
 
   it('rejects a malformed or unbounded checkpoint fingerprint', () => {

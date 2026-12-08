@@ -380,12 +380,16 @@ export class YdbJobRunner {
             verification,
           });
         }
-        if (verification.issues.length > 0) {
+        if (verified.dirty) {
+          // Omitted findings count as dirty even when none fit the persisted
+          // budget, so a scan is never completed with unreported findings.
+          const issueCount =
+            verification.issues.length + verified.omittedIssues;
           const error = new YdbEncryptionError(
             'ENCRYPTION_PROVIDER_MIGRATION_INCOMPLETE',
-            `verification found ${verification.issues.length} issue(s); ` +
+            `verification found ${issueCount} issue(s); ` +
               `job stays resumable and is not marked completed`,
-            { issues: verification.issues.length },
+            { issues: issueCount },
           );
           const outcome = await this.recordFailure({
             jobId: options.jobId,
@@ -563,9 +567,9 @@ export class YdbJobRunner {
   /**
    * Runs verification pages until the handler reports a complete scan or the
    * per-run page budget is exhausted. Progress (cursor, counters, findings) is
-   * persisted under the job fence after every page that does not immediately
-   * complete cleanly, so a later `run()` continues the scan instead of
-   * restarting at page one.
+   * persisted under the job fence after every page — including the clean final
+   * one — so a later `run()` continues the scan instead of restarting at page
+   * one and completion can prove the scan from the persisted record.
    */
   private async runVerification(input: {
     job: YdbEncryptionJobRow;
@@ -575,7 +579,14 @@ export class YdbJobRunner {
     maxPages: number;
     progress?: YdbVerificationProgress;
     persist: (progress: YdbVerificationProgress) => Promise<void>;
-  }): Promise<{ report: YdbEncryptionVerification; complete: boolean }> {
+  }): Promise<{
+    report: YdbEncryptionVerification;
+    complete: boolean;
+    /** True when findings were found or omitted: the scan is never clean. */
+    dirty: boolean;
+    /** Findings omitted from the persisted record (kept dirty). */
+    omittedIssues: number;
+  }> {
     if (input.handler.verify === undefined) {
       return fail(
         'ENCRYPTION_JOB_STATE_INVALID',
@@ -613,16 +624,27 @@ export class YdbJobRunner {
       issues: progress.issues,
       coverageLimitations: progress.coverageLimitations,
     });
+    const outcome = (): {
+      report: YdbEncryptionVerification;
+      complete: boolean;
+      dirty: boolean;
+      omittedIssues: number;
+    } => ({
+      report: report(),
+      complete: progress.complete,
+      dirty: !progress.clean || (progress.omittedIssues ?? 0) > 0,
+      omittedIssues: progress.omittedIssues ?? 0,
+    });
 
     if (progress.complete) {
       // A previous run finished the scan (clean or dirty) but did not record
       // the terminal transition.
-      return { report: report(), complete: true };
+      return outcome();
     }
 
     for (let page = 0; page < input.maxPages; page += 1) {
       if (input.signal.aborted) {
-        return { report: report(), complete: false };
+        return outcome();
       }
       const result = await verify({
         job: input.job,
@@ -650,10 +672,10 @@ export class YdbJobRunner {
       }
 
       const mergedIssues = [...progress.issues, ...result.issues];
-      let truncated = false;
+      let droppedIssues = 0;
       if (mergedIssues.length > MAX_VERIFICATION_ISSUES) {
+        droppedIssues = mergedIssues.length - MAX_VERIFICATION_ISSUES;
         mergedIssues.length = MAX_VERIFICATION_ISSUES;
-        truncated = true;
       }
       const coverageLimitations = [...progress.coverageLimitations];
       for (const limitation of result.coverageLimitations) {
@@ -661,7 +683,7 @@ export class YdbJobRunner {
           coverageLimitations.push(limitation);
         }
       }
-      if (truncated) {
+      if (droppedIssues > 0) {
         const note = `Verification stopped recording issues after ${MAX_VERIFICATION_ISSUES}.`;
         if (!coverageLimitations.includes(note)) coverageLimitations.push(note);
       }
@@ -672,6 +694,10 @@ export class YdbJobRunner {
         );
       }
 
+      // Findings omitted by this or an earlier save stay counted: a scan with
+      // omissions is never clean, even when no finding fits the state budget.
+      const omittedIssues = (progress.omittedIssues ?? 0) + droppedIssues;
+
       progress = {
         ...(binding !== undefined ? { checkpointFingerprint: binding } : {}),
         ...(result.complete
@@ -680,10 +706,11 @@ export class YdbJobRunner {
             : {}
           : { cursor: result.checkpoint }),
         complete: result.complete,
-        clean: mergedIssues.length === 0,
+        clean: mergedIssues.length === 0 && omittedIssues === 0,
         checkedRows: progress.checkedRows + result.checkedRows,
         okRows: progress.okRows + result.okRows,
         issues: mergedIssues,
+        ...(omittedIssues > 0 ? { omittedIssues } : {}),
         coverageLimitations,
       };
 
@@ -692,12 +719,12 @@ export class YdbJobRunner {
       // page that is never persisted can never authorize completion.
       await input.persist(progress);
       if (progress.complete) {
-        return { report: report(), complete: true };
+        return outcome();
       }
     }
     // Bounded page budget reached: pages remain, so the job stays resumable
     // from the persisted progress.
-    return { report: report(), complete: false };
+    return outcome();
   }
 
   /**
