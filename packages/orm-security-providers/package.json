@@ -1,0 +1,74 @@
+{
+  "name": "@ycforge/orm-security-providers",
+  "version": "2.0.0",
+  "description": "Local envelope-encryption providers for @ycforge/ydb-orm: raw master key (MEK), AES-256-GCM data crypto and HMAC blind index. Not a production KMS substitute.",
+  "keywords": [
+    "ydb",
+    "yandex-database",
+    "orm",
+    "encryption",
+    "envelope-encryption",
+    "kms",
+    "aes-gcm",
+    "typescript"
+  ],
+  "author": "ycforge (https://github.com/ycforge)",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json",
+    "./cjs": {
+      "types": "./dist/cjs/index.d.cts",
+      "require": "./dist/cjs/index.cjs",
+      "default": "./dist/cjs/index.cjs"
+    }
+  },
+  "files": [
+    "dist",
+    "README_EN.md"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ycforge/ydb-orm.git",
+    "directory": "packages/orm-security-providers"
+  },
+  "bugs": {
+    "url": "https://github.com/ycforge/ydb-orm/issues"
+  },
+  "homepage": "https://github.com/ycforge/ydb-orm/tree/main/packages/orm-security-providers#readme",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json && node scripts/build-interop.mjs",
+    "prepublishOnly": "yarn build",
+    "format": "prettier --write \"src/**/*.ts\" \"test/**/*.ts\" \"examples/**/*.ts\"",
+    "lint": "eslint \"{src,test,examples}/**/*.ts\" --fix",
+    "test": "NODE_OPTIONS=--experimental-vm-modules jest",
+    "test:unit": "NODE_OPTIONS=--experimental-vm-modules jest",
+    "test:cov": "NODE_OPTIONS=--experimental-vm-modules jest --coverage",
+    "test:package": "node scripts/package-smoke.mjs"
+  },
+  "peerDependencies": {
+    "@ycforge/ydb-orm": "workspace:^"
+  },
+  "devDependencies": {
+    "@jest/globals": "^30.0.0",
+    "@types/jest": "^30.0.0",
+    "@types/node": "^22.10.7",
+    "@ycforge/ydb-orm": "workspace:^",
+    "jest": "^30.0.0",
+    "ts-jest": "^29.2.5",
+    "typescript": "^5.7.3"
+  }
+}

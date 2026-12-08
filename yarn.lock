@@ -1974,6 +1974,22 @@ __metadata:
   languageName: node
   linkType: hard
 
+"@ycforge/orm-security-providers@workspace:packages/orm-security-providers":
+  version: 0.0.0-use.local
+  resolution: "@ycforge/orm-security-providers@workspace:packages/orm-security-providers"
+  dependencies:
+    "@jest/globals": "npm:^30.0.0"
+    "@types/jest": "npm:^30.0.0"
+    "@types/node": "npm:^22.10.7"
+    "@ycforge/ydb-orm": "workspace:^"
+    jest: "npm:^30.0.0"
+    ts-jest: "npm:^29.2.5"
+    typescript: "npm:^5.7.3"
+  peerDependencies:
+    "@ycforge/ydb-orm": "workspace:^"
+  languageName: unknown
+  linkType: soft
+
 "@ycforge/ydb-orm-nestjs@workspace:packages/ydb-orm-nestjs":
   version: 0.0.0-use.local
   resolution: "@ycforge/ydb-orm-nestjs@workspace:packages/ydb-orm-nestjs"
