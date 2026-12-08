@@ -67,6 +67,16 @@ function readString(
   return value;
 }
 
+function asObject(
+  value: CanonicalJsonValue,
+  where: string,
+): Record<string, CanonicalJsonValue> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return invalid(`${where} must be an object`);
+  }
+  return value;
+}
+
 function assertExactKeys(
   object: Record<string, CanonicalJsonValue>,
   allowed: readonly string[],
@@ -90,10 +100,7 @@ function parseTenant(
   value: CanonicalJsonValue,
   where: string,
 ): YdbEnvelopeTenant {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-    return invalid(`${where} must be an object`);
-  }
-  const object = value as Record<string, CanonicalJsonValue>;
+  const object = asObject(value, where);
   assertExactKeys(
     object,
     ['name', 'primaryKeyValue'],
@@ -110,10 +117,7 @@ function parseMasterReference(
   value: CanonicalJsonValue,
   where: string,
 ): YdbMasterKeyReference {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-    return invalid(`${where} must be an object`);
-  }
-  const object = value as Record<string, CanonicalJsonValue>;
+  const object = asObject(value, where);
   assertExactKeys(
     object,
     ['providerId', 'mekId', 'mekVersion'],
@@ -135,10 +139,7 @@ function parseTenantReference(
   value: CanonicalJsonValue,
   where: string,
 ): YdbTenantKeyReference {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-    return invalid(`${where} must be an object`);
-  }
-  const object = value as Record<string, CanonicalJsonValue>;
+  const object = asObject(value, where);
   assertExactKeys(
     object,
     [
@@ -161,109 +162,108 @@ function parseTenantReference(
   if (!isValidProviderId(providerId)) {
     return invalid(`${where}.providerId is not a stable provider id`);
   }
-  const tekVersion = readString(object, 'tekVersion', where);
-  if (!isValidKeyVersion(tekVersion)) {
-    return invalid(`${where}.tekVersion is not a positive decimal version`);
-  }
   return {
     providerId,
     tenantName: readString(object, 'tenantName', where),
     tenantPrimaryKeyValue: readString(object, 'tenantPrimaryKeyValue', where),
     tekId: readString(object, 'tekId', where),
-    tekVersion,
+    tekVersion: readString(object, 'tekVersion', where),
   };
 }
 
-function parseWrapping(
+/**
+ * Structurally parses an EEK/wrapping pair without applying mode rules or
+ * version checks. Those checks run later in contract D.3 order.
+ */
+function parseEekShape(
   value: CanonicalJsonValue,
-  mode: YdbEnvelopeV1['mode'],
   where: string,
-): YdbEnvelopeEekWrapping {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-    return invalid(`${where} must be an object`);
-  }
-  const object = value as Record<string, CanonicalJsonValue>;
-  const kind = readString(object, 'kind', where);
-  if (mode === 'full') {
-    if (kind !== 'tek') {
-      return invalid(`${where}.kind must be "tek" for mode "full"`);
-    }
+): {
+  eek: YdbEnvelopeEek;
+  wrappingKind: string;
+} {
+  const object = asObject(value, where);
+  assertExactKeys(
+    object,
+    ['id', 'version', 'keyFormatId', 'wrappedKey', 'wrapping'],
+    ['id', 'version', 'keyFormatId', 'wrappedKey', 'wrapping'],
+    where,
+  );
+  const wrappingObject = asObject(object.wrapping, `${where}.wrapping`);
+  const kind = readString(wrappingObject, 'kind', `${where}.wrapping`);
+  let wrapping: YdbEnvelopeEekWrapping;
+  if (kind === 'tek') {
     assertExactKeys(
-      object,
+      wrappingObject,
       ['kind', 'reference', 'algorithmId'],
       ['kind', 'reference'],
-      where,
+      `${where}.wrapping`,
     );
-    return {
+    wrapping = {
       kind: 'tek',
-      reference: parseTenantReference(object.reference, `${where}.reference`),
-      ...(object.algorithmId !== undefined
-        ? { algorithmId: readString(object, 'algorithmId', where) }
+      reference: parseTenantReference(
+        wrappingObject.reference,
+        `${where}.wrapping.reference`,
+      ),
+      ...(wrappingObject.algorithmId !== undefined
+        ? {
+            algorithmId: readString(
+              wrappingObject,
+              'algorithmId',
+              `${where}.wrapping`,
+            ),
+          }
         : {}),
     };
+  } else if (kind === 'mek') {
+    assertExactKeys(
+      wrappingObject,
+      ['kind', 'reference', 'algorithmId'],
+      ['kind', 'reference'],
+      `${where}.wrapping`,
+    );
+    wrapping = {
+      kind: 'mek',
+      reference: parseMasterReference(
+        wrappingObject.reference,
+        `${where}.wrapping.reference`,
+      ),
+      ...(wrappingObject.algorithmId !== undefined
+        ? {
+            algorithmId: readString(
+              wrappingObject,
+              'algorithmId',
+              `${where}.wrapping`,
+            ),
+          }
+        : {}),
+    };
+  } else {
+    return invalid(
+      `${where}.wrapping.kind must be "tek" or "mek" (got ${JSON.stringify(kind)})`,
+    );
   }
-  if (kind !== 'mek') {
-    return invalid(`${where}.kind must be "mek" for mode "per-entity"`);
-  }
-  assertExactKeys(
-    object,
-    ['kind', 'reference', 'algorithmId'],
-    ['kind', 'reference'],
-    where,
-  );
+
   return {
-    kind: 'mek',
-    reference: parseMasterReference(object.reference, `${where}.reference`),
-    ...(object.algorithmId !== undefined
-      ? { algorithmId: readString(object, 'algorithmId', where) }
-      : {}),
+    eek: {
+      id: readString(object, 'id', where),
+      version: readString(object, 'version', where),
+      keyFormatId: readString(object, 'keyFormatId', where),
+      wrappedKey: readString(object, 'wrappedKey', where),
+      wrapping,
+    },
+    wrappingKind: kind,
   };
 }
 
-function parseEek(
+/** Structurally parses a field key; mode consistency is checked later. */
+function parseFieldKeyShape(
   value: CanonicalJsonValue,
-  mode: YdbEnvelopeV1['mode'],
   where: string,
-): YdbEnvelopeEek {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-    return invalid(`${where} must be an object`);
-  }
-  const object = value as Record<string, CanonicalJsonValue>;
-  assertExactKeys(
-    object,
-    ['id', 'version', 'keyFormatId', 'wrappedKey', 'wrapping'],
-    ['id', 'version', 'keyFormatId', 'wrappedKey', 'wrapping'],
-    where,
-  );
-  const version = readString(object, 'version', where);
-  if (!isValidKeyVersion(version)) {
-    return invalid(`${where}.version is not a positive decimal version`);
-  }
-  const wrappedKey = readString(object, 'wrappedKey', where);
-  decodeBase64(wrappedKey, `${where}.wrappedKey`);
-  return {
-    id: readString(object, 'id', where),
-    version,
-    keyFormatId: readString(object, 'keyFormatId', where),
-    wrappedKey,
-    wrapping: parseWrapping(object.wrapping, mode, `${where}.wrapping`),
-  };
-}
-
-function parseFieldKey(
-  value: CanonicalJsonValue,
-  mode: YdbEnvelopeV1['mode'],
-  where: string,
-): YdbEnvelopeFieldKey {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-    return invalid(`${where} must be an object`);
-  }
-  const object = value as Record<string, CanonicalJsonValue>;
+): { key: YdbEnvelopeFieldKey; kind: string } {
+  const object = asObject(value, where);
   const kind = readString(object, 'kind', where);
-  if (mode === 'per-tenant') {
-    if (kind !== 'tek') {
-      return invalid(`${where}.kind must be "tek" for mode "per-tenant"`);
-    }
+  if (kind === 'tek') {
     assertExactKeys(
       object,
       ['kind', 'reference'],
@@ -271,41 +271,39 @@ function parseFieldKey(
       where,
     );
     return {
-      kind: 'tek',
-      reference: parseTenantReference(object.reference, `${where}.reference`),
+      key: {
+        kind: 'tek',
+        reference: parseTenantReference(object.reference, `${where}.reference`),
+      },
+      kind,
     };
   }
-  if (kind !== 'eek') {
-    return invalid(
-      `${where}.kind must be "eek" for mode ${JSON.stringify(mode)}`,
+  if (kind === 'eek') {
+    assertExactKeys(
+      object,
+      ['kind', 'eekId', 'eekVersion'],
+      ['kind', 'eekId', 'eekVersion'],
+      where,
     );
+    return {
+      key: {
+        kind: 'eek',
+        eekId: readString(object, 'eekId', where),
+        eekVersion: readString(object, 'eekVersion', where),
+      },
+      kind,
+    };
   }
-  assertExactKeys(
-    object,
-    ['kind', 'eekId', 'eekVersion'],
-    ['kind', 'eekId', 'eekVersion'],
-    where,
+  return invalid(
+    `${where}.kind must be "tek" or "eek" (got ${JSON.stringify(kind)})`,
   );
-  const eekVersion = readString(object, 'eekVersion', where);
-  if (!isValidKeyVersion(eekVersion)) {
-    return invalid(`${where}.eekVersion is not a positive decimal version`);
-  }
-  return {
-    kind: 'eek',
-    eekId: readString(object, 'eekId', where),
-    eekVersion,
-  };
 }
 
-function parseFieldEntry(
+function parseFieldEntryShape(
   value: CanonicalJsonValue,
-  mode: YdbEnvelopeV1['mode'],
   where: string,
-): YdbEnvelopeFieldEntry {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-    return invalid(`${where} must be an object`);
-  }
-  const object = value as Record<string, CanonicalJsonValue>;
+): { entry: YdbEnvelopeFieldEntry; kind: string } {
+  const object = asObject(value, where);
   assertExactKeys(
     object,
     ['providerId', 'algorithmId', 'key'],
@@ -316,12 +314,16 @@ function parseFieldEntry(
   if (!isValidProviderId(providerId)) {
     return invalid(`${where}.providerId is not a stable provider id`);
   }
+  const parsedKey = parseFieldKeyShape(object.key, `${where}.key`);
   return {
-    providerId,
-    ...(object.algorithmId !== undefined
-      ? { algorithmId: readString(object, 'algorithmId', where) }
-      : {}),
-    key: parseFieldKey(object.key, mode, `${where}.key`),
+    entry: {
+      providerId,
+      ...(object.algorithmId !== undefined
+        ? { algorithmId: readString(object, 'algorithmId', where) }
+        : {}),
+      key: parsedKey.key,
+    },
+    kind: parsedKey.kind,
   };
 }
 
@@ -343,6 +345,67 @@ const TOP_LEVEL_KEYS: Record<
   },
 };
 
+function validateFieldKeyKind(
+  mode: YdbEnvelopeV1['mode'],
+  entries: readonly { name: string; kind: string }[],
+): void {
+  const expected = mode === 'per-tenant' ? 'tek' : 'eek';
+  for (const entry of entries) {
+    if (entry.kind !== expected) {
+      return invalid(
+        `envelope.fields.${entry.name}.key.kind must be "${expected}" for mode ${JSON.stringify(mode)}`,
+      );
+    }
+  }
+}
+
+function validateEekWrappingKind(
+  mode: YdbEnvelopeV1['mode'],
+  eek: YdbEnvelopeEek | undefined,
+  wrappingKind: string | undefined,
+): void {
+  if (mode === 'per-tenant') return;
+  const expected = mode === 'full' ? 'tek' : 'mek';
+  if (!eek || wrappingKind !== expected) {
+    return invalid(
+      `envelope.eek.wrapping.kind must be "${expected}" for mode ${JSON.stringify(mode)}`,
+    );
+  }
+}
+
+function validateVersions(
+  eek: YdbEnvelopeEek | undefined,
+  fieldKeys: readonly YdbEnvelopeFieldKey[],
+): void {
+  if (eek) {
+    if (!isValidKeyVersion(eek.version)) {
+      return invalid('envelope.eek.version is not a positive decimal version');
+    }
+    decodeBase64(eek.wrappedKey, 'envelope.eek.wrappedKey');
+    if (
+      eek.wrapping.kind === 'tek' &&
+      !isValidKeyVersion(eek.wrapping.reference.tekVersion)
+    ) {
+      return invalid(
+        'envelope.eek.wrapping.reference.tekVersion is not a positive decimal version',
+      );
+    }
+  }
+  for (const key of fieldKeys) {
+    if (key.kind === 'tek') {
+      if (!isValidKeyVersion(key.reference.tekVersion)) {
+        return invalid(
+          'envelope field tekVersion is not a positive decimal version',
+        );
+      }
+    } else if (!isValidKeyVersion(key.eekVersion)) {
+      return invalid(
+        'envelope field eekVersion is not a positive decimal version',
+      );
+    }
+  }
+}
+
 /** Encodes an envelope as canonical UTF-8 JSON bytes. */
 export function encodeEnvelope(envelope: YdbEnvelopeV1): Uint8Array {
   const text = canonicalJson(envelope as unknown as CanonicalJsonValue);
@@ -358,10 +421,11 @@ export function encodeEnvelope(envelope: YdbEnvelopeV1): Uint8Array {
 /**
  * Decodes and validates a stored envelope (contract D.3).
  *
- * Steps run in the documented order. Row-level checks that need metadata
- * (`fields` subset / required-field completeness) are applied when
- * `options.encryptedFields` / `options.requiredFields` are provided; the
- * scheme-column comparison is the reader's responsibility.
+ * Validation runs in the documented order: size → parse → format → mode →
+ * exact top-level keys → field key shapes → field metadata cross-checks →
+ * EEK wrapping kind → version/base64 checks. Row-level metadata checks are
+ * applied when `options.encryptedFields` / `options.requiredFields` are given;
+ * the scheme-column comparison is the reader's responsibility.
  */
 export function decodeEnvelope(
   bytes: Uint8Array,
@@ -383,20 +447,22 @@ export function decodeEnvelope(
     return invalid('envelope is not valid UTF-8');
   }
 
+  // 2. Parse (duplicate keys, grammar).
   const parsed = parseCanonicalJson(text);
-  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return invalid('envelope must be a JSON object');
-  }
-  const object = parsed as Record<string, CanonicalJsonValue>;
+  const object = asObject(parsed, 'envelope');
 
+  // 3. Format.
   if (object.format !== ENVELOPE_FORMAT) {
     return invalid(`unknown format ${JSON.stringify(object.format ?? null)}`);
   }
+
+  // 4. Mode.
   const mode = object.mode;
   if (mode !== 'full' && mode !== 'per-tenant' && mode !== 'per-entity') {
     return invalid(`unknown mode ${JSON.stringify(mode ?? null)}`);
   }
 
+  // 5. Exact top-level keys for the mode.
   const topLevel = TOP_LEVEL_KEYS[mode];
   assertExactKeys(object, topLevel.allowed, topLevel.required, 'envelope');
 
@@ -404,26 +470,30 @@ export function decodeEnvelope(
     mode === 'per-entity'
       ? undefined
       : parseTenant(object.tenant, 'envelope.tenant');
-  const eek =
-    mode === 'per-tenant'
-      ? undefined
-      : parseEek(object.eek, mode, 'envelope.eek');
 
-  const fieldsValue = object.fields;
-  if (
-    fieldsValue === null ||
-    typeof fieldsValue !== 'object' ||
-    Array.isArray(fieldsValue)
-  ) {
-    return invalid('envelope.fields must be an object');
-  }
+  // Fields are parsed structurally before mode/schema cross-checks.
+  const fieldsValue = asObject(object.fields, 'envelope.fields');
   const fields: Record<string, YdbEnvelopeFieldEntry> = {};
-  for (const [name, entry] of Object.entries(
-    fieldsValue as Record<string, CanonicalJsonValue>,
-  )) {
-    fields[name] = parseFieldEntry(entry, mode, `envelope.fields.${name}`);
+  const fieldKinds: { name: string; kind: string }[] = [];
+  const fieldKeys: YdbEnvelopeFieldKey[] = [];
+  for (const [name, entry] of Object.entries(fieldsValue)) {
+    const parsedEntry = parseFieldEntryShape(entry, `envelope.fields.${name}`);
+    // Own-property assignment so a "__proto__" field name cannot mutate the
+    // prototype instead of becoming a validated own entry.
+    Object.defineProperty(fields, name, {
+      value: parsedEntry.entry,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+    fieldKinds.push({ name, kind: parsedEntry.kind });
+    fieldKeys.push(parsedEntry.entry.key);
   }
 
+  // 6. Field key shapes must match the mode.
+  validateFieldKeyKind(mode, fieldKinds);
+
+  // 7. Metadata cross-checks (optional).
   if (options?.encryptedFields !== undefined) {
     const known = new Set(options.encryptedFields);
     for (const name of Object.keys(fields)) {
@@ -442,11 +512,21 @@ export function decodeEnvelope(
     }
   }
 
+  // 8. EEK shape and wrapping kind (after field metadata cross-checks).
+  const eekShape =
+    mode === 'per-tenant'
+      ? undefined
+      : parseEekShape(object.eek, 'envelope.eek');
+  validateEekWrappingKind(mode, eekShape?.eek, eekShape?.wrappingKind);
+
+  // 9. Version strings and base64 canonicality.
+  validateVersions(eekShape?.eek, fieldKeys);
+
   return {
     format: ENVELOPE_FORMAT,
     mode,
     ...(tenant !== undefined ? { tenant } : {}),
-    ...(eek !== undefined ? { eek } : {}),
+    ...(eekShape !== undefined ? { eek: eekShape.eek } : {}),
     fields,
   };
 }

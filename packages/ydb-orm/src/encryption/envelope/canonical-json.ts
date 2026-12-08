@@ -21,6 +21,9 @@ export type CanonicalJsonValue =
 /** Maximum canonical envelope size in UTF-8 bytes (ENC-ENV-04). */
 export const MAX_ENVELOPE_BYTES = 1_048_576;
 
+/** Maximum nesting depth accepted by the parser (stack-safety bound). */
+export const MAX_CANONICAL_JSON_DEPTH = 64;
+
 function envelopeInvalid(detail: string): never {
   throw new YdbEncryptionError('ENCRYPTION_ENVELOPE_INVALID', detail);
 }
@@ -157,11 +160,14 @@ export function parseCanonicalJson(text: string): CanonicalJsonValue {
     return value;
   };
 
-  const parseValue = (): CanonicalJsonValue => {
+  const parseValue = (depth: number): CanonicalJsonValue => {
+    if (depth > MAX_CANONICAL_JSON_DEPTH) {
+      return fail(`nesting depth exceeds ${MAX_CANONICAL_JSON_DEPTH}`);
+    }
     skipWhitespace();
     const char = text[index];
-    if (char === '{') return parseObject();
-    if (char === '[') return parseArray();
+    if (char === '{') return parseObject(depth);
+    if (char === '[') return parseArray(depth);
     if (char === '"') return parseString();
     if (char === 't') {
       if (text.startsWith('true', index)) {
@@ -192,7 +198,9 @@ export function parseCanonicalJson(text: string): CanonicalJsonValue {
     );
   };
 
-  const parseObject = (): { [key: string]: CanonicalJsonValue } => {
+  const parseObject = (
+    depth: number,
+  ): { [key: string]: CanonicalJsonValue } => {
     index += 1; // {
     const result: { [key: string]: CanonicalJsonValue } = {};
     const seen = new Set<string>();
@@ -212,7 +220,14 @@ export function parseCanonicalJson(text: string): CanonicalJsonValue {
       skipWhitespace();
       if (text[index] !== ':') return fail('expected ":" after object key');
       index += 1;
-      result[key] = parseValue();
+      // Own-property definition: assigning "__proto__" would otherwise invoke
+      // the prototype setter and leave the key invisible to exact-key checks.
+      Object.defineProperty(result, key, {
+        value: parseValue(depth + 1),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
       skipWhitespace();
       if (text[index] === ',') {
         index += 1;
@@ -227,7 +242,7 @@ export function parseCanonicalJson(text: string): CanonicalJsonValue {
     return fail('unterminated object');
   };
 
-  const parseArray = (): CanonicalJsonValue[] => {
+  const parseArray = (depth: number): CanonicalJsonValue[] => {
     index += 1; // [
     const result: CanonicalJsonValue[] = [];
     skipWhitespace();
@@ -236,7 +251,7 @@ export function parseCanonicalJson(text: string): CanonicalJsonValue {
       return result;
     }
     while (index < text.length) {
-      result.push(parseValue());
+      result.push(parseValue(depth + 1));
       skipWhitespace();
       if (text[index] === ',') {
         index += 1;
@@ -251,7 +266,7 @@ export function parseCanonicalJson(text: string): CanonicalJsonValue {
     return fail('unterminated array');
   };
 
-  const value = parseValue();
+  const value = parseValue(1);
   skipWhitespace();
   if (index !== text.length) {
     return fail('trailing garbage after JSON value');

@@ -122,7 +122,8 @@ describe('envelope codec (contract D.3)', () => {
 
     expect(canonicalJson(FULL_ENVELOPE as never)).toBe(expected);
     const bytes = encodeEnvelope(FULL_ENVELOPE);
-    expect(Array.from(bytes.slice(0, 2))).toEqual([0x7b, 0x22]);
+    expect(Buffer.from(bytes)).toEqual(Buffer.from(expected, 'utf8'));
+    expect(new TextDecoder().decode(bytes)).toBe(expected);
     expect(decodeEnvelope(bytes)).toEqual(FULL_ENVELOPE);
   });
 

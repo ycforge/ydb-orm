@@ -200,3 +200,84 @@ describe('mode shape validation', () => {
     expect(ENTITY_PK.length).toBeGreaterThan(0);
   });
 });
+
+describe('parser hardening and validation order (D.2/D.3)', () => {
+  it('treats "__proto__" as an own key and rejects it as an unexpected envelope field', () => {
+    const text =
+      '{"format":"ydb-orm.envelope/v1","mode":"per-tenant",' +
+      `"tenant":{"name":"org","primaryKeyValue":${JSON.stringify(TENANT_PK)}},` +
+      '"fields":{},"__proto__":{"polluted":true}}';
+    expect(Object.prototype).not.toHaveProperty('polluted');
+    expect(() => decodeEnvelope(new TextEncoder().encode(text))).toThrow(
+      /unexpected field "__proto__"/,
+    );
+    expect(Object.prototype).not.toHaveProperty('polluted');
+  });
+
+  it('stores a "__proto__" encrypted field as an own field entry', () => {
+    const text =
+      '{"format":"ydb-orm.envelope/v1","mode":"per-tenant",' +
+      `"tenant":{"name":"org","primaryKeyValue":${JSON.stringify(TENANT_PK)}},` +
+      '"fields":{"__proto__":{"providerId":"acme.aes-gcm:v1","key":' +
+      '{"kind":"tek","reference":' +
+      JSON.stringify(TEK) +
+      '}}}}';
+    const decoded = decodeEnvelope(new TextEncoder().encode(text));
+    expect(Object.hasOwn(decoded.fields, '__proto__')).toBe(true);
+    expect(Object.getPrototypeOf(decoded.fields)).toBe(Object.prototype);
+    expect(Object.prototype).not.toHaveProperty('providerId');
+  });
+
+  it('rejects deeply nested input under 1 MiB instead of overflowing the stack', () => {
+    const nested = `{"a":${'['.repeat(200)}0${']'.repeat(200)}}`;
+    expect(() => parseCanonicalJson(nested)).toThrow(
+      /ENCRYPTION_ENVELOPE_INVALID.*nesting depth/,
+    );
+  });
+
+  it('reports the contract-order error for a multi-defect envelope', () => {
+    const fieldKindFirst =
+      '{"format":"ydb-orm.envelope/v1","mode":"full",' +
+      `"tenant":{"name":"org","primaryKeyValue":${JSON.stringify(TENANT_PK)}},` +
+      '"eek":{"id":"eek-01","version":"0","keyFormatId":"kf",' +
+      '"wrappedKey":"AAECAwQFBgcICQ==","wrapping":{"kind":"mek","reference":' +
+      '{"providerId":"acme.mek:v1","mekId":"m","mekVersion":"1"}}},' +
+      '"fields":{"secret":{"providerId":"acme.aes-gcm:v1","key":' +
+      '{"kind":"tek","reference":' +
+      JSON.stringify(TEK) +
+      '}}}}';
+    expect(() =>
+      decodeEnvelope(new TextEncoder().encode(fieldKindFirst)),
+    ).toThrow(/key.kind must be "eek"/);
+
+    const metadataBeforeWrapping =
+      '{"format":"ydb-orm.envelope/v1","mode":"full",' +
+      `"tenant":{"name":"org","primaryKeyValue":${JSON.stringify(TENANT_PK)}},` +
+      '"eek":{"id":"eek-01","version":"0","keyFormatId":"kf",' +
+      '"wrappedKey":"AAECAwQFBgcICQ==","wrapping":{"kind":"mek","reference":' +
+      '{"providerId":"acme.mek:v1","mekId":"m","mekVersion":"1"}}},' +
+      '"fields":{"secret":{"providerId":"acme.aes-gcm:v1","key":' +
+      '{"kind":"eek","eekId":"eek-01","eekVersion":"1"}},' +
+      '"extra":{"providerId":"acme.aes-gcm:v1","key":' +
+      '{"kind":"eek","eekId":"eek-01","eekVersion":"1"}}}}';
+    expect(() =>
+      decodeEnvelope(new TextEncoder().encode(metadataBeforeWrapping), {
+        encryptedFields: ['secret'],
+      }),
+    ).toThrow(/unexpected field "extra"/);
+
+    const wrappingBeforeVersion =
+      '{"format":"ydb-orm.envelope/v1","mode":"full",' +
+      `"tenant":{"name":"org","primaryKeyValue":${JSON.stringify(TENANT_PK)}},` +
+      '"eek":{"id":"eek-01","version":"0","keyFormatId":"kf",' +
+      '"wrappedKey":"AAECAwQFBgcICQ==","wrapping":{"kind":"mek","reference":' +
+      '{"providerId":"acme.mek:v1","mekId":"m","mekVersion":"1"}}},' +
+      '"fields":{"secret":{"providerId":"acme.aes-gcm:v1","key":' +
+      '{"kind":"eek","eekId":"eek-01","eekVersion":"1"}}}}';
+    expect(() =>
+      decodeEnvelope(new TextEncoder().encode(wrappingBeforeVersion), {
+        encryptedFields: ['secret'],
+      }),
+    ).toThrow(/eek.wrapping.kind must be "tek"/);
+  });
+});
