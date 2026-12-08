@@ -231,6 +231,10 @@ export class YdbTekKeyCache {
       ) {
         continue;
       }
+      // Invalidate only matching loads: mark the detached entry so its
+      // closure cannot install after the purge, without advancing the global
+      // generation (unrelated pending loads keep singleflighting).
+      entry.generation = -1;
       this.inflight.delete(cacheKey);
     }
     for (const [cacheKey, entry] of this.entries) {
@@ -253,8 +257,6 @@ export class YdbTekKeyCache {
       this.purgeEntry(cacheKey);
       removed += 1;
     }
-    // Any pending load may belong to the purged family: discard its result.
-    this.generation += 1;
     return removed;
   }
 

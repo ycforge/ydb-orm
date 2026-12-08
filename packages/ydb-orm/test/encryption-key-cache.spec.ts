@@ -214,6 +214,42 @@ describe('YdbTekKeyCache', () => {
     expect(Array.from(cache.peek(key())!)).toEqual([2, 3, 4, 5]);
   });
 
+  it('targeted purge does not restart an unrelated pending load', async () => {
+    let resolveA: (value: Uint8Array) => void = () => undefined;
+    let resolveB: (value: Uint8Array) => void = () => undefined;
+    const pendingA = new Promise<Uint8Array>((resolve) => {
+      resolveA = resolve;
+    });
+    const pendingB = new Promise<Uint8Array>((resolve) => {
+      resolveB = resolve;
+    });
+    const cache = new YdbTekKeyCache();
+    const loaderA = jest.fn(() => pendingA);
+    const loaderB = jest.fn(() => pendingB);
+
+    const a = cache.getOrLoad(key({ tekVersion: '1' }), loaderA);
+    const b = cache.getOrLoad(key({ tekVersion: '2' }), loaderB);
+    cache.purge({
+      tenantName: 'org',
+      tenantPkValue: TENANT_PK,
+      tekId: 'tek-01',
+      tekVersion: '1',
+    });
+
+    // An unrelated request still joins the original singleflight.
+    const bAgain = cache.getOrLoad(key({ tekVersion: '2' }), loaderB);
+    expect(loaderB).toHaveBeenCalledTimes(1);
+
+    resolveA(material(1));
+    resolveB(material(2));
+    expect(Array.from(await a)).toEqual([1, 2, 3, 4]);
+    expect(Array.from(await b)).toEqual([2, 3, 4, 5]);
+    expect(Array.from(await bAgain)).toEqual([2, 3, 4, 5]);
+    // A was invalidated and must not be cached; B installed normally.
+    expect(cache.peek(key({ tekVersion: '1' }))).toBeUndefined();
+    expect(cache.peek(key({ tekVersion: '2' }))).not.toBeUndefined();
+  });
+
   it('dispose never mutates caller-held material and never throws', async () => {
     const cache = new YdbTekKeyCache();
     const held = await cache.getOrLoad(key({ tekVersion: '1' }), () =>
