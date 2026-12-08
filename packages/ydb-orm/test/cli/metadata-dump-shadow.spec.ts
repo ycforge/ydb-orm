@@ -37,8 +37,8 @@ class MdsOrder extends YdbBaseEntity {
 describe('metadata dump v2: shadow foreign keys', () => {
   it('marks shadow columns and exposes every composite component', () => {
     const dump = buildMetadataDump([MdsOrder, MdsOrganization]);
-    expect(dump.version).toBe(2);
-    expect(METADATA_DUMP_VERSION).toBe(2);
+    expect(dump.version).toBe(3);
+    expect(METADATA_DUMP_VERSION).toBe(3);
 
     const order = dump.entities.find(
       (entity) => entity.table === 'mds_orders',

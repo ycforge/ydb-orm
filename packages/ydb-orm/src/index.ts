@@ -369,6 +369,12 @@ export {
 export { buildJobExpectedTableSchema } from './encryption/keys/job-schema.js';
 export { buildAuditExpectedTableSchema } from './encryption/keys/audit-schema.js';
 export {
+  buildEncryptionExpectedSchemas,
+  buildEntityEnvelopeColumns,
+  isEntityEnrolledForSchema,
+} from './encryption/schema/encryption-schema.js';
+export type { YdbEncryptionSchemaOptions } from './encryption/schema/encryption-schema.js';
+export {
   getStoredEnvelopeState,
   setStoredEnvelopeState,
   clearStoredEnvelopeState,
@@ -453,6 +459,7 @@ export {
   YdbSchemaSyncer,
   buildExpectedTableSchema,
   buildExpectedSchemas,
+  ensureTable,
   generateCreateTableYql,
   generateTtlWithClause,
   generateAddColumnsYql,
@@ -580,6 +587,8 @@ export type {
   DumpedTtl,
   DumpedEnum,
   DumpedEncryptedField,
+  DumpedEntityEncryption,
+  DumpedTenantDescriptor,
   DumpedRelation,
   DumpedRelationTarget,
   DumpedJoinTable,

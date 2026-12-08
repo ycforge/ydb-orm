@@ -98,6 +98,19 @@ import {
 import { mergeShadowValues, setShadowValues } from './relation-shadow-store.js';
 import { resolveReadProjection } from './read-projection.js';
 import {
+  buildPhysicalDefaultSelect,
+  getPhysicalDbSchema,
+} from './physical-columns.js';
+import {
+  ENVELOPE_COLUMN,
+  ENVELOPE_SCHEME_COLUMN,
+  isReservedEncryptionColumn,
+} from '../encryption/envelope/columns.js';
+import { decodeEnvelope } from '../encryption/envelope/codec.js';
+import type { YdbEnvelopeV1 } from '../encryption/envelope/types.js';
+import { setStoredEnvelopeState } from '../encryption/read/envelope-state.js';
+import { resolveTenantBinding } from '../encryption/metadata/tenant-binding.js';
+import {
   captureStoredState,
   getStoredPhysicalKey,
   getStoredPhysicalKeyRefs,
@@ -207,16 +220,7 @@ export function getLazyPendingFieldNames(instance: object): string[] {
 export function getEntityDbSchema(
   meta: YdbEntityMetadata,
 ): Record<string, YdbPrimitive> {
-  const schema: Record<string, YdbPrimitive> = { ...meta.schema };
-  for (const ef of meta.encryptedFields) {
-    if (ef.blindIndex) schema[blindIndexColumnName(ef.propertyKey)] = 'Utf8';
-  }
-  for (const column of getShadowJoinColumns(
-    meta.target as typeof YdbBaseEntity,
-  )) {
-    schema[column.databaseName] = column.type;
-  }
-  return schema;
+  return getPhysicalDbSchema(meta);
 }
 
 export interface WhereBuildContext {
@@ -415,6 +419,12 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     if (!select?.length) return;
     const dbSchema = getEntityDbSchema(meta);
     for (const field of select) {
+      if (isReservedEncryptionColumn(field)) {
+        throw new Error(
+          `Reserved encryption column "${field}" cannot be used in select on entity ${this.entityClass.name}: ` +
+            `the "_ydb_*" namespace is managed by the ORM.`,
+        );
+      }
       if (!Object.hasOwn(dbSchema, field)) {
         throw new Error(
           `Unknown field in select: "${field}" on entity ${this.entityClass.name}. ` +
@@ -1087,6 +1097,13 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
   ): Promise<string | undefined> {
     const meta = this.getMeta();
     const dbSchema = getEntityDbSchema(meta);
+
+    if (isReservedEncryptionColumn(field)) {
+      throw new Error(
+        `Reserved encryption column "${field}" cannot be used in WHERE on entity ${this.entityClass.name}: ` +
+          `the "_ydb_*" namespace is managed by the ORM.`,
+      );
+    }
 
     if (!Object.hasOwn(dbSchema, field)) {
       throw new Error(
@@ -2985,6 +3002,87 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
   }
 
   /**
+   * Captures the immutable original envelope/tenant state of a raw row in
+   * module-private instance storage (plan AD-4, contract G.2). This performs no
+   * decryption and exposes no enumerable property.
+   */
+  private captureEnvelopeState(
+    instance: T,
+    row: Record<string, any>,
+    meta: YdbEntityMetadata,
+  ): void {
+    const hasScheme = Object.hasOwn(row, ENVELOPE_SCHEME_COLUMN);
+    const hasEnvelope = Object.hasOwn(row, ENVELOPE_COLUMN);
+    if (!hasScheme && !hasEnvelope) return;
+
+    const schemeValue = row[ENVELOPE_SCHEME_COLUMN];
+    const scheme = typeof schemeValue === 'string' ? schemeValue : null;
+    const rawEnvelope = row[ENVELOPE_COLUMN];
+    const envelopeBytes =
+      rawEnvelope instanceof Uint8Array
+        ? rawEnvelope
+        : rawEnvelope === null || rawEnvelope === undefined
+          ? null
+          : new Uint8Array(rawEnvelope as ArrayLike<number>);
+
+    let envelope: YdbEnvelopeV1 | null = null;
+    if (envelopeBytes !== null && envelopeBytes.length > 0) {
+      try {
+        envelope = decodeEnvelope(envelopeBytes);
+      } catch {
+        // Validation/decryption is a WS3 read concern; capture keeps the raw
+        // bytes so the reader can fail with the exact envelope code.
+        envelope = null;
+      }
+    }
+
+    const entityPkValue = this.pkValueForContext(meta, row) ?? '';
+
+    let tenantPkValue: string | undefined;
+    let tenantValues: Record<string, unknown> | undefined;
+    const attached = getEntityRuntime(this.entityClass).encryption;
+    let binding = attached?.config.tenantBinding;
+    if (!binding) {
+      try {
+        binding = resolveTenantBinding(this.entityClass);
+      } catch {
+        binding = undefined;
+      }
+    }
+    if (binding) {
+      const values: Record<string, unknown> = {};
+      const tuples: unknown[][] = [];
+      let complete = true;
+      for (const column of binding.columns) {
+        const value = row[column.column];
+        if (value === null || value === undefined) {
+          complete = false;
+          break;
+        }
+        values[column.property] = value;
+        tuples.push([
+          column.property,
+          column.type,
+          canonicalStoredValue(column.type, value),
+        ]);
+      }
+      if (complete) {
+        tenantValues = values;
+        tenantPkValue = JSON.stringify(['pk:v1', tuples]);
+      }
+    }
+
+    setStoredEnvelopeState(instance, {
+      scheme,
+      envelopeBytes,
+      envelope,
+      entityPkValue,
+      ...(tenantPkValue !== undefined ? { tenantPkValue } : {}),
+      ...(tenantValues !== undefined ? { tenantValues } : {}),
+    });
+  }
+
+  /**
    * Creates an entity instance from a DB row.
    * Synthetic {field}_bi columns (blind index) never end up on the instance.
    */
@@ -3027,6 +3125,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       }
     }
     captureStoredState(instance, row, this.entityClass);
+    this.captureEnvelopeState(instance, row, meta);
 
     const lazyFields = meta.encryptedFields.filter((ef) => ef.lazy);
     if (lazyFields.length) {
@@ -3129,14 +3228,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
    * (e.g. a legacy recovery_token) — they must not reach instances or JSON.
    */
   private buildDefaultSelect(meta: YdbEntityMetadata): string {
-    return [
-      ...Object.keys(meta.schema),
-      ...getShadowJoinColumns(meta.target as typeof YdbBaseEntity).map(
-        (column) => column.databaseName,
-      ),
-    ]
-      .map(quoteIdentifier)
-      .join(', ');
+    return buildPhysicalDefaultSelect(meta).map(quoteIdentifier).join(', ');
   }
 
   /**
@@ -3938,6 +4030,14 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         `updateBy() on ${this.entityClass.name} requires at least one field in patch`,
       );
     }
+    for (const field of Object.keys(patch)) {
+      if (isReservedEncryptionColumn(field)) {
+        throw new Error(
+          `Reserved encryption column "${field}" cannot be set via updateBy() on ${this.entityClass.name}: ` +
+            `the "_ydb_*" namespace is managed by the ORM.`,
+        );
+      }
+    }
 
     const exec = this.getExecutor(options?.trx);
     const meta = this.getMeta();
@@ -4711,6 +4811,7 @@ export function isSyntheticColumn(
   meta: YdbEntityMetadata,
   key: string,
 ): boolean {
+  if (isReservedEncryptionColumn(key)) return true;
   return (
     key.endsWith(BLIND_INDEX_SUFFIX) &&
     meta.encryptedFields.some(

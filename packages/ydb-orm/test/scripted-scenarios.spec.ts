@@ -20,6 +20,8 @@ import {
   YdbColumn,
   YdbPrimaryColumn,
   YdbBaseEntity,
+  YdbEncrypted,
+  YdbEncryption,
 } from '../src/index.js';
 import { TtlDocumentEntity } from './fixtures/ttl_document/ttl-document.entity.js';
 import { IndexedArticleEntity } from './fixtures/indexed_article/indexed-article.entity.js';
@@ -344,5 +346,46 @@ describe('#109: строгость сценария ловит деградац�
     await expect(db.executor(['SELECT 1'] as any)).rejects.toThrow(
       /\(queue is empty\)/,
     );
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// WS2: schema sync с encryption options создаёт key/job/audit таблицы и
+// nullable envelope-колонки (contract E.4 / M.2)
+// ─────────────────────────────────────────────────────────────────────────────
+
+@YdbEncryption({ mode: 'per-entity' })
+@YdbEntity('fixture_enrolled_entity')
+class EnrolledScenarioEntity extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  id: string;
+
+  @YdbEncrypted({ blindIndex: false })
+  secret: string;
+}
+
+describe('#109: schema sync c encryption schema options', () => {
+  it('creates the enrolled entity and the internal tables exactly once', async () => {
+    const db = createScriptedExecutor();
+    const { driver } = tableServiceDriver([
+      tableNotFoundResponse('fixture_enrolled_entity'),
+      tableNotFoundResponse('ydb_encryption_jobs'),
+      tableNotFoundResponse('ydb_encryption_audit'),
+    ]);
+    const syncer = new YdbSchemaSyncer(driver, db.executor);
+    db.expect(/CREATE TABLE `fixture_enrolled_entity`/).outsideTransaction();
+    db.expect(/CREATE TABLE `ydb_encryption_jobs`/).outsideTransaction();
+    db.expect(/CREATE TABLE `ydb_encryption_audit`/).outsideTransaction();
+
+    await syncer.sync([EnrolledScenarioEntity], {
+      encryption: { mode: 'per-entity', tenantDescriptors: [] },
+    });
+
+    db.assertComplete();
+    const entityDdl = db.calls[0].sql;
+    expect(entityDdl).toContain('`_ydb_enc_scheme` Utf8?');
+    expect(entityDdl).toContain('`_ydb_envelope` Bytes?');
+    expect(db.calls[1].sql).toContain('PRIMARY KEY (`job_id`)');
+    expect(db.calls[2].sql).toContain('PRIMARY KEY (`audit_id`)');
   });
 });

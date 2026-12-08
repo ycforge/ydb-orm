@@ -41,6 +41,16 @@ import {
 } from '../decorators/ttl.decorator.js';
 import { getStrictEntityJoinModel } from '../relations/relation-join-columns.js';
 import type { YdbBaseEntity } from '../entity/base-entity.js';
+import {
+  getEncryptionSyntheticColumns,
+  isEntityEnvelopeEnrolled,
+} from '../persistence/physical-columns.js';
+import {
+  buildEncryptionExpectedSchemas,
+  isEntityEnrolledForSchema,
+  type YdbEncryptionSchemaOptions,
+} from '../encryption/schema/encryption-schema.js';
+import { YdbEncryptionError } from '../encryption/errors.js';
 
 /** Expected secondary index of the table. */
 export interface ExpectedIndex {
@@ -88,6 +98,11 @@ export interface ExpectedTableSchema {
   hasGeneratedColumns?: boolean;
   /** Whether ambiguous rename hints are safe for this table. */
   allowRenameHints?: boolean;
+  /**
+   * Columns declared nullable (`Type?`) in DDL. Physical schema comparison
+   * strips the Optional wrapper, so optionality itself is never a mismatch.
+   */
+  optionalColumns?: string[];
 }
 
 /** Normalized description of an existing table from DescribeTable. */
@@ -234,6 +249,17 @@ for (const [name, typeId] of Object.entries(TTL_NUMERIC_TYPE_IDS)) {
  */
 const NOT_FOUND_ISSUE_RE = /does not exist|not found/i;
 
+/**
+ * Idempotent table ensure for a syncer (contract E.4 / plan AD-5):
+ * describe → create → re-describe on a creation race.
+ */
+export async function ensureTable(
+  syncer: YdbSchemaSyncer,
+  expected: ExpectedTableSchema,
+): Promise<void> {
+  await syncer.ensureTable(expected);
+}
+
 /** TtlSettings Unit enum → YdbTtlUnit (see @YdbTtl). */
 const TTL_UNIT_BY_PROTO: Record<
   ValueSinceUnixEpochModeSettings_Unit,
@@ -260,6 +286,7 @@ const TTL_UNIT_BY_PROTO: Record<
  */
 export function buildExpectedTableSchema(
   meta: YdbEntityMetadata,
+  options?: { enrolled?: boolean },
 ): ExpectedTableSchema {
   const columns: Record<string, YdbPrimitive> = { ...meta.schema };
   for (const ef of meta.encryptedFields) {
@@ -271,6 +298,10 @@ export function buildExpectedTableSchema(
   for (const column of joinModel.shadowColumns) {
     columns[column.databaseName] = column.type;
   }
+
+  const enrolled = options?.enrolled ?? isEntityEnvelopeEnrolled(meta);
+  const envelopeColumns = getEncryptionSyntheticColumns(meta, enrolled);
+  Object.assign(columns, envelopeColumns);
 
   const primaryKey = [...joinModel.physicalPrimaryKeys];
   if (primaryKey.length === 0) {
@@ -327,6 +358,7 @@ export function buildExpectedTableSchema(
           hasGeneratedColumns: true,
         }
       : {}),
+    ...(enrolled ? { optionalColumns: Object.keys(envelopeColumns) } : {}),
   };
   return schema;
 }
@@ -371,6 +403,7 @@ export function buildExpectedJoinTableSchema(
  */
 export function buildExpectedSchemas(
   entities: (new (...args: any[]) => any)[],
+  options?: { encryption?: YdbEncryptionSchemaOptions },
 ): ExpectedTableSchema[] {
   const schemas: ExpectedTableSchema[] = [];
   const seenEntities = new Set<new (...args: any[]) => any>();
@@ -394,11 +427,34 @@ export function buildExpectedSchemas(
     }
     tableOwners.set(meta.tableName, entity);
 
-    schemas.push(buildExpectedTableSchema(meta));
+    const enrolled = options?.encryption
+      ? isEntityEnrolledForSchema(entity, options.encryption.mode)
+      : isEntityEnvelopeEnrolled(meta);
+    schemas.push(buildExpectedTableSchema(meta, { enrolled }));
   }
 
   for (const joinTable of getManyToManyJoinTables([...seenEntities])) {
     schemas.push(buildExpectedJoinTableSchema(joinTable));
+  }
+
+  if (options?.encryption) {
+    const internal = buildEncryptionExpectedSchemas(options.encryption);
+    const existing = new Map(
+      schemas.map((schema) => [schema.tableName, schema]),
+    );
+    for (const schema of internal) {
+      const collision = existing.get(schema.tableName);
+      if (collision) {
+        throw new YdbEncryptionError(
+          'ENCRYPTION_MODE_INVALID',
+          `internal encryption table "${schema.tableName}" collides with an ` +
+            `entity/join table of the same name`,
+          { table: schema.tableName },
+        );
+      }
+      existing.set(schema.tableName, schema);
+      schemas.push(schema);
+    }
   }
 
   return schemas;
@@ -415,8 +471,10 @@ export function generateTtlWithClause(ttl: YdbTtlMetadata): string {
 
 /** Generates the CREATE TABLE DDL. */
 export function generateCreateTableYql(expected: ExpectedTableSchema): string {
+  const optional = new Set(expected.optionalColumns ?? []);
   const columnDefs = Object.entries(expected.columns).map(
-    ([name, type]) => `${quoteIdentifier(name)} ${type}`,
+    ([name, type]) =>
+      `${quoteIdentifier(name)} ${type}${optional.has(name) ? '?' : ''}`,
   );
   const indexDefs = (expected.indexes ?? []).map(
     (idx) =>
@@ -438,9 +496,12 @@ export function generateCreateTableYql(expected: ExpectedTableSchema): string {
 export function generateAddColumnsYql(
   tableName: string,
   columns: [string, YdbPrimitive][],
+  optionalColumns: readonly string[] = [],
 ): string {
+  const optional = new Set(optionalColumns);
   const clauses = columns.map(
-    ([name, type]) => `ADD COLUMN ${quoteIdentifier(name)} ${type}`,
+    ([name, type]) =>
+      `ADD COLUMN ${quoteIdentifier(name)} ${type}${optional.has(name) ? '?' : ''}`,
   );
   return `ALTER TABLE ${quoteIdentifier(tableName)} ${clauses.join(', ')}`;
 }
@@ -625,6 +686,10 @@ function detectLikelyRenames(
   // Blind index/encryption: a synthetic column or the appearance/disappearance
   // of its `_bi` partner means an encryption metadata change.
   if (from.endsWith(BLIND_INDEX_SUFFIX) || to.endsWith(BLIND_INDEX_SUFFIX)) {
+    return [];
+  }
+  // Reserved envelope columns are ORM-managed: never a rename candidate.
+  if (from.startsWith('_ydb_') || to.startsWith('_ydb_')) {
     return [];
   }
   if (
@@ -982,10 +1047,11 @@ export class YdbSchemaSyncer {
    */
   async verify(
     entities: (new (...args: any[]) => any)[],
+    options?: { encryption?: YdbEncryptionSchemaOptions },
   ): Promise<YdbSchemaIssue[]> {
     const issues: YdbSchemaIssue[] = [];
 
-    for (const expected of buildExpectedSchemas(entities)) {
+    for (const expected of buildExpectedSchemas(entities, options)) {
       const existing = await this.describeTable(expected.tableName);
       if (!existing) {
         issues.push({
@@ -1014,8 +1080,11 @@ export class YdbSchemaSyncer {
    *  - type/PK/index-column mismatch — error (immutable in YDB,
    *    a migration is required).
    */
-  async sync(entities: (new (...args: any[]) => any)[]): Promise<void> {
-    const schemas = buildExpectedSchemas(entities);
+  async sync(
+    entities: (new (...args: any[]) => any)[],
+    options?: { encryption?: YdbEncryptionSchemaOptions },
+  ): Promise<void> {
+    const schemas = buildExpectedSchemas(entities, options);
     const descriptions = new Map<string, YdbTableDescription | null>();
     // Bound cold-start concurrency; wait for every RPC before propagating errors.
     for (let start = 0; start < schemas.length; start += 4) {
@@ -1097,6 +1166,7 @@ export class YdbSchemaSyncer {
         const yql = generateAddColumnsYql(
           expected.tableName,
           check.missingColumns,
+          expected.optionalColumns,
         );
         this.logger.log(
           `Adding columns to "${expected.tableName}": ` +
@@ -1161,6 +1231,27 @@ export class YdbSchemaSyncer {
 
   private checkToIssues(check: SchemaCheckResult): YdbSchemaIssue[] {
     return checkToIssues(check);
+  }
+
+  /**
+   * Idempotent single-table ensure (contract E.4 / plan AD-5):
+   * DescribeTable → CREATE when missing; when creation fails because another
+   * replica won the race, re-describe and treat an existing table as success.
+   * No `CREATE TABLE IF NOT EXISTS` assumption.
+   */
+  async ensureTable(expected: ExpectedTableSchema): Promise<void> {
+    const existing = await this.describeTable(expected.tableName);
+    if (existing) return;
+    try {
+      this.logger.log(`Creating table "${expected.tableName}"`);
+      await this.executeDdl(generateCreateTableYql(expected));
+    } catch (error) {
+      const raced = await this.describeTable(expected.tableName).catch(
+        () => null,
+      );
+      if (raced) return;
+      throw error;
+    }
   }
 
   private async executeDdl(yql: string): Promise<void> {

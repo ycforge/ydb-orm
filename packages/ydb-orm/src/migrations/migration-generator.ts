@@ -166,7 +166,13 @@ export function planMigration(
         ([column]) => !renamedTargets.has(column),
       );
       if (autoAdd.length) {
-        up.push(generateAddColumnsYql(schema.tableName, autoAdd));
+        up.push(
+          generateAddColumnsYql(
+            schema.tableName,
+            autoAdd,
+            schema.optionalColumns,
+          ),
+        );
         // down — in reverse order via unshift, so that up/down stay symmetric
         for (const [column] of autoAdd) {
           down.unshift(

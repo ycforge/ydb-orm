@@ -7,7 +7,8 @@ import { assertValidCacheTtl } from '../core/query-cache.js';
 import type { QueryCacheOption } from '../core/query-cache.js';
 import type { YdbPrimitive } from '../core/types.js';
 import { resolveReadProjection } from '../persistence/read-projection.js';
-import { getShadowJoinColumns } from '../relations/relation-join-columns.js';
+import { buildPhysicalDefaultSelect } from '../persistence/physical-columns.js';
+import { isReservedEncryptionColumn } from '../encryption/envelope/columns.js';
 import {
   resolveRetrieveLimit,
   resolveRetrieveOffset,
@@ -468,16 +469,10 @@ export class YdbQueryBuilder<T extends YdbBaseEntity> {
 
     const selectClause = effectiveSelect?.length
       ? effectiveSelect.map(quoteIdentifier).join(', ')
-      : // Default projection — only declared columns (#164) plus shadow FK
-        // columns; SELECT * would also pull columns removed from the metadata.
-        [
-          ...Object.keys(meta.schema),
-          ...getShadowJoinColumns(this.entity).map(
-            (column) => column.databaseName,
-          ),
-        ]
-          .map(quoteIdentifier)
-          .join(', ');
+      : // Default projection — declared columns, shadow FK columns and (for
+        // enrolled entities) the reserved envelope columns. SELECT * would also
+        // pull columns removed from the metadata.
+        buildPhysicalDefaultSelect(meta).map(quoteIdentifier).join(', ');
 
     const sql =
       `SELECT ${selectClause} FROM ${quoteIdentifier(meta.tableName)}` +
@@ -510,6 +505,11 @@ export class YdbQueryBuilder<T extends YdbBaseEntity> {
 
   private validateOrderFields(dbSchema: Record<string, YdbPrimitive>): void {
     for (const { field } of this.orderClauses) {
+      if (isReservedEncryptionColumn(field)) {
+        throw new Error(
+          `Reserved encryption column "${field}" cannot be used in ORDER BY on entity ${this.entity.name}.`,
+        );
+      }
       if (!Object.hasOwn(dbSchema, field)) {
         throw new Error(
           `Unknown field in ORDER BY: "${field}" on entity ` +
@@ -522,6 +522,11 @@ export class YdbQueryBuilder<T extends YdbBaseEntity> {
 
   private validateSelectFields(dbSchema: Record<string, YdbPrimitive>): void {
     for (const field of this.selectColumns ?? []) {
+      if (isReservedEncryptionColumn(field)) {
+        throw new Error(
+          `Reserved encryption column "${field}" cannot be used in select on entity ${this.entity.name}.`,
+        );
+      }
       if (!Object.hasOwn(dbSchema, field)) {
         throw new Error(
           `Unknown field in select: "${field}" on entity ` +

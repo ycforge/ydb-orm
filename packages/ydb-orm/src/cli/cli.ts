@@ -4,11 +4,12 @@ import { loadMigrationsFromDir } from '../migrations/migration-loader.js';
 import { planMigration } from '../migrations/migration-generator.js';
 import {
   YdbSchemaSyncer,
-  buildExpectedJoinTableSchema,
-  buildExpectedTableSchema,
+  buildExpectedSchemas,
   diffSchemas,
 } from '../schema/schema-sync.js';
-import { getManyToManyJoinTables } from '../decorators/relation.decorators.js';
+import { getReferencedTenantDescriptors } from '../encryption/metadata/tenant-metadata.js';
+import type { YdbEncryptionSchemaOptions } from '../encryption/schema/encryption-schema.js';
+import type { YdbCliConfig } from './config.js';
 import { migrationStateExitCode } from '../migrations/migration-check.js';
 import {
   runMigrationVerification,
@@ -27,6 +28,23 @@ import { renderSchemaDiff } from './diff.js';
 import { buildMetadataDump } from './metadata-dump.js';
 import { buildEntityDiagram, writeDiagramFile } from './entity-diagram.js';
 import { CliArgsError, formatError, parseArgs, CliArgs } from './args.js';
+
+/** Encryption schema options from a CLI config, when `encryption` is present. */
+function encryptionSchemaOptions(
+  config: YdbCliConfig,
+): YdbEncryptionSchemaOptions | undefined {
+  if (!config.encryption || !config.entities?.length) return undefined;
+  return {
+    mode: config.encryption.mode,
+    tenantDescriptors: getReferencedTenantDescriptors(config.entities),
+    ...(config.encryption.jobs?.tableName !== undefined
+      ? { jobTableName: config.encryption.jobs.tableName }
+      : {}),
+    ...(config.encryption.audit?.tableName !== undefined
+      ? { auditTableName: config.encryption.audit.tableName }
+      : {}),
+  };
+}
 
 const HELP = `ydb-orm — CLI для миграций и генерации кода
 
@@ -180,13 +198,15 @@ async function runCommand(args: CliArgs): Promise<void> {
     }
     const { driver, executor, close } = await connectCli(config);
     try {
-      const syncer = new YdbSchemaSyncer(driver, executor);
-      const expected = config.entities.map((entity) =>
-        buildExpectedTableSchema(requireEntityMeta(entity)),
-      );
-      for (const joinTable of getManyToManyJoinTables(config.entities)) {
-        expected.push(buildExpectedJoinTableSchema(joinTable));
+      for (const entity of config.entities) {
+        requireEntityMeta(entity);
       }
+      const syncer = new YdbSchemaSyncer(driver, executor);
+      const encryption = encryptionSchemaOptions(config);
+      const expected = buildExpectedSchemas(
+        config.entities,
+        encryption ? { encryption } : undefined,
+      );
       const existing = await Promise.all(
         expected.map((schema) => syncer.describeTable(schema.tableName)),
       );
@@ -231,7 +251,11 @@ async function runCommand(args: CliArgs): Promise<void> {
         requireEntityMeta(entity);
       }
       const syncer = new YdbSchemaSyncer(driver, executor);
-      const issues = await syncer.verify(config.entities);
+      const encryption = encryptionSchemaOptions(config);
+      const issues = await syncer.verify(
+        config.entities,
+        encryption ? { encryption } : undefined,
+      );
       if (issues.length === 0) {
         console.log('Schema OK — no issues found');
       } else {
@@ -258,7 +282,11 @@ async function runCommand(args: CliArgs): Promise<void> {
           '(ydb-orm.config.ts).',
       );
     }
-    const dump = buildMetadataDump(config.entities);
+    const encryption = encryptionSchemaOptions(config);
+    const dump = buildMetadataDump(
+      config.entities,
+      encryption ? { encryption } : undefined,
+    );
     // The command is JSON-only by nature: the single output mode is the whole
     // dump to stdout, deterministic (stable order and structure).
     console.log(JSON.stringify(dump, null, 2));
@@ -275,7 +303,11 @@ async function runCommand(args: CliArgs): Promise<void> {
           '(ydb-orm.config.ts).',
       );
     }
-    const diagram = buildEntityDiagram(config.entities);
+    const encryption = encryptionSchemaOptions(config);
+    const diagram = buildEntityDiagram(
+      config.entities,
+      encryption ? { encryption } : undefined,
+    );
     if (args.output !== undefined) {
       writeDiagramFile(args.output, diagram);
       console.log(`Diagram written: ${args.output}`);
