@@ -1,7 +1,20 @@
 /**
  * Shell-completion generation for the `ydb-orm` binary.
  * Scripts are assembled from strings, without external dependencies.
+ *
+ * Command and flag lists live in `command-catalog.ts`, so `--help` and
+ * `completion <shell>` cannot drift from the dispatch table (contract L.6).
  */
+
+import {
+  COMPLETION_FLAG_NAMES,
+  ENCRYPTION_COMMANDS,
+  LEGACY_COMMAND_FLAGS,
+  encryptionCommandFlags,
+  getCliFlag,
+  isEncryptionOnlyFlag,
+} from './command-catalog.js';
+import type { CliFlagDescriptor } from './command-catalog.js';
 
 /** CLI command with a description (used in completion scripts). */
 interface CliCommand {
@@ -9,8 +22,8 @@ interface CliCommand {
   description: string;
 }
 
-/** All CLI commands participating in completion. */
-export const CLI_COMMANDS: CliCommand[] = [
+/** Non-encryption CLI commands participating in completion. */
+const BASE_COMMANDS: readonly CliCommand[] = [
   { name: 'migration:create', description: 'Create an empty migration' },
   {
     name: 'migration:generate',
@@ -42,16 +55,55 @@ export const CLI_COMMANDS: CliCommand[] = [
   { name: 'completion', description: 'Print shell completion script' },
 ];
 
-/** Flags the CLI parses (see parseArgs in args.ts). */
-export const CLI_FLAGS = [
+/** All CLI commands participating in completion (base + encryption). */
+export const CLI_COMMANDS: readonly CliCommand[] = [
+  ...BASE_COMMANDS,
+  ...ENCRYPTION_COMMANDS.map((command) => ({
+    name: command.name,
+    description: command.summary,
+  })),
+];
+
+/** Flags the CLI parses (see CLI_FLAG_SPECS in command-catalog.ts). */
+export const CLI_FLAGS: readonly string[] = COMPLETION_FLAG_NAMES;
+
+/** Legacy command names, used to condition fish flag registrations. */
+const LEGACY_COMMAND_NAMES: readonly string[] = BASE_COMMANDS.map(
+  (command) => command.name,
+);
+
+/**
+ * Flags accepted by legacy commands but not by encryption commands
+ * (`--config`/`--output`/`--json`/help are shared and stay unconditional).
+ */
+const SHARED_FLAG_NAMES = new Set([
   '--config',
-  '--dir',
   '--output',
   '--json',
-  '--as-applied',
-  '--as-reverted',
   '--verbose',
-];
+  '--help',
+  '-h',
+]);
+const LEGACY_ONLY_FLAGS = LEGACY_COMMAND_FLAGS.filter(
+  (flag) => !SHARED_FLAG_NAMES.has(flag),
+);
+const LEGACY_ONLY_FLAG_SET = new Set<string>(LEGACY_ONLY_FLAGS);
+
+/** Flags offered after an encryption command (no legacy-only flags). */
+const ENCRYPTION_FLAG_WORDS = CLI_FLAGS.filter(
+  (flag) => !LEGACY_ONLY_FLAG_SET.has(flag),
+).join(' ');
+
+/** Value flags consume the next token when resolving the command position. */
+const VALUE_FLAG_NAMES: readonly string[] = CLI_FLAGS.filter(
+  (name) => getCliFlag(name)?.kind === 'value',
+);
+
+/** fish condition: the resolved command is an encryption command. */
+const FISH_ENCRYPTION_CONDITION = '__fish_ydb_orm_uses_encryption_command';
+
+/** fish condition: the resolved command is a legacy command. */
+const FISH_LEGACY_CONDITION = '__fish_ydb_orm_uses_legacy_command';
 
 /** Supported shells. */
 export const COMPLETION_SHELLS = ['bash', 'zsh', 'fish'] as const;
@@ -67,11 +119,77 @@ function commandNames(): string {
   return CLI_COMMANDS.map((c) => c.name).join(' ');
 }
 
+/** Shell-safe single-quoted token. */
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * Escapes a command name for a zsh `_describe` candidate (`name:description`).
+ * Without escaping, `encryption:init` is split at its first colon and the
+ * completion offers only `encryption`.
+ */
+function zshDescribeName(name: string): string {
+  return name.replace(/\\/g, '\\\\').replace(/:/g, '\\:');
+}
+
+/** Path flag names completed from the filesystem. */
+const FILE_FLAGS = new Set(['--config', '--output', '--tenants-file']);
+const DIRECTORY_FLAGS = new Set(['--dir']);
+
 /** Bash completion script. */
 function renderBash(): string {
   return `# bash completion for ydb-orm
+# Splits a raw command line into words respecting quotes and backslash
+# escapes. The line is never evaluated or expanded; quotes are removed and
+# "a b" / a\\ b stay one word.
+__ydb_orm_line_words() {
+  local line="$1"
+  local word="" quote="" char i len
+  len=\${#line}
+  i=0
+  while [[ $i -lt $len ]]; do
+    char="\${line:i:1}"
+    if [[ -n "$quote" ]]; then
+      if [[ "$quote" == "'" ]]; then
+        if [[ "$char" == "'" ]]; then
+          quote=""
+        else
+          word+="$char"
+        fi
+      else
+        if [[ "$char" == '"' ]]; then
+          quote=""
+        elif [[ "$char" == '\\' ]]; then
+          i=$((i + 1))
+          word+="\${line:i:1}"
+        else
+          word+="$char"
+        fi
+      fi
+    else
+      if [[ "$char" == "'" || "$char" == '"' ]]; then
+        quote="$char"
+      elif [[ "$char" == '\\' ]]; then
+        i=$((i + 1))
+        word+="\${line:i:1}"
+      elif [[ "$char" == [[:space:]] ]]; then
+        if [[ -n "$word" ]]; then
+          printf '%s\\n' "$word"
+          word=""
+        fi
+      else
+        word+="$char"
+      fi
+    fi
+    i=$((i + 1))
+  done
+  if [[ -n "$word" ]]; then
+    printf '%s\\n' "$word"
+  fi
+}
 _ydb_orm() {
-  local cur prev
+  local cur prev cmd i word line count
   COMPREPLY=()
   cur="\${COMP_WORDS[COMP_CWORD]}"
   prev="\${COMP_WORDS[COMP_CWORD-1]}"
@@ -81,9 +199,49 @@ _ydb_orm() {
     return 0
   fi
 
+  # Resolve the command from the raw line, not COMP_WORDS: Bash splits the
+  # latter on COMP_WORDBREAKS, so encryption:init and --config=x arrive
+  # as multiple tokens. Skip leading options and their values.
+  cmd=""
+  line="\${COMP_LINE:0:\${COMP_POINT}}"
+  if [[ -n "\${line}" ]]; then
+    local -a line_words=()
+    local token
+    while IFS= read -r token; do
+      line_words+=("\${token}")
+    done < <(__ydb_orm_line_words "\${line}")
+    count=\${#line_words[@]}
+    if [[ "\${line}" != *[[:space:]] && \${count} -gt 0 ]]; then
+      count=$((count - 1))
+    fi
+    i=1
+    while [[ \${i} -lt \${count} ]]; do
+      word="\${line_words[i]}"
+      if [[ "\${word}" != -* ]]; then
+        cmd="\${word}"
+        break
+      fi
+      case "\${word}" in
+        --*=*)
+          i=$((i + 1))
+          ;;
+        ${VALUE_FLAG_NAMES.join('|')})
+          i=$((i + 2))
+          ;;
+        *)
+          i=$((i + 1))
+          ;;
+      esac
+    done
+  fi
+
   case "\${prev}" in
-    --config|--dir)
+    ${[...FILE_FLAGS].join('|')})
       COMPREPLY=( $(compgen -f -- "\${cur}") )
+      return 0
+      ;;
+    ${[...DIRECTORY_FLAGS].join('|')})
+      COMPREPLY=( $(compgen -d -- "\${cur}") )
       return 0
       ;;
     completion)
@@ -93,7 +251,12 @@ _ydb_orm() {
   esac
 
   if [[ "\${cur}" == -* ]]; then
-    COMPREPLY=( $(compgen -W "${CLI_FLAGS.join(' ')}" -- "\${cur}") )
+    # Encryption-only flags are parse errors on legacy commands (args.ts).
+    if [[ "\${cmd}" == encryption:* ]]; then
+      COMPREPLY=( $(compgen -W "${ENCRYPTION_FLAG_WORDS}" -- "\${cur}") )
+    else
+      COMPREPLY=( $(compgen -W "${LEGACY_COMMAND_FLAGS.join(' ')}" -- "\${cur}") )
+    fi
   fi
   return 0
 }
@@ -101,10 +264,37 @@ complete -F _ydb_orm ydb-orm
 `;
 }
 
+/** One zsh `_arguments` entry for a flag. */
+function zshFlagArg(flag: CliFlagDescriptor): string {
+  const description = flag.description.replace(/'/g, `'\\''`);
+  if (flag.kind === 'boolean') {
+    return `'${flag.name}[${description}]'`;
+  }
+  let action = `:${flag.valueName ?? 'value'}:`;
+  if (flag.pathKind === 'file') action = ':file:_files';
+  if (flag.pathKind === 'directory') action = ':directory:_files -/';
+  return `'${flag.name}[${description}]${action}'`;
+}
+
+/** `_arguments` block for one command. */
+function zshCommandArgs(flagNames: readonly string[]): string {
+  const entries = flagNames
+    .map((name) => getCliFlag(name))
+    .filter((flag): flag is CliFlagDescriptor => flag !== undefined)
+    .map((flag) => `            ${zshFlagArg(flag)}`);
+  return entries.join(' \\\n');
+}
+
 /** Zsh completion script. */
 function renderZsh(): string {
   const commands = CLI_COMMANDS.map(
-    (c) => `    '${c.name}:${c.description}'`,
+    (c) => `    ${shellQuote(`${zshDescribeName(c.name)}:${c.description}`)}`,
+  ).join('\n');
+  const commandCases = ENCRYPTION_COMMANDS.map(
+    (command) => `        ${shellQuote(command.name)})
+          _arguments \\
+${zshCommandArgs(encryptionCommandFlags(command))}
+          ;;`,
   ).join('\n');
   return `#compdef ydb-orm
 # zsh completion for ydb-orm
@@ -128,15 +318,10 @@ ${commands}
         completion)
           _values 'shell' ${COMPLETION_SHELLS.join(' ')}
           ;;
+${commandCases}
         *)
           _arguments \\
-            '--config[Path to CLI config]:file:_files' \\
-            '--dir[Migrations/entities directory]:directory:_files -/' \\
-            '--output[Output file for entity:diagram]:file:_files' \\
-            '--json[JSON output]' \\
-            '--as-applied[Repair: mark migration as applied]' \\
-            '--as-reverted[Repair: remove bookkeeping record]' \\
-            '--verbose[Full error stack and cause chain]'
+${zshCommandArgs(['--config', '--dir', '--output', '--json', '--as-applied', '--as-reverted', '--verbose', '--help', '-h'])}
           ;;
       esac
       ;;
@@ -159,10 +344,40 @@ function renderFish(): string {
     '  return 1',
     'end',
     '',
+    '# The command position, skipping leading options and their values.',
+    'function __fish_ydb_orm_command',
+    '  set -l tokens (commandline -opc)',
+    '  set -l i 2',
+    '  while test $i -le (count $tokens)',
+    '    set -l word $tokens[$i]',
+    "    if not string match -q -- '-*' $word",
+    '      echo $word',
+    '      return 0',
+    '    end',
+    `    if contains -- $word ${VALUE_FLAG_NAMES.join(' ')}`,
+    '      set i (math $i + 2)',
+    '    else',
+    '      set i (math $i + 1)',
+    '    end',
+    '  end',
+    '  return 1',
+    'end',
+    '',
+    'function __fish_ydb_orm_uses_encryption_command',
+    '  set -l cmd (__fish_ydb_orm_command)',
+    '  test (count $cmd) -gt 0; and contains -- $cmd ' +
+      ENCRYPTION_COMMANDS.map((command) => command.name).join(' '),
+    'end',
+    '',
+    'function __fish_ydb_orm_uses_legacy_command',
+    '  set -l cmd (__fish_ydb_orm_command)',
+    `  test (count $cmd) -gt 0; and contains -- $cmd ${LEGACY_COMMAND_NAMES.join(' ')}`,
+    'end',
+    '',
   );
   for (const c of CLI_COMMANDS) {
     lines.push(
-      `complete -c ydb-orm -n '__fish_ydb_orm_needs_command' -a '${c.name}' -d '${c.description}'`,
+      `complete -c ydb-orm -n '__fish_ydb_orm_needs_command' -a ${shellQuote(c.name)} -d ${shellQuote(c.description)}`,
     );
   }
   lines.push('');
@@ -170,15 +385,27 @@ function renderFish(): string {
     `complete -c ydb-orm -n '__fish_seen_subcommand_from completion' -a '${COMPLETION_SHELLS.join(' ')}'`,
   );
   lines.push('');
-  lines.push(
-    "complete -c ydb-orm -l config -r -F -d 'Path to CLI config'",
-    "complete -c ydb-orm -l dir -r -F -d 'Migrations/entities directory'",
-    "complete -c ydb-orm -l output -r -F -d 'Output file for entity:diagram'",
-    "complete -c ydb-orm -l json -d 'JSON output'",
-    "complete -c ydb-orm -l as-applied -d 'Repair: mark migration as applied'",
-    "complete -c ydb-orm -l as-reverted -d 'Repair: remove bookkeeping record'",
-    "complete -c ydb-orm -l verbose -d 'Full error stack and cause chain'",
-  );
+  for (const name of CLI_FLAGS) {
+    const flag = getCliFlag(name);
+    if (!flag) continue;
+    const takesValue = flag.kind === 'value' ? ' -r' : '';
+    const fileHint =
+      flag.pathKind === 'file' || flag.pathKind === 'directory' ? ' -F' : '';
+    const option = name.startsWith('--')
+      ? `-l ${name.slice(2)}`
+      : `-s ${name.slice(1)}`;
+    // Encryption-only candidates are parse errors after a legacy command;
+    // legacy-only ones are errors on encryption commands. Shared flags stay
+    // unconditional.
+    const condition = isEncryptionOnlyFlag(name)
+      ? ` -n '${FISH_ENCRYPTION_CONDITION}'`
+      : LEGACY_ONLY_FLAG_SET.has(name)
+        ? ` -n '${FISH_LEGACY_CONDITION}'`
+        : '';
+    lines.push(
+      `complete -c ydb-orm ${option}${takesValue}${fileHint}${condition} -d ${shellQuote(flag.description)}`,
+    );
+  }
   return lines.join('\n') + '\n';
 }
 
