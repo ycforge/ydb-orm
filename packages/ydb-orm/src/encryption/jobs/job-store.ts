@@ -10,12 +10,8 @@ import {
   DEFAULT_ENCRYPTION_JOB_LEASE_MS,
   DEFAULT_ENCRYPTION_JOB_TABLE,
 } from '../config/ydb-encryption-options.js';
-import {
-  YdbEncryptionError,
-  ENCRYPTION_ERROR_CODES,
-  isYdbEncryptionError,
-} from '../errors.js';
-import type { YdbCryptoProviderErrorCode } from '../providers/provider-errors.js';
+import { YdbEncryptionError, isYdbEncryptionError } from '../errors.js';
+import { ENCRYPTION_KNOWN_ERROR_CODES } from '../error-codes.js';
 import type { YdbEncryptionMode } from '../config/ydb-encryption-options.js';
 import {
   canonicalJson,
@@ -138,9 +134,6 @@ const JOB_COLUMN_TYPES: Record<JobColumn, 'Utf8' | 'Timestamp' | 'Int64'> = {
 /** Maximum stored length of a sanitized job error message (contract E.2). */
 export const MAX_JOB_ERROR_MESSAGE_LENGTH = 500;
 
-/** Maximum stored length of a sanitized job error code. */
-export const MAX_JOB_ERROR_CODE_LENGTH = 128;
-
 /**
  * Fail-safe bucket for errors that are not part of the structured taxonomy:
  * their message is never persisted (it may contain plaintext or key bytes).
@@ -149,21 +142,12 @@ export const UNKNOWN_JOB_ERROR_CODE = 'ENCRYPTION_JOB_STATE_INVALID';
 export const UNKNOWN_JOB_ERROR_MESSAGE =
   'job failed with an unrecognized error';
 
-/** Provider codes allowed in `error_code` (contract A.8). */
-const PROVIDER_ERROR_CODES: readonly YdbCryptoProviderErrorCode[] = [
-  'CRYPTO_AUTHENTICATION_FAILED',
-  'CRYPTO_KEY_NOT_FOUND',
-  'CRYPTO_KEY_DISABLED',
-  'CRYPTO_INVALID_KEY_REFERENCE',
-  'CRYPTO_PROVIDER_UNAVAILABLE',
-  'CRYPTO_UNSUPPORTED_OPERATION',
-];
-
-/** Every code that may be persisted in `error_code` (contract E.2 / N.1). */
-export const JOB_ERROR_CODES: ReadonlySet<string> = new Set<string>([
-  ...ENCRYPTION_ERROR_CODES,
-  ...PROVIDER_ERROR_CODES,
-]);
+/**
+ * Every code that may be persisted in `error_code` (contract E.2 / N.1).
+ * Exact membership from the shared taxonomy — never a prefix match.
+ */
+export const JOB_ERROR_CODES: ReadonlySet<string> =
+  ENCRYPTION_KNOWN_ERROR_CODES;
 
 /** Decoded job row. All key/version values stay exact strings. */
 export interface YdbEncryptionJobRow {
@@ -590,79 +574,35 @@ function sanitizeText(value: string, maxLength: number): string {
     : flattened;
 }
 
-/** Only these public-metadata keys may be echoed into `error_message`. */
-const SAFE_CONTEXT_KEYS: ReadonlySet<string> = new Set([
-  'jobId',
-  'tenant',
-  'tenantName',
-  'keyspace',
-  'table',
-  'tableName',
-  'entityName',
-  'tekId',
-  'tekVersion',
-  'eekId',
-  'eekVersion',
-  'providerId',
-  'mekId',
-  'mekVersion',
-  'keyFormatId',
-  'issues',
-  'attempt',
-  'field',
-]);
-
-/** Context values that are safe to echo: short public identifiers only. */
-const SAFE_CONTEXT_VALUE = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$/;
-
-function collectSafeContext(
-  raw: unknown,
-): Record<string, string | number | boolean> | undefined {
-  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
-    return undefined;
-  }
-  const context: Record<string, string | number | boolean> = {};
-  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
-    if (!SAFE_CONTEXT_KEYS.has(key)) continue;
-    if (typeof value === 'string') {
-      if (!SAFE_CONTEXT_VALUE.test(value)) continue;
-      context[key] = value;
-    } else if (
-      typeof value === 'number' &&
-      Number.isFinite(value) &&
-      Number.isSafeInteger(value)
-    ) {
-      context[key] = value;
-    } else if (typeof value === 'boolean') {
-      context[key] = value;
-    }
-  }
-  return Object.keys(context).length > 0 ? context : undefined;
+/**
+ * Trusted diagnostic identifiers. They are sourced from the job row the ORM
+ * itself owns — never from a thrown error, whose context may be attacker- or
+ * provider-controlled.
+ */
+export interface YdbJobErrorMetadata {
+  jobId?: string;
+  kind?: string;
+  keyspace?: string;
+  tableName?: string;
 }
 
+/** Identifier shape accepted from job metadata (short public identifiers). */
+const SAFE_METADATA_VALUE = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$/;
+
 /**
- * Finds the nearest structured (taxonomy) error in the `cause` chain. Raw
- * messages of arbitrary errors are never considered: only `code` and the
- * allowlisted public `context` survive.
+ * Finds the nearest exact taxonomy code in the `cause` chain. Nothing else
+ * from the error is read: messages and context are never trusted.
  */
-function findStructuredJobError(
-  error: unknown,
-):
-  | { code: string; context?: Record<string, string | number | boolean> }
-  | undefined {
+function findErrorCode(error: unknown): string | undefined {
   let current: unknown = error;
   for (let depth = 0; depth < 5; depth += 1) {
     const candidate = current as
-      { code?: unknown; context?: unknown; cause?: unknown } | undefined;
+      { code?: unknown; cause?: unknown } | undefined;
     if (
       typeof candidate?.code === 'string' &&
       JOB_ERROR_CODES.has(candidate.code)
     ) {
-      const context = collectSafeContext(candidate.context);
-      return {
-        code: candidate.code,
-        ...(context !== undefined ? { context } : {}),
-      };
+      return candidate.code;
     }
     const cause = candidate?.cause;
     if (cause === undefined || cause === null || cause === current) break;
@@ -674,28 +614,31 @@ function findStructuredJobError(
 /**
  * Builds the persisted error code/message pair (contract E.2).
  *
- * Only allowlisted taxonomy codes survive; the message is rebuilt from the
- * code plus allowlisted public context — never from `error.message`, which can
- * carry plaintext or key material. Anything unrecognized collapses to a fixed
- * fallback pair.
+ * The code must be an exact taxonomy member; the message is the code plus
+ * trusted job metadata. `error.message` and `error.context` are never used:
+ * an external error cannot persist plaintext, key bytes or token-shaped text.
+ * Anything unrecognized collapses to a fixed fallback pair.
  */
-export function sanitizeJobError(error: unknown): YdbJobSanitizedError {
-  const structured = findStructuredJobError(error);
-  if (structured === undefined) {
+export function sanitizeJobError(
+  error: unknown,
+  metadata?: YdbJobErrorMetadata,
+): YdbJobSanitizedError {
+  const code = findErrorCode(error);
+  if (code === undefined) {
     return {
       code: UNKNOWN_JOB_ERROR_CODE,
       message: UNKNOWN_JOB_ERROR_MESSAGE,
     };
   }
-  const parts = Object.entries(structured.context ?? {}).map(
-    ([key, value]) => `${key}=${String(value)}`,
-  );
-  const message =
-    parts.length > 0
-      ? `${structured.code}: ${parts.join(' ')}`
-      : structured.code;
+  const parts: string[] = [];
+  for (const [key, value] of Object.entries(metadata ?? {})) {
+    if (typeof value === 'string' && SAFE_METADATA_VALUE.test(value)) {
+      parts.push(`${key}=${value}`);
+    }
+  }
+  const message = parts.length > 0 ? `${code}: ${parts.join(' ')}` : code;
   return {
-    code: structured.code,
+    code,
     message: sanitizeText(message, MAX_JOB_ERROR_MESSAGE_LENGTH),
   };
 }
@@ -1411,7 +1354,9 @@ export class YdbJobStore {
     error: unknown;
     signal?: AbortSignal;
   }): Promise<void> {
-    const sanitized = sanitizeJobError(input.error);
+    const sanitized = sanitizeJobError(input.error, {
+      jobId: input.jobId,
+    });
     const now = this.now();
     await this.runTransaction(async (trx) => {
       const sql =
@@ -1469,13 +1414,14 @@ export class YdbJobStore {
     const now = this.now();
     const epoch = new Date(0);
     return this.runTransaction(async (trx) => {
-      // Spec §22.3 / AD-7: expiry is reset to epoch zero (not NULL) while the
-      // fencing token survives, so a restored row is visibly "expired at 0".
+      // Spec §22.3 / AD-7: every restored row gets epoch-zero expiry while the
+      // fencing token survives. Ownerless rows with NULL expiry (never leased
+      // before the restore) are reset too; already-reset rows are skipped.
       const sql =
         `UPDATE ${this.table()} SET lease_owner = NULL, ` +
         `lease_expires_at = $lease_expires_at, updated_at = $updated_at ` +
-        `WHERE lease_owner IS NOT NULL OR lease_expires_at > $epoch ` +
-        `RETURNING job_id`;
+        `WHERE lease_owner IS NOT NULL OR lease_expires_at IS NULL ` +
+        `OR lease_expires_at > $epoch RETURNING job_id`;
       const query = trx([sql] as unknown as TemplateStringsArray);
       query.parameter('lease_expires_at', mapToYdb('Timestamp', epoch));
       query.parameter('epoch', mapToYdb('Timestamp', epoch));

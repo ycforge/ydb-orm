@@ -6,7 +6,11 @@ import {
   buildJobDedupeKey,
   sanitizeJobError,
 } from '../src/encryption/jobs/job-store.js';
-import { YdbAuditStore } from '../src/encryption/keys/audit-store.js';
+import {
+  YdbAuditStore,
+  buildAuditDetails,
+  checkpointFingerprint,
+} from '../src/encryption/keys/audit-store.js';
 import { YdbJobRunner } from '../src/encryption/jobs/job-runner.js';
 import type {
   YdbJobRunHandler,
@@ -474,45 +478,54 @@ describe('YdbJobStore state machine', () => {
     expect(update.sql).toContain('lease_owner = NULL');
   });
 
-  it('keeps an allowlisted code and rebuilds the message from safe context', () => {
+  it('keeps an allowlisted code and rebuilds the message from trusted job metadata', () => {
     const sanitized = sanitizeJobError(
       new YdbEncryptionError(
         'ENCRYPTION_JOB_LEASE_LOST',
         'job "job-1" lease/fencing token is no longer valid',
         { jobId: 'job-1' },
       ),
+      { jobId: 'job-1', kind: 'rotateTek' },
     );
     expect(sanitized).toEqual({
       code: 'ENCRYPTION_JOB_LEASE_LOST',
-      message: 'ENCRYPTION_JOB_LEASE_LOST: jobId=job-1',
+      message: 'ENCRYPTION_JOB_LEASE_LOST: jobId=job-1 kind=rotateTek',
     });
   });
 
-  it('drops unsafe context values and non-taxonomy codes from the cause chain', () => {
-    const wrapped = new Error('Transaction failed.', {
-      cause: Object.assign(new Error('plaintext super-secret-value'), {
-        code: 'not-a-taxonomy-code',
-        context: { jobId: 'job-1' },
-      }),
+  it('drops unsafe job metadata instead of persisting it', () => {
+    const sanitized = sanitizeJobError(
+      new YdbEncryptionError('ENCRYPTION_KEY_NOT_FOUND', 'not found'),
+      { jobId: 'tok_live secret/value' },
+    );
+    expect(sanitized).toEqual({
+      code: 'ENCRYPTION_KEY_NOT_FOUND',
+      message: 'ENCRYPTION_KEY_NOT_FOUND',
     });
-    expect(sanitizeJobError(wrapped)).toEqual({
-      code: 'ENCRYPTION_JOB_STATE_INVALID',
-      message: 'job failed with an unrecognized error',
-    });
+  });
 
-    const structured = Object.assign(new Error('boom'), {
+  it('never copies external error context or messages into the record', () => {
+    const external = Object.assign(new Error('plaintext super-secret-value'), {
       code: 'CRYPTO_PROVIDER_UNAVAILABLE',
       context: {
         providerId: 'acme.mek:v1',
-        field: 'secret',
-        plaintext: 'super-secret-value 123',
+        tekId: 'tok_live_51H8xQ4eZv9Kp2mN7rT3',
         wrapped: 'AAECAwQFBgcICQ==',
       },
     });
-    expect(sanitizeJobError(structured)).toEqual({
+    // External context is untrusted: only the exact code survives.
+    expect(sanitizeJobError(external)).toEqual({
       code: 'CRYPTO_PROVIDER_UNAVAILABLE',
-      message:
-        'CRYPTO_PROVIDER_UNAVAILABLE: providerId=acme.mek:v1 field=secret',
+      message: 'CRYPTO_PROVIDER_UNAVAILABLE',
+    });
+
+    const spoofed = Object.assign(new Error('x'), {
+      code: 'not-a-taxonomy-code',
+      context: { jobId: 'job-1' },
+    });
+    expect(sanitizeJobError(spoofed, { jobId: 'job-1' })).toEqual({
+      code: 'ENCRYPTION_JOB_STATE_INVALID',
+      message: 'job failed with an unrecognized error',
     });
   });
 
@@ -1354,18 +1367,33 @@ describe('append-only audit (contract E.3)', () => {
     expect(db.calls).toHaveLength(0);
   });
 
-  it('rejects an error code that is not part of the taxonomy', async () => {
+  it('rejects a code that only looks like a taxonomy code', async () => {
     const db = createScriptedExecutor();
     const audit = new YdbAuditStore({ executor: db.executor });
+    // Matches the shape of a real code but is not an exact taxonomy member.
     await expect(
       audit.append({
         operation: 'job.failed',
         jobId: 'job-1',
         actor: 'job:job-1',
-        errorCode: 'super-secret-value',
+        errorCode: 'ENCRYPTION_NOT_A_REAL_CODE',
       }),
     ).rejects.toMatchObject({ code: 'ENCRYPTION_JOB_STATE_INVALID' });
     expect(db.calls).toHaveLength(0);
+  });
+
+  it('stores a bounded fingerprint instead of the completion checkpoint', () => {
+    const longCheckpoint = `["pk:v1",[["id","Utf8","${'x'.repeat(5000)}"]]]`;
+    expect(
+      buildAuditDetails({
+        operation: 'job.completed',
+        jobId: 'job-1',
+        actor: 'job:job-1',
+        checkpoint: longCheckpoint,
+      }),
+    ).toBe(
+      `{"checkpointFingerprint":"${checkpointFingerprint(longCheckpoint)}"}`,
+    );
   });
 
   it('builds details only from the allowlisted event fields', async () => {
@@ -1399,7 +1427,7 @@ describe('append-only audit (contract E.3)', () => {
 
     db.assertComplete();
     expect(db.calls.map((call) => value(call.params.details))).toEqual([
-      `{"checkpoint":${JSON.stringify(CHECKPOINT)}}`,
+      `{"checkpointFingerprint":"${checkpointFingerprint(CHECKPOINT)}"}`,
       '{"errorCode":"ENCRYPTION_JOB_LEASE_LOST"}',
       '{"resetJobs":2}',
     ]);

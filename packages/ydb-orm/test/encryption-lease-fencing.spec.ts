@@ -470,7 +470,7 @@ describe('restore-time lease reset (spec §22.3, contract I.2)', () => {
     // The fencing token is the restore evidence: it must survive untouched.
     expect(setPart).not.toContain('fencing_token');
     expect(update.sql).toContain(
-      'WHERE lease_owner IS NOT NULL OR lease_expires_at > $epoch',
+      'WHERE lease_owner IS NOT NULL OR lease_expires_at IS NULL OR lease_expires_at > $epoch',
     );
   });
 

@@ -1,8 +1,10 @@
+import { createHash } from 'node:crypto';
 import { v4 as uuidv4 } from 'uuid';
 import type { YdbExecutor, YdbQuery } from '../../core/interfaces.js';
 import { mapToYdb } from '../../core/mapper.js';
 import { quoteIdentifier } from '../../core/sql-utils.js';
 import { YdbEncryptionError } from '../errors.js';
+import { isKnownEncryptionErrorCode } from '../error-codes.js';
 import {
   canonicalJson,
   parseCanonicalJson,
@@ -68,8 +70,15 @@ export interface YdbAuditStoreDeps {
 
 const OPERATION_PATTERN = /^[a-z][a-z0-9]*(?:[.-][a-z0-9]+)*$/;
 const JOB_KIND_PATTERN = /^[A-Za-z][A-Za-z0-9]{0,63}$/;
-const ERROR_CODE_PATTERN = /^(?:ENCRYPTION|CRYPTO)_[A-Z0-9_]{1,96}$/;
 const INT64_MAX = 9223372036854775807n;
+
+/** Bounded fingerprint of a completion checkpoint (never the full value). */
+export function checkpointFingerprint(checkpoint: string): string {
+  return createHash('sha256')
+    .update(checkpoint, 'utf8')
+    .digest('hex')
+    .slice(0, 16);
+}
 
 const EVENT_KEYS: Record<YdbAuditEvent['operation'], readonly string[]> = {
   'job.created': [
@@ -146,8 +155,12 @@ export function buildAuditDetails(event: YdbAuditEvent): string | null {
     }
     case 'job.completed':
       if (event.checkpoint === undefined) return null;
+      // Bounded fingerprint only: a large checkpoint must never make the
+      // completion transaction fail (and the full tuple is job-table state).
       return canonicalJson({
-        checkpoint: requireCheckpoint(event.checkpoint),
+        checkpointFingerprint: checkpointFingerprint(
+          requireCheckpoint(event.checkpoint),
+        ),
       });
     case 'job.failed':
       return canonicalJson({
@@ -178,14 +191,11 @@ function requireCheckpoint(checkpoint: string): string {
   ) {
     return fail('audit checkpoint must be a canonical pk:v1 tuple');
   }
-  if (checkpoint.length > 4096) {
-    return fail('audit checkpoint exceeds 4096 characters');
-  }
   return checkpoint;
 }
 
 function requireErrorCode(code: string): string {
-  if (typeof code !== 'string' || !ERROR_CODE_PATTERN.test(code)) {
+  if (!isKnownEncryptionErrorCode(code)) {
     return fail('audit errorCode must be a taxonomy error code');
   }
   return code;
