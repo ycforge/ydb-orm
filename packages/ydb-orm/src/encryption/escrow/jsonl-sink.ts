@@ -1305,16 +1305,14 @@ async function publishOwnerFile(
 }
 
 /**
- * Removes a legacy empty marker under the recovery lock, after re-reading it.
- *
- * Serialization matters: a concurrent publisher may complete a valid marker
- * between an initial read and this recovery. Taking the lock and re-reading
- * ensures only a still-empty marker is removed; a valid claim is never unlinked.
+ * Serializes every mutating ownership operation (exclusive creation,
+ * zero-length recovery, marker publication and failure cleanup) for one export
+ * path. A held lock fails closed instead of racing a concurrent attempt.
  */
-async function clearEmptyOwnerMarker(
+async function withOwnerLock<T>(
   path: string,
-  jobId: string,
-): Promise<void> {
+  fn: () => Promise<T>,
+): Promise<T> {
   const lockPath = recoveryFilePath(path);
   let lock: FileHandle;
   try {
@@ -1323,53 +1321,102 @@ async function clearEmptyOwnerMarker(
     if ((error as { code?: unknown } | undefined)?.code === 'EEXIST') {
       return fail(
         'ENCRYPTION_ESCROW_WRITE_FAILED',
-        'escrow export ownership recovery is already in progress',
+        'escrow export ownership operation is already in progress',
         { path },
       );
     }
     return fail(
       'ENCRYPTION_ESCROW_WRITE_FAILED',
-      `escrow export ownership recovery could not start: ${describeError(error)}`,
+      `escrow export ownership operation could not start: ${describeError(error)}`,
       { path },
     );
   }
   try {
-    const state = await readOwnerState(path);
-    if (state.kind === 'owned') {
-      if (state.record.jobId !== jobId) {
-        return fail(
-          'ENCRYPTION_ESCROW_WRITE_FAILED',
-          'escrow export is owned by another job',
-          { path },
-        );
-      }
-      return;
-    }
-    if (state.kind === 'invalid') {
-      return fail(
-        'ENCRYPTION_ESCROW_WRITE_FAILED',
-        'escrow export ownership marker is invalid',
-        { path },
-      );
-    }
-    if (state.kind === 'none') return;
-    // Still empty under the lock: only this attempt can publish now.
-    await unlinkIfPresent(ownerFilePath(path));
+    return await fn();
   } finally {
     await lock.close().catch(() => undefined);
     await unlinkIfPresent(lockPath);
   }
 }
 
-/** Publishes ownership for an export that already exists (create or resume). */
-async function ensureOwnerPublished(
+/** Removes a legacy empty marker; the caller holds the per-path lock. */
+async function clearEmptyOwnerMarkerLocked(
   path: string,
   jobId: string,
 ): Promise<void> {
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    const state = await readOwnerState(path);
-    if (state.kind === 'owned') {
-      if (state.record.jobId !== jobId) {
+  const state = await readOwnerState(path);
+  if (state.kind === 'owned') {
+    if (state.record.jobId !== jobId) {
+      return fail(
+        'ENCRYPTION_ESCROW_WRITE_FAILED',
+        'escrow export is owned by another job',
+        { path },
+      );
+    }
+    return;
+  }
+  if (state.kind === 'invalid') {
+    return fail(
+      'ENCRYPTION_ESCROW_WRITE_FAILED',
+      'escrow export ownership marker is invalid',
+      { path },
+    );
+  }
+  if (state.kind === 'none') return;
+  // Still empty under the lock: no concurrent publisher can complete here.
+  await unlinkIfPresent(ownerFilePath(path));
+}
+
+/** Publishes ownership for an existing export; caller holds the lock. */
+async function publishOwnerLocked(path: string, jobId: string): Promise<void> {
+  const state = await readOwnerState(path);
+  if (state.kind === 'owned') {
+    if (state.record.jobId !== jobId) {
+      return fail(
+        'ENCRYPTION_ESCROW_WRITE_FAILED',
+        'escrow export is owned by another job',
+        { path },
+      );
+    }
+    return;
+  }
+  if (state.kind === 'invalid') {
+    return fail(
+      'ENCRYPTION_ESCROW_WRITE_FAILED',
+      'escrow export ownership marker is invalid',
+      { path },
+    );
+  }
+  if (state.kind === 'empty') {
+    await clearEmptyOwnerMarkerLocked(path, jobId);
+  }
+  const published = await publishOwnerFile(path, jobId);
+  if (published === 'empty') {
+    return fail(
+      'ENCRYPTION_ESCROW_WRITE_FAILED',
+      'escrow export ownership could not be published',
+      { path },
+    );
+  }
+}
+
+/**
+ * Publishes ownership for an export this call just created, then verifies the
+ * claim under the lock.
+ *
+ * The creation step may have paused (worker takeover), during which another
+ * job can legitimately claim the zero-length file and publish its own marker.
+ * In that case this call fails closed and MUST NOT unlink the export: cleanup
+ * only removes a still-unowned, still-zero-length file created here.
+ */
+async function publishCreatedExport(
+  path: string,
+  jobId: string,
+): Promise<void> {
+  await withOwnerLock(path, async () => {
+    const owner = await readOwnerState(path);
+    if (owner.kind === 'owned') {
+      if (owner.record.jobId !== jobId) {
         return fail(
           'ENCRYPTION_ESCROW_WRITE_FAILED',
           'escrow export is owned by another job',
@@ -1378,76 +1425,80 @@ async function ensureOwnerPublished(
       }
       return;
     }
-    if (state.kind === 'invalid') {
+    if (owner.kind === 'invalid') {
       return fail(
         'ENCRYPTION_ESCROW_WRITE_FAILED',
         'escrow export ownership marker is invalid',
         { path },
       );
     }
-    if (state.kind === 'none') {
-      const published = await publishOwnerFile(path, jobId);
-      if (published !== 'empty') return;
-      continue;
+    const size = await exportSize(path);
+    if (size === undefined) {
+      return fail(
+        'ENCRYPTION_ESCROW_WRITE_FAILED',
+        'escrow export vanished before ownership was published',
+        { path },
+      );
     }
-    // Legacy empty marker (interrupted publication of an older writer).
-    await clearEmptyOwnerMarker(path, jobId);
-    const after = await readOwnerState(path);
-    if (after.kind === 'owned' && after.record.jobId === jobId) return;
-    if (after.kind === 'none') {
-      const published = await publishOwnerFile(path, jobId);
-      if (published !== 'empty') return;
+    if (owner.kind === 'empty') {
+      await clearEmptyOwnerMarkerLocked(path, jobId);
     }
-  }
-  return fail(
-    'ENCRYPTION_ESCROW_WRITE_FAILED',
-    'escrow export ownership could not be published',
-    { path },
-  );
+    if (size > 0) {
+      return fail(
+        'ENCRYPTION_ESCROW_WRITE_FAILED',
+        'escrow export gained records without ownership; refusing to adopt it',
+        { path },
+      );
+    }
+    try {
+      await publishOwnerLocked(path, jobId);
+    } catch (error) {
+      // Cleanup under the same lock and only while nobody owns the file.
+      const after = await readOwnerState(path);
+      const afterSize = await exportSize(path);
+      if (
+        after.kind === 'none' &&
+        (afterSize === undefined || afterSize === 0)
+      ) {
+        await unlinkIfPresent(ownerFilePath(path));
+        await unlinkIfPresent(path);
+      }
+      throw error;
+    }
+  });
 }
 
-async function createOwnedExport(
-  path: string,
-  jobId: string,
-): Promise<YdbJsonlRetiredEekSink> {
-  // Exclusive creation first; ownership is published only afterwards.
-  const sink = await YdbJsonlRetiredEekSink.open({ path });
-  try {
-    await ensureOwnerPublished(path, jobId);
-    return sink;
-  } catch (error) {
-    // Leave no unowned file behind: it is empty at this point.
-    await sink.close().catch(() => undefined);
-    await unlink(path).catch(() => undefined);
-    throw error;
-  }
+/** Test seam: pauses between exclusive creation and ownership publication. */
+export interface YdbExportOwnershipHooks {
+  afterCreate?(): void | Promise<void>;
 }
 
 /**
  * Opens or resumes one job-owned export using a durable ownership marker.
  *
- * Ordering: the export is created exclusively first, then the `0600` sidecar
- * (`<path>.owner`, job id + export path) is published atomically. Consequences
- * and recovery:
+ * Mutating steps are serialized per path (exclusive creation, zero-length
+ * recovery, marker publication, cleanup). Ordering and recovery:
  *
  * - marker + file: resume with O_APPEND (existing-only);
  * - marker + missing file: the owned export was lost -> fail closed;
  * - marker for another job / invalid marker: fail closed;
- * - a zero-length export without a marker is the only interrupted
- *   initialization state: no records can exist, so it is claimed and the
- *   marker published;
- * - a legacy empty marker is repaired under a recovery lock only after a
- *   re-read proves it is still empty; a non-empty unowned export is never
- *   adopted.
+ * - a zero-length export without a marker is interrupted initialization: no
+ *   records can exist, so it is claimed and the marker published;
+ * - ownership for a freshly created export is published after creation; if
+ *   another job claimed the file while this attempt paused, publication fails
+ *   closed and the claimed export is never unlinked;
+ * - a legacy empty marker is repaired only under the lock after a re-read;
+ *   a non-empty unowned export is never adopted.
  */
 export async function openOwnedRetiredEekSink(options: {
   path: string;
   jobId: string;
   allowCreate: boolean;
+  hooks?: YdbExportOwnershipHooks;
 }): Promise<YdbJsonlRetiredEekSink> {
+  // Fast path: an existing, exactly-owned export needs no lock to append.
   const owner = await readOwnerState(options.path);
   const size = await exportSize(options.path);
-
   if (owner.kind === 'owned') {
     if (owner.record.jobId !== options.jobId) {
       return fail(
@@ -1472,51 +1523,94 @@ export async function openOwnedRetiredEekSink(options: {
       { path: options.path },
     );
   }
-  if (owner.kind === 'empty') {
-    if (size !== undefined && size > 0) {
+
+  const outcome = await withOwnerLock(options.path, async () => {
+    const lockedOwner = await readOwnerState(options.path);
+    const lockedSize = await exportSize(options.path);
+    if (lockedOwner.kind === 'owned') {
+      if (lockedOwner.record.jobId !== options.jobId) {
+        return fail(
+          'ENCRYPTION_ESCROW_WRITE_FAILED',
+          'escrow export is owned by another job',
+          { path: options.path },
+        );
+      }
+      return { kind: 'resume' as const };
+    }
+    if (lockedOwner.kind === 'invalid') {
       return fail(
         'ENCRYPTION_ESCROW_WRITE_FAILED',
-        'escrow export ownership marker is incomplete and the export may hold records',
+        'escrow export ownership marker is invalid',
+        { path: options.path },
+      );
+    }
+    if (lockedOwner.kind === 'empty') {
+      if (lockedSize !== undefined && lockedSize > 0) {
+        return fail(
+          'ENCRYPTION_ESCROW_WRITE_FAILED',
+          'escrow export ownership marker is incomplete and the export may hold records',
+          { path: options.path },
+        );
+      }
+      if (!options.allowCreate) {
+        return fail(
+          'ENCRYPTION_ESCROW_WRITE_FAILED',
+          'escrow export ownership marker is incomplete for a job that already ' +
+            'committed records',
+          { path: options.path },
+        );
+      }
+      await clearEmptyOwnerMarkerLocked(options.path, options.jobId);
+      if (lockedSize !== undefined) {
+        await publishOwnerLocked(options.path, options.jobId);
+        return { kind: 'resume' as const };
+      }
+      return {
+        kind: 'created' as const,
+        sink: await YdbJsonlRetiredEekSink.open({ path: options.path }),
+      };
+    }
+    // No ownership marker.
+    if (lockedSize !== undefined && lockedSize > 0) {
+      return fail(
+        'ENCRYPTION_ESCROW_WRITE_FAILED',
+        'escrow export exists without ownership; refusing to adopt an unrelated file',
         { path: options.path },
       );
     }
     if (!options.allowCreate) {
       return fail(
         'ENCRYPTION_ESCROW_WRITE_FAILED',
-        'escrow export ownership marker is incomplete for a job that already ' +
-          'committed records',
+        'owned escrow export is missing; refusing to create a replacement for a job ' +
+          'that already committed records',
         { path: options.path },
       );
     }
-    await clearEmptyOwnerMarker(options.path, options.jobId);
-    if (size !== undefined) {
-      await ensureOwnerPublished(options.path, options.jobId);
-      return YdbJsonlRetiredEekSink.openAppend({ path: options.path });
+    if (lockedSize !== undefined) {
+      // Zero-length export: interrupted initialization (marker not yet
+      // published) or a harmless empty file. Claim it and append.
+      await publishOwnerLocked(options.path, options.jobId);
+      return { kind: 'resume' as const };
     }
-    return createOwnedExport(options.path, options.jobId);
-  }
-  if (size !== undefined && size > 0) {
-    return fail(
-      'ENCRYPTION_ESCROW_WRITE_FAILED',
-      'escrow export exists without ownership; refusing to adopt an unrelated file',
-      { path: options.path },
-    );
-  }
-  if (!options.allowCreate) {
-    return fail(
-      'ENCRYPTION_ESCROW_WRITE_FAILED',
-      'owned escrow export is missing; refusing to create a replacement for a job ' +
-        'that already committed records',
-      { path: options.path },
-    );
-  }
-  if (size !== undefined) {
-    // Zero-length export: interrupted initialization (marker not yet
-    // published) or a harmless empty file. Claim it and append.
-    await ensureOwnerPublished(options.path, options.jobId);
+    return {
+      kind: 'created' as const,
+      sink: await YdbJsonlRetiredEekSink.open({ path: options.path }),
+    };
+  });
+
+  if (outcome.kind === 'resume') {
     return YdbJsonlRetiredEekSink.openAppend({ path: options.path });
   }
-  return createOwnedExport(options.path, options.jobId);
+  try {
+    // The creation step above may pause; ownership is published afterwards
+    // with a fresh locked claim check.
+    await options.hooks?.afterCreate?.();
+    await publishCreatedExport(options.path, options.jobId);
+    return outcome.sink;
+  } catch (error) {
+    await outcome.sink.close().catch(() => undefined);
+    throw error;
+  }
 }
 
 /** Dependencies of the archival rewrap (spec §17.2, contract J.4). */
