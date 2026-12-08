@@ -5326,68 +5326,106 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         mapToYdb(args.dbSchema[key], value, key),
       );
     });
-    await this.executeQuery(insert, args.options);
-
-    const sourceWhere = input.guard
-      ? input.guard.whereClause.replace(/^WHERE /, '')
-      : pkFields
-          .map((field, index) => `${quoteIdentifier(field)} = $r${index}`)
-          .join(' AND ');
-    let deleteSql = `DELETE FROM ${quoteIdentifier(args.tableName)} WHERE ${sourceWhere}`;
-    if (input.casOldEnvelope === null) {
-      deleteSql += ` AND ${quoteIdentifier(ENVELOPE_COLUMN)} IS NULL`;
-    } else if (input.casOldEnvelope !== undefined) {
-      deleteSql += ` AND ${quoteIdentifier(ENVELOPE_COLUMN)} = $envelope_cas`;
-    }
-    deleteSql += ` RETURNING ${pkFields.map(quoteIdentifier).join(', ')}`;
-    const deletion = db([deleteSql] as unknown as TemplateStringsArray);
-    if (input.guard) {
-      this.bindNormalizedParams(
-        deletion,
-        input.guard.values,
-        input.guard.keys,
-        input.guard.dbSchema,
-        input.guard.fields,
-      );
-    } else {
-      pkFields.forEach((field, index) => {
-        deletion.parameter(
-          `r${index}`,
-          mapToYdb(args.dbSchema[field], args.pkFilter[field], field),
+    // A caller-owned transaction can be committed by the caller after the
+    // destination INSERT but before the guarded source DELETE is confirmed.
+    // Doom the transaction on any post-insert failure so the SDK rolls back
+    // instead of committing a partial move (same mechanism as envelope insert).
+    const callerOwned = this.executorInCallerTransaction(db, args.options);
+    let destinationWritten = false;
+    let doomed = false;
+    let doomedFailure: unknown;
+    if (callerOwned) {
+      try {
+        getNativeTransaction(db).onCommit(() => {
+          if (doomed) {
+            throw doomedFailure instanceof Error
+              ? doomedFailure
+              : new Error(
+                  'tenant move failed after the destination row was inserted',
+                );
+          }
+        });
+      } catch {
+        throw new YdbEncryptionError(
+          'ENCRYPTION_MODE_INVALID',
+          `cannot guarantee atomic tenant move for ${this.entityClass.name}: ` +
+            'a caller-owned transaction must expose its native commit hook',
+          { entity: this.entityClass.name },
         );
-      });
-    }
-    if (input.casOldEnvelope !== undefined && input.casOldEnvelope !== null) {
-      deletion.parameter(
-        'envelope_cas',
-        mapToYdb('Bytes', input.casOldEnvelope, ENVELOPE_COLUMN),
-      );
-    }
-    const deleted = await this.executeQuery<Record<string, any>[][]>(
-      deletion,
-      args.options,
-    );
-    if (!deleted[0]?.length) {
-      if (input.casOldEnvelope !== undefined) {
-        throw new EnvelopeCasConflictError();
       }
-      throw new Error(
-        `Entity ${this.entityClass.name} not found — nothing to update`,
-      );
     }
 
-    const raw = await this.selectPhysicalRowByPk(
-      db,
-      newPkFilter,
-      args.dbSchema,
-      args.options,
-    );
-    if (!raw) {
-      throw new Error(
-        `Entity ${this.entityClass.name} destination row not found after move`,
+    try {
+      await this.executeQuery(insert, args.options);
+      destinationWritten = true;
+
+      const sourceWhere = input.guard
+        ? input.guard.whereClause.replace(/^WHERE /, '')
+        : pkFields
+            .map((field, index) => `${quoteIdentifier(field)} = $r${index}`)
+            .join(' AND ');
+      let deleteSql = `DELETE FROM ${quoteIdentifier(args.tableName)} WHERE ${sourceWhere}`;
+      if (input.casOldEnvelope === null) {
+        deleteSql += ` AND ${quoteIdentifier(ENVELOPE_COLUMN)} IS NULL`;
+      } else if (input.casOldEnvelope !== undefined) {
+        deleteSql += ` AND ${quoteIdentifier(ENVELOPE_COLUMN)} = $envelope_cas`;
+      }
+      deleteSql += ` RETURNING ${pkFields.map(quoteIdentifier).join(', ')}`;
+      const deletion = db([deleteSql] as unknown as TemplateStringsArray);
+      if (input.guard) {
+        this.bindNormalizedParams(
+          deletion,
+          input.guard.values,
+          input.guard.keys,
+          input.guard.dbSchema,
+          input.guard.fields,
+        );
+      } else {
+        pkFields.forEach((field, index) => {
+          deletion.parameter(
+            `r${index}`,
+            mapToYdb(args.dbSchema[field], args.pkFilter[field], field),
+          );
+        });
+      }
+      if (input.casOldEnvelope !== undefined && input.casOldEnvelope !== null) {
+        deletion.parameter(
+          'envelope_cas',
+          mapToYdb('Bytes', input.casOldEnvelope, ENVELOPE_COLUMN),
+        );
+      }
+      const deleted = await this.executeQuery<Record<string, any>[][]>(
+        deletion,
+        args.options,
       );
+      if (!deleted[0]?.length) {
+        if (input.casOldEnvelope !== undefined) {
+          throw new EnvelopeCasConflictError();
+        }
+        throw new Error(
+          `Entity ${this.entityClass.name} not found — nothing to update`,
+        );
+      }
+
+      const raw = await this.selectPhysicalRowByPk(
+        db,
+        newPkFilter,
+        args.dbSchema,
+        args.options,
+      );
+      if (!raw) {
+        throw new Error(
+          `Entity ${this.entityClass.name} destination row not found after move`,
+        );
+      }
+      return raw;
+    } catch (error) {
+      if (callerOwned && destinationWritten) {
+        doomed = true;
+        doomedFailure = error;
+      }
+      throw error;
     }
-    return raw;
   }
 
   /**

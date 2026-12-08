@@ -1320,6 +1320,78 @@ describe('WS3b2 updateBy: tenant resolution and partial patches', () => {
     ).toBe(false);
   });
 
+  it('dooms a caller-owned transaction when a rekey delete loses the CAS', async () => {
+    const db = createScriptedExecutor();
+    configure(db, 'full', [UbAadMove]);
+    const seeded = await seedAadMove(db);
+    const baselineEvents = db.transactionEvents.length;
+
+    db.expect(/SELECT .* FROM `ub_aad_moves`/)
+      .inTransaction()
+      .returnsRows({
+        uuid: seeded.row.uuid,
+        organizationId: ORG_A,
+        _ydb_enc_scheme: seeded.row._ydb_enc_scheme,
+        _ydb_envelope: seeded.row._ydb_envelope,
+      });
+    db.expect(/SELECT .* FROM `ub_aad_moves`/)
+      .inTransaction()
+      .returnsRows({ ...seeded.row });
+    db.expect(VERSION_SELECT).inTransaction().returnsRows(seeded.version);
+    db.expect(STATE_SELECT).inTransaction().returnsRows();
+    db.expect(/INSERT INTO `ub_org_tenant_keys`/)
+      .inTransaction()
+      .returnsRows();
+    db.expect(/SELECT `uuid`, `organizationId` FROM `ub_aad_moves`/)
+      .inTransaction()
+      .returnsRows();
+    db.expect(/INSERT INTO `ub_aad_moves`/)
+      .inTransaction()
+      .returnsRows();
+    // The source row lost its CAS (concurrent write): DELETE matches nothing.
+    db.expect(/DELETE FROM `ub_aad_moves`/)
+      .inTransaction()
+      .returnsRows();
+
+    let caught: unknown;
+    await expect(
+      db
+        .transaction({ isolation: 'serializableReadWrite' })
+        .execute(async (trx) => {
+          try {
+            await UbAadMove.updateBy(
+              { uuid: seeded.row.uuid, organizationId: ORG_A } as any,
+              { organizationId: ORG_B } as any,
+              { trx },
+            );
+          } catch (error) {
+            caught = error;
+          }
+          return 'caught';
+        }),
+    ).rejects.toThrow(/envelope CAS conflict/);
+    db.assertComplete();
+
+    expect(caught).toMatchObject({
+      code: 'ENCRYPTION_ROTATION_CONFLICT',
+    });
+    expect(
+      db.calls.filter(
+        (call) =>
+          call.sql.includes('INSERT INTO `ub_aad_moves`') &&
+          call.sql.includes('VALUES ($i'),
+      ),
+    ).toHaveLength(1);
+    expect(
+      db.transactionEvents.slice(baselineEvents).map((event) => event.type),
+    ).toEqual(['begin', 'rollback']);
+    expect(
+      db.transactionEvents
+        .slice(baselineEvents)
+        .some((event) => event.type === 'commit'),
+    ).toBe(false);
+  });
+
   it('re-resolves blind-index tenant domains inside each retry', async () => {
     const db = createScriptedExecutor();
     configure(db, 'full', [UbFullOrder]);
