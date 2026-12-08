@@ -114,6 +114,7 @@ import {
   convertEnumToStorage,
 } from '../relations/relation-identity.js';
 import { YdbRelationError } from '../core/relation-error.js';
+import { YdbEncryptionError } from '../encryption/errors.js';
 
 /**
  * Entity constructor type compatible with YdbBaseEntity.
@@ -2321,6 +2322,57 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     return rows.map((row) => this.cloneCacheValue(row) as Record<string, any>);
   }
 
+  /**
+   * Fail-closed validation of a cache-hit row before hydration (WS0, spec
+   * §14.2): entries must hold DB-fidelity ciphertext bytes plus every column
+   * needed to rebuild the authenticated binding. A plaintext value or a missing
+   * PK/AAD column would either hand a string to the decrypt provider or
+   * authenticate a different binding, so both are rejected with
+   * ENCRYPTION_CACHE_INVALID instead of decrypting a corrupted row.
+   */
+  private assertCachedRowsDecryptable(rows: Record<string, any>[]): void {
+    if (!this.getEncryptionProvider()) return;
+    const meta = this.getMeta();
+    const decryptable = meta.encryptedFields.filter((ef) => !ef.lazy);
+    if (!decryptable.length) return;
+
+    const bindingColumns = [...this.getPkFields(meta), ...meta.aadFields];
+    for (const row of rows) {
+      const present = decryptable.filter(
+        (ef) =>
+          Object.hasOwn(row, ef.propertyKey) &&
+          row[ef.propertyKey] !== null &&
+          row[ef.propertyKey] !== undefined,
+      );
+      if (!present.length) continue;
+
+      for (const ef of present) {
+        if (!(row[ef.propertyKey] instanceof Uint8Array)) {
+          throw new YdbEncryptionError(
+            'ENCRYPTION_CACHE_INVALID',
+            `cached row for table "${meta.tableName}" has a non-Uint8Array ` +
+              `ciphertext for field "${ef.propertyKey}"`,
+            {
+              table: meta.tableName,
+              field: ef.propertyKey,
+              actualType: typeof row[ef.propertyKey],
+            },
+          );
+        }
+      }
+
+      for (const column of bindingColumns) {
+        if (!Object.hasOwn(row, column)) {
+          throw new YdbEncryptionError(
+            'ENCRYPTION_CACHE_INVALID',
+            `cached row for table "${meta.tableName}" is missing the binding column "${column}"`,
+            { table: meta.tableName, column },
+          );
+        }
+      }
+    }
+  }
+
   private tableTag(): string {
     const scope = this.getCacheScope();
     return scope ? `${scope}:${this.entityClass.name}` : this.entityClass.name;
@@ -2797,6 +2849,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       Record<string, any>[] | undefined;
     if (cached !== undefined) {
       const rows = this.cloneCacheRows(cached);
+      this.assertCachedRowsDecryptable(rows);
       if (op === 'count' || op === 'query-count') {
         // SELECT COUNT(*) always yields exactly one row; anything else means
         // a corrupt/foreign entry under this key — fail loudly instead of
@@ -3130,10 +3183,14 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
           query,
           options,
         );
-        const raw = rows[0]?.[0] ?? null;
-        if (!raw) return { rows: [], result: null };
-        const [result] = await this.hydrate([raw], options);
-        return { rows: [raw], result };
+        const rawRows = rows[0] ?? [];
+        if (!rawRows.length) return { rows: [], result: null };
+        // Snapshot DB-fidelity rows BEFORE hydration: hydrate/decrypt mutates
+        // its input in place, so caching the hydrated array would store
+        // plaintext (WS0 / spec §14.2).
+        const cacheRows = this.cloneCacheRows(rawRows);
+        const [result] = await this.hydrate(rawRows, options);
+        return { rows: cacheRows, result };
       },
       where,
     );
@@ -3187,8 +3244,9 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
           options,
         );
         const rawRows = rows[0] ?? [];
+        const cacheRows = this.cloneCacheRows(rawRows);
         const result = await this.hydrate(rawRows, options);
-        return { rows: rawRows, result };
+        return { rows: cacheRows, result };
       },
       where,
     );
@@ -3334,8 +3392,9 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
           options,
         );
         const rawRows = rows[0] ?? [];
+        const cacheRows = this.cloneCacheRows(rawRows);
         const result = await this.hydrate(rawRows, options);
-        return { rows: rawRows, result };
+        return { rows: cacheRows, result };
       },
     );
   }
