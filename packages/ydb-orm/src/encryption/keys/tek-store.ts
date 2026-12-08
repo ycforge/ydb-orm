@@ -3,6 +3,7 @@ import { StatusIds_StatusCode } from '@ydbjs/api/operation';
 import type { YdbExecutor } from '../../core/interfaces.js';
 import { mapToYdb } from '../../core/mapper.js';
 import { quoteIdentifier } from '../../core/sql-utils.js';
+import { canonicalStoredValue } from '../../core/canonical-value.js';
 import type { YdbPrimitive } from '../../core/types.js';
 import type { YdbTenantIdentity } from '../jobs/job-types.js';
 import type { YdbTenantDescriptor } from '../metadata/tenant-metadata.js';
@@ -16,8 +17,10 @@ import type { YdbTekCachePurgeReference } from './key-cache.js';
 /** Decoded state row (`key_version = 0`). */
 export interface TekStateRow {
   tekId: string;
-  currentVersion: number;
-  latestVersion: number;
+  /** Exact positive Int64 version (decimal string). */
+  currentVersion: string;
+  /** Exact positive Int64 version (decimal string). */
+  latestVersion: string;
   createdAt: Date;
   updatedAt?: Date;
 }
@@ -25,7 +28,8 @@ export interface TekStateRow {
 /** Decoded positive TEK version row. */
 export interface TekVersionRow {
   tekId: string;
-  version: number;
+  /** Exact positive Int64 version (decimal string). */
+  version: string;
   status: 'enabled' | 'disabled';
   wrappedKey: Uint8Array;
   mekProviderId: string;
@@ -78,9 +82,27 @@ function toBytes(value: unknown): Uint8Array {
   return new Uint8Array(value as ArrayLike<number>);
 }
 
-function toNumber(value: unknown): number {
-  if (typeof value === 'bigint') return Number(value);
-  return Number(value);
+/** Exact decimal representation of an Int64 row value. */
+function toVersionString(value: unknown): string {
+  return typeof value === 'bigint' ? value.toString() : String(value);
+}
+
+/** Validates a canonical positive Int64 version string (no Number coercion). */
+function requirePositiveVersion(value: unknown): string {
+  const text =
+    typeof value === 'bigint'
+      ? value.toString()
+      : typeof value === 'string'
+        ? value
+        : '';
+  if (!/^[1-9][0-9]*$/.test(text) || BigInt(text) > 9223372036854775807n) {
+    throw new YdbEncryptionError(
+      'ENCRYPTION_KEY_NOT_FOUND',
+      `TEK version must be a canonical positive Int64 decimal string (got ${JSON.stringify(value)})`,
+      { tekVersion: typeof value === 'string' ? value : String(value) },
+    );
+  }
+  return text;
 }
 
 function optionalString(value: unknown): string | undefined {
@@ -111,8 +133,7 @@ function isClaimConflict(error: unknown): boolean {
     if (
       candidate.code === StatusIds_StatusCode.ABORTED ||
       candidate.code === StatusIds_StatusCode.PRECONDITION_FAILED ||
-      candidate.code === StatusIds_StatusCode.ALREADY_EXISTS ||
-      candidate.constructor?.name === 'CommitError'
+      candidate.code === StatusIds_StatusCode.ALREADY_EXISTS
     ) {
       return true;
     }
@@ -239,6 +260,7 @@ export class YdbTekStore {
       const entry = entries[i];
       if (
         !Array.isArray(entry) ||
+        entry.length !== 3 ||
         entry[0] !== expected.property ||
         entry[1] !== expected.type ||
         typeof entry[2] !== 'string'
@@ -250,7 +272,18 @@ export class YdbTekStore {
         );
       }
       try {
-        values.push(decodeCanonicalStorageValue(expected.type, entry[2]));
+        const decoded = decodeCanonicalStorageValue(expected.type, entry[2]);
+        // Round-trip through the canonical storage formatter: aliases such as
+        // Int32 "" / "1e0" and noncanonical base64 for Bytes must not reach
+        // SQL or produce a different wrap AAD than the stored tuple.
+        if (canonicalStoredValue(expected.type, decoded) !== entry[2]) {
+          return fail(
+            'ENCRYPTION_TENANT_REQUIRED',
+            `tenant "${descriptor.name}" primary key component "${expected.property}" ` +
+              `is not in canonical ${expected.type} storage form`,
+          );
+        }
+        values.push(decoded);
       } catch {
         return fail(
           'ENCRYPTION_TENANT_REQUIRED',
@@ -274,8 +307,8 @@ export class YdbTekStore {
   private mapState(row: Record<string, unknown>): TekStateRow {
     return {
       tekId: String(row.tek_id),
-      currentVersion: toNumber(row.current_version),
-      latestVersion: toNumber(row.latest_version),
+      currentVersion: toVersionString(row.current_version),
+      latestVersion: toVersionString(row.latest_version),
       createdAt: toDate(row.created_at),
       ...(row.updated_at !== null && row.updated_at !== undefined
         ? { updatedAt: toDate(row.updated_at) }
@@ -286,7 +319,7 @@ export class YdbTekStore {
   private mapVersion(row: Record<string, unknown>): TekVersionRow {
     return {
       tekId: String(row.tek_id),
-      version: toNumber(row[TEK_VERSION_COLUMN] ?? row.key_version),
+      version: toVersionString(row[TEK_VERSION_COLUMN] ?? row.key_version),
       status: row.status === 'disabled' ? 'disabled' : 'enabled',
       wrappedKey: toBytes(row.wrapped_key),
       mekProviderId: String(row.mek_provider_id),
@@ -332,15 +365,9 @@ export class YdbTekStore {
   async getTekVersionRow(
     descriptor: YdbTenantDescriptor,
     identity: YdbTenantIdentity,
-    version: number,
+    version: string,
   ): Promise<TekVersionRow | null> {
-    if (!Number.isInteger(version) || version <= 0) {
-      throw new YdbEncryptionError(
-        'ENCRYPTION_KEY_NOT_FOUND',
-        `TEK version must be a positive integer (got ${version})`,
-        { tenant: descriptor.name, tekVersion: version },
-      );
-    }
+    const exactVersion = requirePositiveVersion(version);
     const values = this.readTenantValues(descriptor, identity);
     const where = this.tenantWhereSql(descriptor);
     const sql =
@@ -356,7 +383,7 @@ export class YdbTekStore {
         mapToYdb(component.type, values[index], component.property),
       );
     });
-    query.parameter('key_version', mapToYdb('Int64', version));
+    query.parameter('key_version', mapToYdb('Int64', exactVersion));
     const result = (await query) as unknown as Record<string, unknown>[][];
     const rows = result[0] ?? [];
     return rows.length ? this.mapVersion(rows[0]) : null;
@@ -376,7 +403,7 @@ export class YdbTekStore {
         name: reference.tenantName,
         primaryKeyValue: reference.tenantPrimaryKeyValue,
       },
-      Number(reference.tekVersion),
+      reference.tekVersion,
     );
     if (!row || row.tekId !== reference.tekId) {
       return fail(
@@ -575,13 +602,13 @@ export class YdbTekStore {
     Object.assign(stateRow, {
       [TEK_VERSION_COLUMN]: TEK_STATE_VERSION,
       tek_id: tekId,
-      current_version: 1,
-      latest_version: 1,
+      current_version: '1',
+      latest_version: '1',
       created_at: createdAt,
       updated_at: createdAt,
     });
     Object.assign(versionRow, {
-      [TEK_VERSION_COLUMN]: 1,
+      [TEK_VERSION_COLUMN]: '1',
       tek_id: tekId,
       status: 'enabled',
       wrapped_key: candidate.wrappedKey,
@@ -612,8 +639,8 @@ export class YdbTekStore {
     }
     return {
       tekId,
-      currentVersion: 1,
-      latestVersion: 1,
+      currentVersion: '1',
+      latestVersion: '1',
       createdAt,
       updatedAt: createdAt,
     };
@@ -633,7 +660,7 @@ export class YdbTekStore {
         { tenant: descriptor.name },
       );
     }
-    const newVersion = state.latestVersion + 1;
+    const newVersion = (BigInt(state.latestVersion) + 1n).toString();
     const candidate = await this.wrapTek(
       descriptor,
       identity,
@@ -736,7 +763,7 @@ export class YdbTekStore {
       keyspace?: string;
       tenantPk?: string;
       tekId?: string;
-      tekVersion?: number;
+      tekVersion?: string;
       actor: string;
       details?: string;
     },
@@ -765,17 +792,11 @@ export class YdbTekStore {
     descriptor: YdbTenantDescriptor,
     identity: YdbTenantIdentity,
     tekId: string,
-    tekVersion: number,
+    tekVersion: string,
     status: 'enabled' | 'disabled',
     actor: string,
   ): Promise<void> {
-    if (!Number.isInteger(tekVersion) || tekVersion <= 0) {
-      throw new YdbEncryptionError(
-        'ENCRYPTION_KEY_NOT_FOUND',
-        `TEK version must be a positive integer (got ${tekVersion})`,
-        { tenant: descriptor.name, tekId, tekVersion },
-      );
-    }
+    const exactVersion = requirePositiveVersion(tekVersion);
     const values = this.readTenantValues(descriptor, identity);
     const whereParts = descriptor.primaryKey.map(
       (component, index) =>
@@ -803,7 +824,7 @@ export class YdbTekStore {
           'disabled_at',
           mapToYdb('Timestamp', status === 'disabled' ? now : null),
         );
-        query.parameter('key_version', mapToYdb('Int64', tekVersion));
+        query.parameter('key_version', mapToYdb('Int64', exactVersion));
         query.parameter('tek_id', mapToYdb('Utf8', tekId));
         const result = (await query) as unknown as Record<string, unknown>[][];
         if ((result[0] ?? []).length === 0) {
@@ -830,7 +851,7 @@ export class YdbTekStore {
       tenantName: descriptor.name,
       tenantPkValue: identity.primaryKeyValue,
       tekId,
-      tekVersion: String(tekVersion),
+      tekVersion,
     });
   }
 
@@ -846,7 +867,7 @@ export class YdbTekStore {
       input.descriptor,
       input.tenantIdentity,
       input.tekId,
-      Number(input.tekVersion),
+      input.tekVersion,
       'disabled',
       input.actor ?? 'sdk:disableTek',
     );
@@ -864,7 +885,7 @@ export class YdbTekStore {
       input.descriptor,
       input.tenantIdentity,
       input.tekId,
-      Number(input.tekVersion),
+      input.tekVersion,
       'enabled',
       input.actor ?? 'sdk:enableTek',
     );
@@ -889,14 +910,7 @@ export class YdbTekStore {
     latestVersionPreserved: string;
     auditId: string;
   }> {
-    const version = Number(input.tekVersion);
-    if (!Number.isInteger(version) || version <= 0) {
-      throw new YdbEncryptionError(
-        'ENCRYPTION_KEY_NOT_FOUND',
-        `TEK version must be a positive integer (got ${input.tekVersion})`,
-        { tenant: input.descriptor.name, tekVersion: input.tekVersion },
-      );
-    }
+    const version = requirePositiveVersion(input.tekVersion);
     const state = await this.getStateRow(
       input.descriptor,
       input.tenantIdentity,
@@ -985,7 +999,7 @@ export class YdbTekStore {
           unknown
         >[][];
         const txState = (stateResult[0] ?? [])[0];
-        if (!txState || toNumber(txState.current_version) === version) {
+        if (!txState || toVersionString(txState.current_version) === version) {
           fail(
             'ENCRYPTION_KEY_REFERENCED',
             `TEK ${input.tekId}:${version} became current before destruction`,
@@ -1037,7 +1051,7 @@ export class YdbTekStore {
     return {
       destroyed: true,
       referencesScanned,
-      latestVersionPreserved: String(state.latestVersion),
+      latestVersionPreserved: state.latestVersion,
       auditId,
     };
   }
