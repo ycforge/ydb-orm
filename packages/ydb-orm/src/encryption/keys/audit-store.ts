@@ -137,10 +137,13 @@ function requireString(
  */
 export function buildAuditDetails(event: YdbAuditEvent): string | null {
   switch (event.operation) {
-    case 'job.created':
-      return canonicalJson({
-        kind: requireString(event.kind, 'kind', 64),
-      });
+    case 'job.created': {
+      const kind = requireString(event.kind, 'kind', 64);
+      if (!JOB_KIND_PATTERN.test(kind)) {
+        return fail('audit kind is not a valid job kind');
+      }
+      return canonicalJson({ kind });
+    }
     case 'job.completed':
       if (event.checkpoint === undefined) return null;
       return canonicalJson({

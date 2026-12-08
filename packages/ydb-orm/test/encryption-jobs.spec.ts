@@ -18,6 +18,7 @@ import {
 const NOW = new Date('2026-12-08T00:00:00.000Z');
 const TENANT_PK = `["pk:v1",[["id","Uuid","0b6c2b0e-6d1c-4f07-9b2f-2f4b7a1c3d55"]]]`;
 const CHECKPOINT = `["pk:v1",[["id","Uuid","5e9d0693-5aa5-4c21-a511-b4de4cf20960"]]]`;
+const CHECKPOINT_COLUMNS = [{ column: 'id', type: 'Uuid' as const }];
 
 const SELECT_JOB = /^SELECT `job_id`, `kind`, `state`, `entity_name`/;
 const INSERT_JOB = /^INSERT INTO `ydb_encryption_jobs`/;
@@ -25,6 +26,9 @@ const CLAIM_UPDATE =
   /^UPDATE `ydb_encryption_jobs` SET lease_owner = \$lease_owner, lease_expires_at = \$lease_expires_at, fencing_token = \$fencing_token/;
 const BATCH_UPDATE =
   /^UPDATE `ydb_encryption_jobs` SET checkpoint = \$checkpoint, lease_expires_at/;
+/** Terminal batch CAS: no checkpoint assignment, still fenced. */
+const TERMINAL_UPDATE =
+  /^UPDATE `ydb_encryption_jobs` SET lease_expires_at = \$lease_expires_at, updated_at = \$updated_at WHERE job_id = \$job_id AND lease_owner = \$lease_owner AND fencing_token = \$fencing_token AND state = \$state/;
 const COMPLETE_UPDATE =
   /^UPDATE `ydb_encryption_jobs` SET (checkpoint = \$checkpoint, )?state = \$state, completed_at = \$completed_at/;
 const FAIL_UPDATE =
@@ -56,7 +60,7 @@ function jobRow(
     keyspace: 'org',
     tenant_pk: TENANT_PK,
     strategy: 'reencrypt-data',
-    target_ref: null,
+    target_ref: '{"mode":"full"}',
     checkpoint: null,
     lease_owner: null,
     lease_expires_at: null,
@@ -92,6 +96,7 @@ describe('YdbJobStore.createJob', () => {
       keyspace: 'org',
       tenantPk: TENANT_PK,
       strategy: 'reencrypt-data',
+      mode: 'full',
       targetRef: {
         keyspace: 'org',
         tenantPk: TENANT_PK,
@@ -139,9 +144,10 @@ describe('YdbJobStore.createJob', () => {
     expect(value(insert.params.dedupe_key)).toBe(
       `["rotateTek","org",${JSON.stringify(TENANT_PK)},null,"reencrypt-data"]`,
     );
-    // target_ref is canonical JSON (deterministic key order, no whitespace).
+    // target_ref is canonical JSON (deterministic key order, no whitespace)
+    // and persists the validated resolved mode for claim-time revalidation.
     expect(value(insert.params.target_ref)).toBe(
-      `{"keyspace":"org","newVersion":"2","strategy":"reencrypt-data","tekId":"tek-1","tenantPk":${JSON.stringify(TENANT_PK)}}`,
+      `{"keyspace":"org","mode":"full","newVersion":"2","strategy":"reencrypt-data","tekId":"tek-1","tenantPk":${JSON.stringify(TENANT_PK)}}`,
     );
     expect(item(insert.params.lease_owner)).toBeNull();
     expect(item(insert.params.checkpoint)).toBeNull();
@@ -158,6 +164,7 @@ describe('YdbJobStore.createJob', () => {
       keyspace: 'org',
       tenantPk: TENANT_PK,
       strategy: 'reencrypt-data',
+      mode: 'full',
     });
 
     db.assertComplete();
@@ -227,6 +234,82 @@ describe('YdbJobStore kind/strategy validation (contract I.1)', () => {
     });
     // Rejected before any SQL: no job row, no key version.
     expect(db.calls).toHaveLength(0);
+  });
+});
+
+describe('YdbJobStore rotation mode validation (contract I.1)', () => {
+  it.each([
+    [
+      'rotateTek without the resolved mode',
+      { kind: 'rotateTek', strategy: 'reencrypt-data' },
+    ],
+    [
+      'rewrap-eek for a per-tenant keyspace',
+      { kind: 'rotateTek', strategy: 'rewrap-eek', mode: 'per-tenant' },
+    ],
+    [
+      'rotateTek for a legacy keyspace',
+      { kind: 'rotateTek', strategy: 'reencrypt-data', mode: 'legacy' },
+    ],
+    [
+      'rotateTek for a per-entity table',
+      { kind: 'rotateTek', strategy: 'reencrypt-data', mode: 'per-entity' },
+    ],
+  ])('rejects %s with ENCRYPTION_MODE_INVALID', async (_label, input) => {
+    const { db, store } = createStore();
+    await expect(store.createJob(input as never)).rejects.toMatchObject({
+      code: 'ENCRYPTION_MODE_INVALID',
+    });
+    // The mode matrix fails before any job row or key version is created.
+    expect(db.calls).toHaveLength(0);
+  });
+
+  it('accepts rewrap-eek for a full-mode keyspace and persists the mode', async () => {
+    const { db, store } = createStore();
+    db.expect(SELECT_JOB).inTransaction().returnsRows();
+    db.expect(INSERT_JOB).inTransaction().returnsRows();
+
+    await store.createJob({
+      kind: 'rotateTek',
+      keyspace: 'org',
+      tenantPk: TENANT_PK,
+      strategy: 'rewrap-eek',
+      mode: 'full',
+    });
+
+    db.assertComplete();
+    const insert = db.calls.find((call) => INSERT_JOB.test(call.sql))!;
+    expect(value(insert.params.target_ref)).toBe('{"mode":"full"}');
+  });
+
+  it('rejects a persisted per-tenant rewrap-eek combination on claim', async () => {
+    const { db, store } = createStore();
+    db.expect(SELECT_JOB)
+      .inTransaction()
+      .returnsRows(
+        jobRow({
+          strategy: 'rewrap-eek',
+          target_ref: '{"mode":"per-tenant"}',
+        }),
+      );
+
+    await expect(
+      store.claim({ jobId: 'job-1', owner: 'worker-1' }),
+    ).rejects.toMatchObject({ code: 'ENCRYPTION_JOB_STATE_INVALID' });
+    db.assertComplete();
+    // No claim UPDATE: an invalid persisted combination never starts.
+    expect(db.calls).toHaveLength(1);
+  });
+
+  it('rejects a persisted rotateTek row without a mode', async () => {
+    const { db, store } = createStore();
+    db.expect(SELECT_JOB)
+      .inTransaction()
+      .returnsRows(jobRow({ target_ref: '{"tekId":"tek-1"}' }));
+    await expect(
+      store.claim({ jobId: 'job-1', owner: 'worker-1' }),
+    ).rejects.toMatchObject({ code: 'ENCRYPTION_JOB_STATE_INVALID' });
+    db.assertComplete();
   });
 });
 
@@ -328,6 +411,7 @@ describe('YdbJobStore state machine', () => {
       owner: 'worker-1',
       fencingToken: '1',
       checkpoint: CHECKPOINT,
+      checkpointColumns: CHECKPOINT_COLUMNS,
     });
 
     db.assertComplete();
@@ -345,11 +429,11 @@ describe('YdbJobStore state machine', () => {
     expect(value(update.params.fencing_token)).toBe(1n);
   });
 
-  it('sanitizes a failure into a flattened, 500-character message', async () => {
+  it('never persists plaintext or arbitrary error messages', async () => {
     const { db, store } = createStore();
     db.expect(FAIL_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
 
-    const long = `${'x'.repeat(700)}\nsecond line\u0000`;
+    const long = `${'x'.repeat(700)}\nsecond line\u0000 super-secret-value`;
     await store.fail({
       jobId: 'job-1',
       owner: 'worker-1',
@@ -360,27 +444,61 @@ describe('YdbJobStore state machine', () => {
     db.assertComplete();
     const update = db.calls[0];
     const message = value(update.params.error_message) as string;
-    expect(message).toHaveLength(500);
-    expect(message).not.toContain('\n');
-    expect(message).not.toContain('\u0000');
-    expect(value(update.params.error_code)).toBe('UNKNOWN');
+    // Unknown errors collapse to a fixed, secret-free fallback pair.
+    expect(message).toBe('job failed with an unrecognized error');
+    expect(value(update.params.error_code)).toBe(
+      'ENCRYPTION_JOB_STATE_INVALID',
+    );
+    expect(message).not.toContain('super-secret-value');
+    expect(message).not.toContain('xxxx');
     expect(value(update.params.state)).toBe('failed');
     expect(update.sql).toContain('completed_at = $completed_at');
     expect(update.sql).toContain('lease_owner = NULL');
   });
 
-  it('keeps the structured encryption error code', () => {
+  it('keeps an allowlisted code and rebuilds the message from safe context', () => {
     const sanitized = sanitizeJobError(
       new YdbEncryptionError(
         'ENCRYPTION_JOB_LEASE_LOST',
         'job "job-1" lease/fencing token is no longer valid',
+        { jobId: 'job-1' },
       ),
     );
-    expect(sanitized.code).toBe('ENCRYPTION_JOB_LEASE_LOST');
-    expect(sanitized.message).toContain('lease/fencing token');
+    expect(sanitized).toEqual({
+      code: 'ENCRYPTION_JOB_LEASE_LOST',
+      message: 'ENCRYPTION_JOB_LEASE_LOST: jobId=job-1',
+    });
   });
 
-  it('stores a malformed checkpoint only after shape validation', async () => {
+  it('drops unsafe context values and non-taxonomy codes from the cause chain', () => {
+    const wrapped = new Error('Transaction failed.', {
+      cause: Object.assign(new Error('plaintext super-secret-value'), {
+        code: 'not-a-taxonomy-code',
+        context: { jobId: 'job-1' },
+      }),
+    });
+    expect(sanitizeJobError(wrapped)).toEqual({
+      code: 'ENCRYPTION_JOB_STATE_INVALID',
+      message: 'job failed with an unrecognized error',
+    });
+
+    const structured = Object.assign(new Error('boom'), {
+      code: 'CRYPTO_PROVIDER_UNAVAILABLE',
+      context: {
+        providerId: 'acme.mek:v1',
+        field: 'secret',
+        plaintext: 'super-secret-value 123',
+        wrapped: 'AAECAwQFBgcICQ==',
+      },
+    });
+    expect(sanitizeJobError(structured)).toEqual({
+      code: 'CRYPTO_PROVIDER_UNAVAILABLE',
+      message:
+        'CRYPTO_PROVIDER_UNAVAILABLE: providerId=acme.mek:v1 field=secret',
+    });
+  });
+
+  it('rejects a checkpoint that does not match the physical PK schema', async () => {
     const { db, store } = createStore();
     await expect(
       store.complete({
@@ -388,6 +506,40 @@ describe('YdbJobStore state machine', () => {
         owner: 'worker-1',
         fencingToken: '1',
         checkpoint: '{"not":"pk"}',
+        checkpointColumns: CHECKPOINT_COLUMNS,
+      }),
+    ).rejects.toMatchObject({ code: 'ENCRYPTION_JOB_STATE_INVALID' });
+    // Wrong column shape (another table's PK) is rejected too.
+    await expect(
+      store.complete({
+        jobId: 'job-1',
+        owner: 'worker-1',
+        fencingToken: '1',
+        checkpoint: `["pk:v1",[["tenant_id","Uuid","${'5e9d0693-5aa5-4c21-a511-b4de4cf20960'}"]]]`,
+        checkpointColumns: CHECKPOINT_COLUMNS,
+      }),
+    ).rejects.toMatchObject({ code: 'ENCRYPTION_JOB_STATE_INVALID' });
+    // Non-canonical JSON (whitespace) is rejected even with valid values.
+    await expect(
+      store.complete({
+        jobId: 'job-1',
+        owner: 'worker-1',
+        fencingToken: '1',
+        checkpoint: CHECKPOINT.replace('",[', '", ['),
+        checkpointColumns: CHECKPOINT_COLUMNS,
+      }),
+    ).rejects.toMatchObject({ code: 'ENCRYPTION_JOB_STATE_INVALID' });
+    expect(db.calls).toHaveLength(0);
+  });
+
+  it('requires checkpoint columns whenever a checkpoint is supplied', async () => {
+    const { db, store } = createStore();
+    await expect(
+      store.complete({
+        jobId: 'job-1',
+        owner: 'worker-1',
+        fencingToken: '1',
+        checkpoint: CHECKPOINT,
       }),
     ).rejects.toMatchObject({ code: 'ENCRYPTION_JOB_STATE_INVALID' });
     expect(db.calls).toHaveLength(0);
@@ -432,7 +584,7 @@ describe('YdbJobRunner', () => {
         }),
       );
     db.expect(BATCH_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
-    // Batch 2: nothing left to do.
+    // Batch 2: nothing left to do; the terminal batch still commits under CAS.
     db.expect(SELECT_JOB)
       .inTransaction()
       .returnsRows(
@@ -443,6 +595,7 @@ describe('YdbJobRunner', () => {
           lease_owner: 'worker-1',
         }),
       );
+    db.expect(TERMINAL_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
     db.expect(COMPLETE_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
 
     const handler: YdbJobRunHandler = {
@@ -463,7 +616,12 @@ describe('YdbJobRunner', () => {
       timers: silentTimers,
       generateWorkerId: () => 'worker-1',
     });
-    const result = await runner.run({ jobId: 'job-1', handler, batchSize: 10 });
+    const result = await runner.run({
+      jobId: 'job-1',
+      checkpointColumns: CHECKPOINT_COLUMNS,
+      handler,
+      batchSize: 10,
+    });
 
     db.assertComplete();
     expect(seen).toEqual([CHECKPOINT, CHECKPOINT]);
@@ -508,7 +666,8 @@ describe('YdbJobRunner', () => {
           lease_owner: 'worker-1',
         }),
       );
-    // Retry sees the job already at the checkpoint and finds no more work.
+    // The committed checkpoint is confirmed progress: the batch is adopted and
+    // the next batch finds no more work (no failed attempt, no rework).
     db.expect(SELECT_JOB)
       .inTransaction()
       .returnsRows(
@@ -519,6 +678,7 @@ describe('YdbJobRunner', () => {
           lease_owner: 'worker-1',
         }),
       );
+    db.expect(TERMINAL_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
     db.expect(COMPLETE_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
 
     const handler: YdbJobRunHandler = {
@@ -539,7 +699,11 @@ describe('YdbJobRunner', () => {
       timers: silentTimers,
       generateWorkerId: () => 'worker-1',
     });
-    const result = await runner.run({ jobId: 'job-1', handler });
+    const result = await runner.run({
+      jobId: 'job-1',
+      checkpointColumns: CHECKPOINT_COLUMNS,
+      handler,
+    });
 
     db.assertComplete();
     expect(seen).toEqual([undefined, CHECKPOINT]);
@@ -591,15 +755,21 @@ describe('YdbJobRunner', () => {
       generateWorkerId: () => 'worker-1',
       maxBatchAttempts: 2,
     });
-    const result = await runner.run({ jobId: 'job-1', handler });
+    const result = await runner.run({
+      jobId: 'job-1',
+      checkpointColumns: CHECKPOINT_COLUMNS,
+      handler,
+    });
 
     db.assertComplete();
     expect(result.state).toBe('failed');
-    expect(result.error?.code).toBe('UNKNOWN');
+    expect(result.error?.code).toBe('ENCRYPTION_JOB_STATE_INVALID');
     const fail = db.calls.find((call) => FAIL_UPDATE.test(call.sql))!;
-    expect(value(fail.params.error_message) as string).toContain(
-      'session unavailable',
+    // Transport messages are not persisted: only the fixed fallback pair.
+    expect(value(fail.params.error_message)).toBe(
+      'job failed with an unrecognized error',
     );
+    expect(value(fail.params.error_code)).toBe('ENCRYPTION_JOB_STATE_INVALID');
   });
 
   it('stops at a batch boundary when the caller aborts and keeps the checkpoint', async () => {
@@ -645,6 +815,7 @@ describe('YdbJobRunner', () => {
     });
     const result = await runner.run({
       jobId: 'job-1',
+      checkpointColumns: CHECKPOINT_COLUMNS,
       handler,
       signal: controller.signal,
     });
@@ -677,6 +848,7 @@ describe('YdbJobRunner', () => {
           lease_owner: 'worker-1',
         }),
       );
+    db.expect(TERMINAL_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
     db.expect(FAIL_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
 
     const handler: YdbJobRunHandler = {
@@ -700,7 +872,11 @@ describe('YdbJobRunner', () => {
       timers: silentTimers,
       generateWorkerId: () => 'worker-1',
     });
-    const result = await runner.run({ jobId: 'job-1', handler });
+    const result = await runner.run({
+      jobId: 'job-1',
+      checkpointColumns: CHECKPOINT_COLUMNS,
+      handler,
+    });
 
     db.assertComplete();
     expect(result.state).toBe('failed');
@@ -719,6 +895,7 @@ describe('YdbJobRunner', () => {
     await expect(
       runner.run({
         jobId: 'job-1',
+        checkpointColumns: CHECKPOINT_COLUMNS,
         handler: { runBatch: () => Promise.resolve({ done: true }) },
       }),
     ).rejects.toMatchObject({ code: 'ENCRYPTION_JOB_STATE_INVALID' });
@@ -732,6 +909,7 @@ describe('YdbJobRunner', () => {
     await expect(
       runner.run({
         jobId: 'job-1',
+        checkpointColumns: CHECKPOINT_COLUMNS,
         handler: { runBatch: () => Promise.resolve({ done: true }) },
         heartbeatMs: 5_000,
         leaseMs: 5_000,

@@ -10,13 +10,20 @@ import {
   DEFAULT_ENCRYPTION_JOB_LEASE_MS,
   DEFAULT_ENCRYPTION_JOB_TABLE,
 } from '../config/ydb-encryption-options.js';
-import { YdbEncryptionError } from '../errors.js';
+import {
+  YdbEncryptionError,
+  ENCRYPTION_ERROR_CODES,
+  isYdbEncryptionError,
+} from '../errors.js';
+import type { YdbCryptoProviderErrorCode } from '../providers/provider-errors.js';
+import type { YdbEncryptionMode } from '../config/ydb-encryption-options.js';
 import {
   canonicalJson,
   parseCanonicalJson,
   type CanonicalJsonValue,
 } from '../envelope/canonical-json.js';
 import type { YdbAuditEvent, YdbAuditStore } from '../keys/audit-store.js';
+import { parseKeysetCheckpoint, type YdbKeysetColumn } from './keyset.js';
 import type {
   YdbEncryptionJobKind,
   YdbEncryptionJobState,
@@ -127,6 +134,30 @@ export const MAX_JOB_ERROR_MESSAGE_LENGTH = 500;
 /** Maximum stored length of a sanitized job error code. */
 export const MAX_JOB_ERROR_CODE_LENGTH = 128;
 
+/**
+ * Fail-safe bucket for errors that are not part of the structured taxonomy:
+ * their message is never persisted (it may contain plaintext or key bytes).
+ */
+export const UNKNOWN_JOB_ERROR_CODE = 'ENCRYPTION_JOB_STATE_INVALID';
+export const UNKNOWN_JOB_ERROR_MESSAGE =
+  'job failed with an unrecognized error';
+
+/** Provider codes allowed in `error_code` (contract A.8). */
+const PROVIDER_ERROR_CODES: readonly YdbCryptoProviderErrorCode[] = [
+  'CRYPTO_AUTHENTICATION_FAILED',
+  'CRYPTO_KEY_NOT_FOUND',
+  'CRYPTO_KEY_DISABLED',
+  'CRYPTO_INVALID_KEY_REFERENCE',
+  'CRYPTO_PROVIDER_UNAVAILABLE',
+  'CRYPTO_UNSUPPORTED_OPERATION',
+];
+
+/** Every code that may be persisted in `error_code` (contract E.2 / N.1). */
+export const JOB_ERROR_CODES: ReadonlySet<string> = new Set<string>([
+  ...ENCRYPTION_ERROR_CODES,
+  ...PROVIDER_ERROR_CODES,
+]);
+
 /** Decoded job row. All key/version values stay exact strings. */
 export interface YdbEncryptionJobRow {
   jobId: string;
@@ -170,6 +201,12 @@ export interface YdbJobCreateInput {
   tableName?: string;
   /** Required for `rotateTek`, forbidden for every other kind (contract I.1). */
   strategy?: YdbTekRotationStrategy;
+  /**
+   * Resolved effective mode of the target keyspace/entity. Required for
+   * `rotateTek` (persisted into `target_ref` and revalidated on claim), ignored
+   * otherwise.
+   */
+  mode?: YdbEncryptionMode;
   /** Canonical JSON target reference of the kind (contract E.2). */
   targetRef?: Record<string, unknown> | string;
   /** Escrow/export metadata; never key material (contract E.2). */
@@ -207,7 +244,17 @@ export interface YdbJobBatchContext {
 
 /** Result of one strategy batch: either more work was done or the job is done. */
 export type YdbJobBatchOutcome =
-  { done: true } | { done: false; checkpoint: string; rowsProcessed: number };
+  | {
+      done: true;
+      /**
+       * Checkpoint after the terminal batch. Required whenever the terminal
+       * batch wrote rows (`rowsProcessed > 0`), so its data and the job row
+       * commit under the same CAS.
+       */
+      checkpoint?: string;
+      rowsProcessed?: number;
+    }
+  | { done: false; checkpoint: string; rowsProcessed: number };
 
 export interface YdbJobCommitBatchInput {
   jobId: string;
@@ -215,6 +262,8 @@ export interface YdbJobCommitBatchInput {
   fencingToken: YdbInt64String;
   /** Extend the lease as part of the same commit; omit to keep it. */
   leaseMs?: number;
+  /** Physical PK schema of the batch target (checkpoint validation). */
+  checkpointColumns: JobCheckpointColumns;
   /**
    * Data writes of the batch. Runs inside the `serializableReadWrite`
    * transaction that also persists the checkpoint and validates the fencing
@@ -329,36 +378,73 @@ export function assertJobKindStrategy(
   }
 }
 
-/** Canonical `pk:v1`-shaped checkpoint (shape only; table semantics elsewhere). */
-export function assertCanonicalCheckpoint(checkpoint: string): void {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(checkpoint);
-  } catch {
-    return stateInvalid('checkpoint is not valid JSON');
+/**
+ * Mode/strategy rule of TEK rotation (contract I.1, spec §16.4): the resolved
+ * mode is required, rotation exists only for `full`/`per-tenant`, and
+ * `rewrap-eek` is `full`-only. Returns the violation instead of throwing so
+ * create-time (`ENCRYPTION_MODE_INVALID`) and claim-time
+ * (`ENCRYPTION_JOB_STATE_INVALID`) can use the same predicate.
+ */
+export function rotationModeViolation(
+  kind: YdbEncryptionJobKind,
+  strategy: string | undefined,
+  mode: YdbEncryptionMode | undefined,
+): string | undefined {
+  if (kind !== 'rotateTek') return undefined;
+  if (mode === undefined) {
+    return 'job kind "rotateTek" requires the resolved entity mode (full or per-tenant)';
   }
-  if (
-    !Array.isArray(parsed) ||
-    parsed.length !== 2 ||
-    parsed[0] !== 'pk:v1' ||
-    !Array.isArray(parsed[1]) ||
-    parsed[1].length === 0
-  ) {
-    return stateInvalid('checkpoint is not a canonical pk:v1 tuple');
+  if (mode !== 'full' && mode !== 'per-tenant') {
+    return `TEK rotation is not available for mode "${mode}"`;
   }
-  for (const entry of parsed[1] as unknown[]) {
-    if (
-      !Array.isArray(entry) ||
-      entry.length !== 3 ||
-      typeof entry[0] !== 'string' ||
-      typeof entry[1] !== 'string' ||
-      typeof entry[2] !== 'string'
-    ) {
-      return stateInvalid(
-        'checkpoint components must be [property, type, storedValue] string triples',
-      );
-    }
+  if (mode === 'per-tenant' && strategy === 'rewrap-eek') {
+    return 'rewrap-eek is only valid for mode "full"; per-tenant uses reencrypt-data';
   }
+  return undefined;
+}
+
+/** Create-time rotation validation (`ENCRYPTION_MODE_INVALID`). */
+export function assertRotationMode(
+  kind: YdbEncryptionJobKind,
+  strategy: string | undefined,
+  mode: YdbEncryptionMode | undefined,
+): void {
+  const violation = rotationModeViolation(kind, strategy, mode);
+  if (violation !== undefined) {
+    fail('ENCRYPTION_MODE_INVALID', violation);
+  }
+}
+
+/**
+ * Unwraps an SDK transaction wrapper (`Error('Transaction failed.', { cause })`
+ * / `CommitError`) so a structured lease/state failure inside a failed
+ * transaction is still recognized as that failure.
+ */
+export function unwrapJobError(error: unknown): unknown {
+  let current: unknown = error;
+  for (let depth = 0; depth < 5; depth += 1) {
+    if (isYdbEncryptionError(current)) return current;
+    const cause = (current as { cause?: unknown } | undefined)?.cause;
+    if (cause === undefined || cause === null || cause === current) break;
+    current = cause;
+  }
+  return error;
+}
+
+/** Physical PK columns of the batch target, used for checkpoint validation. */
+export type JobCheckpointColumns = readonly YdbKeysetColumn[];
+
+/**
+ * Validates a checkpoint against the batch's physical PK schema: exact
+ * columns/types/order, canonical storage forms and canonical JSON encoding.
+ */
+export function assertCanonicalCheckpoint(
+  checkpoint: string,
+  columns: JobCheckpointColumns,
+): void {
+  // parseKeysetCheckpoint already rejects any string that is not the exact
+  // canonical re-encoding of a valid tuple for these columns.
+  parseKeysetCheckpoint(checkpoint, columns);
 }
 
 /** Canonical JSON of the dedupe identity (contract E.2). */
@@ -400,6 +486,88 @@ export function encodeJobJsonColumn(
   return canonicalJson(value as CanonicalJsonValue);
 }
 
+function decodeJobObject(
+  value: Record<string, unknown> | string | undefined,
+  what: string,
+): Record<string, unknown> {
+  if (value === undefined) return {};
+  if (typeof value === 'string') {
+    let parsed: CanonicalJsonValue;
+    try {
+      parsed = parseCanonicalJson(value);
+    } catch {
+      return stateInvalid(`${what} is not canonical JSON`);
+    }
+    if (
+      parsed === null ||
+      typeof parsed !== 'object' ||
+      Array.isArray(parsed)
+    ) {
+      return stateInvalid(`${what} must be a JSON object`);
+    }
+    return parsed;
+  }
+  return value;
+}
+
+/**
+ * Builds the canonical `target_ref` of a job. `rotateTek` persists the
+ * validated resolved mode so the mode/strategy combination can be revalidated
+ * on claim without a runtime lookup.
+ */
+function encodeJobTargetRef(
+  kind: YdbEncryptionJobKind,
+  targetRef: Record<string, unknown> | string | undefined,
+  mode: YdbEncryptionMode | undefined,
+): string | null {
+  if (kind !== 'rotateTek') {
+    return encodeJobJsonColumn(targetRef, 'targetRef');
+  }
+  if (mode === undefined) {
+    return stateInvalid('rotateTek requires the resolved entity mode');
+  }
+  const base = decodeJobObject(targetRef, 'targetRef');
+  return canonicalJson({ ...base, mode });
+}
+
+/**
+ * Revalidates the persisted kind/strategy/mode combination before claim: a
+ * hand-written or legacy row must never start a rotation that the mode matrix
+ * forbids (contract I.1).
+ */
+function assertPersistedJobCombination(row: YdbEncryptionJobRow): void {
+  if (!JOB_KINDS.includes(row.kind)) {
+    stateInvalid(
+      `job "${row.jobId}" has unknown kind ${JSON.stringify(row.kind)}`,
+    );
+  }
+  if (row.kind !== 'rotateTek') {
+    if (row.strategy !== undefined && row.strategy.length > 0) {
+      stateInvalid(
+        `job "${row.jobId}" of kind "${row.kind}" must not carry a strategy`,
+      );
+    }
+    return;
+  }
+  if (row.strategy !== 'rewrap-eek' && row.strategy !== 'reencrypt-data') {
+    stateInvalid(
+      `job "${row.jobId}" has an invalid persisted rotateTek strategy`,
+    );
+  }
+  const target = decodeJobObject(row.targetRef, 'persisted target_ref');
+  const mode = target.mode;
+  const violation = rotationModeViolation(
+    row.kind,
+    row.strategy,
+    typeof mode === 'string' ? (mode as YdbEncryptionMode) : undefined,
+  );
+  if (violation !== undefined) {
+    stateInvalid(
+      `job "${row.jobId}" has an invalid persisted rotation combination: ${violation}`,
+    );
+  }
+}
+
 /** Sanitized error code/message pair of a failed job (contract E.2). */
 export interface YdbJobSanitizedError {
   code: string;
@@ -415,35 +583,112 @@ function sanitizeText(value: string, maxLength: number): string {
     : flattened;
 }
 
+/** Only these public-metadata keys may be echoed into `error_message`. */
+const SAFE_CONTEXT_KEYS: ReadonlySet<string> = new Set([
+  'jobId',
+  'tenant',
+  'tenantName',
+  'keyspace',
+  'table',
+  'tableName',
+  'entityName',
+  'tekId',
+  'tekVersion',
+  'eekId',
+  'eekVersion',
+  'providerId',
+  'mekId',
+  'mekVersion',
+  'keyFormatId',
+  'issues',
+  'attempt',
+  'field',
+]);
+
+/** Context values that are safe to echo: short public identifiers only. */
+const SAFE_CONTEXT_VALUE = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$/;
+
+function collectSafeContext(
+  raw: unknown,
+): Record<string, string | number | boolean> | undefined {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    return undefined;
+  }
+  const context: Record<string, string | number | boolean> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!SAFE_CONTEXT_KEYS.has(key)) continue;
+    if (typeof value === 'string') {
+      if (!SAFE_CONTEXT_VALUE.test(value)) continue;
+      context[key] = value;
+    } else if (
+      typeof value === 'number' &&
+      Number.isFinite(value) &&
+      Number.isSafeInteger(value)
+    ) {
+      context[key] = value;
+    } else if (typeof value === 'boolean') {
+      context[key] = value;
+    }
+  }
+  return Object.keys(context).length > 0 ? context : undefined;
+}
+
 /**
- * Builds a stored error code/message pair. Only public metadata survives:
- * the code comes from the structured encryption/provider error taxonomy and
- * the message is flattened and truncated to 500 characters.
+ * Finds the nearest structured (taxonomy) error in the `cause` chain. Raw
+ * messages of arbitrary errors are never considered: only `code` and the
+ * allowlisted public `context` survive.
+ */
+function findStructuredJobError(
+  error: unknown,
+):
+  | { code: string; context?: Record<string, string | number | boolean> }
+  | undefined {
+  let current: unknown = error;
+  for (let depth = 0; depth < 5; depth += 1) {
+    const candidate = current as
+      { code?: unknown; context?: unknown; cause?: unknown } | undefined;
+    if (
+      typeof candidate?.code === 'string' &&
+      JOB_ERROR_CODES.has(candidate.code)
+    ) {
+      const context = collectSafeContext(candidate.context);
+      return {
+        code: candidate.code,
+        ...(context !== undefined ? { context } : {}),
+      };
+    }
+    const cause = candidate?.cause;
+    if (cause === undefined || cause === null || cause === current) break;
+    current = cause;
+  }
+  return undefined;
+}
+
+/**
+ * Builds the persisted error code/message pair (contract E.2).
+ *
+ * Only allowlisted taxonomy codes survive; the message is rebuilt from the
+ * code plus allowlisted public context — never from `error.message`, which can
+ * carry plaintext or key material. Anything unrecognized collapses to a fixed
+ * fallback pair.
  */
 export function sanitizeJobError(error: unknown): YdbJobSanitizedError {
-  const candidate = error as
-    | {
-        code?: unknown;
-        name?: unknown;
-        message?: unknown;
-        cause?: unknown;
-      }
-    | undefined;
-  let code =
-    typeof candidate?.code === 'string' && candidate.code.length > 0
-      ? candidate.code
-      : 'UNKNOWN';
-  let message =
-    typeof candidate?.message === 'string' && candidate.message.length > 0
-      ? candidate.message
-      : 'encryption job failed';
-  if (code === 'UNKNOWN' && candidate?.cause) {
-    const cause = sanitizeJobError(candidate.cause);
-    code = cause.code;
-    message = cause.message;
+  const structured = findStructuredJobError(error);
+  if (structured === undefined) {
+    return {
+      code: UNKNOWN_JOB_ERROR_CODE,
+      message: UNKNOWN_JOB_ERROR_MESSAGE,
+    };
   }
+  const parts = Object.entries(structured.context ?? {}).map(
+    ([key, value]) => `${key}=${String(value)}`,
+  );
+  const message =
+    parts.length > 0
+      ? `${structured.code}: ${parts.join(' ')}`
+      : structured.code;
   return {
-    code: sanitizeText(code, MAX_JOB_ERROR_CODE_LENGTH),
+    code: structured.code,
     message: sanitizeText(message, MAX_JOB_ERROR_MESSAGE_LENGTH),
   };
 }
@@ -512,7 +757,7 @@ export class YdbJobStore {
     return JOB_COLUMNS.map((column) => quoteIdentifier(column)).join(', ');
   }
 
-  private runTransaction<T>(
+  private async runTransaction<T>(
     fn: (trx: YdbExecutor) => Promise<T>,
     signal?: AbortSignal,
   ): Promise<T> {
@@ -520,7 +765,14 @@ export class YdbJobStore {
       isolation: 'serializableReadWrite',
       ...(signal !== undefined ? { signal } : {}),
     };
-    return this.executor.transaction(options).execute(fn);
+    try {
+      return await this.executor.transaction(options).execute(fn);
+    } catch (error) {
+      // The SDK wraps callback failures as `Error('Transaction failed.',
+      // { cause })`; normalize at the store boundary so lease/state failures
+      // stay recognizable to callers and the runner.
+      throw unwrapJobError(error);
+    }
   }
 
   private mapRow(row: Record<string, unknown>): YdbEncryptionJobRow {
@@ -692,6 +944,7 @@ export class YdbJobStore {
    */
   async createJob(input: YdbJobCreateInput): Promise<YdbJobCreateResult> {
     assertJobKindStrategy(input.kind, input.strategy);
+    assertRotationMode(input.kind, input.strategy, input.mode);
     const dedupeKey = buildJobDedupeKey({
       kind: input.kind,
       ...(input.keyspace !== undefined ? { keyspace: input.keyspace } : {}),
@@ -699,7 +952,11 @@ export class YdbJobStore {
       ...(input.tableName !== undefined ? { tableName: input.tableName } : {}),
       ...(input.strategy !== undefined ? { strategy: input.strategy } : {}),
     });
-    const targetRef = encodeJobJsonColumn(input.targetRef, 'targetRef');
+    const targetRef = encodeJobTargetRef(
+      input.kind,
+      input.targetRef,
+      input.mode,
+    );
     const manifest = encodeJobJsonColumn(input.manifest, 'manifest');
     const now = this.now();
     const row: YdbEncryptionJobRow = {
@@ -828,6 +1085,7 @@ export class YdbJobStore {
       if (!row) {
         return stateInvalid(`job "${input.jobId}" was not found`);
       }
+      assertPersistedJobCombination(row);
       if (row.state === 'completed') {
         return stateInvalid(
           `job "${input.jobId}" is completed and cannot be claimed again`,
@@ -952,9 +1210,11 @@ export class YdbJobStore {
     owner: string;
     fencingToken: YdbInt64String;
     checkpoint: string;
+    /** Physical PK schema of the batch target. */
+    checkpointColumns: JobCheckpointColumns;
     signal?: AbortSignal;
   }): Promise<void> {
-    assertCanonicalCheckpoint(input.checkpoint);
+    assertCanonicalCheckpoint(input.checkpoint, input.checkpointColumns);
     const now = this.now();
     await this.runTransaction(async (trx) => {
       const sql =
@@ -984,6 +1244,10 @@ export class YdbJobStore {
    * One batch in one `serializableReadWrite` transaction (contract I.2–I.3):
    * fencing/state/owner guard → strategy data writes → checkpoint + lease +
    * fencing CAS. A failed CAS throws and rolls back every data write.
+   *
+   * The CAS runs for terminal batches too: `{ done: true }` is not an escape
+   * hatch, and a terminal batch that wrote rows must report its checkpoint so
+   * data and job state commit together.
    */
   async commitBatch(
     input: YdbJobCommitBatchInput,
@@ -1011,27 +1275,38 @@ export class YdbJobStore {
       }
 
       const outcome = await input.write({ trx, job: row });
-      if (outcome.done) return outcome;
-
-      if (
-        typeof outcome.rowsProcessed !== 'number' ||
-        !Number.isInteger(outcome.rowsProcessed) ||
-        outcome.rowsProcessed < 0
-      ) {
+      const rowsProcessed = outcome.rowsProcessed ?? 0;
+      if (!Number.isInteger(rowsProcessed) || rowsProcessed < 0) {
         return stateInvalid(
           'batch rowsProcessed must be a non-negative integer',
         );
       }
-      assertCanonicalCheckpoint(outcome.checkpoint);
+      if (outcome.checkpoint === undefined) {
+        if (outcome.done && rowsProcessed === 0) {
+          // Nothing was written: the CAS below still validates the lease.
+        } else if (outcome.done) {
+          return stateInvalid(
+            'terminal batch that processed rows must report a checkpoint',
+          );
+        } else {
+          return stateInvalid('non-terminal batch must report a checkpoint');
+        }
+      } else {
+        assertCanonicalCheckpoint(outcome.checkpoint, input.checkpointColumns);
+      }
 
+      const checkpointSql =
+        outcome.checkpoint !== undefined ? 'checkpoint = $checkpoint, ' : '';
       const sql =
-        `UPDATE ${this.table()} SET checkpoint = $checkpoint, ` +
+        `UPDATE ${this.table()} SET ${checkpointSql}` +
         `lease_expires_at = $lease_expires_at, updated_at = $updated_at ` +
         `WHERE job_id = $job_id AND lease_owner = $lease_owner ` +
         `AND fencing_token = $fencing_token AND state = $state ` +
         `RETURNING job_id`;
       const query = trx([sql] as unknown as TemplateStringsArray);
-      query.parameter('checkpoint', mapToYdb('Utf8', outcome.checkpoint));
+      if (outcome.checkpoint !== undefined) {
+        query.parameter('checkpoint', mapToYdb('Utf8', outcome.checkpoint));
+      }
       query.parameter(
         'lease_expires_at',
         mapToYdb(
@@ -1061,10 +1336,17 @@ export class YdbJobStore {
     owner: string;
     fencingToken: YdbInt64String;
     checkpoint?: string;
+    /** Required when a checkpoint is supplied. */
+    checkpointColumns?: JobCheckpointColumns;
     signal?: AbortSignal;
   }): Promise<void> {
     if (input.checkpoint !== undefined) {
-      assertCanonicalCheckpoint(input.checkpoint);
+      if (input.checkpointColumns === undefined) {
+        return stateInvalid(
+          'complete() requires checkpointColumns to validate the checkpoint',
+        );
+      }
+      assertCanonicalCheckpoint(input.checkpoint, input.checkpointColumns);
     }
     const now = this.now();
     await this.runTransaction(async (trx) => {
@@ -1178,13 +1460,18 @@ export class YdbJobStore {
       );
     }
     const now = this.now();
+    const epoch = new Date(0);
     return this.runTransaction(async (trx) => {
+      // Spec §22.3 / AD-7: expiry is reset to epoch zero (not NULL) while the
+      // fencing token survives, so a restored row is visibly "expired at 0".
       const sql =
         `UPDATE ${this.table()} SET lease_owner = NULL, ` +
-        `lease_expires_at = NULL, updated_at = $updated_at ` +
-        `WHERE lease_owner IS NOT NULL OR lease_expires_at IS NOT NULL ` +
+        `lease_expires_at = $lease_expires_at, updated_at = $updated_at ` +
+        `WHERE lease_owner IS NOT NULL OR lease_expires_at > $epoch ` +
         `RETURNING job_id`;
       const query = trx([sql] as unknown as TemplateStringsArray);
+      query.parameter('lease_expires_at', mapToYdb('Timestamp', epoch));
+      query.parameter('epoch', mapToYdb('Timestamp', epoch));
       query.parameter('updated_at', mapToYdb('Timestamp', now));
       const result = (await query) as unknown as Record<string, unknown>[][];
       const resetJobs = (result[0] ?? []).length;

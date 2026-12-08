@@ -257,7 +257,9 @@ describe('checkEnvelopeRow (in-process envelope verification)', () => {
       'MEK mekId "mek-old" does not match target "mek-new"',
       'MEK mekVersion "1" does not match target "3"',
     ]);
-    expect(checked.issues.every((entry) => entry.code === 'MEK_REFERENCE_MISMATCH')).toBe(true);
+    expect(
+      checked.issues.every((entry) => entry.code === 'MEK_REFERENCE_MISMATCH'),
+    ).toBe(true);
   });
 
   it('reports a MEK provider mismatch for per-entity envelopes', () => {

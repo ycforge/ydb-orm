@@ -15,6 +15,7 @@ import {
   RUNNABLE_JOB_KINDS,
   YdbJobStore,
   sanitizeJobError,
+  type JobCheckpointColumns,
   type YdbEncryptionJobRow,
   type YdbJobBatchOutcome,
 } from './job-store.js';
@@ -96,6 +97,8 @@ export interface YdbJobRunnerDeps {
 export interface YdbJobRunOptions {
   jobId: string;
   handler: YdbJobRunHandler;
+  /** Physical PK schema of the job target (checkpoint validation). */
+  checkpointColumns: JobCheckpointColumns;
   /** Default 100, capped at 1000 per page. */
   batchSize?: number;
   /** Default 120_000 ms. */
@@ -255,6 +258,7 @@ export class YdbJobRunner {
           workerId,
           fencingToken: lease.fencingToken,
           leaseMs,
+          checkpointColumns: options.checkpointColumns,
           handler: options.handler,
           batchSize,
           signal: combined,
@@ -264,6 +268,12 @@ export class YdbJobRunner {
           },
         });
         if (outcome.done) {
+          const terminalRows = outcome.rowsProcessed ?? 0;
+          if (outcome.checkpoint !== undefined) checkpoint = outcome.checkpoint;
+          if (terminalRows > 0) {
+            batchesProcessed += 1;
+            rowsProcessed += terminalRows;
+          }
           done = true;
           break;
         }
@@ -320,6 +330,7 @@ export class YdbJobRunner {
         owner: workerId,
         fencingToken: lease.fencingToken,
         ...(checkpoint !== undefined ? { checkpoint } : {}),
+        checkpointColumns: options.checkpointColumns,
       });
       return this.summarize(job, {
         batchesProcessed,
@@ -379,6 +390,7 @@ export class YdbJobRunner {
     workerId: string;
     fencingToken: string;
     leaseMs: number;
+    checkpointColumns: JobCheckpointColumns;
     handler: YdbJobRunHandler;
     batchSize: number;
     signal: AbortSignal;
@@ -393,6 +405,7 @@ export class YdbJobRunner {
           owner: input.workerId,
           fencingToken: input.fencingToken,
           leaseMs: input.leaseMs,
+          checkpointColumns: input.checkpointColumns,
           write: ({ trx, job }) =>
             input.handler.runBatch({
               trx,
