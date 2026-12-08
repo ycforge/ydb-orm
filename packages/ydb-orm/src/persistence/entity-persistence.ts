@@ -1666,6 +1666,18 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
             `target primary key component(s) contain undefined (expected tuple: ${directKeys.join(', ')})`,
         );
       }
+      const nonScalar = this.nonScalarIdentityComponents(predicate, directKeys);
+      if (nonScalar.length) {
+        throw new YdbRelationError(
+          'RELATION_VALUE_INCOMPLETE',
+          `related filter "${relationPropertyKey}" on ${this.entityClass.name}: ` +
+            `target primary key component(s) ${nonScalar
+              .map((key) => `"${key}"`)
+              .join(
+                ', ',
+              )} must be scalar values (primitive, Date or Bytes), got a non-scalar value`,
+        );
+      }
       if (
         this.isAllNullIdentityPredicate(predicate, directKeys, join.direction)
       ) {
@@ -1785,9 +1797,57 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
   private isDirectIdentityValue(value: unknown): boolean {
     if (value === undefined) return false;
     if (value === null) return true;
+    if (typeof value !== 'object') return true;
+    if (value instanceof Date || ArrayBuffer.isView(value)) return true;
     if (this.isOperatorObject(value)) {
-      const keys = Object.keys(value);
-      return keys.length === 1 && keys[0] === '$eq';
+      const keys = Object.keys(value).filter((key) => key.startsWith('$'));
+      if (
+        keys.length !== 1 ||
+        keys[0] !== '$eq' ||
+        !Object.hasOwn(value, '$eq')
+      ) {
+        return false;
+      }
+      return this.isDirectIdentityValue((value as Record<string, unknown>).$eq);
+    }
+    return false;
+  }
+
+  /** Identity components that are neither primitives, Date nor Bytes. */
+  private nonScalarIdentityComponents(
+    predicate: unknown,
+    keys: readonly string[],
+  ): string[] {
+    if (
+      predicate === null ||
+      typeof predicate !== 'object' ||
+      Array.isArray(predicate)
+    ) {
+      return [];
+    }
+    const record = predicate as Record<string, unknown>;
+    if (!keys.every((key) => Object.hasOwn(record, key))) return [];
+    return keys.filter((key) => this.isNonScalarIdentityValue(record[key]));
+  }
+
+  private isNonScalarIdentityValue(value: unknown): boolean {
+    if (value === undefined || value === null) return false;
+    if (typeof value !== 'object') return false;
+    if (Array.isArray(value)) return true;
+    if (value instanceof Date || ArrayBuffer.isView(value)) return false;
+    if (this.isOperatorObject(value)) {
+      const keys = Object.keys(value).filter((key) => key.startsWith('$'));
+      if (
+        keys.length === 1 &&
+        keys[0] === '$eq' &&
+        Object.hasOwn(value, '$eq')
+      ) {
+        return this.isNonScalarIdentityValue(
+          (value as Record<string, unknown>).$eq,
+        );
+      }
+      // Other operators are supported target predicates, not identities.
+      return false;
     }
     return true;
   }
@@ -4490,7 +4550,14 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
           `Composite relation tuple for ${this.entityClass.name} has ${tuple.length} component(s), expected ${columns.length}`,
         );
       }
-      const key = valueIdentityKey(tuple);
+      // Deduplicate on the STORED identity of each component: Uuid case,
+      // Bytes value equality, Date and enum ordinals must collapse, otherwise
+      // equivalent tuples produce duplicate OR groups and parameters.
+      const key = valueIdentityKey(
+        tuple.map((value, index) =>
+          canonicalStoredValue(columns[index].type, value),
+        ),
+      );
       if (!seenTuples.has(key)) {
         seenTuples.add(key);
         deduped.push(tuple);

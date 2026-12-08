@@ -16,6 +16,7 @@ import {
   YdbPrimaryColumn,
   YdbBaseEntity,
   ManyToOne,
+  getOrCreateRepository,
 } from '../src/index.js';
 import { createScriptedExecutor } from './helpers/ydb-mock.js';
 
@@ -171,6 +172,58 @@ describe('composite related filters', () => {
     expect(db.calls).toHaveLength(2);
     expect(db.calls[0].sql).toContain('`id` IN ($r0, $r1)');
     expect(db.calls[1].sql).toContain('`organizationId` = $w');
+    db.assertComplete();
+  });
+
+  it('rejects a non-scalar direct identity component before SQL', async () => {
+    const db = createScriptedExecutor();
+    Order.setExecutor(db.executor);
+
+    await expect(
+      Order.findAll({
+        organization: { id: ORG_A, region_id: { foo: 1 } } as any,
+      }),
+    ).rejects.toThrow(
+      /RELATION_VALUE_INCOMPLETE: related filter "organization".*"region_id" must be scalar values/,
+    );
+    expect(db.calls).toHaveLength(0);
+    db.assertComplete();
+  });
+
+  it('rejects a nested $eq on a non-scalar identity value', async () => {
+    const db = createScriptedExecutor();
+    Order.setExecutor(db.executor);
+
+    await expect(
+      Order.findAll({
+        organization: { id: ORG_A, region_id: { $eq: { foo: 1 } } } as any,
+      }),
+    ).rejects.toThrow(
+      /RELATION_VALUE_INCOMPLETE: related filter "organization".*"region_id" must be scalar values/,
+    );
+    expect(db.calls).toHaveLength(0);
+    db.assertComplete();
+  });
+
+  it('deduplicates composite tuples by canonical UUID identity', async () => {
+    const db = createScriptedExecutor();
+    db.expect(/SELECT .* FROM `shadow_organizations`/).returns([[]]);
+    Organization.setExecutor(db.executor);
+
+    await getOrCreateRepository(Organization).persistence.fetchByJoinTuples(
+      [
+        { name: 'id', type: 'Uuid' },
+        { name: 'region_id', type: 'Utf8' },
+      ],
+      [
+        [ORG_A, 'eu'],
+        [ORG_A.toUpperCase(), 'eu'],
+      ],
+    );
+
+    expect(db.calls).toHaveLength(1);
+    expect(Object.keys(db.calls[0].params)).toEqual(['p0_0', 'p0_1']);
+    expect(db.calls[0].sql).not.toContain(' OR ');
     db.assertComplete();
   });
 
