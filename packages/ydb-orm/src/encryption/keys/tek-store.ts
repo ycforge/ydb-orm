@@ -1,7 +1,9 @@
 import { v4 as uuidv4 } from 'uuid';
+import { StatusIds_StatusCode } from '@ydbjs/api/operation';
 import type { YdbExecutor } from '../../core/interfaces.js';
 import { mapToYdb } from '../../core/mapper.js';
 import { quoteIdentifier } from '../../core/sql-utils.js';
+import type { YdbPrimitive } from '../../core/types.js';
 import type { YdbTenantIdentity } from '../jobs/job-types.js';
 import type { YdbTenantDescriptor } from '../metadata/tenant-metadata.js';
 import type { YdbMasterKeyProvider } from '../providers/master-key-provider.interface.js';
@@ -97,6 +99,60 @@ function zeroize(material: Uint8Array): void {
   }
 }
 
+/** True for YDB claim conflicts (PK insert race / aborted transaction). */
+function isClaimConflict(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && current; depth += 1) {
+    const candidate = current as {
+      code?: unknown;
+      cause?: unknown;
+      constructor?: { name?: string };
+    };
+    if (
+      candidate.code === StatusIds_StatusCode.ABORTED ||
+      candidate.code === StatusIds_StatusCode.PRECONDITION_FAILED ||
+      candidate.code === StatusIds_StatusCode.ALREADY_EXISTS ||
+      candidate.constructor?.name === 'CommitError'
+    ) {
+      return true;
+    }
+    current = candidate.cause;
+  }
+  return false;
+}
+
+/**
+ * Decodes a canonical `pk:v1` component (a stored-value string) back into the
+ * typed value the SDK mapper expects. Canonical Uuid/Utf8/date strings pass
+ * through; numeric ordinals, booleans and base64 byte strings are restored.
+ */
+function decodeCanonicalStorageValue(
+  type: YdbPrimitive,
+  value: string,
+): unknown {
+  switch (type) {
+    case 'Int32':
+    case 'Double':
+    case 'Float': {
+      const numeric = Number(value);
+      if (!Number.isFinite(numeric)) {
+        throw new Error(`not a finite ${type} value`);
+      }
+      return numeric;
+    }
+    case 'Bool':
+      if (value !== 'true' && value !== 'false') {
+        throw new Error('not a boolean value');
+      }
+      return value === 'true';
+    case 'Bytes':
+      return new Uint8Array(Buffer.from(value, 'base64'));
+    default:
+      // Uuid/Utf8/Int64/Date/Datetime/Timestamp accept the canonical string.
+      return value;
+  }
+}
+
 /**
  * Physical TEK storage (spec §9.1, contract E.1/F.1).
  *
@@ -170,18 +226,38 @@ export class YdbTekStore {
       );
     }
     const entries = parsed[1] as unknown[][];
+    if (entries.length !== descriptor.primaryKey.length) {
+      return fail(
+        'ENCRYPTION_TENANT_REQUIRED',
+        `tenant "${descriptor.name}" primary key has ${entries.length} component(s), ` +
+          `expected ${descriptor.primaryKey.length}`,
+      );
+    }
     const values: unknown[] = [];
     for (let i = 0; i < descriptor.primaryKey.length; i += 1) {
       const expected = descriptor.primaryKey[i];
       const entry = entries[i];
-      if (!Array.isArray(entry) || entry[0] !== expected.property) {
+      if (
+        !Array.isArray(entry) ||
+        entry[0] !== expected.property ||
+        entry[1] !== expected.type ||
+        typeof entry[2] !== 'string'
+      ) {
         return fail(
           'ENCRYPTION_TENANT_REQUIRED',
           `tenant "${descriptor.name}" primary key does not match ` +
-            `(${descriptor.primaryKey.map((component) => component.property).join(', ')})`,
+            `(${descriptor.primaryKey.map((component) => `${component.property}:${component.type}`).join(', ')})`,
         );
       }
-      values.push(entry[2]);
+      try {
+        values.push(decodeCanonicalStorageValue(expected.type, entry[2]));
+      } catch {
+        return fail(
+          'ENCRYPTION_TENANT_REQUIRED',
+          `tenant "${descriptor.name}" primary key component "${expected.property}" ` +
+            `is not a valid ${expected.type} storage value`,
+        );
+      }
     }
     return values;
   }
@@ -258,6 +334,13 @@ export class YdbTekStore {
     identity: YdbTenantIdentity,
     version: number,
   ): Promise<TekVersionRow | null> {
+    if (!Number.isInteger(version) || version <= 0) {
+      throw new YdbEncryptionError(
+        'ENCRYPTION_KEY_NOT_FOUND',
+        `TEK version must be a positive integer (got ${version})`,
+        { tenant: descriptor.name, tekVersion: version },
+      );
+    }
     const values = this.readTenantValues(descriptor, identity);
     const where = this.tenantWhereSql(descriptor);
     const sql =
@@ -327,7 +410,6 @@ export class YdbTekStore {
     tekVersion: string,
     signal?: AbortSignal,
   ): Promise<{
-    material: Uint8Array;
     wrappedKey: Uint8Array;
     mekProviderId: string;
     mekId: string;
@@ -335,42 +417,49 @@ export class YdbTekStore {
     keyFormatId: string;
     algorithmId?: string;
   }> {
-    const generated = await this.data.generateKey({
-      purpose: 'tek',
-      ...(signal ? { signal } : {}),
-    });
-    const aad = encodeTekWrapBinding({
-      keyspaceName: descriptor.name,
-      tenantPrimaryKeyValue: identity.primaryKeyValue,
-      tekId,
-      tekVersion,
-      dataProviderId: this.data.providerId,
-      keyFormatId: generated.keyFormatId,
-    });
-    const wrapped = await this.master.wrapKey({
-      keyMaterial: generated.keyMaterial,
-      purpose: 'tek',
-      child: { purpose: 'tek', tekId, tekVersion },
-      tenant: {
-        name: descriptor.name,
-        primaryKeyValue: identity.primaryKeyValue,
-      },
-      dataProviderId: this.data.providerId,
-      keyFormatId: generated.keyFormatId,
-      aad,
-      ...(signal ? { signal } : {}),
-    });
-    return {
-      material: generated.keyMaterial,
-      wrappedKey: wrapped.wrappedKey,
-      mekProviderId: wrapped.mek.providerId,
-      mekId: wrapped.mek.mekId,
-      mekVersion: wrapped.mek.mekVersion,
-      keyFormatId: generated.keyFormatId,
-      ...(wrapped.algorithmId !== undefined
-        ? { algorithmId: wrapped.algorithmId }
-        : {}),
-    };
+    let material: Uint8Array | undefined;
+    try {
+      const generated = await this.data.generateKey({
+        purpose: 'tek',
+        ...(signal ? { signal } : {}),
+      });
+      material = generated.keyMaterial;
+      const aad = encodeTekWrapBinding({
+        keyspaceName: descriptor.name,
+        tenantPrimaryKeyValue: identity.primaryKeyValue,
+        tekId,
+        tekVersion,
+        dataProviderId: this.data.providerId,
+        keyFormatId: generated.keyFormatId,
+      });
+      const wrapped = await this.master.wrapKey({
+        keyMaterial: generated.keyMaterial,
+        purpose: 'tek',
+        child: { purpose: 'tek', tekId, tekVersion },
+        tenant: {
+          name: descriptor.name,
+          primaryKeyValue: identity.primaryKeyValue,
+        },
+        dataProviderId: this.data.providerId,
+        keyFormatId: generated.keyFormatId,
+        aad,
+        ...(signal ? { signal } : {}),
+      });
+      return {
+        wrappedKey: wrapped.wrappedKey,
+        mekProviderId: wrapped.mek.providerId,
+        mekId: wrapped.mek.mekId,
+        mekVersion: wrapped.mek.mekVersion,
+        keyFormatId: generated.keyFormatId,
+        ...(wrapped.algorithmId !== undefined
+          ? { algorithmId: wrapped.algorithmId }
+          : {}),
+      };
+    } finally {
+      // Candidate TEK plaintext is only needed for the wrap call; zeroize it
+      // on every path (generation/wrap/transaction/winner-lost failures too).
+      if (material !== undefined) this.zeroizeMaterial(material);
+    }
   }
 
   private insertRows(
@@ -517,12 +606,10 @@ export class YdbTekStore {
     } catch (error) {
       const winner = await this.getStateRow(descriptor, identity);
       if (winner) {
-        this.zeroizeMaterial(candidate.material);
         return winner;
       }
       throw error;
     }
-    this.zeroizeMaterial(candidate.material);
     return {
       tekId,
       currentVersion: 1,
@@ -574,48 +661,65 @@ export class YdbTekStore {
       created_at: createdAt,
     });
 
-    await this.executor
-      .transaction({ isolation: 'serializableReadWrite' })
-      .execute(async (trx) => {
-        const insert = this.insertRows(descriptor, [versionRow]);
-        const insertQuery = trx([
-          insert.sql,
-        ] as unknown as TemplateStringsArray);
-        this.bindInsert(insertQuery, insert.params);
-        await insertQuery;
+    try {
+      await this.executor
+        .transaction({ isolation: 'serializableReadWrite' })
+        .execute(async (trx) => {
+          const insert = this.insertRows(descriptor, [versionRow]);
+          const insertQuery = trx([
+            insert.sql,
+          ] as unknown as TemplateStringsArray);
+          this.bindInsert(insertQuery, insert.params);
+          await insertQuery;
 
-        const whereParts = descriptor.primaryKey.map(
-          (component, index) =>
-            `${quoteIdentifier(component.property)} = $p${index}`,
-        );
-        const updateSql =
-          `UPDATE ${quoteIdentifier(descriptor.keysTable)} ` +
-          `SET current_version = $new_version, latest_version = $new_version, ` +
-          `updated_at = $now ` +
-          `WHERE ${whereParts.join(' AND ')} AND ` +
-          `${quoteIdentifier(TEK_VERSION_COLUMN)} = $state_version AND ` +
-          `current_version = $expected RETURNING current_version`;
-        const update = trx([updateSql] as unknown as TemplateStringsArray);
-        descriptor.primaryKey.forEach((component, index) => {
+          const whereParts = descriptor.primaryKey.map(
+            (component, index) =>
+              `${quoteIdentifier(component.property)} = $p${index}`,
+          );
+          const updateSql =
+            `UPDATE ${quoteIdentifier(descriptor.keysTable)} ` +
+            `SET current_version = $new_version, latest_version = $new_version, ` +
+            `updated_at = $now ` +
+            `WHERE ${whereParts.join(' AND ')} AND ` +
+            `${quoteIdentifier(TEK_VERSION_COLUMN)} = $state_version AND ` +
+            `current_version = $expected RETURNING current_version`;
+          const update = trx([updateSql] as unknown as TemplateStringsArray);
+          descriptor.primaryKey.forEach((component, index) => {
+            update.parameter(
+              `p${index}`,
+              mapToYdb(component.type, tenantValues[index], component.property),
+            );
+          });
+          update.parameter('new_version', mapToYdb('Int64', newVersion));
+          update.parameter('now', mapToYdb('Timestamp', createdAt));
           update.parameter(
-            `p${index}`,
-            mapToYdb(component.type, tenantValues[index], component.property),
+            'state_version',
+            mapToYdb('Int64', TEK_STATE_VERSION),
           );
+          update.parameter('expected', mapToYdb('Int64', state.currentVersion));
+          const result = (await update) as unknown as Record<
+            string,
+            unknown
+          >[][];
+          if ((result[0] ?? []).length === 0) {
+            fail(
+              'ENCRYPTION_ROTATION_CONFLICT',
+              `rotation state changed concurrently for "${descriptor.name}"`,
+              { tenant: descriptor.name },
+            );
+          }
         });
-        update.parameter('new_version', mapToYdb('Int64', newVersion));
-        update.parameter('now', mapToYdb('Timestamp', createdAt));
-        update.parameter('state_version', mapToYdb('Int64', TEK_STATE_VERSION));
-        update.parameter('expected', mapToYdb('Int64', state.currentVersion));
-        const result = (await update) as unknown as Record<string, unknown>[][];
-        if ((result[0] ?? []).length === 0) {
-          fail(
-            'ENCRYPTION_ROTATION_CONFLICT',
-            `rotation state changed concurrently for "${descriptor.name}"`,
-            { tenant: descriptor.name },
-          );
-        }
-      });
-    this.zeroizeMaterial(candidate.material);
+    } catch (error) {
+      if (error instanceof YdbEncryptionError) throw error;
+      if (isClaimConflict(error)) {
+        fail(
+          'ENCRYPTION_ROTATION_CONFLICT',
+          `rotation claim for "${descriptor.name}" collided with a concurrent rotator`,
+          { tenant: descriptor.name },
+        );
+      }
+      throw error;
+    }
     return {
       tekId: state.tekId,
       currentVersion: newVersion,
@@ -665,6 +769,13 @@ export class YdbTekStore {
     status: 'enabled' | 'disabled',
     actor: string,
   ): Promise<void> {
+    if (!Number.isInteger(tekVersion) || tekVersion <= 0) {
+      throw new YdbEncryptionError(
+        'ENCRYPTION_KEY_NOT_FOUND',
+        `TEK version must be a positive integer (got ${tekVersion})`,
+        { tenant: descriptor.name, tekId, tekVersion },
+      );
+    }
     const values = this.readTenantValues(descriptor, identity);
     const whereParts = descriptor.primaryKey.map(
       (component, index) =>
@@ -678,7 +789,8 @@ export class YdbTekStore {
           `UPDATE ${quoteIdentifier(descriptor.keysTable)} ` +
           `SET status = $status, disabled_at = $disabled_at WHERE ` +
           `${whereParts.join(' AND ')} AND ` +
-          `${quoteIdentifier(TEK_VERSION_COLUMN)} = $key_version RETURNING tek_id`;
+          `${quoteIdentifier(TEK_VERSION_COLUMN)} = $key_version AND ` +
+          `tek_id = $tek_id RETURNING tek_id`;
         const query = trx([sql] as unknown as TemplateStringsArray);
         descriptor.primaryKey.forEach((component, index) => {
           query.parameter(
@@ -692,6 +804,7 @@ export class YdbTekStore {
           mapToYdb('Timestamp', status === 'disabled' ? now : null),
         );
         query.parameter('key_version', mapToYdb('Int64', tekVersion));
+        query.parameter('tek_id', mapToYdb('Utf8', tekId));
         const result = (await query) as unknown as Record<string, unknown>[][];
         if ((result[0] ?? []).length === 0) {
           fail(
@@ -759,8 +872,8 @@ export class YdbTekStore {
 
   /**
    * Guarded destruction: disabled + non-current only, never resets
-   * `latest_version`, writes an audit row. Reference scanning is supplied by
-   * the caller (WS4/WS5) through `assertNoReferences`.
+   * `latest_version`, writes an audit row. Reference/unfinished-job scanning is
+   * mandatory; WS4/WS5 supplies the real scanner via `assertNoReferences`.
    */
   async destroyTek(input: {
     descriptor: YdbTenantDescriptor;
@@ -777,6 +890,13 @@ export class YdbTekStore {
     auditId: string;
   }> {
     const version = Number(input.tekVersion);
+    if (!Number.isInteger(version) || version <= 0) {
+      throw new YdbEncryptionError(
+        'ENCRYPTION_KEY_NOT_FOUND',
+        `TEK version must be a positive integer (got ${input.tekVersion})`,
+        { tenant: input.descriptor.name, tekVersion: input.tekVersion },
+      );
+    }
     const state = await this.getStateRow(
       input.descriptor,
       input.tenantIdentity,
@@ -821,9 +941,14 @@ export class YdbTekStore {
         { tenant: input.descriptor.name, tekVersion: version },
       );
     }
-    const referencesScanned = input.assertNoReferences
-      ? await input.assertNoReferences()
-      : 0;
+    if (!input.assertNoReferences) {
+      return fail(
+        'ENCRYPTION_KEY_REFERENCED',
+        `destruction of TEK ${input.tekId}:${version} requires a reference/unfinished-job scan`,
+        { tenant: input.descriptor.name, tekVersion: version },
+      );
+    }
+    const referencesScanned = await input.assertNoReferences();
 
     const values = this.readTenantValues(
       input.descriptor,
@@ -837,10 +962,42 @@ export class YdbTekStore {
     await this.executor
       .transaction({ isolation: 'serializableReadWrite' })
       .execute(async (trx) => {
+        // Re-read the state row inside the deleting transaction: a version
+        // enabled or made current after preflight must abort the operation.
+        const stateSql =
+          `SELECT current_version, latest_version FROM ` +
+          `${quoteIdentifier(input.descriptor.keysTable)} WHERE ` +
+          `${whereParts.join(' AND ')} AND ` +
+          `${quoteIdentifier(TEK_VERSION_COLUMN)} = $state_version`;
+        const stateQuery = trx([stateSql] as unknown as TemplateStringsArray);
+        input.descriptor.primaryKey.forEach((component, index) => {
+          stateQuery.parameter(
+            `p${index}`,
+            mapToYdb(component.type, values[index], component.property),
+          );
+        });
+        stateQuery.parameter(
+          'state_version',
+          mapToYdb('Int64', TEK_STATE_VERSION),
+        );
+        const stateResult = (await stateQuery) as unknown as Record<
+          string,
+          unknown
+        >[][];
+        const txState = (stateResult[0] ?? [])[0];
+        if (!txState || toNumber(txState.current_version) === version) {
+          fail(
+            'ENCRYPTION_KEY_REFERENCED',
+            `TEK ${input.tekId}:${version} became current before destruction`,
+            { tenant: input.descriptor.name, tekVersion: version },
+          );
+        }
+
         const sql =
           `DELETE FROM ${quoteIdentifier(input.descriptor.keysTable)} WHERE ` +
           `${whereParts.join(' AND ')} AND ` +
-          `${quoteIdentifier(TEK_VERSION_COLUMN)} = $key_version`;
+          `${quoteIdentifier(TEK_VERSION_COLUMN)} = $key_version AND ` +
+          `tek_id = $tek_id AND status = $status RETURNING tek_id`;
         const query = trx([sql] as unknown as TemplateStringsArray);
         input.descriptor.primaryKey.forEach((component, index) => {
           query.parameter(
@@ -849,7 +1006,16 @@ export class YdbTekStore {
           );
         });
         query.parameter('key_version', mapToYdb('Int64', version));
-        await query;
+        query.parameter('tek_id', mapToYdb('Utf8', input.tekId));
+        query.parameter('status', mapToYdb('Utf8', 'disabled'));
+        const deleted = (await query) as unknown as Record<string, unknown>[][];
+        if ((deleted[0] ?? []).length === 0) {
+          fail(
+            'ENCRYPTION_KEY_REFERENCED',
+            `TEK ${input.tekId}:${version} is no longer a disabled version; destruction aborted`,
+            { tenant: input.descriptor.name, tekVersion: version },
+          );
+        }
         auditId = await this.writeAudit(trx, 'tek.destroy', {
           keyspace: input.descriptor.name,
           tenantPk: input.tenantIdentity.primaryKeyValue,

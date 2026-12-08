@@ -314,7 +314,9 @@ describe('YdbTekStore lifecycle', () => {
     )!;
     expect(update.sql).toContain('SET status = $status');
     expect(update.sql).toContain('disabled_at');
+    expect(update.sql).toContain('tek_id = $tek_id');
     expect(update.sql).not.toContain('current_version');
+    expect(update.params.tek_id).toBeDefined();
     expect(purge).toHaveBeenCalledWith({
       tenantName: 'org',
       tenantPkValue: TENANT_PK,
@@ -344,6 +346,7 @@ describe('YdbTekStore lifecycle', () => {
       call.sql.startsWith('UPDATE `org_tenant_keys`'),
     )!;
     expect(update.params.status).toBeDefined();
+    expect(update.sql).toContain('tek_id = $tek_id');
     expect(update.sql).not.toContain('current_version');
   });
 
@@ -355,9 +358,12 @@ describe('YdbTekStore lifecycle', () => {
     db.expect(/SELECT `key_version`, tek_id, status, wrapped_key/).returnsRows(
       versionRow({ status: 'disabled', disabled_at: NOW }),
     );
+    db.expect(/SELECT current_version, latest_version/)
+      .inTransaction()
+      .returnsRows({ current_version: 2n, latest_version: 2n });
     db.expect(/DELETE FROM `org_tenant_keys`/)
       .inTransaction()
-      .returnsRows();
+      .returnsRows({ tek_id: 'tek-fixed' });
     db.expect(/INSERT INTO `ydb_encryption_audit`/)
       .inTransaction()
       .returnsRows();
@@ -377,6 +383,13 @@ describe('YdbTekStore lifecycle', () => {
       referencesScanned: 0,
       latestVersionPreserved: '2',
     });
+    const deletion = db.calls.find((call) =>
+      call.sql.startsWith('DELETE FROM `org_tenant_keys`'),
+    )!;
+    expect(deletion.sql).toContain('tek_id = $tek_id');
+    expect(deletion.sql).toContain('status = $status');
+    expect(deletion.params.tek_id).toBeDefined();
+    expect(deletion.params.status).toBeDefined();
     expect(db.calls.some((call) => call.sql.includes('latest_version ='))).toBe(
       false,
     );
@@ -479,7 +492,8 @@ describe('YdbKeyService (contract F.2)', () => {
     const second = await service.tekMaterialExact(reference);
     db.assertComplete();
     expect(Array.from(first)).toEqual([1, 2, 3]);
-    expect(second).toBe(first);
+    expect(Array.from(second)).toEqual([1, 2, 3]);
+    expect(second).not.toBe(first);
     expect(unwrap).toHaveBeenCalledTimes(1);
   });
 
@@ -543,6 +557,263 @@ describe('YdbKeyService (contract F.2)', () => {
     );
     await expect(service.tekMaterialExact(reference)).rejects.toThrow(
       /ENCRYPTION_PROVIDER_NOT_REGISTERED/,
+    );
+    db.assertComplete();
+  });
+});
+
+describe('YdbTekStore typed tenant keys and lifecycle guards', () => {
+  const COMPOSITE: YdbTenantDescriptor = {
+    name: 'region',
+    source: 'extended',
+    keysTable: 'region_tenant_keys',
+    primaryKey: [
+      { property: 'id', type: 'Uuid' },
+      { property: 'shard', type: 'Int32' },
+      { property: 'token', type: 'Bytes' },
+    ],
+  };
+  const COMPOSITE_PK =
+    `["pk:v1",[["id","Uuid","${TENANT_ID}"],["shard","Int32","7"],` +
+    '["token","Bytes","AQID"]]]';
+  const COMPOSITE_IDENTITY: YdbTenantIdentity = {
+    name: 'region',
+    primaryKeyValue: COMPOSITE_PK,
+  };
+
+  function compositeStore() {
+    const db = createScriptedExecutor();
+    const store = new YdbTekStore({
+      executor: db.executor,
+      master: new StubMasterKeyProvider('acme.mek:v1'),
+      data: new StubDataCryptoProvider('acme.data:v1'),
+      resolveDescriptor: () => COMPOSITE,
+      generateId: () => 'tek-fixed',
+      now: () => NOW,
+    });
+    return { db, store };
+  }
+
+  it('binds decoded typed tenant PK values (Uuid + Int32 + Bytes)', async () => {
+    const { db, store } = compositeStore();
+    db.expect(/SELECT tek_id, current_version, latest_version/).returnsRows();
+    await store.getStateRow(COMPOSITE, COMPOSITE_IDENTITY);
+    db.assertComplete();
+    const params = db.calls[0].params as Record<
+      string,
+      { value?: unknown; constructor: { name: string } }
+    >;
+    expect(params.p0.constructor.name).toBe('Uuid');
+    expect(params.p1.constructor.name).toBe('Int32');
+    expect(params.p1.value).toBe(7);
+    expect(params.p2.constructor.name).toBe('Bytes');
+    expect(params.p2.value).toBeInstanceOf(Uint8Array);
+    expect(Array.from(params.p2.value as Uint8Array)).toEqual([1, 2, 3]);
+  });
+
+  it('rejects a canonical tuple whose component type does not match', async () => {
+    const { db, store } = compositeStore();
+    const wrong = COMPOSITE_PK.replace('"Int32"', '"Int64"');
+    await expect(
+      store.getStateRow(COMPOSITE, { name: 'region', primaryKeyValue: wrong }),
+    ).rejects.toThrow(/ENCRYPTION_TENANT_REQUIRED/);
+    db.assertComplete();
+  });
+
+  it('rejects version 0 before any SQL (state row is never mutated)', async () => {
+    const { db, store } = compositeStore();
+    await expect(
+      store.disableTek({
+        descriptor: ORG,
+        tenantIdentity: IDENTITY,
+        tekId: 'tek-fixed',
+        tekVersion: '0',
+      }),
+    ).rejects.toThrow(/ENCRYPTION_KEY_NOT_FOUND/);
+    await expect(
+      store.destroyTek({
+        descriptor: ORG,
+        tenantIdentity: IDENTITY,
+        tekId: 'tek-fixed',
+        tekVersion: '0',
+        force: true,
+        assertNoReferences: () => Promise.resolve(0),
+      }),
+    ).rejects.toThrow(/ENCRYPTION_KEY_NOT_FOUND/);
+    await expect(
+      store.getTekExact({
+        tenantName: 'org',
+        tenantPrimaryKeyValue: TENANT_PK,
+        tekId: 'tek-fixed',
+        tekVersion: '0',
+      }),
+    ).rejects.toThrow(/ENCRYPTION_KEY_NOT_FOUND/);
+    db.assertComplete();
+  });
+
+  it('does not disable a version through a stale/wrong tekId', async () => {
+    const { db, store } = createStore();
+    db.expect(/UPDATE `org_tenant_keys`/)
+      .inTransaction()
+      .returnsRows();
+    await expect(
+      store.disableTek({
+        descriptor: ORG,
+        tenantIdentity: IDENTITY,
+        tekId: 'other-tek',
+        tekVersion: '1',
+      }),
+    ).rejects.toThrow(/ENCRYPTION_KEY_NOT_FOUND/);
+    db.assertComplete();
+    const update = db.calls[0];
+    expect(update.sql).toContain('tek_id = $tek_id');
+    expect((update.params.tek_id as { value?: unknown }).value).toBe(
+      'other-tek',
+    );
+  });
+
+  it('refuses destruction without a mandatory reference scan', async () => {
+    const { db, store } = createStore();
+    db.expect(/SELECT tek_id, current_version, latest_version/).returnsRows(
+      stateRow({ current_version: 2n, latest_version: 2n }),
+    );
+    db.expect(/SELECT `key_version`, tek_id, status, wrapped_key/).returnsRows(
+      versionRow({ status: 'disabled', disabled_at: NOW }),
+    );
+    await expect(
+      store.destroyTek({
+        descriptor: ORG,
+        tenantIdentity: IDENTITY,
+        tekId: 'tek-fixed',
+        tekVersion: '1',
+        force: true,
+      }),
+    ).rejects.toThrow(/requires a reference/);
+    db.assertComplete();
+  });
+
+  it('rechecks status inside the deleting transaction', async () => {
+    const { db, store } = createStore();
+    db.expect(/SELECT tek_id, current_version, latest_version/).returnsRows(
+      stateRow({ current_version: 2n, latest_version: 2n }),
+    );
+    db.expect(/SELECT `key_version`, tek_id, status, wrapped_key/).returnsRows(
+      versionRow({ status: 'disabled', disabled_at: NOW }),
+    );
+    db.expect(/SELECT current_version, latest_version/)
+      .inTransaction()
+      .returnsRows({ current_version: 2n, latest_version: 2n });
+    db.expect(/DELETE FROM `org_tenant_keys`/)
+      .inTransaction()
+      .returnsRows();
+    await expect(
+      store.destroyTek({
+        descriptor: ORG,
+        tenantIdentity: IDENTITY,
+        tekId: 'tek-fixed',
+        tekVersion: '1',
+        force: true,
+        assertNoReferences: () => Promise.resolve(0),
+      }),
+    ).rejects.toThrow(/ENCRYPTION_KEY_REFERENCED/);
+    db.assertComplete();
+    expect(db.transactionEvents.map((event) => event.type)).toEqual([
+      'begin',
+      'rollback',
+    ]);
+  });
+});
+
+describe('YdbTekStore candidate zeroization and claim conflicts', () => {
+  function zeroizingStore(master: StubMasterKeyProvider) {
+    const db = createScriptedExecutor();
+    const zeroize = jest.fn((_material: Uint8Array) => undefined);
+    const store = new YdbTekStore({
+      executor: db.executor,
+      master,
+      data: new StubDataCryptoProvider('acme.data:v1'),
+      resolveDescriptor: () => ORG,
+      generateId: () => 'tek-fixed',
+      now: () => NOW,
+      zeroize,
+    });
+    return { db, store, zeroize };
+  }
+
+  it('zeroizes candidate material when wrapping fails', async () => {
+    const master = new StubMasterKeyProvider('acme.mek:v1');
+    jest.spyOn(master, 'wrapKey').mockRejectedValue(new Error('kms down'));
+    const { db, store, zeroize } = zeroizingStore(master);
+    db.expect(/SELECT tek_id, current_version, latest_version/).returnsRows();
+    await expect(store.ensureTenantKeyFamily(ORG, IDENTITY)).rejects.toThrow(
+      'kms down',
+    );
+    db.assertComplete();
+    expect(zeroize).toHaveBeenCalledTimes(1);
+    expect(zeroize.mock.calls[0][0]).toBeInstanceOf(Uint8Array);
+  });
+
+  it('zeroizes candidate material when the insert transaction fails', async () => {
+    const master = new StubMasterKeyProvider('acme.mek:v1');
+    const { db, store, zeroize } = zeroizingStore(master);
+    db.expect(/SELECT tek_id, current_version, latest_version/).returnsRows();
+    db.expect(/INSERT INTO `org_tenant_keys`/)
+      .inTransaction()
+      .throws(new Error('insert failed'));
+    db.expect(/SELECT tek_id, current_version, latest_version/).returnsRows();
+    await expect(store.ensureTenantKeyFamily(ORG, IDENTITY)).rejects.toThrow(
+      'insert failed',
+    );
+    db.assertComplete();
+    expect(zeroize).toHaveBeenCalledTimes(1);
+  });
+
+  it('zeroizes candidate material on a creation race (winner lost)', async () => {
+    const master = new StubMasterKeyProvider('acme.mek:v1');
+    const { db, store, zeroize } = zeroizingStore(master);
+    db.expect(/SELECT tek_id, current_version, latest_version/).returnsRows();
+    db.expect(/INSERT INTO `org_tenant_keys`/)
+      .inTransaction()
+      .throws(abortedTransactionError());
+    db.expect(/SELECT tek_id, current_version, latest_version/).returnsRows(
+      stateRow({ tek_id: 'winner' }),
+    );
+    const state = await store.ensureTenantKeyFamily(ORG, IDENTITY);
+    db.assertComplete();
+    expect(state.tekId).toBe('winner');
+    expect(zeroize).toHaveBeenCalledTimes(1);
+  });
+
+  it('zeroizes candidate material when the rotation claim is lost', async () => {
+    const master = new StubMasterKeyProvider('acme.mek:v1');
+    const { db, store, zeroize } = zeroizingStore(master);
+    db.expect(/SELECT tek_id, current_version, latest_version/).returnsRows(
+      stateRow(),
+    );
+    db.expect(/INSERT INTO `org_tenant_keys`/)
+      .inTransaction()
+      .returnsRows();
+    db.expect(/UPDATE `org_tenant_keys`/)
+      .inTransaction()
+      .returnsRows();
+    await expect(store.rotateTekFamily(ORG, IDENTITY)).rejects.toThrow(
+      /ENCRYPTION_ROTATION_CONFLICT/,
+    );
+    db.assertComplete();
+    expect(zeroize).toHaveBeenCalledTimes(1);
+  });
+
+  it('maps an insert/commit collision during rotation to ENCRYPTION_ROTATION_CONFLICT', async () => {
+    const master = new StubMasterKeyProvider('acme.mek:v1');
+    const { db, store } = zeroizingStore(master);
+    db.expect(/SELECT tek_id, current_version, latest_version/).returnsRows(
+      stateRow(),
+    );
+    db.expect(/INSERT INTO `org_tenant_keys`/)
+      .inTransaction()
+      .throws(abortedTransactionError());
+    await expect(store.rotateTekFamily(ORG, IDENTITY)).rejects.toThrow(
+      /ENCRYPTION_ROTATION_CONFLICT/,
     );
     db.assertComplete();
   });
