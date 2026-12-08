@@ -5118,12 +5118,60 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       ),
       ...[...args.relationValues.keys()].filter(writablePk),
     ]);
+
+    // Distinct opaque parameter namespaces: SET values never share a name with
+    // the PK lookup, the guard predicate or the CAS token. No physical column
+    // name can collide because SET binds by index, not by column name.
+    const setNames = keys.map((_key, index) => `s${index}`);
+    const pkNames = pkFields.map((_field, index) => `k${index}`);
     const setClause = keys
-      .map((k) => `${quoteIdentifier(k)} = $${k}`)
+      .map((key, index) => `${quoteIdentifier(key)} = $${setNames[index]}`)
       .join(', ');
     const whereClause = pkFields
-      .map((f) => `${quoteIdentifier(f)} = $${f}`)
+      .map((field, index) => `${quoteIdentifier(field)} = $${pkNames[index]}`)
       .join(' AND ');
+
+    // A rekey moves a PK-resident tenant FK: reject a destination collision
+    // before touching the row.
+    const newPkFilter: Record<string, unknown> = { ...args.pkFilter };
+    for (const column of plan.tenantColumns ?? []) {
+      if (pkFields.includes(column.column)) {
+        newPkFilter[column.column] = column.value;
+      }
+    }
+    const rekeyed = pkFields.some(
+      (field) =>
+        this.canonicalStorageKeyValue(field, newPkFilter[field]) !==
+        this.canonicalStorageKeyValue(field, args.pkFilter[field]),
+    );
+    if (rekeyed) {
+      const destinationWhere = pkFields
+        .map((field, index) => `${quoteIdentifier(field)} = $d${index}`)
+        .join(' AND ');
+      const destinationQuery = db([
+        `SELECT ${pkFields.map(quoteIdentifier).join(', ')} FROM ` +
+          `${quoteIdentifier(args.tableName)} WHERE ${destinationWhere} LIMIT 1`,
+      ] as unknown as TemplateStringsArray);
+      pkFields.forEach((field, index) => {
+        destinationQuery.parameter(
+          `d${index}`,
+          mapToYdb(args.dbSchema[field], newPkFilter[field], field),
+        );
+      });
+      const collision = await this.executeQuery<Record<string, any>[][]>(
+        destinationQuery,
+        args.options,
+      );
+      if (collision[0]?.length) {
+        throw new YdbEncryptionError(
+          'ENCRYPTION_ROTATION_CONFLICT',
+          `tenant move of ${this.entityClass.name} would collide with an ` +
+            `existing destination primary key`,
+          { entity: this.entityClass.name },
+        );
+      }
+    }
+
     const guardClause = input.guard
       ? ` AND (${input.guard.whereClause.replace(/^WHERE /, '')})`
       : '';
@@ -5136,8 +5184,27 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     sql += ' RETURNING *';
 
     const query = db([sql] as unknown as TemplateStringsArray);
-    this.bindWriteParams(query, data, keys, args.relationValues, args.dbSchema);
-    this.bindNormalizedParams(query, args.pkFilter, pkFields, args.dbSchema);
+    const enums = getYdbEnumMetadata(this.entityClass);
+    keys.forEach((key, index) => {
+      let value: unknown;
+      if (args.relationValues.has(key)) {
+        value = args.relationValues.get(key);
+      } else {
+        const enumMeta = enums.find((item) => item.propertyKey === key);
+        value = this.convertEnumOut(data[key], enumMeta);
+        value = this.convertJsonOut(key, value);
+      }
+      query.parameter(
+        setNames[index],
+        mapToYdb(args.dbSchema[key], value, key),
+      );
+    });
+    pkFields.forEach((field, index) => {
+      query.parameter(
+        pkNames[index],
+        mapToYdb(args.dbSchema[field], args.pkFilter[field], field),
+      );
+    });
     if (input.guard) {
       this.bindNormalizedParams(
         query,
@@ -6137,6 +6204,26 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     return rows[0]?.[0] ?? null;
   }
 
+  /**
+   * Post-commit invalidation of one envelope rewrite: source PK tag,
+   * destination PK tag (rekey) and the table tag (tenant-scoped lists).
+   */
+  private async evictEnvelopeWrite(
+    raw: Record<string, any>,
+    where: Record<string, any>,
+    options?: QueryOptions,
+  ): Promise<void> {
+    if (!this.getCacheProvider()) return;
+    const meta = this.getMeta();
+    const tags = new Set<string>();
+    const source = this.fullPkFingerprint(meta, where);
+    if (source) tags.add(this.pkTag(source));
+    const destination = this.storageFingerprint(meta, raw);
+    if (destination) tags.add(this.pkTag(destination));
+    tags.add(this.tableTag());
+    await this.evictTags([...tags], options);
+  }
+
   /** Rejects AAD/PK changes that would invalidate existing ciphertext. */
   private assertUpdateByBindingUnchanged(
     meta: YdbEntityMetadata,
@@ -6315,12 +6402,6 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       );
     }
 
-    // The original predicate is built once and re-applied inside every
-    // transactional attempt, so it cannot silently stop matching between the
-    // routing read and the write.
-    const guard = await this.buildWhere(args.where, args.options);
-    if (!guard.whereClause) return 'none';
-
     // Reload values include relation plan columns and the target navigation
     // object so the writer resolves the moved tenant from the same source as
     // `save()`.
@@ -6339,6 +6420,15 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     const attempt = async (
       db: YdbExecutor,
     ): Promise<Record<string, any> | null> => {
+      // Data-dependent guards (blind-index tenant/hash resolution) must be
+      // rebuilt inside this attempt's transaction: a concurrent tenant move
+      // between retries must not reuse the old tenant domain.
+      const guard = await this.buildWhere(args.where, {
+        ...(args.options ?? {}),
+        trx: db,
+      });
+      if (!guard.whereClause) return null;
+
       const row = await this.selectEnvelopeStateByPk({
         operands,
         binding,
@@ -6447,10 +6537,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       try {
         const result = await attempt(args.exec);
         if (!result) return 'none';
-        await this.evictAfterWrite(args.where, args.options);
-        if (tenantTouched) {
-          await this.evictAfterWrite(undefined, args.options);
-        }
+        await this.evictEnvelopeWrite(result, args.where, args.options);
         return 'handled';
       } catch (error) {
         if (error instanceof EnvelopeCasConflictError) {
@@ -6464,21 +6551,19 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       }
     }
 
+    let result: Record<string, any> | null | undefined;
+    let completed = false;
     for (
       let attemptIndex = 0;
       attemptIndex < ENVELOPE_UPDATE_CAS_ATTEMPTS;
       attemptIndex += 1
     ) {
       try {
-        const result = await args.exec
+        result = await args.exec
           .transaction({ isolation: 'serializableReadWrite' })
           .execute((trx) => attempt(trx));
-        if (!result) return 'none';
-        await this.evictAfterWrite(args.where, args.options);
-        if (tenantTouched) {
-          await this.evictAfterWrite(undefined, args.options);
-        }
-        return 'handled';
+        completed = true;
+        break;
       } catch (error) {
         if (
           error instanceof EnvelopeCasConflictError ||
@@ -6490,12 +6575,19 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         throw error;
       }
     }
-    throw new YdbEncryptionError(
-      'ENCRYPTION_ROTATION_CONFLICT',
-      `concurrent write conflict persisted for ${this.entityClass.name} after ` +
-        `${ENVELOPE_UPDATE_CAS_ATTEMPTS} attempts`,
-      { entity: this.entityClass.name },
-    );
+    if (!completed) {
+      throw new YdbEncryptionError(
+        'ENCRYPTION_ROTATION_CONFLICT',
+        `concurrent write conflict persisted for ${this.entityClass.name} after ` +
+          `${ENVELOPE_UPDATE_CAS_ATTEMPTS} attempts`,
+        { entity: this.entityClass.name },
+      );
+    }
+    if (!result) return 'none';
+    // Eviction runs after the retry boundary: a cache error must never replay
+    // an already committed write.
+    await this.evictEnvelopeWrite(result, args.where, args.options);
+    return 'handled';
   }
 
   /**
@@ -6605,11 +6697,18 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         error instanceof EnvelopeCasConflictError ||
         isTekClaimConflict(error) ||
         isTransientYdbError(error),
-      evictRows: async (pkFilters, evictOptions) => {
-        for (const pkFilter of pkFilters) {
-          await this.evictAfterWrite(undefined, evictOptions, pkFilter);
+      evictRows: async (entries, evictOptions) => {
+        for (const entry of entries) {
+          await this.evictAfterWrite(undefined, evictOptions, entry.pkFilter);
+          if (entry.nextPkFilter !== undefined) {
+            await this.evictAfterWrite(
+              undefined,
+              evictOptions,
+              entry.nextPkFilter,
+            );
+          }
         }
-        if (pkFilters.length) {
+        if (entries.length) {
           // Tenant-scoped list entries are tagged by table.
           await this.evictAfterWrite(undefined, evictOptions);
         }

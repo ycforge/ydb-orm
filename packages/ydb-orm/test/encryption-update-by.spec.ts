@@ -22,7 +22,9 @@ import {
   type YdbQueryCacheProvider,
 } from '../src/index.js';
 import { createScriptedExecutor } from './helpers/ydb-mock.js';
+import { unavailableError } from './helpers/ydb-responses.js';
 import { authenticatedStubEncryptionStack } from './helpers/envelope-providers.js';
+import { encodeTenantDomainPreimage } from '../src/encryption/blind-index/domain.js';
 
 /**
  * WS3b2 scripted `updateBy()` contracts (spec §11.6, contract G.3/H.1):
@@ -62,6 +64,9 @@ class UbFullOrder extends YdbBaseEntity {
 
   @YdbColumn('Utf8')
   declare name: Utf8;
+
+  @YdbColumn('Utf8')
+  declare w0: Utf8;
 
   @YdbPrimaryColumn('Int32')
   @YdbSecurityAAD()
@@ -169,12 +174,26 @@ function rawParam<T = unknown>(
   name: string,
 ): T {
   const value = call.params[name] as
-    { value?: unknown; item?: unknown } | undefined;
+    { value?: unknown; item?: unknown; low128?: unknown } | undefined;
   if (value !== null && typeof value === 'object') {
+    if ('low128' in value) {
+      return (value as { toString(): string }).toString() as T;
+    }
     if ('value' in value) return value.value as T;
     if ('item' in value) return value.item as T;
   }
   return value as T;
+}
+
+/** Reads a SET parameter by its logical column. */
+function setParam<T = unknown>(
+  call: { sql: string; params: Record<string, unknown> },
+  column: string,
+): T {
+  const names = placeholderNames(call.sql, column);
+  const name = names.find((candidate) => candidate.startsWith('s'));
+  if (!name) throw new Error(`no SET parameter for ${column}`);
+  return rawParam<T>(call, name);
 }
 
 /**
@@ -461,6 +480,38 @@ class RecordingCache implements YdbQueryCacheProvider {
   clear(): Promise<void> {
     return Promise.resolve();
   }
+}
+
+/** Cache double whose tag eviction looks retryable to the transaction loop. */
+class FailingCache extends RecordingCache {
+  fail = false;
+
+  override delByTags(tags: string[]): Promise<void> {
+    if (this.fail) return Promise.reject(unavailableError());
+    return super.delByTags(tags);
+  }
+}
+
+function tenantPkFor(orgId: string): string {
+  return JSON.stringify(['pk:v1', [['id', 'Uuid', orgId]]]);
+}
+
+function tenantHashFor(orgId: string, plaintext: string): string {
+  const encoded = encodeTenantDomainPreimage(
+    'ub-org',
+    tenantPkFor(orgId),
+    plaintext,
+  );
+  return `acme.bi-full:v1|ub_full_orders|secret|${encoded.length}|${encoded}`;
+}
+
+/** Values of every parameter matching the given SQL placeholder. */
+function placeholderNames(sql: string, column: string): string[] {
+  const pattern = new RegExp('`' + column + '` = \\$([A-Za-z0-9_]+)', 'g');
+  const names: string[] = [];
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(sql)) !== null) names.push(match[1]);
+  return names;
 }
 
 describe('WS3b2 updateBy: tenant resolution and partial patches', () => {
@@ -846,7 +897,7 @@ describe('WS3b2 updateBy: tenant resolution and partial patches', () => {
     });
     const update = updateCall(db, 'ub_full_orders');
     expect(update.sql).toContain('`_ydb_envelope` = $envelope_cas');
-    const row = rowFromCall(update);
+    const row = setRow(update);
     const envelope = decodeEnvelope(row._ydb_envelope);
     expect(envelope.tenant?.primaryKeyValue).toContain(ORG_B);
     expect(envelope.tenant?.primaryKeyValue).not.toContain(ORG_A);
@@ -979,7 +1030,8 @@ describe('WS3b2 updateBy: tenant resolution and partial patches', () => {
 
   it('moves a row whose tenant FK is also a primary AAD column', async () => {
     const db = createScriptedExecutor();
-    configure(db, 'full', [UbAadMove]);
+    const cache = new RecordingCache();
+    configure(db, 'full', [UbAadMove], { cache });
     const seeded = await seedAadMove(db);
 
     db.expect(/SELECT .* FROM `ub_aad_moves`/)
@@ -996,6 +1048,9 @@ describe('WS3b2 updateBy: tenant resolution and partial patches', () => {
     db.expect(VERSION_SELECT).inTransaction().returnsRows(seeded.version);
     db.expect(STATE_SELECT).inTransaction().returnsRows();
     db.expect(/INSERT INTO `ub_org_tenant_keys`/)
+      .inTransaction()
+      .returnsRows();
+    db.expect(/SELECT `uuid`, `organizationId` FROM `ub_aad_moves`/)
       .inTransaction()
       .returnsRows();
     db.expect(/UPDATE `ub_aad_moves`/)
@@ -1015,9 +1070,16 @@ describe('WS3b2 updateBy: tenant resolution and partial patches', () => {
     expect(count).toBe(1);
 
     const update = updateCall(db, 'ub_aad_moves');
-    expect(update.sql).toContain('`organizationId` =');
+    expect(setParam(update, 'organizationId')).toBe(ORG_B);
+    const pkParams = placeholderNames(update.sql, 'organizationId').filter(
+      (name) => name.startsWith('k'),
+    );
+    expect(pkParams).toHaveLength(1);
+    expect(rawParam(update, pkParams[0])).toBe(ORG_A);
+    expect(placeholderNames(update.sql, 'organizationId')).toContain('s0');
+    expect(new Set(cache.evictedTags).size).toBeGreaterThanOrEqual(3);
     const stored: Record<string, any> = {
-      ...rowFromCall(update),
+      ...setRow(update),
       uuid: seeded.row.uuid,
       organizationId: ORG_B,
     };
@@ -1105,7 +1167,7 @@ describe('WS3b2 updateBy: tenant resolution and partial patches', () => {
     expect(count).toBe(1);
 
     const update = updateCall(db, 'ub_composite_orders');
-    const row = rowFromCall(update);
+    const row = setRow(update);
     expect(row.regionZone).toBe('us');
     expect(update.sql).toContain('`regionZone` =');
     expect(update.sql).toContain('`_ydb_envelope` = $envelope_cas');
@@ -1145,7 +1207,197 @@ describe('WS3b2 updateBy: tenant resolution and partial patches', () => {
       { secret: 'evict-me' } as any,
     );
     db.assertComplete();
-    expect(cache.evictedTags.length).toBeGreaterThan(0);
+    expect(cache.evictedTags.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('separates SET, PK, guard and CAS parameters when a column is named w0', async () => {
+    const db = createScriptedExecutor();
+    configure(db, 'full', [UbFullOrder]);
+    const seeded = await seedFull(db);
+
+    db.expect(/SELECT .* FROM `ub_full_orders`/)
+      .inTransaction()
+      .returnsRows(projectionRow(seeded));
+    db.expect(/SELECT .* FROM `ub_full_orders`/)
+      .inTransaction()
+      .returnsRows({ ...seeded.row });
+    db.expect(VERSION_SELECT).inTransaction().returnsRows(seeded.version);
+    db.expect(STATE_SELECT).inTransaction().returnsRows();
+    db.expect(/INSERT INTO `ub_org_tenant_keys`/)
+      .inTransaction()
+      .returnsRows();
+    db.expect(/UPDATE `ub_full_orders`/)
+      .inTransaction()
+      .returnsRows({
+        uuid: seeded.row.uuid,
+        revision: seeded.row.revision,
+        organizationId: ORG_B,
+        w0: 'new',
+        _ydb_enc_scheme: seeded.row._ydb_enc_scheme,
+        _ydb_envelope: seeded.row._ydb_envelope,
+      });
+
+    await UbFullOrder.updateBy(
+      {
+        uuid: seeded.row.uuid,
+        revision: seeded.row.revision,
+        organizationId: ORG_A,
+        w0: 'old',
+      } as any,
+      { organizationId: ORG_B, w0: 'new' } as any,
+    );
+    db.assertComplete();
+
+    const update = updateCall(db, 'ub_full_orders');
+    const w0Names = placeholderNames(update.sql, 'w0');
+    expect(w0Names.length).toBeGreaterThanOrEqual(2);
+    const setW0 = w0Names.find((name) => name.startsWith('s'))!;
+    const guardW0 = w0Names.find((name) => name.startsWith('w'))!;
+    expect(setW0).toBeDefined();
+    expect(guardW0).toBeDefined();
+    expect(setW0).not.toBe(guardW0);
+    expect(rawParam(update, setW0)).toBe('new');
+    expect(rawParam(update, guardW0)).toBe('old');
+    expect(update.sql).toContain('`_ydb_envelope` = $envelope_cas');
+  });
+
+  it('rejects a move whose destination primary key already exists', async () => {
+    const db = createScriptedExecutor();
+    configure(db, 'full', [UbAadMove]);
+    const seeded = await seedAadMove(db);
+
+    db.expect(/SELECT .* FROM `ub_aad_moves`/)
+      .inTransaction()
+      .returnsRows({
+        uuid: seeded.row.uuid,
+        organizationId: ORG_A,
+        _ydb_enc_scheme: seeded.row._ydb_enc_scheme,
+        _ydb_envelope: seeded.row._ydb_envelope,
+      });
+    db.expect(/SELECT .* FROM `ub_aad_moves`/)
+      .inTransaction()
+      .returnsRows({ ...seeded.row });
+    db.expect(VERSION_SELECT).inTransaction().returnsRows(seeded.version);
+    db.expect(STATE_SELECT).inTransaction().returnsRows();
+    db.expect(/INSERT INTO `ub_org_tenant_keys`/)
+      .inTransaction()
+      .returnsRows();
+    db.expect(/SELECT `uuid`, `organizationId` FROM `ub_aad_moves`/)
+      .inTransaction()
+      .returnsRows({ uuid: seeded.row.uuid, organizationId: ORG_B });
+
+    await expect(
+      UbAadMove.updateBy(
+        { uuid: seeded.row.uuid, organizationId: ORG_A } as any,
+        { organizationId: ORG_B } as any,
+      ),
+    ).rejects.toMatchObject({ code: 'ENCRYPTION_ROTATION_CONFLICT' });
+    db.assertComplete();
+    expect(
+      db.calls.some((call) => call.sql.includes('UPDATE `ub_aad_moves`')),
+    ).toBe(false);
+  });
+
+  it('re-resolves blind-index tenant domains inside each retry', async () => {
+    const db = createScriptedExecutor();
+    configure(db, 'full', [UbFullOrder]);
+    const seeded = await seedFull(db);
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      db.expect(/SELECT `uuid`, `revision`, `organizationId`/)
+        .inTransaction()
+        .returnsRows({
+          uuid: seeded.row.uuid,
+          revision: seeded.row.revision,
+          organizationId: attempt === 0 ? ORG_A : ORG_B,
+        });
+      db.expect(/SELECT .* FROM `ub_full_orders`/)
+        .inTransaction()
+        .returnsRows(projectionRow(seeded));
+      db.expect(STATE_SELECT).inTransaction().returnsRows(seeded.state);
+      db.expect(VERSION_SELECT).inTransaction().returnsRows(seeded.version);
+      db.expect(VERSION_SELECT).inTransaction().returnsRows(seeded.version);
+      const step = db
+        .expect(/UPDATE `ub_full_orders`/)
+        .inTransaction()
+        .returnsRows({
+          uuid: seeded.row.uuid,
+          revision: seeded.row.revision,
+          organizationId: ORG_A,
+          _ydb_enc_scheme: seeded.row._ydb_enc_scheme,
+          _ydb_envelope: seeded.row._ydb_envelope,
+        });
+      if (attempt === 0) step.returnsRows();
+    }
+
+    const count = await UbFullOrder.updateBy(
+      {
+        uuid: seeded.row.uuid,
+        revision: seeded.row.revision,
+        secret: 'guard-secret',
+      } as any,
+      { secret: 'patched' } as any,
+    );
+    db.assertComplete();
+    expect(count).toBe(1);
+
+    const updates = db.calls.filter((call) =>
+      call.sql.includes('UPDATE `ub_full_orders`'),
+    );
+    expect(updates).toHaveLength(2);
+    const hashOf = (call: (typeof updates)[number]) =>
+      Object.keys(call.params)
+        .map((name) => rawParam<string>(call, name))
+        .find(
+          (value) =>
+            typeof value === 'string' &&
+            value.includes('bd1:') &&
+            value.includes(':guard-secret'),
+        );
+    expect(hashOf(updates[0])).toBe(tenantHashFor(ORG_A, 'guard-secret'));
+    expect(hashOf(updates[1])).toBe(tenantHashFor(ORG_B, 'guard-secret'));
+  });
+
+  it('does not replay a committed write when cache eviction fails', async () => {
+    const db = createScriptedExecutor();
+    const cache = new FailingCache();
+    configure(db, 'full', [UbFullOrder], { cache });
+    const seeded = await seedFull(db);
+    cache.fail = true;
+
+    db.expect(/SELECT .* FROM `ub_full_orders`/)
+      .inTransaction()
+      .returnsRows(projectionRow(seeded));
+    db.expect(STATE_SELECT).inTransaction().returnsRows(seeded.state);
+    db.expect(VERSION_SELECT).inTransaction().returnsRows(seeded.version);
+    db.expect(VERSION_SELECT).inTransaction().returnsRows(seeded.version);
+    db.expect(/UPDATE `ub_full_orders`/)
+      .inTransaction()
+      .returnsRows({
+        uuid: seeded.row.uuid,
+        revision: seeded.row.revision,
+        organizationId: ORG_A,
+        _ydb_enc_scheme: seeded.row._ydb_enc_scheme,
+        _ydb_envelope: seeded.row._ydb_envelope,
+      });
+
+    await expect(
+      UbFullOrder.updateBy(
+        {
+          uuid: seeded.row.uuid,
+          revision: seeded.row.revision,
+          organizationId: ORG_A,
+        } as any,
+        { secret: 'evict-fails' } as any,
+      ),
+    ).rejects.toThrow(/session unavailable/);
+    db.assertComplete();
+    expect(
+      db.calls.filter((call) => call.sql.includes('UPDATE `ub_full_orders`')),
+    ).toHaveLength(1);
+    expect(
+      db.transactionEvents.filter((event) => event.type === 'commit'),
+    ).toHaveLength(2);
   });
 
   it('runs a non-encrypted patch through the ordinary path without extra SQL', async () => {

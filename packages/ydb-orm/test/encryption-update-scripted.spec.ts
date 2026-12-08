@@ -167,6 +167,21 @@ function rowFromCall(call: {
   return row;
 }
 
+/** Decodes an envelope UPDATE whose SET parameters are opaque (`s0`, `s1`, …). */
+function setRow(call: {
+  sql: string;
+  params: Record<string, unknown>;
+}): Record<string, any> {
+  const row: Record<string, any> = {};
+  const match = /\bSET (.*?) WHERE /s.exec(call.sql);
+  if (!match) return row;
+  for (const fragment of match[1].split(', ')) {
+    const parsed = /^`([^`]+)` = \$([A-Za-z0-9_]+)$/.exec(fragment);
+    if (parsed) row[parsed[1]] = rawParam(call, parsed[2]);
+  }
+  return row;
+}
+
 function keyVersionRow(
   call: { params: Record<string, unknown> },
   prefix = 'r1',
@@ -367,7 +382,7 @@ describe('WS3b1 scripted save/update', () => {
     db.assertComplete();
 
     const update = updateCall(db, 'ue_full_orders');
-    const row = rowFromCall(update);
+    const row = setRow(update);
     expect(update.sql).not.toContain('envelope_cas');
     expect(row._ydb_enc_scheme).toBe('full');
     const envelope = decodeEnvelope(row._ydb_envelope);
@@ -423,7 +438,7 @@ describe('WS3b1 scripted save/update', () => {
     await UeFullOrder.save(loaded);
     db.assertComplete();
 
-    const row = rowFromCall(updateCall(db, 'ue_full_orders'));
+    const row = setRow(updateCall(db, 'ue_full_orders'));
     const envelope = decodeEnvelope(row._ydb_envelope);
     const oldEnvelope = decodeEnvelope(seeded.row._ydb_envelope);
     expect(envelope.eek?.id).toBe(oldEnvelope.eek?.id);
@@ -488,7 +503,7 @@ describe('WS3b1 scripted save/update', () => {
     await UeTenantOrder.save(loaded);
     db.assertComplete();
 
-    const row = rowFromCall(updateCall(db, 'ue_tenant_orders'));
+    const row = setRow(updateCall(db, 'ue_tenant_orders'));
     const envelope = decodeEnvelope(row._ydb_envelope);
     const oldEnvelope = decodeEnvelope(seededRow._ydb_envelope);
     const secretKey = envelope.fields.secret.key;
@@ -547,7 +562,7 @@ describe('WS3b1 scripted save/update', () => {
       isolation: 'serializableReadWrite',
     });
     const update = updateCall(db, 'ue_full_orders');
-    const row = rowFromCall(update);
+    const row = setRow(update);
     const oldEnvelope = decodeEnvelope(seeded.row._ydb_envelope);
     const envelope = decodeEnvelope(row._ydb_envelope);
     expect(envelope.eek?.id).not.toBe(oldEnvelope.eek?.id);
@@ -623,7 +638,7 @@ describe('WS3b1 scripted save/update', () => {
     db.assertComplete();
 
     const envelope = decodeEnvelope(
-      rowFromCall(updateCall(db, 'ue_full_orders'))._ydb_envelope,
+      setRow(updateCall(db, 'ue_full_orders'))._ydb_envelope,
     );
     expect(envelope.fields.secret.providerId).toBe(secondData.providerId);
     expect(envelope.fields.hidden.providerId).toBe(first.data.providerId);
@@ -685,7 +700,7 @@ describe('WS3b1 scripted save/update', () => {
     await UeEntityOrder.save(loaded);
     db.assertComplete();
 
-    const row = rowFromCall(updateCall(db, 'ue_entity_orders'));
+    const row = setRow(updateCall(db, 'ue_entity_orders'));
     const envelope = decodeEnvelope(row._ydb_envelope);
     expect(envelope.mode).toBe('per-entity');
     expect(envelope.eek?.id).toBe(oldEnvelope.eek?.id);
@@ -767,7 +782,7 @@ describe('WS3b1 scripted save/update', () => {
     db.assertComplete();
 
     expect(unwrap).not.toHaveBeenCalled();
-    const row = rowFromCall(updateCall(db, 'ue_entity_orders'));
+    const row = setRow(updateCall(db, 'ue_entity_orders'));
     const envelope = decodeEnvelope(row._ydb_envelope);
     expect(envelope.eek?.id).not.toBe(oldEnvelope.eek?.id);
     expect(envelope.fields.secret.providerId).toBe(secondData.providerId);
@@ -819,7 +834,7 @@ describe('WS3b1 scripted save/update', () => {
 
     const update = updateCall(db, 'ue_full_orders');
     expect(update.sql).toContain('`_ydb_envelope` IS NULL');
-    const row = rowFromCall(update);
+    const row = setRow(update);
     expect(row._ydb_enc_scheme).toBe('full');
     const envelope = decodeEnvelope(row._ydb_envelope);
     expect(envelope.mode).toBe('full');
@@ -868,8 +883,8 @@ describe('WS3b1 scripted save/update', () => {
     db.assertComplete();
 
     const update = updateCall(db, 'ue_full_orders');
-    const row = rowFromCall(update);
-    expect(update.sql).toContain('`organizationId` = $organizationId');
+    const row = setRow(update);
+    expect(update.sql).toMatch(/`organizationId` = \$s\d+/);
     const envelope = decodeEnvelope(row._ydb_envelope);
     expect(envelope.tenant?.primaryKeyValue).toContain(ORG_ID_2);
     expect(envelope.tenant?.primaryKeyValue).not.toContain(ORG_ID);
@@ -958,7 +973,7 @@ describe('WS3b1 scripted save/update', () => {
     await UeCompositeOrder.save(loaded);
     db.assertComplete();
 
-    const row = rowFromCall(updateCall(db, 'ue_composite_orders'));
+    const row = setRow(updateCall(db, 'ue_composite_orders'));
     expect(row.regionZone).toBe('us');
     const envelope = decodeEnvelope(row._ydb_envelope);
     expect(envelope.tenant?.primaryKeyValue).toContain('us');

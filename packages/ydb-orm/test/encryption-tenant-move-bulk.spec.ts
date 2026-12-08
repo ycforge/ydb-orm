@@ -6,6 +6,7 @@ import {
   YdbEncrypted,
   YdbEntity,
   YdbExtendedTenant,
+  YdbEnum,
   YdbExtendedTenantPK,
   YdbPrimaryColumn,
   YdbSecurityAAD,
@@ -22,6 +23,7 @@ import {
   type YdbQueryCacheProvider,
 } from '../src/index.js';
 import { createScriptedExecutor } from './helpers/ydb-mock.js';
+import { unavailableError } from './helpers/ydb-responses.js';
 import { authenticatedStubEncryptionStack } from './helpers/envelope-providers.js';
 import { encodeTenantDomainPreimage } from '../src/encryption/blind-index/domain.js';
 import type { YdbTenantMoveCheckpoint } from '../src/encryption/move/tenant-move.js';
@@ -89,6 +91,23 @@ class MvAadOrder extends YdbBaseEntity {
   @YdbSecurityAAD()
   @YdbTenantKey(() => MvOrg, (tenant) => tenant.id)
   declare organizationId: Uuid;
+
+  @YdbEncrypted({ blindIndex: true })
+  declare secret: string;
+}
+
+@YdbEntity('mv_enum_aad_orders')
+class MvEnumAadOrder extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  declare uuid: Uuid;
+
+  @YdbPrimaryColumn('Int32')
+  @YdbSecurityAAD()
+  @YdbEnum({ values: ['new', 'paid'], storage: 'Int32' })
+  declare stage: 'new' | 'paid';
+
+  @YdbTenant(() => MvOrg)
+  declare organization: MvOrg;
 
   @YdbEncrypted({ blindIndex: true })
   declare secret: string;
@@ -181,6 +200,33 @@ function rowFromCall(call: {
   for (const name of Object.keys(call.params)) {
     if (name === 'envelope_cas') continue;
     row[name] = rawParam(call, name);
+  }
+  return row;
+}
+
+/** Reads an `updateBy`/move SET parameter by its logical column. */
+function setParam<T = unknown>(
+  call: { sql: string; params: Record<string, unknown> },
+  column: string,
+): T {
+  const match = new RegExp('`' + column + '` = \\$([A-Za-z0-9_]+)').exec(
+    call.sql,
+  );
+  if (!match) throw new Error(`no SET parameter for ${column}`);
+  return rawParam<T>(call, match[1]);
+}
+
+/** Decodes an UPDATE SET list whose parameter names are opaque. */
+function setRow(call: {
+  sql: string;
+  params: Record<string, unknown>;
+}): Record<string, any> {
+  const row: Record<string, any> = {};
+  const match = /\bSET (.*?) WHERE /s.exec(call.sql);
+  if (!match) return row;
+  for (const fragment of match[1].split(', ')) {
+    const parsed = /^`([^`]+)` = \$([A-Za-z0-9_]+)$/.exec(fragment);
+    if (parsed) row[parsed[1]] = rawParam(call, parsed[2]);
   }
   return row;
 }
@@ -310,6 +356,15 @@ class RecordingCache implements YdbQueryCacheProvider {
   }
 }
 
+class FailingCache extends RecordingCache {
+  fail = false;
+
+  override delByTags(tags: string[]): Promise<void> {
+    if (this.fail) return Promise.reject(unavailableError());
+    return super.delByTags(tags);
+  }
+}
+
 describe('WS3b2 bulk tenant move: page transactions', () => {
   it('moves a page and its checkpoint in one transaction', async () => {
     const db = createScriptedExecutor();
@@ -397,7 +452,7 @@ describe('WS3b2 bulk tenant move: page transactions', () => {
     const update = db.calls
       .filter((call) => call.sql.includes('UPDATE `mv_orders`'))
       .at(-1)!;
-    expect(rawParam(update, 'secret_bi')).toBe(tenantHash(ORG_B, 'c'));
+    expect(setParam(update, 'secret_bi')).toBe(tenantHash(ORG_B, 'c'));
     expect(
       db.calls.some(
         (call) =>
@@ -584,7 +639,8 @@ describe('WS3b2 bulk tenant move: page transactions', () => {
 
   it('authenticates the move with the target tenant when the FK is also AAD', async () => {
     const db = createScriptedExecutor();
-    const stack = configure(db, [MvAadOrder]);
+    const cache = new RecordingCache();
+    const stack = configure(db, [MvAadOrder], cache);
     db.expect(STATE_SELECT).returnsRows();
     db.expect(/INSERT INTO `mv_org_tenant_keys`/)
       .inTransaction()
@@ -622,6 +678,9 @@ describe('WS3b2 bulk tenant move: page transactions', () => {
       .returnsRows(keyParams(keyInsert, 'r1'));
     db.expect(STATE_SELECT).inTransaction().returnsRows(target.state);
     db.expect(VERSION_SELECT).inTransaction().returnsRows(target.version);
+    db.expect(/SELECT `uuid`, `organizationId` FROM `mv_aad_orders`/)
+      .inTransaction()
+      .returnsRows();
     db.expect(/UPDATE `mv_aad_orders`/)
       .inTransaction()
       .returnsRows({
@@ -646,7 +705,7 @@ describe('WS3b2 bulk tenant move: page transactions', () => {
     )!;
     expect(update.sql).toContain('`organizationId` =');
     const moved: Record<string, any> = {
-      ...rowFromCall(update),
+      ...setRow(update),
       uuid: row.uuid,
       organizationId: ORG_B,
     };
@@ -660,6 +719,199 @@ describe('WS3b2 bulk tenant move: page transactions', () => {
     } as any);
     db.assertComplete();
     expect(found?.secret).toBe('aad-move');
+    expect(new Set(cache.evictedTags).size).toBeGreaterThanOrEqual(3);
+  });
+
+  it('rejects a bulk move whose destination primary key already exists', async () => {
+    const db = createScriptedExecutor();
+    const stack = configure(db, [MvAadOrder]);
+    db.expect(STATE_SELECT).returnsRows();
+    db.expect(/INSERT INTO `mv_org_tenant_keys`/)
+      .inTransaction()
+      .returnsRows();
+    db.expect(/INSERT INTO `mv_aad_orders`/)
+      .inTransaction()
+      .returnsRows();
+    const order = new MvAadOrder();
+    order.organizationId = ORG_A;
+    order.secret = 'collision';
+    await MvAadOrder.save(order);
+    db.assertComplete();
+    const keyInsert = db.calls.find((call) =>
+      call.sql.includes('INSERT INTO `mv_org_tenant_keys`'),
+    )!;
+    const row: Record<string, any> = {
+      ...rowFromCall(
+        db.calls.find((call) =>
+          call.sql.includes('INSERT INTO `mv_aad_orders`'),
+        )!,
+      ),
+      uuid: order.uuid,
+      organizationId: ORG_A,
+    };
+    const target = await createTargetKey(db, stack, ORG_B);
+
+    db.expect(/SELECT `uuid`, `organizationId` FROM `mv_aad_orders`/)
+      .inTransaction()
+      .returnsRows({ uuid: row.uuid, organizationId: ORG_A });
+    db.expect(/SELECT .* FROM `mv_aad_orders`/)
+      .inTransaction()
+      .returnsRows({ ...row });
+    db.expect(VERSION_SELECT)
+      .inTransaction()
+      .returnsRows(keyParams(keyInsert, 'r1'));
+    db.expect(STATE_SELECT).inTransaction().returnsRows(target.state);
+    db.expect(VERSION_SELECT).inTransaction().returnsRows(target.version);
+    db.expect(/SELECT `uuid`, `organizationId` FROM `mv_aad_orders`/)
+      .inTransaction()
+      .returnsRows({
+        uuid: '22222222-2222-4222-8222-222222222222',
+        organizationId: ORG_B,
+      });
+
+    const repo = getOrCreateRepository(MvAadOrder);
+    const engine = repo.createTenantMoveRows({ executor: db.executor });
+    await expect(
+      engine.run({
+        from: { id: ORG_A },
+        to: { id: ORG_B },
+        batchSize: 10,
+      }),
+    ).rejects.toMatchObject({ code: 'ENCRYPTION_ROTATION_CONFLICT' });
+    db.assertComplete();
+    expect(
+      db.calls.some((call) => call.sql.includes('UPDATE `mv_aad_orders`')),
+    ).toBe(false);
+  });
+
+  it('normalizes an enum AAD column when moving', async () => {
+    const db = createScriptedExecutor();
+    const stack = configure(db, [MvEnumAadOrder]);
+    db.expect(STATE_SELECT).returnsRows();
+    db.expect(/INSERT INTO `mv_org_tenant_keys`/)
+      .inTransaction()
+      .returnsRows();
+    db.expect(/INSERT INTO `mv_enum_aad_orders`/)
+      .inTransaction()
+      .returnsRows();
+    const order = new MvEnumAadOrder();
+    order.stage = 'paid';
+    order.organization = { id: ORG_A } as MvOrg;
+    order.secret = 'enum-aad';
+    await MvEnumAadOrder.save(order);
+    db.assertComplete();
+    const keyInsert = db.calls.find((call) =>
+      call.sql.includes('INSERT INTO `mv_org_tenant_keys`'),
+    )!;
+    const row: Record<string, any> = {
+      ...rowFromCall(
+        db.calls.find((call) =>
+          call.sql.includes('INSERT INTO `mv_enum_aad_orders`'),
+        )!,
+      ),
+      uuid: order.uuid,
+      organizationId: ORG_A,
+    };
+    expect(row.stage).toBe(1);
+    const target = await createTargetKey(db, stack, ORG_B);
+
+    db.expect(/SELECT `uuid`, `stage` FROM `mv_enum_aad_orders`/)
+      .inTransaction()
+      .returnsRows({ uuid: row.uuid, stage: 1 });
+    db.expect(/SELECT .* FROM `mv_enum_aad_orders`/)
+      .inTransaction()
+      .returnsRows({ ...row });
+    db.expect(VERSION_SELECT)
+      .inTransaction()
+      .returnsRows(keyParams(keyInsert, 'r1'));
+    db.expect(STATE_SELECT).inTransaction().returnsRows(target.state);
+    db.expect(VERSION_SELECT).inTransaction().returnsRows(target.version);
+    db.expect(/UPDATE `mv_enum_aad_orders`/)
+      .inTransaction()
+      .returnsRows({
+        uuid: row.uuid,
+        stage: 1,
+        organizationId: ORG_B,
+        _ydb_enc_scheme: row._ydb_enc_scheme,
+        _ydb_envelope: row._ydb_envelope,
+      });
+
+    const repo = getOrCreateRepository(MvEnumAadOrder);
+    const engine = repo.createTenantMoveRows({ executor: db.executor });
+    const result = await engine.run({
+      from: { id: ORG_A },
+      to: { id: ORG_B },
+      batchSize: 10,
+    });
+    db.assertComplete();
+    expect(result.moved).toBe(1);
+
+    const update = db.calls.find((call) =>
+      call.sql.includes('UPDATE `mv_enum_aad_orders`'),
+    )!;
+    const moved: Record<string, any> = {
+      ...setRow(update),
+      uuid: row.uuid,
+      stage: 1,
+      organizationId: ORG_B,
+    };
+    db.expect(/SELECT .* FROM `mv_enum_aad_orders`/).returnsRows({ ...moved });
+    db.expect(VERSION_SELECT).returnsRows(target.version);
+    const found = await MvEnumAadOrder.find({
+      uuid: row.uuid,
+      stage: 'paid',
+      organizationId: ORG_B,
+    } as any);
+    db.assertComplete();
+    expect(found?.secret).toBe('enum-aad');
+  });
+
+  it('does not replay a committed page when cache eviction fails', async () => {
+    const db = createScriptedExecutor();
+    const cache = new FailingCache();
+    const stack = configure(db, [MvOrder], cache);
+    const seeded = await seedOrder(db, { secret: 'evict-fail' });
+    const target = await createTargetKey(db, stack, ORG_B);
+    cache.fail = true;
+    const baselineCommits = db.transactionEvents.filter(
+      (event) => event.type === 'commit',
+    ).length;
+
+    db.expect(/SELECT `uuid` FROM `mv_orders`/)
+      .inTransaction()
+      .returnsRows({ uuid: seeded.row.uuid });
+    db.expect(/SELECT .* FROM `mv_orders`/)
+      .inTransaction()
+      .returnsRows({ ...seeded.row });
+    db.expect(VERSION_SELECT).inTransaction().returnsRows(seeded.version);
+    db.expect(STATE_SELECT).inTransaction().returnsRows(target.state);
+    db.expect(VERSION_SELECT).inTransaction().returnsRows(target.version);
+    db.expect(/UPDATE `mv_orders`/)
+      .inTransaction()
+      .returnsRows({
+        uuid: seeded.row.uuid,
+        organizationId: ORG_B,
+        _ydb_enc_scheme: seeded.row._ydb_enc_scheme,
+        _ydb_envelope: seeded.row._ydb_envelope,
+      });
+
+    const repo = getOrCreateRepository(MvOrder);
+    const engine = repo.createTenantMoveRows({ executor: db.executor });
+    await expect(
+      engine.run({
+        from: { id: ORG_A },
+        to: { id: ORG_B },
+        batchSize: 10,
+      }),
+    ).rejects.toThrow(/session unavailable/);
+    db.assertComplete();
+    expect(
+      db.calls.filter((call) => call.sql.includes('UPDATE `mv_orders`')),
+    ).toHaveLength(1);
+    expect(
+      db.transactionEvents.filter((event) => event.type === 'commit').length -
+        baselineCommits,
+    ).toBe(1);
   });
 
   it('moves a composite-tenant row and rewrites both tenant columns', async () => {
@@ -728,9 +980,9 @@ describe('WS3b2 bulk tenant move: page transactions', () => {
     const update = db.calls.find((call) =>
       call.sql.includes('UPDATE `mv_composite_orders`'),
     )!;
-    expect(rowFromCall(update).regionZone).toBe('us');
-    expect(rowFromCall(update).regionId).toBe(ORG_A);
-    const envelope = decodeEnvelope(rawParam(update, '_ydb_envelope'));
+    expect(setParam(update, 'regionZone')).toBe('us');
+    expect(setParam(update, 'regionId')).toBe(ORG_A);
+    const envelope = decodeEnvelope(setParam(update, '_ydb_envelope'));
     expect(envelope.tenant?.primaryKeyValue).toContain('us');
     expect(envelope.tenant?.primaryKeyValue).toContain(ORG_A);
   });

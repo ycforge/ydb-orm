@@ -16,6 +16,7 @@ import {
   getPhysicalPrimaryKeys,
   getShadowJoinColumns,
 } from '../../relations/relation-join-columns.js';
+import { getYdbEnumMetadata } from '../../decorators/enum.decorator.js';
 import { mapToYdb } from '../../core/mapper.js';
 import { quoteIdentifier } from '../../core/sql-utils.js';
 import { executeYdbQuery } from '../../core/execute-query.js';
@@ -134,7 +135,10 @@ export interface YdbTenantMoveRowDeps {
   isRetryable(error: unknown): boolean;
   /** Invalidates cached row identities after the page commits. */
   evictRows?(
-    pkFilters: readonly Record<string, unknown>[],
+    entries: readonly {
+      pkFilter: Record<string, unknown>;
+      nextPkFilter?: Record<string, unknown>;
+    }[],
     options?: QueryOptions,
   ): Promise<void>;
 }
@@ -160,12 +164,50 @@ interface ResolvedIdentity {
 
 type MoveOutcome = 'moved' | 'missing' | 'skipped';
 
+interface MoveResult {
+  status: MoveOutcome;
+  /** Destination key when a PK-resident tenant column was rewritten. */
+  nextPkFilter?: Record<string, unknown>;
+}
+
 function invalid(detail: string, context?: Record<string, string>): never {
   throw new YdbEncryptionError(
     'ENCRYPTION_MODE_INVALID',
     detail,
     context ?? {},
   );
+}
+
+/** Storage-to-entity conversion of one AAD column (enum ordinal -> label). */
+function entityFacingAadValue(
+  entityClass: typeof YdbBaseEntity,
+  meta: YdbEntityMetadata,
+  key: string,
+  value: unknown,
+): unknown {
+  if (value === null || value === undefined) return value;
+  const enumMeta = getYdbEnumMetadata(entityClass).find(
+    (item) => item.propertyKey === key,
+  );
+  if (enumMeta?.storage === 'Int32') {
+    const index = Number(value);
+    if (
+      Number.isInteger(index) &&
+      index >= 0 &&
+      index < enumMeta.values.length
+    ) {
+      return enumMeta.values[index];
+    }
+    return value;
+  }
+  if (meta.jsonColumns.includes(key) && typeof value === 'string') {
+    try {
+      return JSON.parse(value) as unknown;
+    } catch {
+      return value;
+    }
+  }
+  return value;
 }
 
 /** Canonical `pk:v1` tuple of a raw row; storage values are used verbatim. */
@@ -343,7 +385,10 @@ export class YdbTenantMoveRows {
       done: boolean;
       cursor?: unknown[];
       lastKey?: string;
-      pkFilters: Record<string, unknown>[];
+      entries: {
+        pkFilter: Record<string, unknown>;
+        nextPkFilter?: Record<string, unknown>;
+      }[];
     }> => {
       const page = await this.readPage(db, from, cursor, batchSize, request);
       if (!page.length) {
@@ -364,12 +409,15 @@ export class YdbTenantMoveRows {
           moved: 0,
           done: true,
           ...(lastKey ? { lastKey } : {}),
-          pkFilters: [],
+          entries: [],
         };
       }
 
       let moved = 0;
-      const pkFilters: Record<string, unknown>[] = [];
+      const entries: {
+        pkFilter: Record<string, unknown>;
+        nextPkFilter?: Record<string, unknown>;
+      }[] = [];
       for (const row of page) {
         request.signal?.throwIfAborted();
         const pkFilter = this.pkFilterOf(row);
@@ -380,9 +428,14 @@ export class YdbTenantMoveRows {
           to,
           signalOptions,
         );
-        if (outcome === 'moved') {
+        if (outcome.status === 'moved') {
           moved += 1;
-          pkFilters.push(pkFilter);
+          entries.push({
+            pkFilter,
+            ...(outcome.nextPkFilter !== undefined
+              ? { nextPkFilter: outcome.nextPkFilter }
+              : {}),
+          });
         }
       }
 
@@ -405,26 +458,28 @@ export class YdbTenantMoveRows {
         done,
         cursor: lastValues,
         lastKey,
-        pkFilters,
+        entries,
       };
     };
 
     if (this.deps.trx !== undefined) {
       const result = await body(this.deps.trx);
-      await this.deps.evictRows?.(result.pkFilters, {
+      await this.deps.evictRows?.(result.entries, {
         ...(signalOptions ?? {}),
         trx: this.deps.trx,
       });
       return result;
     }
 
+    let result: Awaited<ReturnType<typeof body>> | undefined;
+    let completed = false;
     for (let attempt = 0; attempt < TENANT_MOVE_ATTEMPTS; attempt += 1) {
       try {
-        const result = await this.deps.executor
+        result = await this.deps.executor
           .transaction({ isolation: 'serializableReadWrite' })
           .execute(body);
-        await this.deps.evictRows?.(result.pkFilters, signalOptions);
-        return result;
+        completed = true;
+        break;
       } catch (error) {
         if (
           attempt + 1 < TENANT_MOVE_ATTEMPTS &&
@@ -443,12 +498,18 @@ export class YdbTenantMoveRows {
         throw error;
       }
     }
-    throw new YdbEncryptionError(
-      'ENCRYPTION_ROTATION_CONFLICT',
-      `concurrent write conflict persisted for ${this.deps.entityClass.name} after ` +
-        `${TENANT_MOVE_ATTEMPTS} attempts`,
-      { entity: this.deps.entityClass.name },
-    );
+    if (!completed || !result) {
+      throw new YdbEncryptionError(
+        'ENCRYPTION_ROTATION_CONFLICT',
+        `concurrent write conflict persisted for ${this.deps.entityClass.name} after ` +
+          `${TENANT_MOVE_ATTEMPTS} attempts`,
+        { entity: this.deps.entityClass.name },
+      );
+    }
+    // Eviction runs after the retry boundary: a cache failure must not replay
+    // an already committed page.
+    await this.deps.evictRows?.(result.entries, signalOptions);
+    return result;
   }
 
   private matchCheckpoint(
@@ -529,13 +590,15 @@ export class YdbTenantMoveRows {
     from: ResolvedIdentity,
     to: ResolvedIdentity,
     options: QueryOptions | undefined,
-  ): Promise<MoveOutcome> {
+  ): Promise<MoveResult> {
     const row = await this.deps.loadRow(db, pkFilter, options);
-    if (!row) return 'missing';
+    if (!row) return { status: 'missing' };
     const current = rowTenantIdentity(this.deps, row);
-    if (current === undefined) return 'missing';
-    if (current === to.identity.primaryKeyValue) return 'skipped';
-    if (current !== from.identity.primaryKeyValue) return 'skipped';
+    if (current === undefined) return { status: 'missing' };
+    if (current === to.identity.primaryKeyValue) return { status: 'skipped' };
+    if (current !== from.identity.primaryKeyValue) {
+      return { status: 'skipped' };
+    }
 
     const stored = this.deps.captureStoredState(row);
     if (stored === undefined || stored.scheme === null) {
@@ -564,7 +627,9 @@ export class YdbTenantMoveRows {
         value === undefined || value === null ? null : (value as string);
     }
 
-    const entityPkValue = entityPkTuple(this.deps.entityClass, row);
+    const entityPkValue =
+      storagePkValue(this.deps.entityClass, this.deps.meta, row) ??
+      entityPkTuple(this.deps.entityClass, row);
     if (!entityPkValue) {
       throw new YdbEncryptionError(
         'ENCRYPTION_MODE_INVALID',
@@ -575,11 +640,17 @@ export class YdbTenantMoveRows {
 
     const targetColumns = new Map<string, unknown>();
     const tenantSource: Record<string, unknown> = {};
+    const nextPkFilter: Record<string, unknown> = { ...pkFilter };
+    let rekeyed = false;
     this.deps.tenantColumns.forEach((column, index) => {
       targetColumns.set(column.column, to.stored[index]);
       // Declared scalar bindings read the plain property; shadow FKs read the
       // hidden store. Set both so either binding kind resolves the new tuple.
       tenantSource[column.column] = to.stored[index];
+      if (this.deps.pkColumns.some((pk) => pk.column === column.column)) {
+        nextPkFilter[column.column] = to.stored[index];
+        rekeyed = true;
+      }
     });
     setShadowValues(tenantSource, targetColumns);
 
@@ -594,10 +665,29 @@ export class YdbTenantMoveRows {
       entityPkValue;
 
     // A tenant FK may also be a supplementary AAD field: authenticate the
-    // rewritten row against the target FK, not the source row.
-    const aadSource: Record<string, unknown> = { ...row };
+    // rewritten row against the target FK, not the source row. Stored AAD
+    // values (enum ordinals, JSON text) are converted to the entity-facing
+    // form the writer's AAD builder expects.
+    const aadSource: Record<string, unknown> = {};
+    for (const field of this.deps.meta.aadFields) {
+      if (row[field] !== undefined) {
+        aadSource[field] = entityFacingAadValue(
+          this.deps.entityClass,
+          this.deps.meta,
+          field,
+          row[field],
+        );
+      }
+    }
     for (const [column, value] of targetColumns) {
-      aadSource[column] = value;
+      if (this.deps.meta.aadFields.includes(column)) {
+        aadSource[column] = entityFacingAadValue(
+          this.deps.entityClass,
+          this.deps.meta,
+          column,
+          value,
+        );
+      }
     }
 
     const writer = this.deps.createWriter(db);
@@ -626,7 +716,10 @@ export class YdbTenantMoveRows {
         previousTenantPk: stored?.tenantPkValue,
         ...(options !== undefined ? { options } : {}),
       });
-      return 'moved';
+      return {
+        status: 'moved',
+        ...(rekeyed ? { nextPkFilter } : {}),
+      };
     } finally {
       writer.release(plan);
     }

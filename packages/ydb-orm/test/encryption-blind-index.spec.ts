@@ -152,6 +152,18 @@ function rawParam<T = unknown>(
   return value as T;
 }
 
+/** Reads a SET parameter by its logical column. */
+function setParam<T = unknown>(
+  call: { sql: string; params: Record<string, unknown> },
+  column: string,
+): T {
+  const match = new RegExp('`' + column + '` = \\$([A-Za-z0-9_]+)').exec(
+    call.sql,
+  );
+  if (!match) throw new Error(`no SET parameter for ${column}`);
+  return rawParam<T>(call, match[1]);
+}
+
 function paramValues(call: { params: Record<string, unknown> }): unknown[] {
   return Object.entries(call.params).map(([name]) => rawParam(call, name));
 }
@@ -416,7 +428,7 @@ describe('WS3b2 blind index: tenant domains', () => {
     db.assertComplete();
 
     const update = db.calls.at(-1)!;
-    expect(rawParam(update, 'secret_bi')).toBe(seededRow.secret_bi);
+    expect(setParam(update, 'secret_bi')).toBe(seededRow.secret_bi);
   });
 
   it('recomputes every tenant-domain hash on a tenant move', async () => {
@@ -453,10 +465,10 @@ describe('WS3b2 blind index: tenant domains', () => {
     db.assertComplete();
 
     const update = db.calls.at(-1)!;
-    const newHash = rawParam<string>(update, 'secret_bi');
+    const newHash = setParam<string>(update, 'secret_bi');
     expect(newHash).not.toBe(seeded.secret_bi);
     expect(newHash).toBe(tenantHash('acme.bi-full:v1', ORG_B, 'moved-secret'));
-    const envelope = decodeEnvelope(rawParam(update, '_ydb_envelope'));
+    const envelope = decodeEnvelope(setParam(update, '_ydb_envelope'));
     expect(envelope.tenant?.primaryKeyValue).toContain(ORG_B);
   });
 
