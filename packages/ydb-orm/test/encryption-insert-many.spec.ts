@@ -343,6 +343,41 @@ describe('WS3b1 insertMany envelope batches', () => {
     expect(db.transactionOptions).toHaveLength(1);
   });
 
+  it('dooms a caller-owned {trx} when a batch failure reason is undefined', async () => {
+    const db = createScriptedExecutor();
+    configure(db, 'full', [ImFullOrder]);
+    db.expect(STATE_SELECT).inTransaction().returnsRows();
+    db.expect(/INSERT INTO `im_org_tenant_keys`/)
+      .inTransaction()
+      .returnsRows();
+
+    let caught = false;
+    await expect(
+      db.transaction().execute(async (trx) => {
+        const original = (trx as any).getMockImplementation();
+        (trx as any).mockImplementation((strings: TemplateStringsArray) => {
+          const query = original(strings);
+          if (strings[0].includes('UPSERT INTO `im_full_orders`')) {
+            query.then = (
+              _resolve: unknown,
+              reject: (reason?: unknown) => void,
+            ) => reject(undefined);
+          }
+          return query;
+        });
+        try {
+          await ImFullOrder.insertMany([makeRow('undefined-failure')], { trx });
+        } catch (error) {
+          expect(error).toBeUndefined();
+          caught = true;
+        }
+      }),
+    ).rejects.toThrow(/failed after key rows/);
+    db.assertComplete();
+    expect(caught).toBe(true);
+    expect(db.transactionEvents.at(-1)?.type).toBe('rollback');
+  });
+
   it('retries a transient batch abort with the same immutable payloads', async () => {
     const db = createScriptedExecutor();
     configure(db, 'full', [ImFullOrder]);

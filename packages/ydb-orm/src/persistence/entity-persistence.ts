@@ -5267,11 +5267,14 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
           // failure between key rows and data rows: bind all data parameters
           // first and doom the transaction on any post-key failure.
           const statements = buildStatements(exec);
+          // `doomedFailure` may itself be `undefined` (a rejection without a
+          // reason), so the doomed state is tracked by its own flag.
+          let doomed = false;
           let doomedFailure: unknown;
           let keyRowsWritten = false;
           try {
             getNativeTransaction(exec).onCommit(() => {
-              if (doomedFailure !== undefined) {
+              if (doomed) {
                 throw doomedFailure instanceof Error
                   ? doomedFailure
                   : new Error(
@@ -5295,7 +5298,10 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
               await this.executeQuery(query, options);
             }
           } catch (error) {
-            if (keyRowsWritten) doomedFailure = error;
+            if (keyRowsWritten) {
+              doomed = true;
+              doomedFailure = error;
+            }
             throw error;
           }
         } else {
