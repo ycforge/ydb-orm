@@ -30,6 +30,11 @@ import {
   resolveTenantBinding,
 } from '../metadata/tenant-binding.js';
 import { YdbEncryptionError } from '../errors.js';
+import { YdbTekKeyCache } from '../keys/key-cache.js';
+import {
+  DEFAULT_ENCRYPTION_KEY_CACHE_MAX_ENTRIES,
+  DEFAULT_ENCRYPTION_KEY_CACHE_TTL_MS,
+} from '../config/ydb-encryption-options.js';
 
 /** Legacy providers coming from the connection options (top-level). */
 export interface LegacyEncryptionProviders {
@@ -51,6 +56,7 @@ export interface YdbEncryptionRuntime {
   readonly scopeName: string;
   readonly options?: YdbEncryptionOptions;
   readonly registry: YdbEncryptionProviderRegistry;
+  readonly keyCache: YdbTekKeyCache;
   readonly jobTableName: string;
   readonly auditTableName: string;
   getEntityConfig(entity: typeof YdbBaseEntity): ResolvedEntityEncryptionConfig;
@@ -211,10 +217,19 @@ export function createEncryptionRuntime(
     ResolvedEntityEncryptionConfig
   >();
 
+  const keyCacheOptions = normalized?.keyCache;
+  const keyCache = new YdbTekKeyCache({
+    enabled: keyCacheOptions?.enabled ?? true,
+    ttlMs: keyCacheOptions?.ttlMs ?? DEFAULT_ENCRYPTION_KEY_CACHE_TTL_MS,
+    maxEntries:
+      keyCacheOptions?.maxEntries ?? DEFAULT_ENCRYPTION_KEY_CACHE_MAX_ENTRIES,
+  });
+
   const runtime: YdbEncryptionRuntime = {
     scopeName: scope.name,
     ...(normalized !== undefined ? { options: normalized } : {}),
     registry,
+    keyCache,
     jobTableName: normalized?.jobs?.tableName ?? DEFAULT_ENCRYPTION_JOB_TABLE,
     auditTableName:
       normalized?.audit?.tableName ?? DEFAULT_ENCRYPTION_AUDIT_TABLE,
@@ -260,7 +275,7 @@ export function createEncryptionRuntime(
       // Clearing the cache keeps a restored runtime usable after a failed
       // re-bootstrap while dropping every resolved config reference.
       configCache = new WeakMap();
-      return Promise.resolve();
+      return keyCache.dispose();
     },
   };
 

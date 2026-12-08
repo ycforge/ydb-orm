@@ -343,6 +343,37 @@ export type {
   YdbFieldBindingKey,
   YdbTekWrapBindingInput,
 } from './encryption/envelope/binding.js';
+export {
+  YdbTekKeyCache,
+  buildTekCacheKey,
+} from './encryption/keys/key-cache.js';
+export type {
+  YdbTekCacheKey,
+  YdbTekCachePurgeReference,
+  YdbTekKeyCacheOptions,
+} from './encryption/keys/key-cache.js';
+export { YdbTekStore } from './encryption/keys/tek-store.js';
+export type {
+  TekCachePurger,
+  TekStateRow,
+  TekVersionRow,
+  YdbTekStoreDeps,
+} from './encryption/keys/tek-store.js';
+export { YdbKeyService } from './encryption/keys/key-service.js';
+export type { YdbKeyServiceDeps } from './encryption/keys/key-service.js';
+export {
+  TEK_STATE_VERSION,
+  TEK_VERSION_COLUMN,
+  buildTekExpectedTableSchema,
+} from './encryption/keys/tek-schema.js';
+export { buildJobExpectedTableSchema } from './encryption/keys/job-schema.js';
+export { buildAuditExpectedTableSchema } from './encryption/keys/audit-schema.js';
+export {
+  getStoredEnvelopeState,
+  setStoredEnvelopeState,
+  clearStoredEnvelopeState,
+} from './encryption/read/envelope-state.js';
+export type { StoredEnvelopeState } from './encryption/read/envelope-state.js';
 export { RETIRED_EEK_FORMAT } from './encryption/escrow/retired-eek.js';
 export type {
   YdbRetiredEekRecord,
