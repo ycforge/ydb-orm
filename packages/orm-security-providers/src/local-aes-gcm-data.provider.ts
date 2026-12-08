@@ -6,6 +6,7 @@ import type {
   YdbDataUnwrapKeyRequest,
   YdbDataWrapKeyRequest,
   YdbDataWrapKeyResult,
+  YdbTenantKeyReference,
 } from '@ycforge/ydb-orm';
 import { YdbEncryptionProviderError } from '@ycforge/ydb-orm';
 import { openAesGcm, sealAesGcm } from './crypto/aes-gcm.js';
@@ -68,7 +69,7 @@ export class LocalAesGcmDataCryptoProvider implements YdbDataCryptoProvider {
     return promiseOf(() => {
       request.signal?.throwIfAborted();
       this.assertKeyFormat(request.keyFormatId, 'wrapped EEK');
-      this.assertParentProvider(request.parentTek.providerId);
+      this.assertParentReference(request.parentTek);
       const keyMaterial = requireRawKey(
         request.keyMaterial,
         'EEK key material',
@@ -88,7 +89,7 @@ export class LocalAesGcmDataCryptoProvider implements YdbDataCryptoProvider {
   unwrapKey(request: YdbDataUnwrapKeyRequest): Promise<Uint8Array> {
     return promiseOf(() => {
       request.signal?.throwIfAborted();
-      this.assertParentProvider(request.parentTek.providerId);
+      this.assertParentReference(request.parentTek);
       const parentTekMaterial = requireRawKey(
         request.parentTekMaterial,
         'parent TEK material',
@@ -180,15 +181,27 @@ export class LocalAesGcmDataCryptoProvider implements YdbDataCryptoProvider {
     }
   }
 
-  private assertParentProvider(parentProviderId: unknown): void {
-    if (parentProviderId !== this.providerId) {
+  /**
+   * The reference must be well-formed, but it intentionally need not name this
+   * provider: `parentTek.providerId` identifies the key-format owner, which can
+   * legitimately differ from the wrapping provider during a provider migration
+   * that keeps the same `keyFormatId`. The canonical wrap AAD (which embeds the
+   * exact parent reference) is what authenticates the binding.
+   */
+  private assertParentReference(parentTek: YdbTenantKeyReference): void {
+    if (
+      parentTek === undefined ||
+      typeof parentTek.providerId !== 'string' ||
+      parentTek.providerId.length === 0 ||
+      typeof parentTek.tekId !== 'string' ||
+      parentTek.tekId.length === 0 ||
+      typeof parentTek.tekVersion !== 'string' ||
+      !/^[1-9][0-9]*$/.test(parentTek.tekVersion)
+    ) {
       throw new YdbEncryptionProviderError(
         'CRYPTO_INVALID_KEY_REFERENCE',
-        `TEK reference provider "${String(parentProviderId)}" does not own key format "${this.keyFormatId}" of data provider "${this.providerId}"`,
-        {
-          providerId: this.providerId,
-          referenceProviderId: String(parentProviderId),
-        },
+        `parent TEK reference of data provider "${this.providerId}" must carry a provider id, tekId and a positive decimal tekVersion`,
+        { providerId: this.providerId },
       );
     }
   }

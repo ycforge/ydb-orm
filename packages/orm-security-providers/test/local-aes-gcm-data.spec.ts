@@ -315,7 +315,7 @@ describe('LocalAesGcmDataCryptoProvider', () => {
     expect(Buffer.from(unwrapped).equals(Buffer.from(eekMaterial))).toBe(true);
   });
 
-  it('rejects a mismatched key format and a foreign parent provider', async () => {
+  it('rejects a mismatched key format and malformed parent references', async () => {
     const provider = createProvider();
     const eekMaterial = key();
     const tekMaterial = key();
@@ -330,14 +330,36 @@ describe('LocalAesGcmDataCryptoProvider', () => {
       wrapRequest(eekMaterial, tekMaterial),
     );
 
-    await expect(
-      provider.unwrapKey({
-        wrappedKey: wrapped.wrappedKey,
-        parentTek: tekReference('foreign.data:v1'),
-        parentTekMaterial: tekMaterial,
-        aad: 'eek-wrap-binding',
-      }),
-    ).rejects.toMatchObject({ code: 'CRYPTO_INVALID_KEY_REFERENCE' });
+    // A well-formed foreign owner id is legal: the key format decides, not the
+    // provider id (provider migration keeps the format, not the instance).
+    const foreignParent = tekReference('foreign.data:v1');
+    const foreignAad = 'eek-wrap-binding';
+    expect(
+      Buffer.from(
+        await provider.unwrapKey({
+          wrappedKey: wrapped.wrappedKey,
+          parentTek: foreignParent,
+          parentTekMaterial: tekMaterial,
+          aad: foreignAad,
+        }),
+      ).equals(Buffer.from(eekMaterial)),
+    ).toBe(true);
+
+    for (const broken of [
+      { ...tekReference(), tekId: '' },
+      { ...tekReference(), providerId: '' },
+      { ...tekReference(), tekVersion: '0' },
+      { ...tekReference(), tekVersion: 'v1' },
+    ]) {
+      await expect(
+        provider.unwrapKey({
+          wrappedKey: wrapped.wrappedKey,
+          parentTek: broken,
+          parentTekMaterial: tekMaterial,
+          aad: foreignAad,
+        }),
+      ).rejects.toMatchObject({ code: 'CRYPTO_INVALID_KEY_REFERENCE' });
+    }
 
     await expect(
       provider.unwrapKey({
