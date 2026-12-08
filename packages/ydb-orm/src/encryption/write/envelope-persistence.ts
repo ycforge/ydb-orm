@@ -104,13 +104,53 @@ export interface YdbEnvelopeWriterDeps {
   meta: YdbEntityMetadata;
   config: ResolvedEntityEncryptionConfig;
   keyService: YdbKeyService;
-  /** Existing `buildAad` over entity-facing (not storage) values. */
+  /**
+   * Existing `buildAad` over entity-facing values. `storage` selects the
+   * storage-canonical reading used when re-encrypting a raw database row
+   * during rotation (enums stay ordinal, native JSON stays decoded).
+   */
   buildSupplementaryAad(
     source: Record<string, unknown>,
     field: EncryptedFieldMeta,
+    storage?: boolean,
   ): string;
-  /** AAD field map for the provider context. */
-  buildAadFields(source: Record<string, unknown>): Record<string, string>;
+  /** AAD field map for the provider context (`storage` as above). */
+  buildAadFields(
+    source: Record<string, unknown>,
+    storage?: boolean,
+  ): Record<string, string>;
+}
+
+/** Tenant tuple of a rotation plan (no column writes are ever planned). */
+export interface YdbEnvelopeRotationTenant {
+  name: string;
+  primaryKeyValue: string;
+}
+
+/**
+ * One-row rotation request (spec §16.4 / §16.6, contract I.6).
+ *
+ * The caller supplies a raw database row plus its decrypted plaintext, so the
+ * plan is assembled with the same binding/AAD rules as an ordinary write.
+ */
+export interface YdbEnvelopeRotationOptions {
+  /** Canonical complete entity PK (`pk:v1`) of the row. */
+  entityPkValue: string;
+  strategy: 'rewrap-eek' | 'reencrypt-data';
+  /** Raw storage row: AAD values are read storage-canonically. */
+  source: Record<string, unknown>;
+  /** Required for `full`/`per-tenant`. The tenant never changes on rotation. */
+  tenant?: YdbEnvelopeRotationTenant;
+  /** Stored envelope/scheme of the row; required (legacy rows are outside). */
+  stored: StoredEnvelopeState;
+  /** Plaintext of every encrypted field; required for `reencrypt-data`. */
+  fullPlaintext?: Record<string, string | null>;
+  /**
+   * Pre-created EEK (`rotateEek`): its identity is already persisted in the
+   * job target, so the retry of the same job reuses the exact generation.
+   */
+  eek?: { entry: YdbEnvelopeEek; material: Uint8Array };
+  signal?: AbortSignal;
 }
 
 interface PendingKeyFamily {
@@ -189,6 +229,22 @@ function zeroize(material: Uint8Array | undefined): void {
 }
 
 /** Encrypted values are scalars; objects must never stringify to `[object Object]`. */
+/**
+ * Rotation must rewrap under a TEK that is already persisted: the pending
+ * initial family is only ever inserted by an ordinary write plan, so using it
+ * here would bind ciphertext to material that is never stored.
+ */
+function assertPersistedTek(tek: { pending?: unknown }, entity: string): void {
+  if (tek.pending !== undefined) {
+    fail(
+      'ENCRYPTION_KEY_NOT_FOUND',
+      `rotation of ${entity} requires an existing persisted TEK; the tenant has no ` +
+        'key state row yet',
+      { entity },
+    );
+  }
+}
+
 function plaintextOf(value: unknown, field: string, entity: string): string {
   switch (typeof value) {
     case 'string':
@@ -226,9 +282,10 @@ export class YdbEnvelopeWriter {
     this.meta = deps.meta;
     this.config = deps.config;
     this.keyService = deps.keyService;
-    this.buildSupplementaryAad = (source, field) =>
-      deps.buildSupplementaryAad(source, field);
-    this.buildAadFields = (source) => deps.buildAadFields(source);
+    this.buildSupplementaryAad = (source, field, storage) =>
+      deps.buildSupplementaryAad(source, field, storage);
+    this.buildAadFields = (source, storage) =>
+      deps.buildAadFields(source, storage);
   }
 
   private mode(): 'full' | 'per-tenant' | 'per-entity' {
@@ -396,7 +453,7 @@ export class YdbEnvelopeWriter {
    */
   private async lookupTek(
     binding: NonNullable<ReturnType<YdbEnvelopeWriter['binding']>>,
-    tenant: ResolvedTenant,
+    tenant: Pick<ResolvedTenant, 'name' | 'primaryKeyValue'>,
     options: { tekCache?: YdbTekLookupCache; signal?: AbortSignal },
     owned: Uint8Array[],
   ): Promise<ResolvedTek> {
@@ -1122,6 +1179,377 @@ export class YdbEnvelopeWriter {
     };
     this.decoratePlan(plan, tenant, tek?.pending);
     return plan;
+  }
+
+  /**
+   * Builds the plan of one rotation (spec §16.4 / §16.6, contract I.6).
+   *
+   * `rewrap-eek` keeps the EEK identity, material and every field ciphertext;
+   * only the wrapped EEK bytes and their parent reference are replaced.
+   * `reencrypt-data` (also used by an explicit EEK rotation) creates or reuses
+   * an EEK and re-encrypts every field from the supplied plaintext. Blind
+   * indexes are untouched: rotation never changes the tenant or plaintext they
+   * bind, and the contract explicitly forbids recomputing them here.
+   */
+  async prepareRotation(
+    options: YdbEnvelopeRotationOptions,
+  ): Promise<YdbEnvelopeWritePlan> {
+    const owned: Uint8Array[] = [];
+    try {
+      return await this.buildRotationPlan(options, owned);
+    } finally {
+      for (const material of owned) zeroize(material);
+    }
+  }
+
+  private async buildRotationPlan(
+    options: YdbEnvelopeRotationOptions,
+    owned: Uint8Array[],
+  ): Promise<YdbEnvelopeWritePlan> {
+    const mode = this.mode();
+    const storedEnvelope = options.stored.envelope;
+    if (storedEnvelope === null || storedEnvelope === undefined) {
+      return fail(
+        'ENCRYPTION_ENVELOPE_INVALID',
+        `${options.strategy} rotation of ${this.entityClass.name} requires a stored envelope; ` +
+          'legacy rows are outside the envelope rotation proof',
+        { entity: this.entityClass.name },
+      );
+    }
+    if (options.stored.scheme !== mode) {
+      return fail(
+        'ENCRYPTION_ENVELOPE_INVALID',
+        `stored scheme "${String(options.stored.scheme)}" of ${this.entityClass.name} ` +
+          `does not match the configured mode "${mode}"`,
+        { entity: this.entityClass.name },
+      );
+    }
+    if (mode === 'full' || mode === 'per-tenant') {
+      if (options.tenant === undefined) {
+        return fail(
+          'ENCRYPTION_TENANT_REQUIRED',
+          `mode "${mode}" rotation of ${this.entityClass.name} requires the row tenant tuple`,
+          { entity: this.entityClass.name, mode },
+        );
+      }
+    }
+    const data = this.config.data?.write;
+    if (!data) {
+      return fail(
+        'ENCRYPTION_MODE_INVALID',
+        `mode "${mode}" on ${this.entityClass.name} requires a data write provider`,
+        { entity: this.entityClass.name, mode },
+      );
+    }
+
+    if (options.strategy === 'rewrap-eek') {
+      return this.buildEekRewrapPlan(options, mode, storedEnvelope, owned);
+    }
+    return this.buildReencryptPlan(options, mode, owned);
+  }
+
+  /** `rewrap-eek`: same EEK identity/material, new parent TEK wrap only. */
+  private async buildEekRewrapPlan(
+    options: YdbEnvelopeRotationOptions,
+    mode: 'full' | 'per-tenant' | 'per-entity',
+    storedEnvelope: YdbEnvelopeV1,
+    owned: Uint8Array[],
+  ): Promise<YdbEnvelopeWritePlan> {
+    if (mode !== 'full') {
+      return fail(
+        'ENCRYPTION_MODE_INVALID',
+        `rewrap-eek is only valid for mode "full"; "${mode}" on ` +
+          `${this.entityClass.name} rotates with reencrypt-data`,
+        { entity: this.entityClass.name, mode },
+      );
+    }
+    const tenant = options.tenant!;
+    const binding = this.binding();
+    if (!binding) {
+      return fail(
+        'ENCRYPTION_TENANT_REQUIRED',
+        `rewrap-eek of ${this.entityClass.name} requires exactly one tenant binding`,
+        { entity: this.entityClass.name },
+      );
+    }
+    const eek = storedEnvelope.eek;
+    if (!eek || eek.wrapping.kind !== 'tek') {
+      return fail(
+        'ENCRYPTION_ENVELOPE_INVALID',
+        `full-mode row of ${this.entityClass.name} has no TEK-wrapped EEK to rewrap`,
+        { entity: this.entityClass.name },
+      );
+    }
+    const tek = await this.lookupTek(
+      binding,
+      tenant,
+      { ...(options.signal ? { signal: options.signal } : {}) },
+      owned,
+    );
+    try {
+      const rewrapped = await this.keyService.rewrapEekForWrite({
+        eek,
+        rowContext: {
+          entityName: this.entityClass.name,
+          tableName: this.meta.tableName,
+          primaryKeyValue: options.entityPkValue,
+          tenant,
+        },
+        tek: {
+          reference: tek.reference,
+          material: tek.material,
+          keyFormatId: tek.keyFormatId,
+        },
+        tenant,
+        ...(this.config.data?.read !== undefined
+          ? { dataProviders: this.config.data.read }
+          : {}),
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+      const envelope: YdbEnvelopeV1 = {
+        ...storedEnvelope,
+        eek: {
+          ...eek,
+          wrappedKey: encodeBase64(rewrapped.wrappedKey),
+          wrapping: rewrapped.wrapping,
+        },
+      };
+      return {
+        entityPkValue: options.entityPkValue,
+        tenantPkValue: tenant.primaryKeyValue,
+        scheme: mode,
+        envelope,
+        envelopeBytes: encodeEnvelope(envelope),
+        ciphertext: {},
+        blindIndex: {},
+      };
+    } finally {
+      zeroize(tek.material);
+    }
+  }
+
+  /** `reencrypt-data` / explicit EEK rotation: new key generation, all fields. */
+  private async buildReencryptPlan(
+    options: YdbEnvelopeRotationOptions,
+    mode: 'full' | 'per-tenant' | 'per-entity',
+    owned: Uint8Array[],
+  ): Promise<YdbEnvelopeWritePlan> {
+    const tenant = options.tenant;
+    const binding = this.binding();
+    const data = this.config.data!.write;
+    const plaintext = options.fullPlaintext;
+    if (plaintext === undefined) {
+      return fail(
+        'ENCRYPTION_MODE_INVALID',
+        `reencrypt-data rotation of ${this.entityClass.name} requires the plaintext ` +
+          'of every encrypted field',
+        { entity: this.entityClass.name },
+      );
+    }
+
+    let tek: ResolvedTek | undefined;
+    if (mode !== 'per-entity') {
+      if (!binding || !tenant) {
+        return fail(
+          'ENCRYPTION_TENANT_REQUIRED',
+          `mode "${mode}" rotation of ${this.entityClass.name} requires a tenant binding`,
+          { entity: this.entityClass.name, mode },
+        );
+      }
+      tek = await this.lookupTek(
+        binding,
+        tenant,
+        { ...(options.signal ? { signal: options.signal } : {}) },
+        owned,
+      );
+    }
+
+    let eekEntry: YdbEnvelopeEek | undefined;
+    let eekMaterial: Uint8Array | undefined;
+    if (mode === 'full' || mode === 'per-entity') {
+      if (options.eek !== undefined) {
+        eekEntry = options.eek.entry;
+        eekMaterial = options.eek.material;
+        if (eekEntry.keyFormatId !== data.keyFormatId) {
+          return fail(
+            'ENCRYPTION_PROVIDER_MIGRATION_INCOMPLETE',
+            `prepared EEK format "${eekEntry.keyFormatId}" of ${this.entityClass.name} ` +
+              `is not compatible with the write data provider "${data.providerId}" ` +
+              `(${data.keyFormatId})`,
+            { entity: this.entityClass.name },
+          );
+        }
+        const expectedKind = mode === 'full' ? 'tek' : 'mek';
+        if (eekEntry.wrapping.kind !== expectedKind) {
+          return fail(
+            'ENCRYPTION_ENVELOPE_INVALID',
+            `prepared ${mode} EEK of ${this.entityClass.name} is not ${expectedKind}-wrapped`,
+            { entity: this.entityClass.name },
+          );
+        }
+      } else {
+        const created = await this.keyService.createEekForWrite({
+          config: this.config,
+          entityName: this.entityClass.name,
+          tableName: this.meta.tableName,
+          entityPk: options.entityPkValue,
+          ...(tenant !== undefined ? { tenant } : {}),
+          ...(tek !== undefined
+            ? {
+                tek: {
+                  reference: tek.reference,
+                  material: tek.material,
+                  keyFormatId: tek.keyFormatId,
+                },
+              }
+            : {}),
+          eekLifetime: this.config.eekLifetime,
+          ...(options.signal ? { signal: options.signal } : {}),
+        });
+        owned.push(created.material);
+        eekEntry = {
+          id: created.reference.eekId,
+          version: created.reference.eekVersion,
+          keyFormatId: created.keyFormatId,
+          wrappedKey: encodeBase64(created.wrappedKey),
+          wrapping: created.wrapping,
+        };
+        eekMaterial = created.material;
+        if (tek && created.keyFormatId !== tek.keyFormatId) {
+          return fail(
+            'ENCRYPTION_PROVIDER_INCOMPATIBLE',
+            `data provider "${data.providerId}" cannot combine EEK format ` +
+              `"${created.keyFormatId}" with TEK format "${tek.keyFormatId}"`,
+            { entity: this.entityClass.name },
+          );
+        }
+      }
+    }
+
+    const aadFields = this.buildAadFields(options.source, true);
+    const ciphertext: Record<string, Uint8Array | null> = {};
+    const fields: Record<string, YdbEnvelopeFieldEntry> = {};
+
+    for (const ef of this.meta.encryptedFields) {
+      const value = plaintext[ef.propertyKey] ?? null;
+      if (value === null) {
+        ciphertext[ef.propertyKey] = null;
+        continue;
+      }
+
+      let material: Uint8Array;
+      let keyRef: YdbDataKeyRef;
+      let fieldKey: YdbEnvelopeFieldKey;
+      if (mode === 'per-tenant') {
+        if (!tek) {
+          return fail(
+            'ENCRYPTION_MODE_INVALID',
+            `per-tenant rotation of ${this.entityClass.name} has no current TEK`,
+            { entity: this.entityClass.name, field: ef.propertyKey },
+          );
+        }
+        if (tek.keyFormatId !== data.keyFormatId) {
+          return fail(
+            'ENCRYPTION_PROVIDER_INCOMPATIBLE',
+            `data provider "${data.providerId}" (${data.keyFormatId}) cannot encrypt with ` +
+              `TEK format "${tek.keyFormatId}"`,
+            { entity: this.entityClass.name, field: ef.propertyKey },
+          );
+        }
+        material = tek.material;
+        keyRef = { kind: 'tek', tek: tek.reference };
+        fieldKey = { kind: 'tek', reference: tek.reference };
+      } else {
+        if (!eekEntry || !eekMaterial) {
+          return fail(
+            'ENCRYPTION_MODE_INVALID',
+            `mode "${mode}" rotation of ${this.entityClass.name} has no EEK material for ` +
+              `field "${ef.propertyKey}"`,
+            { entity: this.entityClass.name, field: ef.propertyKey },
+          );
+        }
+        material = eekMaterial;
+        keyRef = {
+          kind: 'eek',
+          eek: {
+            providerId: data.providerId,
+            entityName: this.entityClass.name,
+            tableName: this.meta.tableName,
+            primaryKeyValue: options.entityPkValue,
+            eekId: eekEntry.id,
+            eekVersion: eekEntry.version,
+          },
+        };
+        fieldKey = {
+          kind: 'eek',
+          eekId: eekEntry.id,
+          eekVersion: eekEntry.version,
+        };
+      }
+
+      const aad = encodeFieldBinding({
+        format: ENVELOPE_FORMAT,
+        mode,
+        entityName: this.entityClass.name,
+        tableName: this.meta.tableName,
+        primaryKeyValue: options.entityPkValue,
+        fieldName: ef.propertyKey,
+        providerId: data.providerId,
+        key: fieldBindingKey(fieldKey),
+        ...(tenant !== undefined ? { tenant } : {}),
+        supplementaryAad: this.buildSupplementaryAad(options.source, ef, true),
+      });
+      const context: YdbEncryptionContext = {
+        entityName: this.entityClass.name,
+        tableName: this.meta.tableName,
+        fieldName: ef.propertyKey,
+        primaryKeyValue: options.entityPkValue,
+        aadFields,
+      };
+      const result = await data.encrypt({
+        plaintext: value,
+        keyMaterial: material,
+        key: keyRef,
+        aad,
+        context,
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+      this.assertEncryptResult(result, data.providerId, keyRef, ef);
+      ciphertext[ef.propertyKey] = result.ciphertext;
+      fields[ef.propertyKey] = {
+        providerId: data.providerId,
+        ...(result.algorithmId !== undefined
+          ? { algorithmId: result.algorithmId }
+          : {}),
+        key: fieldKey,
+      };
+    }
+
+    const envelope: YdbEnvelopeV1 = {
+      format: ENVELOPE_FORMAT,
+      mode,
+      ...(tenant !== undefined
+        ? {
+            tenant: {
+              name: tenant.name,
+              primaryKeyValue: tenant.primaryKeyValue,
+            },
+          }
+        : {}),
+      ...(eekEntry !== undefined ? { eek: eekEntry } : {}),
+      fields,
+    };
+    return {
+      entityPkValue: options.entityPkValue,
+      ...(tenant !== undefined
+        ? { tenantPkValue: tenant.primaryKeyValue }
+        : {}),
+      scheme: mode,
+      envelope,
+      envelopeBytes: encodeEnvelope(envelope),
+      ciphertext,
+      blindIndex: {},
+    };
   }
 
   /**
