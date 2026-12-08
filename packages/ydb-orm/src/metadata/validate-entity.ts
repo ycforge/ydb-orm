@@ -151,7 +151,7 @@ export function validateEntityMetadataIssues(
       entityIssue(
         entity,
         'MISSING_PRIMARY_KEY',
-        `entity "${entityName}" must declare at least one primary key via @YdbPrimaryColumn`,
+        `entity "${entityName}" must declare at least one primary key via @YdbPrimaryColumn or a primary relation (\`{ primary: true }\`)`,
       ),
     );
   }
