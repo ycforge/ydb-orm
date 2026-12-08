@@ -312,17 +312,17 @@ describe('query cache binding-column applicability', () => {
     const cache = new InMemoryQueryCache();
     configure(db.executor, cache);
 
-    db.expect('SELECT').returnsRows({ uuid: ID, name: 'n' });
+    db.expect('SELECT').returnsRows({ name: 'n' });
     const miss = await CachedSecret.findAll(
       {},
-      { select: ['uuid', 'name'], cache: { ttlMs: 60_000 } },
+      { select: ['name'], cache: { ttlMs: 60_000 } },
     );
     expect(miss[0].name).toBe('n');
     expect(miss[0].secret).toBeUndefined();
 
     const hit = await CachedSecret.findAll(
       {},
-      { select: ['uuid', 'name'], cache: { ttlMs: 60_000 } },
+      { select: ['name'], cache: { ttlMs: 60_000 } },
     );
     expect(hit[0].name).toBe('n');
     expect(cache.stats().hits).toBe(1);
