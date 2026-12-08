@@ -1783,6 +1783,13 @@ export class YdbEncryptionManager {
         unique.set(identity.primaryKeyValue, identity);
       }
       const identities = [...unique.values()];
+      if (identities.length === 0) {
+        fail(
+          'ENCRYPTION_MODE_INVALID',
+          'explicit createMissingTek tenant list is empty; there is nothing to create',
+          { keyspace: descriptor.name },
+        );
+      }
       if (identities.length > MAX_PERSISTED_TENANTS) {
         fail(
           'ENCRYPTION_MODE_INVALID',
@@ -2981,20 +2988,25 @@ class CreateMissingTekHandler implements YdbJobRunHandler {
       identities: batch.identities,
       done: batch.done,
     };
+    // Buffer BEFORE validation so a rejected batch is replayed unchanged on
+    // retry instead of consuming later tenants.
+    this.pending = pending;
     // Reject duplicates before any write: a committed duplicate would make the
-    // canonical-PK checkpoint ambiguous on resume. The pending buffer is not
-    // marked as seen until the batch is observed as committed.
-    const batchSeen = new Set(this.seen);
+    // canonical-PK checkpoint ambiguous on resume. Only a batch-local set is
+    // allocated here; cross-batch identities are kept for streams only.
+    const batchIdentities = new Set<string>();
     for (const identity of batch.identities) {
-      if (batchSeen.has(identity.primaryKeyValue)) {
+      if (
+        this.seen.has(identity.primaryKeyValue) ||
+        batchIdentities.has(identity.primaryKeyValue)
+      ) {
         throw new Error(
           'createMissingTek tenant source repeated an identity; streamed ' +
             'sources must yield strictly unique tenants',
         );
       }
-      batchSeen.add(identity.primaryKeyValue);
+      batchIdentities.add(identity.primaryKeyValue);
     }
-    this.pending = pending;
     for (const identity of batch.identities) {
       signal?.throwIfAborted();
       if (this.descriptor.source === 'local') {
@@ -3073,8 +3085,10 @@ class CreateMissingTekHandler implements YdbJobRunHandler {
           done: this.pending.done,
         };
       }
-      for (const identity of this.pending.identities) {
-        this.seen.add(identity.primaryKeyValue);
+      if (this.source === 'async') {
+        for (const identity of this.pending.identities) {
+          this.seen.add(identity.primaryKeyValue);
+        }
       }
       this.pending = undefined;
     }
@@ -3184,10 +3198,22 @@ class CreateMissingTekHandler implements YdbJobRunHandler {
       }
       const identity = this.normalize(next.value);
       if (!this.iteratorCursorSatisfied) {
-        if (
-          checkpoint !== undefined &&
-          identity.primaryKeyValue !== checkpoint
-        ) {
+        if (checkpoint !== undefined) {
+          if (this.seen.has(identity.primaryKeyValue)) {
+            // A replayed prefix must be strictly unique too: otherwise the
+            // committed checkpoint does not identify one occurrence.
+            throw new Error(
+              'createMissingTek replayed stream repeated an identity before the ' +
+                'persisted checkpoint',
+            );
+          }
+          this.seen.add(identity.primaryKeyValue);
+          if (identity.primaryKeyValue !== checkpoint) {
+            continue;
+          }
+          // The checkpoint identity itself is already committed: record it and
+          // resume strictly after it.
+          this.iteratorCursorSatisfied = true;
           continue;
         }
         this.iteratorCursorSatisfied = true;

@@ -1250,6 +1250,106 @@ describe('YdbEncryptionManager createMissingTek', () => {
       call.sql.startsWith('INSERT INTO `mgr_org_tenant_keys`'),
     );
     expect(keyInserts).toHaveLength(2);
+    // The tenant scheduled after the duplicate is never written: a retry that
+    // consumed the stream past the duplicate would insert it here.
+    const serialized = (value: unknown) =>
+      JSON.stringify(value, (_key, item: unknown) =>
+        typeof item === 'bigint' ? item.toString() : item,
+      );
+    expect(
+      keyInserts.some(
+        (call) =>
+          serialized(call.params.r0_id) ===
+          serialized(mapToYdb('Uuid', '22222222-2222-4222-8222-222222222222')),
+      ),
+    ).toBe(false);
+  });
+
+  it('validates the replayed stream prefix through the committed checkpoint', async () => {
+    const db = createScriptedExecutor();
+    const { manager } = createManagerHarness({ db });
+    const secondId = '11111111-1111-4111-8111-111111111111';
+    const secondPk = `["pk:v1",[["id","Uuid","${secondId}"]]]`;
+    const sourceId = 'stream-prefix';
+    async function* source() {
+      await Promise.resolve();
+      yield { id: ORG_ID };
+      yield { id: secondId };
+      yield { id: ORG_ID };
+      yield { id: '22222222-2222-4222-8222-222222222222' };
+    }
+    // Resume a failed job whose checkpoint is the second tenant. The prefix
+    // replay [A, B] is recorded (including B); the later A is therefore an
+    // ambiguous duplicate and is rejected before any write.
+    db.expect(SELECT_JOB)
+      .outsideTransaction()
+      .returnsRows(
+        tekJob({
+          target: {
+            keyspace: 'mgr-org',
+            tenantSource: 'async',
+            sourceId,
+          },
+          overrides: {
+            state: 'failed',
+            fencing_token: 4n,
+            checkpoint: secondPk,
+          },
+        }),
+      );
+    const handle = await manager.createMissingTek({
+      keyspace: 'mgr-org',
+      tenants: source(),
+      reattach: { jobId: 'job-1', sourceId },
+    });
+
+    const job = tekJob({
+      target: { keyspace: 'mgr-org', tenantSource: 'async', sourceId },
+      overrides: {
+        state: 'failed',
+        fencing_token: 4n,
+        checkpoint: secondPk,
+      },
+    });
+    const running = tekJob({
+      target: { keyspace: 'mgr-org', tenantSource: 'async', sourceId },
+      overrides: {
+        state: 'running',
+        fencing_token: 5n,
+        lease_owner: 'worker-1',
+        checkpoint: secondPk,
+      },
+    });
+    db.expect(SELECT_JOB).outsideTransaction().returnsRows(job);
+    db.expect(SELECT_JOB).outsideTransaction().returnsRows(job);
+    db.expect(SELECT_JOB).inTransaction().returnsRows(job);
+    db.expect(CLAIM_UPDATE).inTransaction().returnsRows({ fencing_token: 5n });
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      db.expect(SELECT_JOB).inTransaction().returnsRows(running);
+      db.expect(SELECT_JOB).outsideTransaction().returnsRows(running);
+    }
+    db.expect(FAIL_UPDATE).inTransaction().returnsRows({ job_id: 'job-1' });
+    db.expect(INSERT_AUDIT).inTransaction().returnsRows();
+
+    const result = await handle.run();
+
+    db.assertComplete();
+    expect(result.state).toBe('failed');
+    expect(
+      db.calls.some((call) =>
+        call.sql.startsWith('INSERT INTO `mgr_org_tenant_keys`'),
+      ),
+    ).toBe(false);
+  });
+
+  it('rejects an empty explicit tenant list before registering a job', async () => {
+    const db = createScriptedExecutor();
+    const { manager } = createManagerHarness({ db });
+
+    await expect(
+      manager.createMissingTek({ keyspace: 'mgr-org', tenants: [] }),
+    ).rejects.toThrow(/tenant list is empty/);
+    expect(db.calls).toHaveLength(0);
   });
 
   it('reattaches a streamed source only with the exact job id and source identity', async () => {
