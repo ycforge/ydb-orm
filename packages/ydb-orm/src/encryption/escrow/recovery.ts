@@ -19,9 +19,9 @@ import type { YdbRetiredEekRecord } from './retired-eek.js';
 import {
   assertRetiredEekRecord,
   parseRetiredEekRecordLine,
-  retiredEekConflictKey,
+  retiredEekExactKey,
   retiredEekExportIdForParent,
-  retiredEekRepresentation,
+  retiredEekIdentityKey,
 } from './jsonl-sink.js';
 import { unwrapRetiredEek, type YdbEscrowUnwrapDeps } from './unwrap.js';
 
@@ -100,9 +100,9 @@ export function parseExportedEekRecords(
   }
   const variants = new Map<
     string,
-    { record: YdbRetiredEekRecord; representation: string }[]
+    { record: YdbRetiredEekRecord; exactKey: string }[]
   >();
-  const conflictKeys = new Map<string, string>();
+  const identityKeys = new Map<string, string>();
   for (const item of records) {
     let record: YdbRetiredEekRecord;
     if (typeof item === 'string') {
@@ -111,19 +111,21 @@ export function parseExportedEekRecords(
       assertRetiredEekRecord(item, 'ENCRYPTION_RECOVERY_INCOMPATIBLE');
       record = item;
     }
-    const conflictKey = retiredEekConflictKey(record);
-    const knownConflict = conflictKeys.get(record.exportId);
-    if (knownConflict !== undefined && knownConflict !== conflictKey) {
+    const identityKey = retiredEekIdentityKey(record);
+    const knownIdentity = identityKeys.get(record.exportId);
+    if (knownIdentity !== undefined && knownIdentity !== identityKey) {
       return incompatible(
         'duplicate retry records share an exportId but disagree on their identity-bearing ' +
           'content',
       );
     }
-    conflictKeys.set(record.exportId, conflictKey);
-    const representation = retiredEekRepresentation(record);
+    identityKeys.set(record.exportId, identityKey);
+    // Exact-wrap dedupe: only byte-identical retries collapse; distinct
+    // randomized wraps (including a different wrapping algorithm) are kept.
+    const exactKey = retiredEekExactKey(record);
     const group = variants.get(record.exportId) ?? [];
-    if (!group.some((entry) => entry.representation === representation)) {
-      group.push({ record, representation });
+    if (!group.some((entry) => entry.exactKey === exactKey)) {
+      group.push({ record, exactKey });
       variants.set(record.exportId, group);
     }
   }
@@ -255,13 +257,20 @@ interface PreparedRow {
   primaryKeyValue: string;
 }
 
+interface PreparedRecovery {
+  prepared: PreparedRow;
+  /** Variants whose wrap matches the authenticated row envelope parent. */
+  eligible: YdbRetiredEekRecord[];
+}
+
 /** Validates the row/record/tenant/binding relationship (contract J.6). */
 function prepareRecoveryRow(
   input: YdbExportedEekRecoveryInput,
   decoded: DecodedRow,
-  record: YdbRetiredEekRecord,
-): PreparedRow {
+  variants: readonly YdbRetiredEekRecord[],
+): PreparedRecovery {
   const row = input.row;
+  const record = variants[0];
   if (row.tableName !== record.entity.tableName) {
     return incompatible(
       `restored row table "${row.tableName}" does not match the exported EEK table ` +
@@ -276,28 +285,23 @@ function prepareRecoveryRow(
     );
   }
   const envelope = decoded.envelope;
-  if (record.wrapping.kind !== 'recipient') {
-    if (!sameWrapping(envelope.eek!.wrapping, record.wrapping)) {
-      return incompatible(
-        'the export record parent reference does not match the row envelope',
-        { table: row.tableName, eekId: decoded.eek.id },
+  // Keep only the wraps that belong to this row: a non-archival record must
+  // carry the exact envelope parent, and an archival record must carry the full
+  // J.2 id recomputed from the envelope parent (it has no original reference).
+  const eligible = variants.filter((variant) => {
+    if (variant.wrapping.kind === 'recipient') {
+      return (
+        retiredEekExportIdForParent(variant, envelope.eek!.wrapping) ===
+        variant.exportId
       );
     }
-  } else {
-    // An archival record carries no original parent, so verify the carried
-    // exportId against the parent that is still authenticated by the restored
-    // row envelope before any unwrap. A record exported from another row or
-    // EEK generation cannot pass this check.
-    const expected = retiredEekExportIdForParent(
-      record,
-      envelope.eek!.wrapping,
+    return sameWrapping(envelope.eek!.wrapping, variant.wrapping);
+  });
+  if (eligible.length === 0) {
+    return incompatible(
+      'no exported EEK wrap matches the row envelope parent reference',
+      { table: row.tableName, eekId: decoded.eek.id },
     );
-    if (expected !== record.exportId) {
-      return incompatible(
-        'the archival record exportId does not match the row envelope parent reference',
-        { table: row.tableName, eekId: decoded.eek.id },
-      );
-    }
   }
 
   const tenant = envelope.tenant;
@@ -335,11 +339,14 @@ function prepareRecoveryRow(
   }
 
   return {
-    envelope,
-    ...(tenant !== undefined ? { tenant } : {}),
-    entityName: record.entity.entityName,
-    tableName: record.entity.tableName,
-    primaryKeyValue: record.entity.primaryKeyValue,
+    prepared: {
+      envelope,
+      ...(tenant !== undefined ? { tenant } : {}),
+      entityName: record.entity.entityName,
+      tableName: record.entity.tableName,
+      primaryKeyValue: record.entity.primaryKeyValue,
+    },
+    eligible,
   };
 }
 
@@ -447,11 +454,11 @@ export async function recoverWithExportedEek(
     input.row.tableName,
     input.row.primaryKeyValue,
   );
-  const prepared = prepareRecoveryRow(input, decoded, variants[0]);
-  const selected = selectFields(input, prepared, variants[0]);
+  const prepared = prepareRecoveryRow(input, decoded, variants);
+  const selected = selectFields(input, prepared.prepared, prepared.eligible[0]);
   const signal = input.signal ?? deps.signal;
 
-  const unwrapped = await unwrapVariant(variants, {
+  const unwrapped = await unwrapVariant(prepared.eligible, {
     ...deps,
     ...(signal ? { signal } : {}),
   });
@@ -479,23 +486,25 @@ export async function recoverWithExportedEek(
       }
       const aad = encodeFieldBinding({
         format: ENVELOPE_FORMAT,
-        mode: prepared.envelope.mode,
-        entityName: prepared.entityName,
-        tableName: prepared.tableName,
-        primaryKeyValue: prepared.primaryKeyValue,
+        mode: prepared.prepared.envelope.mode,
+        entityName: prepared.prepared.entityName,
+        tableName: prepared.prepared.tableName,
+        primaryKeyValue: prepared.prepared.primaryKeyValue,
         fieldName: field.name,
         providerId: field.providerId,
         key: fieldBindingKey(field.key),
-        ...(prepared.tenant !== undefined ? { tenant: prepared.tenant } : {}),
+        ...(prepared.prepared.tenant !== undefined
+          ? { tenant: prepared.prepared.tenant }
+          : {}),
         supplementaryAad: input.row.supplementaryAad?.[field.name] ?? '',
       });
       const dataKey: YdbDataKeyRef = {
         kind: 'eek',
         eek: {
           providerId: field.providerId,
-          entityName: prepared.entityName,
-          tableName: prepared.tableName,
-          primaryKeyValue: prepared.primaryKeyValue,
+          entityName: prepared.prepared.entityName,
+          tableName: prepared.prepared.tableName,
+          primaryKeyValue: prepared.prepared.primaryKeyValue,
           eekId: record.eek.id,
           eekVersion: record.eek.version,
         },
@@ -507,8 +516,8 @@ export async function recoverWithExportedEek(
           key: dataKey,
           aad,
           context: {
-            entityName: prepared.entityName,
-            tableName: prepared.tableName,
+            entityName: prepared.prepared.entityName,
+            tableName: prepared.prepared.tableName,
             fieldName: field.name,
           },
           ...(signal ? { signal } : {}),
@@ -540,7 +549,7 @@ async function unwrapVariant(
   variants: readonly YdbRetiredEekRecord[],
   deps: YdbEscrowUnwrapDeps,
 ): Promise<{ record: YdbRetiredEekRecord; material: Uint8Array }> {
-  const failures: YdbEncryptionError[] = [];
+  const failures: RecoveryWrapFailure[] = [];
   for (const record of variants) {
     try {
       const { material } = await unwrapRetiredEek(record, deps);
@@ -555,6 +564,9 @@ async function unwrapVariant(
   throw failures[0];
 }
 
+/** Unwrap failure that can cross the recovery boundary: fixed messages only. */
+type RecoveryWrapFailure = YdbEncryptionError | YdbEncryptionProviderError;
+
 const UNWRAP_FAILURE_PRIORITY: readonly YdbEncryptionError['code'][] = [
   'ENCRYPTION_PROVIDER_INCOMPATIBLE',
   'ENCRYPTION_RECOVERY_INCOMPATIBLE',
@@ -563,23 +575,39 @@ const UNWRAP_FAILURE_PRIORITY: readonly YdbEncryptionError['code'][] = [
   'ENCRYPTION_PROVIDER_NOT_REGISTERED',
 ];
 
+/** Provider outages rank with key unavailability, not with corrupt exports. */
+const PROVIDER_OUTAGE_RANK = 3;
+
 function compareUnwrapFailures(
-  left: YdbEncryptionError,
-  right: YdbEncryptionError,
+  left: RecoveryWrapFailure,
+  right: RecoveryWrapFailure,
 ): number {
-  const rank = (error: YdbEncryptionError): number => {
-    const index = UNWRAP_FAILURE_PRIORITY.indexOf(error.code);
-    return index === -1 ? UNWRAP_FAILURE_PRIORITY.length : index;
+  const rank = (error: RecoveryWrapFailure): number => {
+    if (error instanceof YdbEncryptionError) {
+      const index = UNWRAP_FAILURE_PRIORITY.indexOf(error.code);
+      return index === -1 ? UNWRAP_FAILURE_PRIORITY.length : index;
+    }
+    return error.code === 'CRYPTO_PROVIDER_UNAVAILABLE'
+      ? PROVIDER_OUTAGE_RANK
+      : 0;
   };
   return rank(left) - rank(right);
 }
 
-function isAvailabilityFailure(error: YdbEncryptionError): boolean {
-  return (
-    error.code === 'ENCRYPTION_KEY_NOT_FOUND' ||
-    error.code === 'ENCRYPTION_KEY_DISABLED' ||
-    error.code === 'ENCRYPTION_PROVIDER_NOT_REGISTERED'
-  );
+/**
+ * Availability failures may be retried with another eligible wrap: a missing or
+ * disabled key generation, an unregistered historical provider, or a provider
+ * outage. Authentication/binding failures are not retried.
+ */
+function isAvailabilityFailure(error: RecoveryWrapFailure): boolean {
+  if (error instanceof YdbEncryptionError) {
+    return (
+      error.code === 'ENCRYPTION_KEY_NOT_FOUND' ||
+      error.code === 'ENCRYPTION_KEY_DISABLED' ||
+      error.code === 'ENCRYPTION_PROVIDER_NOT_REGISTERED'
+    );
+  }
+  return error.code === 'CRYPTO_PROVIDER_UNAVAILABLE';
 }
 
 const PRESERVED_UNWRAP_CODES: readonly YdbEncryptionError['code'][] = [
@@ -591,12 +619,11 @@ const PRESERVED_UNWRAP_CODES: readonly YdbEncryptionError['code'][] = [
 ];
 
 /**
- * Rebuilds an unwrap failure with a fixed message.
- *
- * Only the recognized code survives; provider and key-service messages are
- * never copied to the recovery boundary.
+ * Rebuilds an unwrap failure with a fixed message while preserving recognized
+ * codes (including recognized provider codes such as an outage), so callers can
+ * still distinguish an unavailable provider from an unusable export.
  */
-function mapUnwrapFailure(error: unknown): YdbEncryptionError {
+function mapUnwrapFailure(error: unknown): RecoveryWrapFailure {
   if (error instanceof YdbEncryptionProviderError) {
     switch (error.code) {
       case 'CRYPTO_KEY_NOT_FOUND':
@@ -613,6 +640,21 @@ function mapUnwrapFailure(error: unknown): YdbEncryptionError {
         return new YdbEncryptionError(
           'ENCRYPTION_RECOVERY_INCOMPATIBLE',
           'the exported EEK wrap does not authenticate',
+        );
+      case 'CRYPTO_PROVIDER_UNAVAILABLE':
+        return new YdbEncryptionProviderError(
+          'CRYPTO_PROVIDER_UNAVAILABLE',
+          'the recovery provider is unavailable while unwrapping the exported EEK',
+        );
+      case 'CRYPTO_INVALID_KEY_REFERENCE':
+        return new YdbEncryptionProviderError(
+          'CRYPTO_INVALID_KEY_REFERENCE',
+          'the exported EEK wrap reference is invalid',
+        );
+      case 'CRYPTO_UNSUPPORTED_OPERATION':
+        return new YdbEncryptionProviderError(
+          'CRYPTO_UNSUPPORTED_OPERATION',
+          'the provider does not support unwrapping the exported EEK',
         );
       default:
         return new YdbEncryptionError(
@@ -635,20 +677,10 @@ function mapUnwrapFailure(error: unknown): YdbEncryptionError {
   );
 }
 
-/**
- * Recovery-boundary mapping of provider failures.
- *
- * A binding mismatch (for example a wrong supplementary AAD, tampered
- * ciphertext or a substituted provider key) surfaces as a provider
- * authentication failure; it must become `ENCRYPTION_RECOVERY_INCOMPATIBLE`
- * rather than leak the provider message. Key-availability distinctions are
- * preserved so operators still see missing vs disabled keys; every other
- * provider failure is rebuilt as a fixed recovery error.
- */
 function mapDecryptionFailure(
   error: unknown,
   field: string,
-): YdbEncryptionError {
+): RecoveryWrapFailure {
   if (error instanceof YdbEncryptionProviderError) {
     switch (error.code) {
       case 'CRYPTO_AUTHENTICATION_FAILED':
@@ -668,6 +700,24 @@ function mapDecryptionFailure(
         return new YdbEncryptionError(
           'ENCRYPTION_KEY_DISABLED',
           'the key required to decrypt a restored field is disabled',
+          { field },
+        );
+      case 'CRYPTO_PROVIDER_UNAVAILABLE':
+        return new YdbEncryptionProviderError(
+          'CRYPTO_PROVIDER_UNAVAILABLE',
+          'the recovery provider is unavailable',
+          { field },
+        );
+      case 'CRYPTO_INVALID_KEY_REFERENCE':
+        return new YdbEncryptionProviderError(
+          'CRYPTO_INVALID_KEY_REFERENCE',
+          'the provider rejected the restored field key reference',
+          { field },
+        );
+      case 'CRYPTO_UNSUPPORTED_OPERATION':
+        return new YdbEncryptionProviderError(
+          'CRYPTO_UNSUPPORTED_OPERATION',
+          'the provider does not support restoring this field',
           { field },
         );
       default:

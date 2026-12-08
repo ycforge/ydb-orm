@@ -1161,3 +1161,114 @@ describe('algorithm metadata shape', () => {
     expect(error?.message).not.toContain(SECRET_PLAINTEXT);
   });
 });
+
+describe('archival sink barriers', () => {
+  function gatedKeyService(): {
+    keyService: { unwrapEek(): Promise<Uint8Array> };
+    release(): void;
+  } {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    return {
+      keyService: {
+        async unwrapEek() {
+          await gate;
+          return markerKey();
+        },
+      },
+      release,
+    };
+  }
+
+  it('defers flush until a pending rewrap reaches the delegate', async () => {
+    const fixture = await fullModeFixture();
+    const archivalMaster = new AuthenticatedStubMasterKeyProvider(
+      'acme.mek-archive:v1',
+    );
+    const delegate = new MemorySink();
+    const gate = gatedKeyService();
+    const sink = new YdbArchivalEscrowSink(delegate, {
+      registry: providerRegistry(fixture.data, archivalMaster),
+      keyService: gate.keyService,
+      master: archivalMaster,
+    });
+
+    const write = sink.write(fixture.record);
+    let flushedEarly = false;
+    const flush = sink.flush().then(() => {
+      flushedEarly = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(flushedEarly).toBe(false);
+    expect(delegate.records).toHaveLength(0);
+    expect(delegate.flushed).toBe(0);
+
+    gate.release();
+    await Promise.all([write, flush]);
+    expect(delegate.records).toHaveLength(1);
+    expect(delegate.flushed).toBe(1);
+  });
+
+  it('defers close until a pending rewrap reaches the delegate', async () => {
+    const fixture = await fullModeFixture();
+    const archivalMaster = new AuthenticatedStubMasterKeyProvider(
+      'acme.mek-archive:v1',
+    );
+    const delegate = new MemorySink();
+    const gate = gatedKeyService();
+    const sink = new YdbArchivalEscrowSink(delegate, {
+      registry: providerRegistry(fixture.data, archivalMaster),
+      keyService: gate.keyService,
+      master: archivalMaster,
+    });
+
+    const write = sink.write(fixture.record);
+    let closedEarly = false;
+    const close = sink.close().then(() => {
+      closedEarly = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(closedEarly).toBe(false);
+    expect(delegate.records).toHaveLength(0);
+    expect(delegate.closed).toBe(0);
+
+    gate.release();
+    await Promise.all([write, close]);
+    expect(delegate.records).toHaveLength(1);
+    expect(delegate.closed).toBe(1);
+  });
+
+  it('fails flush when a preceding archival write failed', async () => {
+    const fixture = await fullModeFixture();
+    const archivalMaster = new AuthenticatedStubMasterKeyProvider(
+      'acme.mek-archive:v1',
+    );
+    const delegate = new MemorySink();
+    const sink = new YdbArchivalEscrowSink(delegate, {
+      registry: providerRegistry(fixture.data, archivalMaster),
+      keyService: {
+        unwrapEek: () =>
+          Promise.reject(new Error(`rewrap failed ${SECRET_PLAINTEXT}`)),
+      },
+      master: archivalMaster,
+    });
+
+    const write = sink.write(fixture.record).then(
+      () => undefined,
+      (reason: unknown) => reason as Error & { code?: string },
+    );
+    const flushError = await sink.flush().then(
+      () => undefined,
+      (reason: unknown) => reason as Error & { code?: string },
+    );
+    const writeError = await write;
+
+    expect(writeError?.code).toBe('ENCRYPTION_ESCROW_WRITE_FAILED');
+    expect(writeError?.message).not.toContain(SECRET_PLAINTEXT);
+    expect(flushError?.code).toBe('ENCRYPTION_ESCROW_WRITE_FAILED');
+    expect(flushError?.message).not.toContain(SECRET_PLAINTEXT);
+    expect(delegate.flushed).toBe(0);
+  });
+});

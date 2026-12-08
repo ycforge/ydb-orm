@@ -106,43 +106,34 @@ function readOptionalAlgorithmId(
 }
 
 /**
- * Canonical identity-bearing form of one export record.
+ * Exact-wrap key: the canonical record without its export timestamp.
  *
- * A retry may legitimately differ in `exportedAt` (a fresh attempt stamps a new
- * time) and, for an archival record, in the randomized wrapped bytes. The
- * recipient reference is preserved: a different archival recipient is an
- * alternative wrap variant, not a conflict.
+ * Two retries of the same export attempt are byte-identical here (the wrapped
+ * bytes come from the row envelope and are stable), so this key deduplicates
+ * duplicate JSONL lines and drives sink retry reuse. Distinct randomized
+ * archival wraps produce distinct keys and are therefore retained as variants.
  */
-export function retiredEekRepresentation(record: YdbRetiredEekRecord): string {
+export function retiredEekExactKey(record: YdbRetiredEekRecord): string {
   const { exportedAt: _exportedAt, ...rest } = record;
-  const representation =
-    rest.wrapping.kind === 'recipient' ? { ...rest, wrappedKey: '' } : rest;
-  return canonicalJson(representation as unknown as CanonicalJsonValue);
+  return canonicalJson(rest as unknown as CanonicalJsonValue);
 }
 
 /**
- * Canonical conflict key: the representation with the recipient version erased.
+ * Wrap-independent identity key.
  *
- * Two records with one `exportId` are alternatives only when they differ in
- * nothing but their (randomized) recipient wrap; any other divergence is a
- * corrupt or forged duplicate.
+ * Everything except the wrap — wrapped bytes, parent/recipient reference and
+ * wrapping algorithm — is identity-bearing. Records sharing one `exportId` but
+ * differing here are a corrupt or forged duplicate; differing only inside the
+ * wrap makes them alternative wrap variants.
  */
-export function retiredEekConflictKey(record: YdbRetiredEekRecord): string {
-  const { exportedAt: _exportedAt, ...rest } = record;
-  const representation =
-    rest.wrapping.kind === 'recipient'
-      ? {
-          ...rest,
-          wrappedKey: '',
-          wrapping: {
-            kind: 'recipient',
-            ...(rest.wrapping.algorithmId !== undefined
-              ? { algorithmId: rest.wrapping.algorithmId }
-              : {}),
-          },
-        }
-      : rest;
-  return canonicalJson(representation as unknown as CanonicalJsonValue);
+export function retiredEekIdentityKey(record: YdbRetiredEekRecord): string {
+  const {
+    exportedAt: _exportedAt,
+    wrappedKey: _wrappedKey,
+    wrapping: _wrapping,
+    ...rest
+  } = record;
+  return canonicalJson(rest as unknown as CanonicalJsonValue);
 }
 
 /** Input of the deterministic export id (contract J.2). */
@@ -778,8 +769,8 @@ export interface YdbJsonlRetiredEekSinkOptions {
 }
 
 interface CachedRetiredEekLine {
-  representation: string;
-  conflictKey: string;
+  identityKey: string;
+  exactKey: string;
   line: string;
 }
 
@@ -906,18 +897,18 @@ export class YdbJsonlRetiredEekSink implements YdbRetiredEekSink {
       );
     }
     const cached = this.retryCache.get(record.exportId);
-    const representation = retiredEekRepresentation(record);
-    const conflictKey = retiredEekConflictKey(record);
+    const identityKey = retiredEekIdentityKey(record);
+    const exactKey = retiredEekExactKey(record);
     let outgoing = line;
     if (cached !== undefined) {
-      if (cached.conflictKey !== conflictKey) {
+      if (cached.identityKey !== identityKey) {
         return this.failWrite(
           'a duplicate exportId carries conflicting record content',
         );
       }
-      if (cached.representation === representation) outgoing = cached.line;
+      if (cached.exactKey === exactKey) outgoing = cached.line;
     } else {
-      this.remember(record.exportId, { representation, conflictKey, line });
+      this.remember(record.exportId, { identityKey, exactKey, line });
     }
     try {
       await this.handle.write(outgoing);
@@ -1174,8 +1165,7 @@ export interface YdbArchivalEscrowSinkOptions extends YdbArchivalRewrapOptions {
 }
 
 interface CachedArchivalRecord {
-  representation: string;
-  conflictKey: string;
+  exactKey: string;
   output: YdbRetiredEekRecord;
 }
 
@@ -1195,15 +1185,11 @@ export class YdbArchivalEscrowSink implements YdbRetiredEekSink {
   private readonly delegate: YdbRetiredEekSink;
   private readonly options: YdbArchivalEscrowSinkOptions;
   private readonly retryCache = new Map<string, CachedArchivalRecord>();
-  private readonly inflight = new Map<
-    string,
-    {
-      representation: string;
-      conflictKey: string;
-      output: Promise<YdbRetiredEekRecord>;
-    }
-  >();
+  private readonly identityByExportId = new Map<string, string>();
+  private readonly inflight = new Map<string, Promise<YdbRetiredEekRecord>>();
   private readonly retryCacheEntries: number;
+  private pending = new Set<Promise<void>>();
+  private lastFailure: YdbEncryptionError | undefined;
 
   constructor(
     delegate: YdbRetiredEekSink,
@@ -1217,7 +1203,62 @@ export class YdbArchivalEscrowSink implements YdbRetiredEekSink {
     );
   }
 
-  async write(record: YdbRetiredEekRecord): Promise<void> {
+  /**
+   * Starts one archival write and tracks it from the invocation moment, so a
+   * later `flush()`/`close()` cannot overtake a pending rewrap.
+   */
+  write(record: YdbRetiredEekRecord): Promise<void> {
+    const run = this.writeRecord(record);
+    const tracked = run.catch((error: unknown) => {
+      const failure =
+        error instanceof YdbEncryptionError
+          ? error
+          : new YdbEncryptionError(
+              'ENCRYPTION_ESCROW_WRITE_FAILED',
+              'archival escrow write failed before batch commit',
+            );
+      this.lastFailure = failure;
+      throw failure;
+    });
+    this.pending.add(tracked);
+    void tracked.then(
+      () => this.pending.delete(tracked),
+      () => this.pending.delete(tracked),
+    );
+    return tracked;
+  }
+
+  /**
+   * Durability barrier: waits for every pending archival write, rejects when a
+   * preceding write failed, then flushes the delegate.
+   */
+  async flush(): Promise<void> {
+    await this.drain();
+    if (this.lastFailure !== undefined) throw this.lastFailure;
+    try {
+      await this.delegate.flush();
+    } catch {
+      return normalizeDelegateFailure();
+    }
+  }
+
+  /** Waits for pending writes, then closes the delegate. */
+  async close(): Promise<void> {
+    await this.drain();
+    try {
+      await this.delegate.close();
+    } catch {
+      return normalizeDelegateFailure();
+    }
+  }
+
+  private async drain(): Promise<void> {
+    while (this.pending.size > 0) {
+      await Promise.allSettled([...this.pending]);
+    }
+  }
+
+  private async writeRecord(record: YdbRetiredEekRecord): Promise<void> {
     try {
       assertRetiredEekRecord(record);
     } catch (error) {
@@ -1226,65 +1267,33 @@ export class YdbArchivalEscrowSink implements YdbRetiredEekSink {
         `retired EEK record rejected before batch commit: ${describeError(error)}`,
       );
     }
-    const representation = retiredEekRepresentation(record);
-    const conflictKey = retiredEekConflictKey(record);
-    const cached = this.retryCache.get(record.exportId);
+    const identityKey = retiredEekIdentityKey(record);
+    const knownIdentity = this.identityByExportId.get(record.exportId);
+    if (knownIdentity !== undefined && knownIdentity !== identityKey) {
+      return fail(
+        'ENCRYPTION_ESCROW_WRITE_FAILED',
+        'a duplicate exportId carries conflicting record content',
+      );
+    }
+    this.identityByExportId.set(record.exportId, identityKey);
+
+    const exactKey = retiredEekExactKey(record);
+    const cached = this.retryCache.get(exactKey);
     if (cached !== undefined) {
-      if (cached.conflictKey !== conflictKey) {
-        return fail(
-          'ENCRYPTION_ESCROW_WRITE_FAILED',
-          'a duplicate exportId carries conflicting record content',
-        );
-      }
-      if (cached.representation === representation) {
-        return this.writeDelegate(cached.output);
-      }
-      // An alternative wrap for the same export identity: emit it without
-      // replacing the byte-stable record retained for retries.
-      return this.writeDelegate(await this.rewrap(record));
+      return this.writeDelegate(cached.output);
     }
-    const pending = this.inflight.get(record.exportId);
-    if (pending !== undefined) {
-      if (
-        pending.conflictKey !== conflictKey ||
-        pending.representation !== representation
-      ) {
-        return fail(
-          'ENCRYPTION_ESCROW_WRITE_FAILED',
-          'a concurrent duplicate exportId carries conflicting record content',
-        );
-      }
-      return this.writeDelegate(await pending.output);
-    }
-    const output = this.rewrap(record).then((archival) => {
-      this.remember(record.exportId, {
-        representation,
-        conflictKey,
-        output: archival,
+    let output = this.inflight.get(exactKey);
+    if (output === undefined) {
+      output = this.rewrap(record).then((archival) => {
+        this.remember(exactKey, { exactKey, output: archival });
+        return archival;
       });
-      return archival;
-    });
-    this.inflight.set(record.exportId, { representation, conflictKey, output });
+      this.inflight.set(exactKey, output);
+    }
     try {
       await this.writeDelegate(await output);
     } finally {
-      this.inflight.delete(record.exportId);
-    }
-  }
-
-  async flush(): Promise<void> {
-    try {
-      await this.delegate.flush();
-    } catch {
-      return normalizeDelegateFailure();
-    }
-  }
-
-  async close(): Promise<void> {
-    try {
-      await this.delegate.close();
-    } catch {
-      return normalizeDelegateFailure();
+      this.inflight.delete(exactKey);
     }
   }
 
@@ -1310,9 +1319,9 @@ export class YdbArchivalEscrowSink implements YdbRetiredEekSink {
     }
   }
 
-  private remember(exportId: string, entry: CachedArchivalRecord): void {
+  private remember(exactKey: string, entry: CachedArchivalRecord): void {
     if (this.retryCacheEntries <= 0) return;
-    this.retryCache.set(exportId, entry);
+    this.retryCache.set(exactKey, entry);
     while (this.retryCache.size > this.retryCacheEntries) {
       const oldest = this.retryCache.keys().next();
       if (oldest.done) return;
