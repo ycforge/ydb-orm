@@ -3,7 +3,6 @@ import {
   getYdbRelationsMetadata,
   resolveRelationJoinColumn,
   resolveRelationJoinTableDefinition,
-  resolvePhysicalPrimaryKey,
   RelationMetadata,
 } from '../decorators/relation.decorators.js';
 import { getYdbIndexesMetadata } from '../decorators/index.decorator.js';
@@ -15,7 +14,11 @@ import {
 import { getYdbEntityMetadata } from './entity-metadata.js';
 import type { YdbBaseEntity } from '../entity/base-entity.js';
 import { YdbRelationError } from '../core/relation-error.js';
-import { resolveRelationJoin } from '../relations/relation-join-columns.js';
+import { YdbPrimaryKeyError } from '../core/primary-key-error.js';
+import {
+  getStrictEntityJoinModel,
+  resolveRelationJoin,
+} from '../relations/relation-join-columns.js';
 import { YdbEncryptionError } from '../encryption/errors.js';
 import type { ResolvedEntityEncryptionConfig } from '../encryption/config/effective-config.js';
 import { getTenantBindingEntries } from '../encryption/metadata/tenant-decorators.js';
@@ -150,11 +153,23 @@ export function validateEntityMetadataIssues(
 
   const entityName = meta.target.name;
 
-  let physicalPkLength = 0;
+  // #300: the effective physical PK (declared + relation-owned shadow) is
+  // resolved through the strict join model, the single source of the order.
+  // A PK-order problem is reported as its own issue and must not be masked as
+  // MISSING_PRIMARY_KEY; relation failures are reported by validateRelation.
+  let physicalPkLength: number | undefined;
   try {
-    physicalPkLength = resolvePhysicalPrimaryKey(entity).length;
-  } catch {
-    // A broken primary relation is reported by its own validation issue.
+    physicalPkLength =
+      getStrictEntityJoinModel(entity).physicalPrimaryKeys.length;
+  } catch (error) {
+    if (error instanceof YdbPrimaryKeyError) {
+      issues.push(
+        entityIssue(entity, error.code, error.message, 'primaryKeyOrder'),
+      );
+    }
+    // Relation failures are reported by validateRelation (including plain
+    // join-column selector errors) — do not duplicate them or turn them into
+    // a false MISSING_PRIMARY_KEY.
   }
   if (physicalPkLength === 0) {
     issues.push(

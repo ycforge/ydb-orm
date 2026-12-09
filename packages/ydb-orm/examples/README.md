@@ -22,9 +22,11 @@ examples/
 ├── 13-cache/          кеширование запросов: InMemoryQueryCache, MISS→HIT, инвалидация
 ├── 14-relation-shadow-fk/ связи без скалярного FK: shadow-колонки, составной PK,
 │                          частичные объекты, связанные фильтры
-└── 15-envelope-encryption/ envelope-шифрование MEK → TEK → EEK: режимы full /
-                          per-tenant / per-entity / legacy, tenant-binding,
-                          blind index, lazy, перенос tenant-а и CLI-заметки
+├── 15-envelope-encryption/ envelope-шифрование MEK → TEK → EEK: режимы full /
+│                          per-tenant / per-entity / legacy, tenant-binding,
+│                          blind index, lazy, перенос tenant-а и CLI-заметки
+└── 16-primary-key-order/ явный порядок PK и интроспекция (без БД): ведущая
+                          колонка, shadow-компоненты, describeEntityPrimaryKey
 ```
 
 Общие сущности и провайдеры лежат в `shared/`, каждый пример импортирует

@@ -6,6 +6,7 @@ import {
   getYdbEntityMetadata,
   type YdbEntityMetadata,
 } from '../metadata/entity-metadata.js';
+import { orderPrimaryKeyColumns } from '../metadata/primary-key-order.js';
 import {
   getYdbRelationsMetadata,
   resolvePhysicalPrimaryKey,
@@ -556,8 +557,24 @@ function buildJoinModel(
     }
   }
 
+  // #300: apply the explicit physical PK order. A partial (failed) model is
+  // never ordered — its error is reported by validation, and ordering against
+  // an incomplete tuple would mask the real relation diagnostic.
+  const effectivePrimaryKeys = failed
+    ? physicalPrimaryKeys
+    : orderPrimaryKeyColumns(
+        target.name,
+        physicalPrimaryKeys,
+        meta.primaryKeyOrder,
+      );
+
   return {
-    model: { byProperty, shadowColumns, shadowSchema, physicalPrimaryKeys },
+    model: {
+      byProperty,
+      shadowColumns,
+      shadowSchema,
+      physicalPrimaryKeys: effectivePrimaryKeys,
+    },
     failed,
   };
 }

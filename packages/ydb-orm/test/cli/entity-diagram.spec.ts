@@ -52,6 +52,18 @@ class CompositePkDiagramEntity extends YdbBaseEntity {
   score!: number;
 }
 
+/** Явный порядок PK (#300): user_uuid первым. */
+@YdbEntity('ed_composite_explicit', {
+  primaryKeyOrder: ['user_uuid', 'tenant_id'],
+})
+class ExplicitCompositePkDiagramEntity extends YdbBaseEntity {
+  @YdbPrimaryColumn('Utf8')
+  tenant_id!: string;
+
+  @YdbPrimaryColumn('Uuid')
+  user_uuid!: string;
+}
+
 // ── Связи ────────────────────────────────────────────────────────────────────
 
 @YdbEntity('ed_posts')
@@ -220,6 +232,17 @@ describe('entity:diagram (#36)', () => {
       '    Utf8 tenant_id PK',
       '    Uuid user_uuid PK',
       '    Int32 score',
+      '  }',
+    ]);
+  });
+
+  it('явный primaryKeyOrder: PK-блок в эффективном порядке (#300)', () => {
+    const diagram = buildEntityDiagram([ExplicitCompositePkDiagramEntity]);
+
+    expect(blockOf(diagram, 'ed_composite_explicit')).toEqual([
+      '  "ed_composite_explicit" {',
+      '    Uuid user_uuid PK',
+      '    Utf8 tenant_id PK',
       '  }',
     ]);
   });

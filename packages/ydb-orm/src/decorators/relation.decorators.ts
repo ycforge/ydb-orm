@@ -4,6 +4,7 @@ import type { YdbBaseEntity } from '../entity/base-entity.js';
 import { YdbRelationError } from '../core/relation-error.js';
 import { relationJoinColumnName } from '../core/relation-naming.js';
 import { getYdbEntityMetadata } from '../metadata/entity-metadata.js';
+import { orderPrimaryKeyColumns } from '../metadata/primary-key-order.js';
 import { getRegisteredYdbEntities } from '../metadata/entity-registry.js';
 
 /** Metadata key for relations (`@OneToMany`/`@ManyToOne`/`@OneToOne`/`@ManyToMany`). */
@@ -613,7 +614,20 @@ export function resolvePhysicalPrimaryKey(
     }
   }
 
-  return components;
+  // #300: the explicit physical PK order applies to the same tuple as the
+  // join model, so persistence/encryption/tenant descriptors follow it.
+  const names = components.map((component) => component.property);
+  const ordered = orderPrimaryKeyColumns(
+    entity.name,
+    names,
+    meta.primaryKeyOrder,
+  );
+  if (ordered === names) return components;
+
+  const byName = new Map(
+    components.map((component) => [component.property, component]),
+  );
+  return ordered.map((property) => byName.get(property)!);
 }
 
 /**

@@ -91,6 +91,18 @@ class CompositePkEntity extends YdbBaseEntity {
   score!: number;
 }
 
+/** Явный порядок PK (#300): user_uuid первым. */
+@YdbEntity('md_composite_explicit', {
+  primaryKeyOrder: ['user_uuid', 'tenant_id'],
+})
+class ExplicitCompositePkEntity extends YdbBaseEntity {
+  @YdbPrimaryColumn('Utf8')
+  tenant_id!: string;
+
+  @YdbPrimaryColumn('Uuid')
+  user_uuid!: string;
+}
+
 /** Уникальный и составной индексы, JSON-колонка. */
 @YdbEntity('md_indexes')
 @YdbIndex({ columns: ['slug'], unique: true })
@@ -403,6 +415,26 @@ describe('metadata:dump (#37)', () => {
       'tenant_id',
       'user_uuid',
     ]);
+  });
+
+  it('явный primaryKeyOrder: эффективный порядок и primaryKeyExplicit (#300)', () => {
+    const automatic = findEntity(
+      buildMetadataDump([CompositePkEntity]),
+      'md_composite',
+    );
+    const explicit = findEntity(
+      buildMetadataDump([ExplicitCompositePkEntity]),
+      'md_composite_explicit',
+    );
+
+    expect(automatic.primaryKey).toEqual(['tenant_id', 'user_uuid']);
+    expect('primaryKeyExplicit' in automatic).toBe(false);
+
+    expect(explicit.primaryKey).toEqual(['user_uuid', 'tenant_id']);
+    expect(explicit.primaryKeyExplicit).toBe(true);
+    expect(
+      explicit.columns.filter((c) => c.primary).map((c) => c.name),
+    ).toEqual(['tenant_id', 'user_uuid']);
   });
 
   it('индексы: автоимя, уникальность, составные; jsonColumns отдельно', () => {

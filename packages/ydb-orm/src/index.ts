@@ -32,6 +32,7 @@ export type {
 
 // Decorators
 export { YdbEntity } from './decorators/entity.decorator.js';
+export type { YdbEntityOptions } from './decorators/entity.decorator.js';
 export { YdbColumn, YdbPrimaryColumn } from './decorators/column.decorator.js';
 export {
   BLIND_INDEX_SUFFIX,
@@ -78,6 +79,22 @@ export {
   RELATION_ERROR_CODES,
 } from './core/relation-error.js';
 export type { YdbRelationErrorCode } from './core/relation-error.js';
+
+// Explicit physical primary-key order and PK introspection (#300)
+export {
+  YdbPrimaryKeyError,
+  PRIMARY_KEY_ERROR_CODES,
+} from './core/primary-key-error.js';
+export type { YdbPrimaryKeyErrorCode } from './core/primary-key-error.js';
+export {
+  getEntityPrimaryKeyColumns,
+  describeEntityPrimaryKey,
+} from './metadata/entity-primary-key.js';
+export type {
+  YdbPrimaryKeyColumn,
+  YdbPrimaryKeyColumnSource,
+  YdbEntityPrimaryKey,
+} from './metadata/entity-primary-key.js';
 export { canonicalStoredValue } from './core/canonical-value.js';
 export type { ShadowValues } from './persistence/relation-shadow-store.js';
 export { EagerLoad, getEagerRelations } from './decorators/eager.decorator.js';

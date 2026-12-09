@@ -647,6 +647,30 @@ class Order extends YdbBaseEntity {
 - `@YdbEntity('table')` — имя таблицы; класс попадает в глобальный реестр сущностей (используется schema sync).
 - `@YdbColumn('Uuid' | 'Utf8' | 'Bytes' | 'Int32' | 'Int64' | 'Bool' | 'Double' | 'Float' | 'Date' | 'Datetime' | 'Timestamp' | 'Json' | 'JsonDocument')` — колонка. Дата-типы принимают `Date`, число (мс от эпохи) или ISO-строку; **точность `Timestamp` ограничена миллисекундами**: JS `Date` хранит только мс, поэтому субмиллисекундные значения (микро-/наносекунды) не сохраняются — при чтении младшие разряды YDB-микросекунд теряются.
 - `@YdbPrimaryColumn(type)` — колонка первичного ключа (поддерживается составной PK: несколько таких колонок). **PK обязателен**: без `@YdbPrimaryColumn` сущность нельзя инициализировать — `validateEntityMetadata` (при старте модуля), schema sync и runtime-операции бросают ошибку `must declare at least one primary key via @YdbPrimaryColumn или primary-связи ({ primary: true })`. «Дефолтного `uuid`-PK» не существует. Если среди PK-колонок объявлена колонка `uuid` типа `Uuid`, её значение генерируется автоматически при вставке (по умолчанию UUID v7, настраивается опцией `uuidVersion`).
+- `@YdbEntity('table', { primaryKeyOrder?: readonly string[] })` — явный физический порядок колонок PK. YDB хранит строки отсортированными по PK, и ведущая колонка определяет локальность данных и шардирование, поэтому `[tenant_id, id]` и `[id, tenant_id]` — физически разные таблицы. Если порядок задан, он должен перечислить **каждую** физическую PK-колонку ровно один раз: объявленные `@YdbPrimaryColumn` и relation-owned shadow-компоненты (`@ManyToOne(..., { primary: true })`, `@YdbTenant(..., { primary: true })`). Пропуск, лишнее или неизвестное имя дают `PRIMARY_KEY_ORDER_MISMATCH` при разрешении метаданных (`forFeature`/`configureEntities`, до первого запроса к БД); дубликат и неверная форма — `PRIMARY_KEY_ORDER_INVALID` сразу при декорировании. Без опции порядок прежний: объявленные PK, затем shadow-компоненты в порядке объявления связей. `primaryKeyOrder` не наследуется подклассом (как `tableName`); подкласс со своим `@YdbEntity` может переупорядочить унаследованные PK, перечислив все колонки, включая добавленные. Порядок задаётся до первой записи: YDB не умеет менять PK на месте — для существующей таблицы нужен rebuild, а для per-tenant encrypted данных ещё и перешифрование (`pk:v1`/AAD привязаны к порядку).
+
+```ts
+import {
+  describeEntityPrimaryKey,
+  getEntityPrimaryKeyColumns,
+} from '@ycforge/ydb-orm';
+
+@YdbEntity('orders', { primaryKeyOrder: ['tenant_id', 'order_id'] })
+class Order extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid') order_id!: string;
+  @YdbPrimaryColumn('Utf8') tenant_id!: string;
+}
+
+getEntityPrimaryKeyColumns(Order); // ['tenant_id', 'order_id']
+describeEntityPrimaryKey(Order);
+// { entity: 'Order', tableName: 'orders', explicit: true,
+//   order: ['tenant_id', 'order_id'],
+//   columns: [
+//     { name: 'tenant_id', type: 'Utf8', source: 'declared' },
+//     { name: 'order_id', type: 'Uuid', source: 'declared' },
+//   ] }
+```
+
 - `@YdbEncrypted({ blindIndex, lazy })` — поле шифруется перед записью и дешифруется после чтения; `blindIndex: true` (по умолчанию) добавляет synthetic колонку `{field}_bi` для поиска по хешу. Шифротекст хранится в колонке `Bytes` (raw bytes), тип из `@YdbColumn` для таких полей игнорируется. Опция `lazy: true` откладывает дешифровку: поле не дешифруется при SELECT (экономия CPU), plaintext возвращают `await entity.decryptField('field')` / `await entity.decryptLazyFields()` (результат кешируется в инстансе); `toJSON()`/`JSON.stringify()` бросают ошибку, пока lazy-поля не дешифрованы.
 - `@YdbSecurityAAD()` — незашифрованное поле участвует в AAD (может применяться только к PK-колонкам).
 - `@YdbJson()` — поле хранится как JSON-строка в `Utf8`; ORM автоматически сериализует/парсит значения. Нативные `Json`/`JsonDocument` доступны через `@YdbColumn('Json')` / `@YdbColumn('JsonDocument')`.
@@ -661,7 +685,7 @@ class Order extends YdbBaseEntity {
 
 Правила наследования декораторов между родительским и дочерним классами (#92):
 
-- **`@YdbEntity` не наследуется.** Сущностью является только класс, непосредственно декорированный `@YdbEntity`. Подкласс без собственного `@YdbEntity` — не сущность: он не наследует tableName родителя, не попадает в реестр и в expected-схемы schema sync/миграций, а Active Record-вызовы на нём падают с понятной ошибкой «is not decorated with @YdbEntity». Передавать такой класс в `forFeature`/`configureEntities`/список entities нельзя.
+- **`@YdbEntity` не наследуется.** Сущностью является только класс, непосредственно декорированный `@YdbEntity`. Подкласс без собственного `@YdbEntity` — не сущность: он не наследует tableName родителя, не попадает в реестр и в expected-схемы schema sync/миграций, а Active Record-вызовы на нём падают с понятной ошибкой «is not decorated with @YdbEntity». Передавать такой класс в `forFeature`/`configureEntities`/список entities нельзя. Опции `@YdbEntity`, включая `primaryKeyOrder`, — тоже own metadata: подкласс со своим `@YdbEntity` не наследует порядок и должен задать его явно.
 - **Колонки наследуются** (`@YdbColumn`, `@YdbPrimaryColumn`, `@YdbEncrypted`, `@YdbSecurityAAD`, `@YdbJson`, `@YdbEnum`, timestamp-декораторы, lifecycle-хуки): дочерний класс получает объединение метаданных предков, переопределение на наследнике не меняет родителя (copy-on-write). Повторы и переопределения: `@YdbEnum` — last-write-wins, AAD/PK — дедупликация по имени поля.
 - **`@YdbIndex` и `@YdbTtl` не наследуются** — они привязаны к физической таблице класса. Класс со своим `@YdbEntity` начинает без индексов и TTL и объявляет свои явно; это гарантирует, что индексы/TTL родителя (возможно, по чужим или переопределённым колонкам) никогда не попадут в DDL дочерней таблицы.
 - **`@EagerLoad` наследуется объединением**: связи родителя сохраняются, список ребёнка дополняет их без повторов (первое объявление выигрывает).
@@ -3157,7 +3181,7 @@ ydb-orm metadata:dump
 tenant binding, envelope-колонки), а у зашифрованных полей — `domain`.
 Для каждой сущности выгружаются:
 
-- имя класса и таблицы; колонки с YDB-типами (включая synthetic `{field}_bi` blind-index-колонки, `_ydb_enc_scheme`/`_ydb_envelope` и их `synthetic`/`encryptionRole`) и PK с порядком колонок;
+- имя класса и таблицы; колонки с YDB-типами (включая synthetic `{field}_bi` blind-index-колонки, `_ydb_enc_scheme`/`_ydb_envelope` и их `synthetic`/`encryptionRole`) и PK с эффективным порядком колонок; при явном `@YdbEntity({ primaryKeyOrder })` дополнительно эмитится `primaryKeyExplicit: true` (без опции поле отсутствует, поэтому версия формата остаётся **3**, а вывод сущностей без опции побайтово прежний);
 - связи всех типов: тип, целевая сущность/таблица, join-колонка, обратное свойство (`inverseProperty`), для many-to-many — ссылка на join-таблицу; физические описания join-таблиц — отдельным списком `joinTables` (колонки, типы из фактических PK, владелец);
 - индексы (имя, колонки с учётом порядка, unique) и TTL (колонка, ISO 8601 interval, unit);
 - шифрование без секретов: режим, `eekLifetime`, ID провайдеров (только строки), tenant binding, envelope-колонки и декларативные флаги полей (blind index + имя `_bi`-колонки, lazy, aadOverride) с AAD-полями PK; инстансы провайдеров, секреты, ключевой и runtime-материал не экспортируются никогда;
@@ -3178,7 +3202,7 @@ ydb-orm entity:diagram --output docs/schema.mmd   # в файл (перезап�
 
 Что на диаграмме:
 
-- все сущности из `entities` конфига — блоками с колонками и YDB-типами; PK-колонки идут первыми **в порядке объявления** (порядок составного PK значим, #89) с маркером `PK`;
+- все сущности из `entities` конфига — блоками с колонками и YDB-типами; PK-колонки идут первыми **в эффективном порядке** (явный `primaryKeyOrder` или порядок объявления; порядок составного PK значим, #89) с маркером `PK`;
 - связи one-to-many / many-to-one по одной join-колонке дают одну линию `||--o{`; однонаправленный one-to-many рисуется от родителя; one-to-one — `||--o|`; FK-колонки помечены `FK`;
 - many-to-many — через физическую join-таблицу (#90/#139): отдельный блок с обеими колонками (`PK, FK`) и двумя линиями владелец → join → обратная сторона;
 - детерминизм: порядок блоков/линий стабилен и не зависит от порядка входного списка — повторный запуск даёт побайтово одинаковый вывод;

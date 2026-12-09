@@ -1471,11 +1471,16 @@ describe('YdbSchemaSyncer', () => {
     expect(issues).toEqual([]);
   });
 
-  it('sync throws on reordered composite PK and executes no DDL (#89)', async () => {
+  it('sync throws on reordered composite PK with rebuild guidance and executes no DDL (#89, #300)', async () => {
     mockDescribe(compositePkDescription(['id', 'tenant_id']));
 
-    await expect(syncer.sync([TestCompositePkEntity])).rejects.toThrow(
-      /primary key mismatch \(expected \[tenant_id, id\], actual \[id, tenant_id\]\)/,
+    const failure = syncer.sync([TestCompositePkEntity]);
+    await expect(failure).rejects.toThrow(
+      'Schema sync failed for table "test_composite_pk": ' +
+        'primary key column order mismatch: expected [tenant_id, id], actual [id, tenant_id]. ' +
+        'YDB cannot alter or reorder a primary key in place — rebuild the table ' +
+        '(create a new table with the expected order, copy the data, drop and rename the old one) ' +
+        'and run schema sync again.',
     );
     expect(executedSql()).toEqual([]);
   });

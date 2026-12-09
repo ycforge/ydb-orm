@@ -1,8 +1,11 @@
 import 'reflect-metadata';
 import { YdbPrimitive } from '../core/types.js';
+import { assertPrimaryKeyOrderShape } from './primary-key-order.js';
 
 /** Reflect metadata key for the entity table name. */
 export const YDB_ENTITY_KEY = 'ydb:entity';
+/** Reflect metadata key for the own `@YdbEntity` options (#300). */
+export const YDB_ENTITY_OPTIONS_KEY = 'ydb:entity:options';
 /** Reflect metadata key for the column map (property → YDB type). */
 export const YDB_COLUMNS_KEY = 'ydb:columns';
 /** Reflect metadata key for the primary key column list. */
@@ -33,7 +36,13 @@ export interface EncryptedFieldMeta {
 export interface YdbEntityMetadata<T = any> {
   tableName: string;
   schema: Record<string, YdbPrimitive>;
+  /** Declared `@YdbPrimaryColumn` components, declaration order (unchanged). */
   primaryKeys: string[];
+  /**
+   * Copy of `@YdbEntity({ primaryKeyOrder })`; undefined when absent.
+   * Own metadata only (never inherited, like `tableName`), frozen on read.
+   */
+  primaryKeyOrder?: readonly string[];
   encryptedFields: EncryptedFieldMeta[];
   aadFields: string[];
   /** Columns with automatic JSON serialization (stored as Utf8). */
@@ -56,7 +65,8 @@ const metadataCache = new WeakMap<object, YdbEntityMetadata<any>>();
  * @YdbEntity is not an entity: it does not inherit the parent's tableName
  * and therefore is not registered as a second class on its table (otherwise
  * buildExpectedSchemas would return duplicates, and sync would patch one
- * table twice). Columns, PK, encryption, AAD, JSON, and enum still inherit
+ * table twice). `@YdbEntity` options (including `primaryKeyOrder`, #300) are
+ * own metadata too. Columns, PK, encryption, AAD, JSON, and enum still inherit
  * through the prototype chain with copy-on-write (see property decorators).
  */
 export function getYdbEntityMetadata<T>(
@@ -69,6 +79,16 @@ export function getYdbEntityMetadata<T>(
     YDB_ENTITY_KEY,
     target,
   );
+  const entityOptions: { primaryKeyOrder?: readonly string[] } | undefined =
+    Reflect.getOwnMetadata(YDB_ENTITY_OPTIONS_KEY, target);
+  assertPrimaryKeyOrderShape(
+    (target as { name?: string }).name ?? 'class',
+    entityOptions?.primaryKeyOrder,
+  );
+  const primaryKeyOrder =
+    entityOptions?.primaryKeyOrder !== undefined
+      ? Object.freeze([...entityOptions.primaryKeyOrder])
+      : undefined;
   const columnsMap: Map<string, YdbPrimitive> | undefined = Reflect.getMetadata(
     YDB_COLUMNS_KEY,
     target,
@@ -104,6 +124,7 @@ export function getYdbEntityMetadata<T>(
     tableName,
     schema,
     primaryKeys,
+    ...(primaryKeyOrder !== undefined ? { primaryKeyOrder } : {}),
     encryptedFields,
     aadFields,
     jsonColumns,
