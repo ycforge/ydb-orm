@@ -563,10 +563,40 @@ describe('metadata dump and entity diagram', () => {
   });
 
   it('metadata dump stays at version 3 and byte-identical without the option', () => {
+    const automaticSerialized = JSON.stringify(
+      buildMetadataDump([CompositePkEntity]),
+    );
     const dump = buildMetadataDump([CompositePkEntity]);
+
     expect(METADATA_DUMP_VERSION).toBe(3);
     expect(dump.version).toBe(3);
-    expect(JSON.stringify(dump)).not.toContain('primaryKeyExplicit');
+    expect(automaticSerialized).not.toContain('primaryKeyExplicit');
+
+    // Golden baseline captured from the pre-#300 output shape: the automatic
+    // path emits exactly these bytes (no additive `primaryKeyExplicit`).
+    expect(automaticSerialized).toBe(
+      '{"format":"ydb-orm/metadata-dump","version":3,"tenantDescriptors":[],"entities":[{"className":"CompositePkEntity","table":"pko_composite","primaryKey":["order_id","tenant_id"],"columns":[{"name":"order_id","type":"Uuid","primary":true},{"name":"status","type":"Utf8","primary":false},{"name":"tenant_id","type":"Utf8","primary":true}],"indexes":[],"ttl":null,"enums":[],"encryptedFields":[],"aadFields":[],"jsonColumns":[],"eagerLoad":[],"cache":null,"relations":[],"encryption":null}],"joinTables":[]}',
+    );
+
+    // Same entity dump with the optional field explicitly forced absent:
+    // removing it changes nothing — the serialization is byte-for-byte equal.
+    const forcedAbsent = structuredClone(dump);
+    for (const entity of forcedAbsent.entities) {
+      delete entity.primaryKeyExplicit;
+    }
+    expect(JSON.stringify(forcedAbsent)).toBe(automaticSerialized);
+
+    // On an entity with an explicit order the additive field is present;
+    // forcing it absent removes only that field, leaving the rest intact.
+    const explicit = buildMetadataDump([ExplicitCompositePkEntity]);
+    expect(JSON.stringify(explicit)).toContain('"primaryKeyExplicit":true');
+    const explicitForcedAbsent = structuredClone(explicit);
+    for (const entity of explicitForcedAbsent.entities) {
+      delete entity.primaryKeyExplicit;
+    }
+    expect(JSON.stringify(explicitForcedAbsent)).not.toContain(
+      'primaryKeyExplicit',
+    );
   });
 
   it('entity:diagram renders PK-first blocks in the effective order', () => {
