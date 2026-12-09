@@ -104,11 +104,13 @@ describe('topic consumer lifecycle', () => {
     const manager = module.get<YdbTopicsConsumerManager>(
       getTopicsConsumerManagerToken(),
     );
-    expect(manager.healthSummary()).toEqual({
+    expect(manager.healthSummary()).toMatchObject({
       running: 2,
       failed: 0,
       stopped: 1,
       starting: 0,
+      restarting: 0,
+      criticalDown: 0,
     });
     expect([...manager.handles().keys()]).toEqual([
       'default\u0000first',
@@ -142,9 +144,15 @@ describe('topic consumer lifecycle', () => {
     );
     expect(manager.healthSummary()).toMatchObject({
       running: 1,
-      failed: 1,
+      restarting: 1,
     });
-    expect([...manager.handles().keys()]).toEqual(['default\u0000second']);
+    expect([...manager.handles().keys()]).toEqual([
+      'default\u0000first',
+      'default\u0000second',
+    ]);
+    // The failed topic keeps a group handle but no live read loop while its
+    // restart is pending.
+    expect(manager.handles().get('default\u0000first')!.handles.size).toBe(0);
     expect(errorSpy).toHaveBeenCalledWith(
       expect.stringContaining(
         'consumer "first" failed on "/local/notifications"',
@@ -176,7 +184,10 @@ describe('topic consumer lifecycle', () => {
     const manager = module.get<YdbTopicsConsumerManager>(
       getTopicsConsumerManagerToken(),
     );
-    expect(manager.healthSummary()).toMatchObject({ failed: 1, running: 0 });
+    expect(manager.healthSummary()).toMatchObject({
+      restarting: 1,
+      running: 0,
+    });
   });
 
   it('waits for a stopping consumer before installing a new handle', async () => {
@@ -326,17 +337,25 @@ describe('topic consumer lifecycle', () => {
       getTopicsConsumerManagerToken(),
     );
     const first = manager.handles().get('default\u0000first')!;
-    (first as unknown as { fail: () => void }).fail();
+    fake.plain
+      .find((entry) => entry.options.consumer === 'first')!
+      .handle.fail();
     await new Promise<void>((resolve) => setImmediate(resolve));
-    expect(manager.healthSummary()).toMatchObject({ failed: 1, running: 1 });
+    // Default restart policy: the failure schedules a retry instead of
+    // opening the circuit breaker.
+    expect(manager.healthSummary()).toMatchObject({
+      restarting: 1,
+      running: 1,
+    });
 
     const restarted = await manager.start('first');
-    expect(restarted).not.toBe(first);
+    expect(restarted).toBe(first);
     expect(fake.plain.map((entry) => entry.options.consumer)).toEqual([
       'first',
       'second',
       'first',
     ]);
     expect(manager.handles().get('default\u0000first')).toBe(restarted);
+    expect(restarted.handles.get(topic.path)).toBe(fake.plain[2].handle);
   });
 });

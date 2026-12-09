@@ -385,19 +385,128 @@ export class NotificationsConsumer {
 export class TopicsModule {}
 ```
 
-- `@YdbTopicConsumer(topic | 'absolute/raw/path', options)`: `raw: true` —
-  raw-режим (`Uint8Array`); `consumer` по умолчанию — имя класса; `connection`
-  выбирает другую конфигурацию (#199); `manualRegistration` отключает
-  автостарт; `batchSize`/`waitMs` задают окно чтения.
+- `@YdbTopicConsumer(topicOrTopics, options)` — один топик или массив
+  (`YdbTopicDefinition`/raw-путь; смешивать definitions и строки нельзя):
+  `raw: true` — raw-режим (`Uint8Array`); `consumer` по умолчанию — имя класса;
+  `connection` выбирает другую конфигурацию (#199); `manualRegistration`
+  отключает автостарт; `batchSize`/`waitMs` задают окно чтения; `critical`
+  помечает consumer как критичный для readiness; `restart` настраивает политику
+  перезапуска (см. ниже).
 - `@OnTopicMessage(topic)` — одиночная доставка (всегда `batchSize: 1`),
-  `@OnTopicBatch(topic, { batchSize, waitMs })` — батч.
+  `@OnTopicBatch(topic, { batchSize, waitMs })` — батч. В multi-topic режиме
+  аргумент обязателен и выбирает топик; в raw-режиме можно передать путь
+  строкой. У каждого топика ровно один handler; дубликат, «чужой» топик и
+  топик без handler'а — детерминированные ошибки bootstrap.
 - `YdbTopicConsumerHost` — аналог `WorkerHost`: наследник реализует
-  `process()` вместо `@OnTopicMessage`; доступны хуки `onStarted`/`onIdle`/
+  `process()` вместо `@OnTopicMessage`; в multi-topic режиме `process()`
+  обслуживает все топики consumer'а. Доступны хуки `onStarted`/`onIdle`/
   `onError`/`onStop`.
 - `@YdbTopicEventsListener()` + `@OnTopicEvent('consumer-started' |
 'consumer-stopped' | 'consumer-failed')` — connection-level события всех
   consumer'ов конфигурации. На consumer-классе доступны `started`/`idle`/
   `error`/`stop`; `idle` срабатывает один раз на каждое пустое окно чтения.
+
+### Несколько топиков на один consumer (#303)
+
+Один логический consumer (connection + `consumer`) может читать N топиков.
+Offset'ы остаются per topic/partition, имя consumer'а общее. Каждый топик
+читается собственным reader'ом, поэтому handler'ы выбираются по топику:
+
+```ts
+@YdbTopicConsumer([ordersTopic, refundsTopic], { consumer: 'billing-worker' })
+export class BillingConsumer {
+  @OnTopicMessage(ordersTopic)
+  async onOrder(msg: YdbConsumedMessage<OrderEvent>): Promise<void> {
+    /* ... */
+  }
+
+  @OnTopicMessage(refundsTopic)
+  async onRefund(msg: YdbConsumedMessage<RefundEvent>): Promise<void> {
+    /* ... */
+  }
+}
+```
+
+Менеджер агрегирует всё по логическому consumer'у: `stats()` возвращает одну
+запись с суммой счётчиков по топикам и `topics[]` с per-topic деталями;
+`healthSummary()` считает consumer'а один раз; `start(name)`/`stop(name)`
+запускают/останавливают все топики. `handles()` возвращает
+`YdbConsumerGroupHandle` — он структурно совместим с прежним
+`YdbConsumerHandle` (`started`/`done`/`stop`/`stats`), а per-topic handle'ы
+лежат в `group.handles` (topic path → `YdbConsumerHandle`). Для одного топика
+поведение и форма прежние.
+
+`stats()` возвращает по одной записи на **логического** consumer'а, включая
+ещё не запущенных (в том числе `manualRegistration`), у которых
+`state: 'idle'`. Каждая запись содержит `topicPaths`, `topics[]` (per-topic
+state и счётчики), `state`, `critical`, `attempts`, `nextRetryAt`,
+`lastFailure` и агрегированные счётчики в `stats`.
+
+### Политика перезапуска (#303)
+
+По умолчанию consumer перезапускается после терминального сбоя с
+экспоненциальным backoff'ом и jitter'ом:
+
+```ts
+@YdbTopicConsumer(eventsTopic, {
+  consumer: 'events-worker',
+  critical: true,
+  restart: {
+    maxAttempts: 10,   // по умолчанию 5; 0 — без перезапусков
+    backoffMs: 250,    // по умолчанию 500
+    maxBackoffMs: 20_000, // по умолчанию 30_000
+    resetAfterMs: 30_000, // по умолчанию 60_000
+  },
+})
+export class EventsConsumer {}
+```
+
+Формула: `base = min(maxBackoffMs, backoffMs * 2^(attempts-1))`,
+`delay = round(base/2 + random * base/2)` — от 50% до 100% базы. С дефолтами
+это 250–500, 500–1000, 1000–2000, 2000–4000, 4000–8000 мс. `restart: false` —
+эквивалент `maxAttempts: 0`.
+
+Состояния: `idle → starting → running`, при сбое — `restarting` (таймер
+взведён) или `failed` после исчерпания `maxAttempts` (circuit breaker);
+`stop`/shutdown — `stopping → stopped`. В `stats()` и `healthSummary()`
+доступны `attempts`, `nextRetryAt` и `lastFailure`; `restarting` — транзиентное
+состояние и readiness не флапает. После стабильной работы `resetAfterMs`
+счётчик попыток сбрасывается. Открытый circuit breaker закрывается только
+ручным `manager.start(name)` (счётчик попыток обнуляется). Таймеры снимаются
+при `stop()` и на shutdown — после остановки рестартов не бывает.
+Перезапускается только упавший топик; остальные продолжают читать. Политика
+работает для plain, batch и transactional consumer'ов, а также для сбоя
+DLQ-хука (#304) — это обычный терминальный сбой.
+
+### Readiness (#303)
+
+`healthSummary()` — единственная точка для readiness: `running`, `starting`,
+`restarting`, `failed`, `stopped`, `criticalDown` и `details` (имя, состояние,
+`attempts`, `nextRetryAt`, `lastFailure`). `criticalDown` — число
+**критичных** consumer'ов (`critical: true`) в состоянии `failed`; транзиентный
+`restarting` в него не входит. Рантайм-зависимости от `@nestjs/terminus` нет —
+индикатор подключается в приложении:
+
+```ts
+@Injectable()
+export class TopicConsumersHealthIndicator {
+  constructor(
+    private readonly health: HealthIndicatorService,
+    private readonly manager: YdbTopicsConsumerManager,
+  ) {}
+
+  check(key = 'topic-consumers') {
+    const indicator = this.health.check(key);
+    const summary = this.manager.healthSummary();
+    return summary.criticalDown > 0
+      ? indicator.down({
+          criticalDown: summary.criticalDown,
+          details: summary.details,
+        })
+      : indicator.up({ ...summary });
+  }
+}
+```
 
 DI: `@InjectTopics()` — `YdbTopics` конфигурации, `@InjectTopicsConsumerManager()`
 — `YdbTopicsConsumerManager` (`start`/`stop`/`handles`/`stats`/
@@ -407,9 +516,8 @@ DI: `@InjectTopics()` — `YdbTopics` конфигурации, `@InjectTopicsCo
 если имя есть в нескольких, а `stop(name)` без неё останавливает все совпадения.
 Менеджер стартует consumer'ов на bootstrap в порядке списка `forFeature` и
 делает graceful drain на shutdown до закрытия `YdbTopics`/Driver'а. Сбой старта
-одного consumer'а не роняет приложение: он попадает в состояние `failed` и
-логируется; повторный запуск — `manager.start(...)` (полезно также после
-терминального сбоя обработки).
+одного consumer'а не роняет приложение: он попадает в политику перезапуска
+(`restarting`/`failed`) и логируется; ручной повтор — `manager.start(...)`.
 
 ### Семантика commit/offset
 
@@ -422,27 +530,28 @@ DI: `@InjectTopics()` — `YdbTopics` конфигурации, `@InjectTopicsCo
 остальных.
 
 Политика ошибок (`onError`): `'log'` (по умолчанию), `'stop'` (немедленный
-`abort` handle'а) или `fn(failure)`. Сбой доставки всегда терминален для
-consumer'а (state → `failed`), `onError` не ретраит и не перезапускает.
-`deadLetter(messages, failure)` вызывается только на сбое фазы `handler`, не
-глотает сбой и не коммитит offset'ы.
+`abort` handle'а) или `fn(failure)`. Сбой доставки терминален для текущего
+handle'а (`restarting` при включённой политике перезапуска, иначе `failed`),
+`onError` не ретраит сам. `deadLetter(messages, failure)` вызывается только на
+сбое фазы `handler`, не глотает сбой и не коммитит offset'ы.
 
 ### Ядовитые сообщения
 
 `onInvalidMessage` задаёт судьбу сообщения, которое не декодируется codec'ом
 или не проходит schema:
 
-- `'throw'` (по умолчанию) — consumer падает терминально (`state → failed`),
-  offset не двигается; при следующем старте сообщение перечитается. Это
-  fail-fast для потоков, где остановка лучше потери.
+- `'throw'` (по умолчанию) — текущая доставка падает, offset не двигается;
+  при следующем старте сообщение перечитается. По умолчанию consumer
+  перезапускается по политике #303 (`restarting`), после исчерпания попыток —
+  `failed`. Fail-fast для потоков, где остановка лучше потери.
 - `'skip'` — сообщение теряется, offset продвигается. Допустимо для
   необязательных потоков (телеметрия).
 - `'dead-letter'` — требует `deadLetterInvalid(invalid, failure)`: валидные
   сообщения порции обрабатываются handler'ом, битые передаются в хук, и только
   after успеха **обоих** шагов батч коммитится (fail-closed). Сбой хука —
-  commit не выполняется, consumer становится `failed`, а `onError` получает
-  фазу `decode`/`validate`, `offsets` битого сообщения и
-  `commitCertainty: 'not-applied'`.
+  commit не выполняется, сбой уходит в политику перезапуска (`restarting` /
+  `failed`), а `onError` получает фазу `decode`/`validate`, `offsets` битого
+  сообщения и `commitCertainty: 'not-applied'`.
 
 Сбой хука всплывает как `TopicConsumerError` с `phase` битого сообщения;
 детерминированный текст `Topic consumer "<name>" deadLetterInvalid failed for
@@ -458,9 +567,9 @@ fail-closed, а `phase`/`offsets` берутся из самого сообще�
 Запись в DLQ делайте идемпотентной (ключ `partitionId:offset`): доставка
 at-least-once.
 
-Автоматический рестарт consumer'а после сбоя — отдельная политика (issue
-#303); до неё сбой терминален (`failed`) и требует `manager.start()`.
-Незакоммиченный батч при этом будет перечитан при следующем старте.
+Автоматический рестарт после сбоя управляется политикой `restart` (см. раздел
+«Политика перезапуска»); по умолчанию она включена. Незакоммиченный батч при
+перезапуске будет перечитан.
 
 ```ts
 @YdbTopicConsumer(eventsTopic, {
@@ -543,7 +652,12 @@ staged-результат. Для `publish` сужайте union по литер
 - Topics consumers: `YdbTopicsModule`, `YdbTopicConsumer`, `OnTopicMessage`,
   `OnTopicBatch`, `OnTopicEvent`, `YdbTopicEventsListener`,
   `YdbTopicConsumerHost`, `YdbTopicsConsumerManager`, `InjectTopics`,
-  `InjectTopicsConsumerManager`
+  `InjectTopicsConsumerManager`, `DEFAULT_RESTART_POLICY`, `backoffDelay`,
+  `resolveRestartPolicy`
+- Типы topics: `YdbConsumerGroupHandle`, `YdbConsumerManagedState`,
+  `YdbManagedConsumerSnapshot`, `YdbManagedConsumerStats`,
+  `YdbManagedTopicSnapshot`, `YdbConsumerHealthSummary`,
+  `YdbConsumerHealthDetail`, `YdbConsumerRestartOptions`, `YdbConsumerTopic`
 - Envelope-шифрование: `YDB_ENCRYPTION_MANAGER`, `YDB_ENCRYPTION_STRATEGIES`,
   `InjectEncryptionManager`
 - Health-check: `YdbHealthIndicator`, `DEFAULT_YDB_HEALTH_TIMEOUT_MS`

@@ -10,6 +10,11 @@ import {
 } from '@ycforge/ydb-orm';
 import type { YdbTopicConsumerOptions } from './topic-consumer.options.js';
 import { YdbTopicConsumerHost } from './topic-consumer-host.js';
+import type { ResolvedRestartPolicy } from './consumer-restart.js';
+import {
+  resolveRestartPolicy,
+  validateCriticalOption,
+} from './consumer-restart.js';
 import {
   getConsumerMeta,
   getEventMetas,
@@ -25,12 +30,16 @@ import {
   classNotProviderError,
   decoratorOutsideClassError,
   duplicateConsumerNameError,
+  duplicateTopicHandlerError,
   eventScopeError,
   handlerCountError,
+  handlerForeignTopicError,
   handlerTopicMismatchError,
   listenerHandlerError,
   missingEventHandlerError,
+  missingTopicHandlerError,
   mixedClassError,
+  multiTopicHandlerNeedsTopicError,
   partialFailureRequiresBatchError,
   requestScopedError,
   transactionalBatchSizeError,
@@ -44,20 +53,28 @@ import {
   validateInvalidMessagePolicy,
 } from './topics.validation.js';
 
+export interface ConsumerTopicPlan {
+  readonly topicPath: string;
+  readonly raw: boolean;
+  readonly topic: YdbTopicDefinition<unknown>;
+  readonly handler: YdbTopicHandlerMeta & { readonly fromHost: boolean };
+}
+
 export interface ConsumerPlan {
   readonly kind: 'consumer';
   readonly cls: Type<unknown>;
   readonly instance: Record<string, any>;
   readonly connectionName: string;
   readonly consumerName: string;
+  /** First topic path (compat for events/logs). */
   readonly topicPath: string;
   readonly raw: boolean;
-  readonly topic: YdbTopicDefinition<unknown>;
+  readonly topics: readonly ConsumerTopicPlan[];
   readonly options: YdbTopicConsumerOptions;
-  readonly handler: YdbTopicHandlerMeta & { readonly fromHost: boolean };
+  readonly restart: ResolvedRestartPolicy;
   readonly events: readonly YdbTopicEventMeta[];
   /** Resolved once on bootstrap; a missing configuration is a config error. */
-  topics?: YdbTopics;
+  topicsFacade?: YdbTopics;
   transactions?: YdbTransactionManager;
 }
 
@@ -176,76 +193,137 @@ function buildConsumerPlan(
   const consumerName = options.consumer ?? className;
   ensureNonEmptyString(consumerName, 'consumer');
   validateInvalidMessagePolicy(consumerName, options);
+  validateCriticalOption(consumerName, options.critical);
+  const restart = resolveRestartPolicy(consumerName, options.restart);
 
+  const topicPaths = meta.topicPaths;
+  const singleTopic = topicPaths.length === 1;
   const handlerMetas = getHandlerMetas(cls.prototype);
   const host = instance instanceof YdbTopicConsumerHost;
-  if (handlerMetas.length > 1) throw handlerCountError(className);
-  if (handlerMetas.length === 1 && host) throw handlerCountError(className);
-  if (handlerMetas.length === 0 && !host) throw handlerCountError(className);
   if (host && typeof instance.process !== 'function')
     throw handlerCountError(className);
+  // A host owns the single process() handler for every topic; mixing it with
+  // method handlers would leave the dispatch ambiguous.
+  if (host && handlerMetas.length > 0) throw handlerCountError(className);
 
-  const handler = handlerMetas[0] ?? {
-    kind: 'message' as const,
-    methodName: 'process',
+  const makeTopicPlan = (
+    topicPath: string,
+    handler: YdbTopicHandlerMeta,
+    fromHost: boolean,
+  ): ConsumerTopicPlan => {
+    const topic = meta.raw
+      ? (defineTopic<Uint8Array>({
+          path: topicPath,
+          codec: bytesCodec(),
+        }) as unknown as YdbTopicDefinition<unknown>)
+      : meta.definitions?.get(topicPath);
+    if (topic === undefined)
+      throw new Error(
+        `YdbTopicConsumer "${className}": no definition for topic "${topicPath}".`,
+      );
+    return {
+      topicPath,
+      raw: meta.raw,
+      topic,
+      handler: { ...handler, fromHost },
+    };
   };
-  const fromHost = host && handlerMetas.length === 0;
-  if (typeof instance[handler.methodName] !== 'function')
-    throw handlerCountError(className);
 
-  if (!fromHost) {
+  let topics: ConsumerTopicPlan[];
+  if (host) {
+    const handler: YdbTopicHandlerMeta = {
+      kind: 'message',
+      methodName: 'process',
+    };
+    topics = topicPaths.map((topicPath) =>
+      makeTopicPlan(topicPath, handler, true),
+    );
+  } else if (singleTopic) {
+    if (handlerMetas.length > 1) throw handlerCountError(className);
+    if (handlerMetas.length === 0) throw handlerCountError(className);
+    const handler = handlerMetas[0];
+    if (typeof instance[handler.methodName] !== 'function')
+      throw handlerCountError(className);
     if (meta.raw) {
       if (handler.topicPath !== undefined)
         throw handlerTopicMismatchError(
           handler.methodName,
           className,
-          meta.topicPath,
+          topicPaths[0],
           handler.topicPath,
         );
-    } else if (handler.topicPath !== meta.topicPath) {
+    } else if (handler.topicPath !== topicPaths[0]) {
       throw handlerTopicMismatchError(
         handler.methodName,
         className,
-        meta.topicPath,
+        topicPaths[0],
         handler.topicPath,
       );
+    }
+    topics = [makeTopicPlan(topicPaths[0], handler, false)];
+  } else {
+    if (handlerMetas.length === 0)
+      throw missingTopicHandlerError(className, topicPaths[0]);
+    const byTopic = new Map<string, YdbTopicHandlerMeta>();
+    for (const handler of handlerMetas) {
+      if (typeof instance[handler.methodName] !== 'function')
+        throw handlerCountError(className);
+      if (handler.topicPath === undefined)
+        throw multiTopicHandlerNeedsTopicError(
+          handler.methodName,
+          className,
+          topicPaths,
+        );
+      if (!topicPaths.includes(handler.topicPath))
+        throw handlerForeignTopicError(
+          handler.methodName,
+          className,
+          handler.topicPath,
+        );
+      if (byTopic.has(handler.topicPath))
+        throw duplicateTopicHandlerError(className, handler.topicPath);
+      byTopic.set(handler.topicPath, handler);
+    }
+    topics = topicPaths.map((topicPath) => {
+      const handler = byTopic.get(topicPath);
+      if (handler === undefined)
+        throw missingTopicHandlerError(className, topicPath);
+      return makeTopicPlan(topicPath, handler, false);
+    });
+  }
+
+  for (const topic of topics) {
+    const handler = topic.handler;
+    const batchSize =
+      handler.kind === 'message'
+        ? 1
+        : (handler.batchOptions?.batchSize ?? options.batchSize ?? 1);
+    const waitMs = handler.batchOptions?.waitMs ?? options.waitMs;
+    if (options.transactional) {
+      if (batchSize > MAX_TRANSACTIONAL_BATCH_SIZE)
+        throw transactionalBatchSizeError(
+          consumerName,
+          MAX_TRANSACTIONAL_BATCH_SIZE,
+        );
+      if (waitMs !== undefined && waitMs > 0)
+        throw transactionalWaitMsError(consumerName);
+      if (
+        options.isolation !== undefined &&
+        options.isolation !== 'serializableReadWrite'
+      )
+        throw transactionalIsolationError(consumerName);
+      if (options.partialFailure !== undefined)
+        throw transactionalPartialFailureError(consumerName);
+    } else if (
+      options.partialFailure !== undefined &&
+      handler.kind !== 'batch'
+    ) {
+      throw partialFailureRequiresBatchError(className);
     }
   }
 
   const events = getEventMetas(cls.prototype);
   validateEvents(events, instance, className, 'consumer');
-
-  const batchSize =
-    handler.kind === 'message'
-      ? 1
-      : (handler.batchOptions?.batchSize ?? options.batchSize ?? 1);
-  const waitMs = handler.batchOptions?.waitMs ?? options.waitMs;
-
-  if (options.transactional) {
-    if (batchSize > MAX_TRANSACTIONAL_BATCH_SIZE)
-      throw transactionalBatchSizeError(
-        consumerName,
-        MAX_TRANSACTIONAL_BATCH_SIZE,
-      );
-    if (waitMs !== undefined && waitMs > 0)
-      throw transactionalWaitMsError(consumerName);
-    if (
-      options.isolation !== undefined &&
-      options.isolation !== 'serializableReadWrite'
-    )
-      throw transactionalIsolationError(consumerName);
-    if (options.partialFailure !== undefined)
-      throw transactionalPartialFailureError(consumerName);
-  } else if (options.partialFailure !== undefined && handler.kind !== 'batch') {
-    throw partialFailureRequiresBatchError(className);
-  }
-
-  const topic = meta.raw
-    ? (defineTopic<Uint8Array>({
-        path: meta.topicPath,
-        codec: bytesCodec(),
-      }) as unknown as YdbTopicDefinition<unknown>)
-    : (meta.definition as YdbTopicDefinition<unknown>);
 
   return {
     kind: 'consumer',
@@ -253,11 +331,11 @@ function buildConsumerPlan(
     instance,
     connectionName,
     consumerName,
-    topicPath: meta.topicPath,
+    topicPath: topicPaths[0],
     raw: meta.raw,
-    topic,
+    topics,
     options,
-    handler: { ...handler, fromHost },
+    restart,
     events,
   };
 }

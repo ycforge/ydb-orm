@@ -238,3 +238,113 @@ export function missingEventHandlerError(
     `Topic event handler "${methodName}" of "${className}" is not a method.`,
   );
 }
+
+// ---- #303: multi-topic, restart and readiness ----
+
+export function emptyTopicListError(className: string): Error {
+  return new Error(
+    `YdbTopicConsumer "${className}": the topic list must not be empty.`,
+  );
+}
+
+export function mixedTopicListError(className: string): Error {
+  return new Error(
+    `YdbTopicConsumer "${className}": a topic list must contain either ` +
+      'YdbTopicDefinition instances or raw string paths, not both.',
+  );
+}
+
+export function duplicateTopicPathError(
+  className: string,
+  path: string,
+): Error {
+  return new Error(
+    `YdbTopicConsumer "${className}": duplicate topic path "${path}" in the ` +
+      'topic list.',
+  );
+}
+
+export function invalidTopicArgumentError(): Error {
+  return new Error(
+    '@YdbTopicConsumer() requires a YdbTopicDefinition or a raw string path.',
+  );
+}
+
+export function multiTopicHandlerNeedsTopicError(
+  methodName: string,
+  className: string,
+  topicPaths: readonly string[],
+): Error {
+  return new Error(
+    `Handler "${methodName}" of "${className}" must reference one of the ` +
+      `consumer topics in multi-topic mode: [${topicPaths.join(', ')}].`,
+  );
+}
+
+export function handlerForeignTopicError(
+  methodName: string,
+  className: string,
+  path: string,
+): Error {
+  return new Error(
+    `Handler "${methodName}" of "${className}" references topic "${path}", ` +
+      'which is not consumed by this consumer.',
+  );
+}
+
+export function duplicateTopicHandlerError(
+  className: string,
+  path: string,
+): Error {
+  return new Error(
+    `Topic consumer "${className}": topic "${path}" has more than one handler.`,
+  );
+}
+
+export function missingTopicHandlerError(
+  className: string,
+  path: string,
+): Error {
+  return new Error(
+    `Topic consumer "${className}": topic "${path}" has no handler. Declare ` +
+      '@OnTopicMessage/@OnTopicBatch for it or use YdbTopicConsumerHost.process.',
+  );
+}
+
+export function restartMaxAttemptsError(name: string): Error {
+  return new RangeError(
+    `Topic consumer "${name}": restart.maxAttempts must be an integer >= 0.`,
+  );
+}
+
+export function restartBackoffError(name: string): Error {
+  return new RangeError(
+    `Topic consumer "${name}": restart.backoffMs must be an integer >= 1.`,
+  );
+}
+
+export function restartMaxBackoffError(name: string): Error {
+  return new RangeError(
+    `Topic consumer "${name}": restart.maxBackoffMs must be an integer between ` +
+      `backoffMs and 2147483647.`,
+  );
+}
+
+export function restartResetAfterError(name: string): Error {
+  return new RangeError(
+    `Topic consumer "${name}": restart.resetAfterMs must be an integer >= 1.`,
+  );
+}
+
+export function invalidRestartOptionError(name: string, value: unknown): Error {
+  return new RangeError(
+    `Topic consumer "${name}": restart must be false or an object, got ` +
+      `"${String(value)}".`,
+  );
+}
+
+export function criticalBooleanError(name: string): Error {
+  return new RangeError(
+    `Topic consumer "${name}": critical must be a boolean.`,
+  );
+}

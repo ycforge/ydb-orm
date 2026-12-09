@@ -369,6 +369,9 @@ describe('topic consumer semantics', () => {
     const { fake, manager } = await activeModule([TransactionalConsumer]);
     fake.transactional[0].handle.fail(failure('handler'));
     await new Promise<void>((resolve) => setImmediate(resolve));
-    expect(manager.healthSummary()).toMatchObject({ failed: 1, running: 0 });
+    expect(manager.healthSummary()).toMatchObject({
+      restarting: 1,
+      running: 0,
+    });
   });
 });

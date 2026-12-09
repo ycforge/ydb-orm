@@ -15,7 +15,7 @@ import {
 } from '@ycforge/ydb-orm';
 import { InjectRepository, InjectTopics } from '@ycforge/ydb-orm-nestjs';
 import { NotificationEntity } from './notification.entity.js';
-import { notificationTopic } from './notification.topic.js';
+import { auditTopic, notificationTopic } from './notification.topic.js';
 
 @Injectable()
 export class NotificationsService {
@@ -61,6 +61,11 @@ export class NotificationsService {
       );
       return entity;
     });
+  }
+
+  /** Публикация в audit-топик: второй топик multi-topic consumer'а. */
+  async publishAudit(action: string): Promise<void> {
+    await this.topics.publish(auditTopic, { id: randomUUID(), action });
   }
 
   async cleanup(): Promise<void> {

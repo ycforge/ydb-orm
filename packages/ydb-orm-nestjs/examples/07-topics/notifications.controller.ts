@@ -32,6 +32,11 @@ export class NotificationsController {
     return this.service.publishWithRecord(body.text);
   }
 
+  @Post('audit')
+  async publishAudit(@Body() body: { action: string }): Promise<void> {
+    await this.service.publishAudit(body.action);
+  }
+
   @Get()
   list(): Promise<NotificationEntity[]> {
     return this.notifications.findAll({});

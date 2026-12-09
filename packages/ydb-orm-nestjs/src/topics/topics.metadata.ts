@@ -1,4 +1,5 @@
 import type { YdbConsumerFailure, YdbInvalidMessage } from '@ycforge/ydb-orm';
+import type { YdbTopicDefinition } from '@ycforge/ydb-orm';
 import type {
   YdbTopicConsumerEventName,
   YdbTopicListenerEventName,
@@ -11,12 +12,12 @@ export const YDB_TOPIC_EVENTS_META = Symbol('YDB_TOPIC_EVENTS_META');
 export const YDB_TOPIC_LISTENER_META = Symbol('YDB_TOPIC_LISTENER_META');
 
 export interface YdbTopicConsumerMeta {
-  /** Absolute topic path. */
-  readonly topicPath: string;
+  /** Absolute topic paths, in declaration order (first one is the compat path). */
+  readonly topicPaths: readonly string[];
   readonly raw: boolean;
   readonly options: YdbTopicConsumerOptions;
-  /** Typed definition (absent in raw mode); kept to call the core consumer. */
-  readonly definition?: unknown;
+  /** Typed definitions by path (absent in raw mode). */
+  readonly definitions?: ReadonlyMap<string, YdbTopicDefinition<unknown>>;
 }
 
 export type TopicHandlerKind = 'message' | 'batch';
