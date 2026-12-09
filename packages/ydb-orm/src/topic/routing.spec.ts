@@ -1,4 +1,4 @@
-import { describe, it, expect, jest } from '@jest/globals';
+import { describe, it, expect, jest, beforeEach } from '@jest/globals';
 import type { Driver } from '@ydbjs/core';
 import type { TX } from '@ydbjs/query';
 import type { YdbExecutor } from '../core/interfaces.js';
@@ -32,6 +32,9 @@ const client = {
 };
 jest.unstable_mockModule('@ydbjs/topic', () => ({ topic: () => client }));
 const { YdbTopics } = await import('./ydb-topics.js');
+const { defineTopic } = await import('./topic-definition.js');
+
+const topicDefinition = defineTopic<{ id: string }>({ path: '/local/news' });
 
 function txFixture(driver: Driver) {
   const trx = Object.assign(() => undefined, {
@@ -46,6 +49,14 @@ function txFixture(driver: Driver) {
 }
 
 describe('YdbTopics: маршрутизация SDK', () => {
+  beforeEach(() => {
+    // Mocks are module-level: keep call counts scoped to the current test.
+    client.createReader.mockClear();
+    client.createWriter.mockClear();
+    client.createTxReader.mockClear();
+    client.createTxWriter.mockClear();
+  });
+
   it('обычный consumer фиксируется явно; close освобождает все ресурсы при ошибке', async () => {
     const topics = new YdbTopics({} as Driver);
     const rawReader = makeResource();
@@ -236,6 +247,106 @@ describe('YdbTopics: маршрутизация SDK', () => {
       await Promise.resolve();
     });
 
+    await topics.close();
+  });
+
+  it('публикует staged через явный { trx } и не создаёт plain writer', async () => {
+    const driver = {} as Driver;
+    const trx = txFixture(driver);
+    const txWriter = makeResource();
+    txWriter.write.mockReturnValue(9n);
+    client.createTxWriter.mockReturnValueOnce(txWriter);
+    const topics = new YdbTopics(driver);
+
+    await expect(
+      topics.publish(topicDefinition, { id: '1' }, { trx }),
+    ).resolves.toEqual({ status: 'staged' });
+    expect(client.createWriter).not.toHaveBeenCalled();
+    expect(client.createTxWriter).toHaveBeenCalledTimes(1);
+    expect(txWriter.write).toHaveBeenCalledTimes(1);
+    expect(txWriter.flush).toHaveBeenCalledTimes(1);
+    await topics.close();
+  });
+
+  it('присоединяется к ambient-транзакции при publish без { trx }', async () => {
+    const driver = {} as Driver;
+    const trx = txFixture(driver);
+    const txWriter = makeResource();
+    txWriter.write.mockReturnValue(1n);
+    client.createTxWriter.mockReturnValueOnce(txWriter);
+    const topics = new YdbTopics(driver);
+
+    await runWithTransactionContext(
+      createTransactionContext({
+        transactionId: Symbol(),
+        trx,
+        db: trx,
+        ambient: true,
+      }),
+      async () => {
+        await expect(
+          topics.publish(topicDefinition, { id: '1' }),
+        ).resolves.toEqual({ status: 'staged' });
+      },
+    );
+    expect(client.createWriter).not.toHaveBeenCalled();
+    expect(client.createTxWriter).toHaveBeenCalledTimes(1);
+    await topics.close();
+  });
+
+  it('не публикует staged-сообщения при откате транзакции', async () => {
+    const driver = {} as Driver;
+    const txWriter = makeResource();
+    client.createTxWriter.mockReturnValueOnce(txWriter);
+    const topics = new YdbTopics(driver);
+    let committed = false;
+    const db = Object.assign(
+      () => {
+        throw new Error('query is not expected in this test');
+      },
+      {
+        transaction: () => ({
+          execute: async (
+            fn: (trx: YdbExecutor, signal?: AbortSignal) => unknown,
+          ) => {
+            const trx = Object.assign(() => undefined, {
+              sessionId: 's',
+              transactionId: 't',
+              onCommit: jest.fn(),
+              onRollback: jest.fn(),
+              onClose: jest.fn(),
+            }) as unknown as YdbExecutor & TX;
+            bindTopicTransaction(trx, trx, driver);
+            const result = await fn(trx);
+            committed = true;
+            return result;
+          },
+        }),
+      },
+    ) as unknown as YdbExecutor;
+    const manager = new YdbTransactionManager(db);
+
+    await expect(
+      manager.runInTransaction(async (trx) => {
+        await topics.publish(topicDefinition, { id: '1' }, { trx });
+        throw new Error('rollback me');
+      }),
+    ).rejects.toThrow('rollback me');
+    expect(txWriter.write).toHaveBeenCalledTimes(1);
+    expect(txWriter.flush).toHaveBeenCalledTimes(1);
+    expect(committed).toBe(false);
+    await topics.close();
+  });
+
+  it('отклоняет явный { trx } чужого драйвера до создания writer', async () => {
+    const driver = {} as Driver;
+    const foreign = txFixture({} as Driver);
+    const topics = new YdbTopics(driver);
+
+    await expect(
+      topics.publish(topicDefinition, { id: '1' }, { trx: foreign }),
+    ).rejects.toThrow('different YDB driver');
+    expect(client.createTxWriter).not.toHaveBeenCalled();
     await topics.close();
   });
 

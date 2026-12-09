@@ -850,6 +850,104 @@ describe('plain consumer', () => {
     ).not.toThrow();
   });
 
+  it('scores committed partitions and lists every failed one with partialFailure', async () => {
+    const sessionA = session(1n);
+    const sessionB = session(2n);
+    const sessionC = session(3n);
+    const db = fakeReader([
+      [
+        messageIn(sessionA, 1n),
+        messageIn(sessionA, 2n),
+        messageIn(sessionB, 1n),
+        messageIn(sessionC, 1n),
+      ],
+    ]);
+    db.reader.commit = jest
+      .fn<SdkReaderLike['commit']>()
+      .mockResolvedValueOnce(undefined) // partition A confirmed
+      .mockRejectedValueOnce(new Error('commit B')) // partition B unknown
+      .mockRejectedValueOnce(new Error('commit C')); // partition C unknown
+    const handler = jest.fn<Handler>(() => Promise.resolve());
+    const handle = startPlainConsumer(
+      { reader: db.reader, connectionName: 'default' },
+      topic,
+      { consumer: 'c', partialFailure: 'per-partition' },
+      handler,
+    );
+    await nextTick();
+    await handle.stop({ mode: 'abort' });
+    await handle.done;
+    expect(handler).toHaveBeenCalledTimes(1);
+    expect(handle.stats.failures).toBe(1);
+    // Only the two messages of the confirmed partition are progress.
+    expect(handle.stats.messages).toBe(2);
+    expect(handle.stats.lastFailure).toMatchObject({
+      phase: 'commit',
+      commitCertainty: 'unknown',
+      offsets: [
+        { topicPath: '/local/news', partitionId: 2n, first: 1n, last: 1n },
+        { topicPath: '/local/news', partitionId: 3n, first: 1n, last: 1n },
+      ],
+    });
+    expect(handle.stats.state).toBe('stopped');
+  });
+
+  it('calls onIdle for every empty window and counts observer errors', async () => {
+    const db = fruitlessReader(3);
+    const onIdle = jest.fn(() => {
+      throw new Error('observer boom');
+    });
+    const handle = startPlainConsumer(
+      { reader: db.reader, connectionName: 'default' },
+      topic,
+      { consumer: 'c', onIdle },
+      () => Promise.resolve(),
+    );
+    await db.stalled;
+    expect(onIdle.mock.calls.length).toBeGreaterThanOrEqual(3);
+    // A throwing observer callback never breaks the loop and is observable.
+    expect(handle.stats.observerErrors).toBeGreaterThanOrEqual(3);
+    await handle.stop({ mode: 'abort' });
+    await handle.done;
+    expect(handle.stats.state).toBe('stopped');
+  });
+
+  it('reports an empty yielded batch as idle without waiting for done', async () => {
+    let reads = 0;
+    const reader: SdkReaderLike = {
+      read: () => {
+        reads++;
+        return {
+          [Symbol.asyncIterator]: () => ({
+            next: () =>
+              Promise.resolve<IteratorResult<SdkMessageLike[]>>({
+                done: false,
+                value: [],
+              }),
+          }),
+        };
+      },
+      commit: () => Promise.resolve(),
+      close: () => Promise.resolve(),
+    };
+    const onIdle = jest.fn();
+    const handle = startPlainConsumer(
+      { reader, connectionName: 'default' },
+      topic,
+      { consumer: 'c', onIdle },
+      () => Promise.resolve(),
+    );
+    const deadline = Date.now() + 1000;
+    while (onIdle.mock.calls.length < 2 && Date.now() < deadline) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 5));
+    }
+    await handle.stop({ mode: 'abort' });
+    await handle.done;
+    expect(onIdle.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(handle.stats.state).toBe('stopped');
+    expect(reads).toBeGreaterThanOrEqual(1);
+  });
+
   it('yields to the macrotask queue before restarting a fruitless read', async () => {
     const db = fruitlessReader(3);
     const setImmediateSpy = jest.spyOn(globalThis, 'setImmediate');

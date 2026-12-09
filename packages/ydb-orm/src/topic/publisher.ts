@@ -1,3 +1,4 @@
+import type { YdbExecutor } from '../core/interfaces.js';
 import type { YdbTopicDefinition } from './topic-definition.js';
 import { validateTopicValue } from './topic-definition.js';
 import { acquireProducer } from './producer-registry.js';
@@ -6,7 +7,6 @@ import {
   MissingSequenceNumberError,
   MixedSequencingError,
   PublishAcknowledgementError,
-  TransactionNotSupportedError,
 } from './errors.js';
 
 export type YdbSequencing = 'auto' | 'manual';
@@ -17,7 +17,23 @@ export interface YdbPublishResult {
   readonly seqNo: bigint;
   readonly status: YdbPublishStatus;
 }
+
+/**
+ * Result of a transactional (staged) publication: the message is committed
+ * with the transaction.
+ *
+ * `seqNo` is present only for an explicitly sequenced write (manual mode): an
+ * auto-sequenced SDK writer assigns the real seqNo at send time and returns a
+ * pre-initialization placeholder (`1n` until the session is ready), so a guessed
+ * value is not reported as an acknowledgement.
+ */
+export interface YdbStagedPublishResult {
+  readonly seqNo?: bigint;
+  readonly status: 'staged';
+}
 export interface YdbPublishAggregate {
+  /** Discriminates an aggregate from a staged result. */
+  readonly status: 'aggregate';
   readonly acknowledged: number;
   readonly skipped: number;
   readonly indeterminate: number;
@@ -59,6 +75,23 @@ export type SdkWriterFactory = (options: {
   flushIntervalMs?: number;
   onAck?: (seqNo: bigint, status?: AckStatus) => void;
 }) => SdkWriterLike;
+
+/** SDK transaction writer surface used for staged publishing. */
+export interface SdkTxWriterLike {
+  write(
+    payload: Uint8Array,
+    extra?: {
+      seqNo?: bigint;
+      createdAt?: Date;
+      metadataItems?: Record<string, Uint8Array>;
+    },
+  ): bigint;
+  flush(): Promise<bigint | undefined>;
+}
+export type SdkTxWriterFactory = (options: {
+  topic: string;
+  producer?: string;
+}) => SdkTxWriterLike;
 
 interface PublishEntry {
   seqNo: bigint;
@@ -122,8 +155,20 @@ export class PlainTopicWriter<T> implements AsyncDisposable {
   private readonly producer?: string;
   private readonly token = Symbol('topic-writer');
   private readonly claims = new Set<bigint>();
+  /** Manual mode: entries keyed by their stable seqNo. */
   private readonly inFlight = new Map<bigint, PublishEntry>();
+  /** Manual mode: acks that arrived before their entry was registered. */
   private readonly earlyAcks = new Map<bigint, AckStatus | undefined>();
+  /**
+   * Auto mode: acks that arrived before their entry was registered. The SDK
+   * acknowledges a prefix of the in-flight window in message order, so acks are
+   * matched to the oldest unacknowledged entry, never to the guessed write()
+   * return value (which is `1n` before the session is initialized).
+   */
+  private readonly pendingAcks: Array<{
+    seqNo: bigint;
+    status?: AckStatus;
+  }> = [];
   private activeWrites = 0;
   private entries: PublishEntry[] = [];
   private closing?: Promise<void>;
@@ -213,17 +258,24 @@ export class PlainTopicWriter<T> implements AsyncDisposable {
         metadataItems: prepared.metadata,
       };
       this.activeWrites++;
+      const pendingBefore = this.pendingAcks.length;
       try {
         const seqNo = this.sdk.write(prepared.payload, sdkExtra);
-        this.register(seqNo);
+        if (this.mode === 'manual') this.registerManual(seqNo);
+        else this.registerAuto(seqNo);
         return { seqNo };
+      } catch (error) {
+        // Acks delivered during a failed write are not acknowledgements of a
+        // sent message.
+        if (this.mode === 'auto' && this.pendingAcks.length > pendingBefore) {
+          this.pendingAcks.splice(pendingBefore);
+        }
+        throw error;
       } finally {
         this.activeWrites--;
         if (this.activeWrites === 0) this.earlyAcks.clear();
       }
     } catch (error) {
-      // Auto sequence numbers are monotonic; a failed auto write cannot leave
-      // an ACK that matches a later write.
       if (attemptedSeqNo !== undefined) {
         this.releaseClaim(attemptedSeqNo);
         this.earlyAcks.delete(attemptedSeqNo);
@@ -299,6 +351,7 @@ export class PlainTopicWriter<T> implements AsyncDisposable {
         this.entries = [];
         this.inFlight.clear();
         this.earlyAcks.clear();
+        this.pendingAcks.length = 0;
         this.releaseOwnership?.();
       }
     }
@@ -313,7 +366,8 @@ export class PlainTopicWriter<T> implements AsyncDisposable {
     }
   }
 
-  private register(seqNo: bigint): void {
+  /** Manual mode: seqNo is stable, so it is the matching key. */
+  private registerManual(seqNo: bigint): void {
     const entry: PublishEntry = { seqNo };
     this.entries.push(entry);
     if (!this.earlyAcks.has(seqNo)) {
@@ -325,7 +379,31 @@ export class PlainTopicWriter<T> implements AsyncDisposable {
     this.releaseClaim(seqNo);
   }
 
+  /** Auto mode: the write() return value is a pre-init guess; match by order. */
+  private registerAuto(guessedSeqNo: bigint): void {
+    const entry: PublishEntry = { seqNo: guessedSeqNo };
+    this.entries.push(entry);
+    const ack = this.pendingAcks.shift();
+    if (ack === undefined) return;
+    entry.seqNo = ack.seqNo;
+    entry.status = toStatus(ack.status);
+  }
+
   private onAck(seqNo: bigint, status?: AckStatus): void {
+    if (this.mode === 'auto') {
+      // The SDK acknowledges the in-flight prefix in message order: attach the
+      // ack (and the real seqNo) to the oldest entry without a status.
+      const entry = this.entries.find(
+        (candidate) => candidate.status === undefined,
+      );
+      if (entry !== undefined) {
+        entry.seqNo = seqNo;
+        entry.status = toStatus(status);
+        return;
+      }
+      if (this.activeWrites > 0) this.pendingAcks.push({ seqNo, status });
+      return;
+    }
     const entry = this.inFlight.get(seqNo);
     if (entry) {
       this.inFlight.delete(seqNo);
@@ -365,6 +443,7 @@ export class PlainTopicWriter<T> implements AsyncDisposable {
       status: entry.status ?? 'indeterminate',
     }));
     const aggregate: YdbPublishAggregate = {
+      status: 'aggregate',
       acknowledged: results.filter(
         (r) => r.status === 'written' || r.status === 'staged',
       ).length,
@@ -372,6 +451,7 @@ export class PlainTopicWriter<T> implements AsyncDisposable {
       indeterminate: results.filter((r) => r.status === 'indeterminate').length,
     };
     this.entries = [];
+    this.pendingAcks.length = 0;
     if (aggregate.indeterminate > 0) {
       throw new PublishAcknowledgementError(
         `Publish was not acknowledged: ${aggregate.indeterminate} indeterminate.`,
@@ -393,7 +473,12 @@ export function createPlainWriter<T>(
 }
 
 export interface YdbPublishOptionsBase {
-  trx?: never;
+  /**
+   * Explicit transaction of the owning configuration. A publish running in an
+   * ambient transaction joins it without this option. A transactional publish
+   * is staged: the message is committed (or discarded) with the transaction.
+   */
+  trx?: YdbExecutor;
   producer?: string;
   metadata?: Record<string, Uint8Array | string>;
   createdAt?: Date;
@@ -409,10 +494,6 @@ export interface YdbManualEntry<T> {
   seqNo: bigint;
   metadata?: Record<string, Uint8Array | string>;
   createdAt?: Date;
-}
-
-function assertNoTrx(options: { trx?: unknown }): void {
-  if (options.trx !== undefined) throw new TransactionNotSupportedError();
 }
 
 // Array.isArray does not narrow a readonly array out of a union, so a
@@ -480,7 +561,6 @@ export async function publishTopic<T>(
   // Shutdown tracking hook: the writer is registered before the first write.
   onWriter?: (writer: PlainTopicWriter<T>) => void,
 ): Promise<YdbPublishResult | YdbPublishAggregate> {
-  assertNoTrx(options);
   const manual = options.seqNo !== undefined;
   // Validate and encode before the SDK writer exists: an invalid value must
   // not allocate (and then have to tear down) a writer.
@@ -518,12 +598,11 @@ export async function publishManyTopic<T>(
   // Shutdown tracking hook: the writer is registered before the first write.
   onWriter?: (writer: PlainTopicWriter<T>) => void,
 ): Promise<readonly YdbPublishResult[] | YdbPublishAggregate> {
-  assertNoTrx(options);
   const mode = options.sequencing ?? 'auto';
   if (entries.length === 0) {
     return mode === 'manual'
       ? []
-      : { acknowledged: 0, skipped: 0, indeterminate: 0 };
+      : { status: 'aggregate', acknowledged: 0, skipped: 0, indeterminate: 0 };
   }
   const allManual = entries.every((e) => e.seqNo !== undefined);
   const allAuto = entries.every((e) => e.seqNo === undefined);
@@ -563,4 +642,94 @@ export async function publishManyTopic<T>(
       });
     }
   });
+}
+
+/**
+ * Staged result: the auto SDK writer's synchronous seqNo is a pre-init guess,
+ * so it is reported only for an explicitly sequenced (manual) write.
+ */
+function stagedResult(explicitSeqNo?: bigint): YdbStagedPublishResult {
+  return explicitSeqNo !== undefined
+    ? { seqNo: explicitSeqNo, status: 'staged' }
+    : { status: 'staged' };
+}
+
+/**
+ * Stages a single message in an SDK transaction writer owned by the caller's
+ * transaction. The message is published only when the transaction commits.
+ *
+ * The value is validated and encoded before the SDK writer is created, so an
+ * invalid payload cannot allocate a transaction resource.
+ */
+export async function publishTopicTrx<T>(
+  topic: YdbTopicDefinition<T>,
+  factory: SdkTxWriterFactory,
+  value: T,
+  options: YdbPublishOptionsBase = {},
+): Promise<YdbStagedPublishResult> {
+  const prepared = prepareTopicWrite(topic, value, options.metadata);
+  const writer = factory({
+    topic: topic.path,
+    ...(options.producer ? { producer: options.producer } : {}),
+  });
+  writer.write(prepared.payload, {
+    ...(options.createdAt ? { createdAt: options.createdAt } : {}),
+    metadataItems: prepared.metadata,
+  });
+  await writer.flush();
+  // Auto-sequenced transaction writers return a pre-init placeholder; there is
+  // no real seqNo to report before the message is actually sent.
+  return stagedResult();
+}
+
+/**
+ * Stages a batch in one SDK transaction writer: entries are written in order,
+ * then flushed once, so the whole batch is committed (or discarded) with the
+ * transaction. Manual sequencing keeps the same all-or-none validation as the
+ * plain batch.
+ */
+export async function publishManyTopicTrx<T>(
+  topic: YdbTopicDefinition<T>,
+  factory: SdkTxWriterFactory,
+  entries: readonly (YdbAutoEntry<T> | YdbManualEntry<T>)[],
+  options: YdbPublishOptionsBase & { sequencing?: YdbSequencing } = {},
+): Promise<readonly YdbStagedPublishResult[]> {
+  const mode = options.sequencing ?? 'auto';
+  if (entries.length === 0) return [];
+  const allManual = entries.every((e) => e.seqNo !== undefined);
+  const allAuto = entries.every((e) => e.seqNo === undefined);
+  if (!allManual && !allAuto) {
+    throw new MixedSequencingError(
+      'publishMany requires either all or none of the entries to have seqNo.',
+    );
+  }
+  if ((mode === 'manual') !== allManual) {
+    throw new MixedSequencingError(
+      `Sequencing mode "${mode}" does not match the entries.`,
+    );
+  }
+  const prepared = entries.map((entry) => ({
+    write: prepareTopicWrite(topic, entry.value, {
+      ...(options.metadata ?? {}),
+      ...(entry.metadata ?? {}),
+    }),
+    ...(entry.seqNo !== undefined ? { seqNo: entry.seqNo } : {}),
+    ...((entry.createdAt ?? options.createdAt)
+      ? { createdAt: entry.createdAt ?? options.createdAt }
+      : {}),
+  }));
+  const writer = factory({
+    topic: topic.path,
+    ...(options.producer ? { producer: options.producer } : {}),
+  });
+  const results = prepared.map((entry) => {
+    writer.write(entry.write.payload, {
+      ...(entry.seqNo !== undefined ? { seqNo: entry.seqNo } : {}),
+      ...(entry.createdAt !== undefined ? { createdAt: entry.createdAt } : {}),
+      metadataItems: entry.write.metadata,
+    });
+    return stagedResult(entry.seqNo);
+  });
+  await writer.flush();
+  return results;
 }

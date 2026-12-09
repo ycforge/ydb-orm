@@ -358,6 +358,126 @@ non-positive `timeout`, empty `connection`).
 - For Nest-free unit tests construct the indicator directly:
   `new YdbHealthIndicator(executor)`.
 
+## Topics consumers
+
+Declarative topic consumers: a provider class is decorated with
+`@YdbTopicConsumer`, a method with `@OnTopicMessage` / `@OnTopicBatch`. Pass the
+classes to `YdbTopicsModule.forFeature([...])`; each class MUST also be a
+provider of its module (the feature module does not create duplicate instances).
+
+```ts
+import { Injectable, Module } from '@nestjs/common';
+import {
+  OnTopicMessage,
+  YdbTopicConsumer,
+  YdbTopicsModule,
+} from '@ycforge/ydb-orm-nestjs';
+import type { YdbConsumedMessage } from '@ycforge/ydb-orm';
+import {
+  notificationTopic,
+  type NotificationPayload,
+} from './notification.topic.js';
+
+@Injectable()
+@YdbTopicConsumer(notificationTopic, { consumer: 'notifications-worker' })
+export class NotificationsConsumer {
+  @OnTopicMessage(notificationTopic)
+  async onMessage(
+    msg: YdbConsumedMessage<NotificationPayload>,
+  ): Promise<void> {}
+}
+
+@Module({
+  imports: [YdbTopicsModule.forFeature([NotificationsConsumer])],
+  providers: [NotificationsConsumer],
+})
+export class TopicsModule {}
+```
+
+- `@YdbTopicConsumer(topic | 'absolute/raw/path', options)`: `raw: true` — raw
+  mode (`Uint8Array`); `consumer` defaults to the class name; `connection`
+  selects another configuration (#199); `manualRegistration` disables
+  auto-start; `batchSize`/`waitMs` define the read window.
+- `@OnTopicMessage(topic)` — single delivery (always `batchSize: 1`);
+  `@OnTopicBatch(topic, { batchSize, waitMs })` — batch delivery. `idle`
+  (`@OnTopicEvent('idle')`) fires once per empty read window.
+- `YdbTopicConsumerHost` — the `WorkerHost` analogue: implement `process()`
+  instead of `@OnTopicMessage`; hooks `onStarted`/`onIdle`/`onError`/`onStop`
+  are optional.
+- `@YdbTopicEventsListener()` + `@OnTopicEvent('consumer-started' |
+'consumer-stopped' | 'consumer-failed')` — connection-level events of all
+  consumers of the configuration. A consumer class may listen to
+  `started`/`idle`/`error`/`stop`.
+
+DI: `@InjectTopics()` for the configuration's `YdbTopics`,
+`@InjectTopicsConsumerManager()` for `YdbTopicsConsumerManager`
+(`start`/`stop`/`handles`/`stats`/`healthSummary`); the token is
+`getTopicsConsumerManagerToken(connectionName)`. Consumer names are unique per
+connection: `handles()` is keyed by `${connectionName}\0${consumerName}`,
+`start(name)` requires an explicit connection when the name exists on several
+configurations, and `stop(name)` without one stops every match. Consumers start on bootstrap in
+`forFeature` order; shutdown drains them before `YdbTopics`/the driver closes. A
+start failure does not crash the application: the consumer becomes `failed` and
+is logged; restart it with `manager.start(...)` (also useful after a terminal
+delivery failure).
+
+### Commit/offset semantics
+
+A topic offset commit is a **per-partition watermark**: committing offset N
+acknowledges all offsets ≤ N of that partition; commits within a partition are
+ordered and there is no per-message ack. Partitions are independent, so a
+partial ack inside one partition's batch is impossible;
+`partialFailure: 'per-partition'` (batch handlers only) is the only honest
+partial form — one partition's commit failure is not terminal for the others.
+
+Error policy (`onError`): `'log'` (default), `'stop'` (abort the handle), or
+`fn(failure)`. A delivery failure is always terminal for the consumer (state →
+`failed`); `onError` neither retries nor restarts. `deadLetter(messages,
+failure)` is called only for a `handler`-phase failure and neither swallows the
+failure nor commits offsets.
+
+### Poison messages
+
+With `onInvalidMessage: 'throw'` (default) a malformed payload creates an
+endless re-read loop on every consumer restart: the offset never advances. This
+is honest at-least-once behaviour. Legal exits: `onInvalidMessage: 'skip'`
+(lose the message but advance the offset) or `deadLetter` + `'throw'` (record it
+and alert). There is no automatic offset movement for poison messages.
+
+### Transactional consumer and publishing
+
+`@YdbTopicConsumer(topic, { transactional: true })` reads a batch and runs the
+handler inside one transaction: `ctx.trx` is **required** for repository calls
+(`save(entity, { trx: ctx.trx })`), and the transaction commit also commits the
+offsets. Limits: `batchSize ≤ 100`, public `waitMs` must be 0, `partialFailure`
+is not supported; `timeout` (per attempt, default 5000 ms),
+`transactionalIdleBackoffMs` (pause after an empty window, default 250 ms) and
+`retry` (ORM policy, default `{ maxAttempts: 3 }`) are available. Transaction
+retries may repeat handler side effects — make the handler idempotent.
+
+The reverse direction is a staged publish inside a transaction:
+
+```ts
+await this.tx.runInTransaction(async (trx) => {
+  await this.notifications.save(entity, { trx });
+  await this.topics.publish(
+    notificationTopic,
+    { id: entity.uuid, text },
+    { trx },
+  );
+  // Commit publishes both the row and the message; rollback discards the message.
+});
+```
+
+Without explicit options a publish can join an ambient transaction and then
+resolves a staged result. For `publish` narrow the union on the literal
+`status` (`'staged'` or `'aggregate'`); for `publishMany` use
+`Array.isArray(result)` to tell the staged array from the aggregate object.
+
+The manual API (`topics.consume`, `topics.writer`, `topics.raw.*`) remains
+available as an escape hatch — see
+[`examples/07-topics/manual-consumer.service.ts`](examples/07-topics/manual-consumer.service.ts).
+
 ## Public API
 
 - Modules: `YdbOrmModule`, `YdbCoreModule`
@@ -368,8 +488,13 @@ non-positive `timeout`, empty `connection`).
   `YDB_SCHEMA_SYNC`, `YDB_CORE_SCOPE`, `YDB_CORE_LIFECYCLE`, `YDB_ORM_SCOPE`,
   `YDB_CONNECTION_NAME`, `DEFAULT_CONNECTION_NAME`
 - Token helpers: `getScopedToken`, `getTransactionManagerToken`,
-  `getTopicsToken`, `getCoreCleanupToken`, `getHealthIndicatorToken`,
-  `getEncryptionManagerToken`, `getEncryptionStrategiesToken`
+  `getTopicsToken`, `getTopicsConsumerManagerToken`, `getCoreCleanupToken`,
+  `getHealthIndicatorToken`, `getEncryptionManagerToken`,
+  `getEncryptionStrategiesToken`
+- Topics consumers: `YdbTopicsModule`, `YdbTopicConsumer`, `OnTopicMessage`,
+  `OnTopicBatch`, `OnTopicEvent`, `YdbTopicEventsListener`,
+  `YdbTopicConsumerHost`, `YdbTopicsConsumerManager`, `InjectTopics`,
+  `InjectTopicsConsumerManager`
 - Envelope encryption: `YDB_ENCRYPTION_MANAGER`, `YDB_ENCRYPTION_STRATEGIES`,
   `InjectEncryptionManager`
 - Health checks: `YdbHealthIndicator`, `DEFAULT_YDB_HEALTH_TIMEOUT_MS`
@@ -399,6 +524,8 @@ Synchronous `require()` of the ESM package is not supported.
 - [`examples/04-schema-sync`](examples/04-schema-sync)
 - [`examples/05-health`](examples/05-health)
 - [`examples/06-envelope-encryption`](examples/06-envelope-encryption)
+- [`examples/07-topics`](examples/07-topics) — declarative consumers,
+  transactional consumer, events listener and the manual escape hatch
 - [`examples/serverless-nest`](examples/serverless-nest)
 
 ## Migrating from 1.x

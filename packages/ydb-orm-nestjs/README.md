@@ -353,6 +353,124 @@ export class HealthController {
 - Для юнит-тестов без Nest индикатор создаётся напрямую:
   `new YdbHealthIndicator(executor)`.
 
+## Topics consumers
+
+Декларативные consumer'ы топиков: класс-провайдер декорируется
+`@YdbTopicConsumer`, метод — `@OnTopicMessage`/`@OnTopicBatch`. Список классов
+передаётся в `YdbTopicsModule.forFeature([...])`; классы **обязаны** быть
+провайдерами своего модуля (модуль не создаёт их повторно).
+
+```ts
+import { Injectable } from '@nestjs/common';
+import { OnTopicMessage, YdbTopicConsumer } from '@ycforge/ydb-orm-nestjs';
+import type { YdbConsumedMessage } from '@ycforge/ydb-orm';
+import {
+  notificationTopic,
+  type NotificationPayload,
+} from './notification.topic.js';
+
+@Injectable()
+@YdbTopicConsumer(notificationTopic, { consumer: 'notifications-worker' })
+export class NotificationsConsumer {
+  @OnTopicMessage(notificationTopic)
+  async onMessage(msg: YdbConsumedMessage<NotificationPayload>): Promise<void> {
+    // msg.value типизирован определением топика.
+  }
+}
+
+@Module({
+  imports: [YdbTopicsModule.forFeature([NotificationsConsumer])],
+  providers: [NotificationsConsumer],
+})
+export class TopicsModule {}
+```
+
+- `@YdbTopicConsumer(topic | 'absolute/raw/path', options)`: `raw: true` —
+  raw-режим (`Uint8Array`); `consumer` по умолчанию — имя класса; `connection`
+  выбирает другую конфигурацию (#199); `manualRegistration` отключает
+  автостарт; `batchSize`/`waitMs` задают окно чтения.
+- `@OnTopicMessage(topic)` — одиночная доставка (всегда `batchSize: 1`),
+  `@OnTopicBatch(topic, { batchSize, waitMs })` — батч.
+- `YdbTopicConsumerHost` — аналог `WorkerHost`: наследник реализует
+  `process()` вместо `@OnTopicMessage`; доступны хуки `onStarted`/`onIdle`/
+  `onError`/`onStop`.
+- `@YdbTopicEventsListener()` + `@OnTopicEvent('consumer-started' |
+'consumer-stopped' | 'consumer-failed')` — connection-level события всех
+  consumer'ов конфигурации. На consumer-классе доступны `started`/`idle`/
+  `error`/`stop`; `idle` срабатывает один раз на каждое пустое окно чтения.
+
+DI: `@InjectTopics()` — `YdbTopics` конфигурации, `@InjectTopicsConsumerManager()`
+— `YdbTopicsConsumerManager` (`start`/`stop`/`handles`/`stats`/
+`healthSummary`). Токены — `getTopicsConsumerManagerToken(connectionName)`.
+Имена consumer'ов уникальны в пределах конфигурации: `handles()` ключуется
+`${connectionName}\0${consumerName}`, `start(name)` требует явную конфигурацию,
+если имя есть в нескольких, а `stop(name)` без неё останавливает все совпадения.
+Менеджер стартует consumer'ов на bootstrap в порядке списка `forFeature` и
+делает graceful drain на shutdown до закрытия `YdbTopics`/Driver'а. Сбой старта
+одного consumer'а не роняет приложение: он попадает в состояние `failed` и
+логируется; повторный запуск — `manager.start(...)` (полезно также после
+терминального сбоя обработки).
+
+### Семантика commit/offset
+
+Коммит offset'а в YDB Topics — **водяной знак по партиции**: коммит offset'а N
+подтверждает все offset'ы ≤ N этой партиции; внутри партиции коммиты
+упорядочены; покоммитного ack по отдельному сообщению нет. Партиции
+независимы. Поэтому частичный ack внутри батча одной партиции невозможен, а
+`partialFailure: 'per-partition'` (только для batch-handler'ов) — единственная
+честная «частичная» форма: сбой коммита одной партиции не терминален для
+остальных.
+
+Политика ошибок (`onError`): `'log'` (по умолчанию), `'stop'` (немедленный
+`abort` handle'а) или `fn(failure)`. Сбой доставки всегда терминален для
+consumer'а (state → `failed`), `onError` не ретраит и не перезапускает.
+`deadLetter(messages, failure)` вызывается только на сбое фазы `handler`, не
+глотает сбой и не коммитит offset'ы.
+
+### Ядовитые сообщения
+
+С `onInvalidMessage: 'throw'` (по умолчанию) битый payload приводит к вечному
+циклу перечитывания при каждом старте consumer'а: offset не двигается. Это
+честная at-least-once семантика. Легальные выходы: `onInvalidMessage: 'skip'`
+(сообщение теряется, offset продвигается) или `deadLetter` + `'throw'`
+(зафиксировать в DLQ и алертить). Автоматического движения offset'а для
+ядовитых сообщений нет.
+
+### Транзакционный consumer и публикация
+
+`@YdbTopicConsumer(topic, { transactional: true })` читает батч и вызывает
+handler внутри одной транзакции: `ctx.trx` **обязателен** для операций
+репозитория (`save(entity, { trx: ctx.trx })`), commit транзакции фиксирует и
+offset. Ограничения: `batchSize ≤ 100`, `waitMs: 0`, `partialFailure` не
+поддерживается. Доступны `timeout` (на попытку, по умолчанию 5000 мс),
+`transactionalIdleBackoffMs` (пауза после пустого окна, по умолчанию 250 мс) и
+`retry` (политика ORM, по умолчанию `{ maxAttempts: 3 }`). Повторные попытки
+транзакции могут повторить побочные эффекты handler'а — он должен быть
+идемпотентным.
+
+В обратную сторону staged-публикация внутри транзакции:
+
+```ts
+await this.tx.runInTransaction(async (trx) => {
+  await this.notifications.save(entity, { trx });
+  await this.topics.publish(
+    notificationTopic,
+    { id: entity.uuid, text },
+    { trx },
+  );
+  // Commit фиксирует и строку, и сообщение; rollback отбрасывает сообщение.
+});
+```
+
+Без явных опций `publish` может присоединиться к ambient-транзакции и вернуть
+staged-результат. Для `publish` сужайте union по литеральному `status`
+(`'staged'` или `'aggregate'`); для `publishMany` используйте
+`Array.isArray(result)`, чтобы отличить массив staged-результатов от агрегата.
+
+Ручной API (`topics.consume`, `topics.writer`, `topics.raw.*`) остаётся
+доступным как escape hatch — см.
+[`examples/07-topics/manual-consumer.service.ts`](examples/07-topics/manual-consumer.service.ts).
+
 ## Публичный API
 
 - Модули: `YdbOrmModule`, `YdbCoreModule`
@@ -363,8 +481,13 @@ export class HealthController {
   `YDB_SCHEMA_SYNC`, `YDB_CORE_SCOPE`, `YDB_CORE_LIFECYCLE`, `YDB_ORM_SCOPE`,
   `YDB_CONNECTION_NAME`, `DEFAULT_CONNECTION_NAME`
 - Хелперы токенов: `getScopedToken`, `getTransactionManagerToken`,
-  `getTopicsToken`, `getCoreCleanupToken`, `getHealthIndicatorToken`,
-  `getEncryptionManagerToken`, `getEncryptionStrategiesToken`
+  `getTopicsToken`, `getTopicsConsumerManagerToken`, `getCoreCleanupToken`,
+  `getHealthIndicatorToken`, `getEncryptionManagerToken`,
+  `getEncryptionStrategiesToken`
+- Topics consumers: `YdbTopicsModule`, `YdbTopicConsumer`, `OnTopicMessage`,
+  `OnTopicBatch`, `OnTopicEvent`, `YdbTopicEventsListener`,
+  `YdbTopicConsumerHost`, `YdbTopicsConsumerManager`, `InjectTopics`,
+  `InjectTopicsConsumerManager`
 - Envelope-шифрование: `YDB_ENCRYPTION_MANAGER`, `YDB_ENCRYPTION_STRATEGIES`,
   `InjectEncryptionManager`
 - Health-check: `YdbHealthIndicator`, `DEFAULT_YDB_HEALTH_TIMEOUT_MS`
@@ -393,6 +516,8 @@ const { YdbCoreModule } = await load();
 - [`examples/04-schema-sync`](examples/04-schema-sync)
 - [`examples/05-health`](examples/05-health)
 - [`examples/06-envelope-encryption`](examples/06-envelope-encryption)
+- [`examples/07-topics`](examples/07-topics) — декларативные consumer'ы,
+  транзакционный consumer, events listener и ручной escape hatch
 - [`examples/serverless-nest`](examples/serverless-nest)
 
 ## Переход с 1.x

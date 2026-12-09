@@ -1,4 +1,5 @@
 import type { Driver } from '@ydbjs/core';
+import type { YdbExecutor } from '../core/interfaces.js';
 import type { YdbTransactionManager } from '../transaction/transaction.manager.js';
 import { startPlainConsumer, validateConsumeOptions } from './consumer.js';
 import type {
@@ -11,10 +12,13 @@ import type {
 import {
   createPlainWriter,
   publishManyTopic,
+  publishManyTopicTrx,
   publishTopic,
+  publishTopicTrx,
 } from './publisher.js';
 import type {
   PlainTopicWriter,
+  SdkTxWriterFactory,
   SdkWriterFactory,
   SdkWriterLike,
   YdbAutoEntry,
@@ -23,11 +27,17 @@ import type {
   YdbPublishOptionsBase,
   YdbPublishResult,
   YdbSequencing,
+  YdbStagedPublishResult,
   YdbWriterOptionsPlain,
 } from './publisher.js';
-import { adaptPlainReader } from './reader-adapter.js';
+import { adaptPlainReader, adaptTxReader } from './reader-adapter.js';
 import { YdbTopicSdkFacade } from './sdk-facade.js';
 import type { YdbTopicDefinition } from './topic-definition.js';
+import {
+  startTransactionalConsumer,
+  validateTransactionalConsumeOptions,
+  type YdbTransactionalConsumeOptions,
+} from './transactional-consumer.js';
 
 /** A high-level writer tracked for shutdown. */
 type ClosableTopicWriter = {
@@ -130,57 +140,119 @@ export class YdbTopics implements AsyncDisposable {
   publish<T>(
     topic: YdbTopicDefinition<T>,
     value: T,
-    options: YdbPublishOptionsBase & { seqNo: bigint },
+    options: YdbPublishOptionsBase & { trx: YdbExecutor; seqNo?: never },
+  ): Promise<YdbStagedPublishResult>;
+  publish<T>(
+    topic: YdbTopicDefinition<T>,
+    value: T,
+    options: YdbPublishOptionsBase & { seqNo: bigint; trx?: never },
   ): Promise<YdbPublishResult>;
+  // Without explicit options the call may join an ambient transaction and
+  // resolve a staged result; discriminate on `status`.
   publish<T>(
     topic: YdbTopicDefinition<T>,
     value: T,
     options?: YdbPublishOptionsBase & { seqNo?: never },
-  ): Promise<YdbPublishAggregate>;
+  ): Promise<YdbPublishAggregate | YdbStagedPublishResult>;
   publish<T>(
     topic: YdbTopicDefinition<T>,
     value: T,
     options: YdbPublishOptionsBase & { seqNo?: bigint } = {},
-  ): Promise<YdbPublishResult | YdbPublishAggregate> {
+  ): Promise<YdbPublishResult | YdbPublishAggregate | YdbStagedPublishResult> {
+    const withProducer = {
+      ...options,
+      producer: options.producer ?? this.producer,
+    };
+    // An explicit transaction or an ambient one stages the message: it is
+    // committed with the transaction instead of the plain writer lifecycle.
+    if (options.trx !== undefined || this.raw.usesTransaction()) {
+      return publishTopicTrx(
+        topic,
+        this.createTxWriter(options.trx),
+        value,
+        withProducer,
+      );
+    }
     return publishTopic(
       topic,
       this.connectionName,
       this.createPublishWriter,
       value,
-      {
-        ...options,
-        producer: options.producer ?? this.producer,
-      },
+      withProducer,
       (writer) => this.registerWriter(writer, true),
     );
   }
 
   publishMany<T>(
     topic: YdbTopicDefinition<T>,
+    entries: readonly (YdbAutoEntry<T> | YdbManualEntry<T>)[],
+    options: YdbPublishOptionsBase & {
+      trx: YdbExecutor;
+      sequencing?: YdbSequencing;
+    },
+  ): Promise<readonly YdbStagedPublishResult[]>;
+  publishMany<T>(
+    topic: YdbTopicDefinition<T>,
     entries: readonly YdbManualEntry<T>[],
-    options: YdbPublishOptionsBase & { sequencing: 'manual' },
+    options: YdbPublishOptionsBase & { sequencing: 'manual'; trx?: never },
   ): Promise<readonly YdbPublishResult[]>;
+  // Without explicit options the call may join an ambient transaction and
+  // resolve staged results; discriminate on the first element's `status`.
   publishMany<T>(
     topic: YdbTopicDefinition<T>,
     entries: readonly YdbAutoEntry<T>[],
     options?: YdbPublishOptionsBase & { sequencing?: 'auto' },
-  ): Promise<YdbPublishAggregate>;
+  ): Promise<YdbPublishAggregate | readonly YdbStagedPublishResult[]>;
   publishMany<T>(
     topic: YdbTopicDefinition<T>,
     entries: readonly (YdbAutoEntry<T> | YdbManualEntry<T>)[],
     options: YdbPublishOptionsBase & { sequencing?: YdbSequencing } = {},
-  ): Promise<readonly YdbPublishResult[] | YdbPublishAggregate> {
+  ): Promise<
+    | readonly YdbPublishResult[]
+    | YdbPublishAggregate
+    | readonly YdbStagedPublishResult[]
+  > {
+    const withProducer = {
+      ...options,
+      producer: options.producer ?? this.producer,
+    };
+    if (options.trx !== undefined || this.raw.usesTransaction()) {
+      return publishManyTopicTrx(
+        topic,
+        this.createTxWriter(options.trx),
+        entries,
+        withProducer,
+      );
+    }
     return publishManyTopic(
       topic,
       this.connectionName,
       this.createPublishWriter,
       entries,
-      {
-        ...options,
-        producer: options.producer ?? this.producer,
-      },
+      withProducer,
       (writer) => this.registerWriter(writer, true),
     );
+  }
+
+  /**
+   * Factory of a single-use SDK transaction writer. The transaction owns it:
+   * there is no close()/abort() and no producer ownership.
+   */
+  private createTxWriter(trx?: YdbExecutor): SdkTxWriterFactory {
+    return (options) => {
+      this.assertOpen();
+      const writer = this.raw.createWriter(
+        options,
+        trx !== undefined ? { trx } : undefined,
+      );
+      if ('close' in writer) {
+        throw new Error(
+          'Transactional topic publishing requires an active transaction: ' +
+            'pass { trx } or enable ambient transactions.',
+        );
+      }
+      return writer;
+    };
   }
 
   writer<T>(
@@ -244,6 +316,50 @@ export class YdbTopics implements AsyncDisposable {
     }
     const handle = startPlainConsumer(
       { reader: adapted, connectionName: this.connectionName },
+      topic,
+      options,
+      handler,
+    );
+    this.registerConsumer(handle);
+    return handle;
+  }
+
+  /**
+   * Starts a consumer whose every delivery is one transaction: the batch is
+   * read through a transaction reader, the handler runs inside the same
+   * transaction, and the commit advances the offsets.
+   *
+   * Starting is forbidden inside an already-active transaction: the consumer
+   * opens its own transaction per delivery.
+   */
+  consumeTransactional<T>(
+    topic: YdbTopicDefinition<T>,
+    options: YdbTransactionalConsumeOptions,
+    handler: (
+      messages: readonly YdbConsumedMessage<T>[],
+      ctx: YdbConsumeContext & { trx: YdbExecutor },
+    ) => void | Promise<void>,
+  ): YdbConsumerHandle {
+    this.assertOpen();
+    validateTransactionalConsumeOptions(options);
+    if (this.raw.usesTransaction())
+      throw new Error(
+        'Transactional topic consumer cannot start inside an active ' +
+          'transaction: start it outside transactions.',
+      );
+    const handle = startTransactionalConsumer(
+      {
+        connectionName: this.connectionName,
+        createReader: (readerOptions, operation) => {
+          const reader = this.raw.createReader(readerOptions, operation);
+          if ('commit' in reader)
+            throw new Error(
+              'Transactional topic consumer requires an SDK transaction ' +
+                'reader.',
+            );
+          return adaptTxReader(reader);
+        },
+      },
       topic,
       options,
       handler,

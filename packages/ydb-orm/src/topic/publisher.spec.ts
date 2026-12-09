@@ -4,8 +4,11 @@ import { defineTopic } from './topic-definition.js';
 import {
   createPlainWriter,
   publishManyTopic,
+  publishManyTopicTrx,
   publishTopic,
+  publishTopicTrx,
   type PlainTopicWriter,
+  type SdkTxWriterFactory,
   type SdkWriterFactory,
 } from './publisher.js';
 import {
@@ -15,7 +18,6 @@ import {
   ProducerOwnershipError,
   SchemaValidationError,
   MixedSequencingError,
-  TransactionNotSupportedError,
 } from './errors.js';
 
 type AckStatus = 'skipped' | 'written' | 'writtenInTx';
@@ -57,6 +59,33 @@ function fakeFactory(status: AckStatus = 'written', autoAck = true) {
   };
 }
 
+function fakeTxFactory(returnSeqNo: boolean = true) {
+  const writes: Array<{
+    payload: Uint8Array;
+    extra?: {
+      seqNo?: bigint;
+      createdAt?: Date;
+      metadataItems?: Record<string, Uint8Array>;
+    };
+  }> = [];
+  const flushes: number[] = [];
+  let next = 0n;
+  const factory: SdkTxWriterFactory = () => ({
+    write(payload, extra) {
+      writes.push({ payload, extra });
+      const seqNo = extra?.seqNo ?? ++next;
+      // A real SDK reports a bigint; the no-seqNo writer models one that does
+      // not, so the staged result must omit the field.
+      return (returnSeqNo ? seqNo : undefined) as unknown as bigint;
+    },
+    flush() {
+      flushes.push(writes.length);
+      return Promise.resolve(undefined);
+    },
+  });
+  return { factory, writes, flushes };
+}
+
 const topic = defineTopic<{ id: string }>({ path: '/local/news' });
 
 const validatedTopic = defineTopic<{ id: string }>({
@@ -85,6 +114,7 @@ describe('plain typed writer', () => {
       id: '1',
     });
     expect(await writer.flush()).toEqual({
+      status: 'aggregate',
       acknowledged: 1,
       skipped: 0,
       indeterminate: 0,
@@ -127,6 +157,7 @@ describe('plain typed writer', () => {
     const writer = createPlainWriter(topic, 'default', db.factory, {});
     writer.write({ id: '1' });
     expect(await writer.flush()).toEqual({
+      status: 'aggregate',
       acknowledged: 0,
       skipped: 1,
       indeterminate: 0,
@@ -470,6 +501,7 @@ describe('plain typed writer', () => {
     expect(writer.write({ id: 'ok' })).toEqual({ seqNo: 1n });
     expect(innerError).toBeInstanceOf(SchemaValidationError);
     expect(await writer.flush()).toEqual({
+      status: 'aggregate',
       acknowledged: 1,
       skipped: 0,
       indeterminate: 0,
@@ -529,6 +561,7 @@ describe('publish and publishMany', () => {
     expect(
       await publishTopic(topic, 'default', db.factory, { id: '1' }),
     ).toEqual({
+      status: 'aggregate',
       acknowledged: 1,
       skipped: 0,
       indeterminate: 0,
@@ -561,12 +594,134 @@ describe('publish and publishMany', () => {
       }),
     ).toEqual([]);
     expect(await publishManyTopic(topic, 'default', factory, [], {})).toEqual({
+      status: 'aggregate',
       acknowledged: 0,
       skipped: 0,
       indeterminate: 0,
     });
     expect(db.writes).toHaveLength(0);
     expect(factoryCalls).toBe(0);
+  });
+
+  it('matches late acks by write order when auto write() returns the pre-init guess', async () => {
+    let releaseFlush!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseFlush = resolve;
+    });
+    let ack: ((seqNo: bigint, status?: AckStatus) => void) | undefined;
+    const factory: SdkWriterFactory = (options) => {
+      ack = (seqNo, status) => options.onAck?.(seqNo, status);
+      return {
+        write() {
+          // Both writes happen before the session is initialized: the SDK
+          // returns the placeholder 1n for each.
+          return 1n;
+        },
+        async flush() {
+          ack?.(1n, 'written');
+          ack?.(2n, 'written');
+          await gate;
+          return 2n;
+        },
+        close() {
+          return Promise.resolve();
+        },
+      };
+    };
+    const writer = createPlainWriter(topic, 'default', factory, {});
+    writer.write({ id: '1' });
+    writer.write({ id: '2' });
+    const flushing = writer.flush();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const entries = (
+      writer as unknown as {
+        entries: Array<{ seqNo: bigint; status?: string }>;
+      }
+    ).entries;
+    expect(entries.map((entry) => entry.seqNo)).toEqual([1n, 2n]);
+    expect(entries.map((entry) => entry.status)).toEqual([
+      'written',
+      'written',
+    ]);
+    releaseFlush();
+    await expect(flushing).resolves.toEqual({
+      status: 'aggregate',
+      acknowledged: 2,
+      skipped: 0,
+      indeterminate: 0,
+    });
+  });
+
+  it('matches a batch of acks delivered during the next write', async () => {
+    let writes = 0;
+    const factory: SdkWriterFactory = (options) => ({
+      write() {
+        writes++;
+        if (writes === 2) {
+          // The SDK emits the in-flight prefix in message order, all at once.
+          options.onAck?.(1n, 'written');
+          options.onAck?.(2n, 'skipped');
+        }
+        return 1n;
+      },
+      flush() {
+        return Promise.resolve(2n);
+      },
+      close() {
+        return Promise.resolve();
+      },
+    });
+    const writer = createPlainWriter(topic, 'default', factory, {});
+    writer.write({ id: '1' });
+    writer.write({ id: '2' });
+    const entries = (
+      writer as unknown as {
+        entries: Array<{ seqNo: bigint; status?: string }>;
+      }
+    ).entries;
+    expect(entries.map((entry) => entry.seqNo)).toEqual([1n, 2n]);
+    expect(entries.map((entry) => entry.status)).toEqual([
+      'written',
+      'skipped',
+    ]);
+    await expect(writer.flush()).resolves.toEqual({
+      status: 'aggregate',
+      acknowledged: 1,
+      skipped: 1,
+      indeterminate: 0,
+    });
+  });
+
+  it('does not register guessed auto seqNos as producer claims', async () => {
+    const factory: SdkWriterFactory = (options) => ({
+      write() {
+        return 1n;
+      },
+      flush() {
+        options.onAck?.(1n, 'written');
+        options.onAck?.(2n, 'written');
+        return Promise.resolve(2n);
+      },
+      close() {
+        return Promise.resolve();
+      },
+    });
+    for (let run = 0; run < 2; run += 1) {
+      await expect(
+        publishManyTopic(
+          topic,
+          'default',
+          factory,
+          [{ value: { id: '1' } }, { value: { id: '2' } }],
+          { producer: 'p1' },
+        ),
+      ).resolves.toEqual({
+        status: 'aggregate',
+        acknowledged: 2,
+        skipped: 0,
+        indeterminate: 0,
+      });
+    }
   });
 
   it('rejects mixed entries and mismatched mode', async () => {
@@ -604,17 +759,84 @@ describe('publish and publishMany', () => {
     await writer.close();
   });
 
-  it('rejects trx explicitly in the plain plan', async () => {
-    const db = fakeFactory();
+  it('stages a single value in a transaction writer and flushes once', async () => {
+    const db = fakeTxFactory();
     await expect(
-      publishTopic(
+      publishTopicTrx(topic, db.factory, { id: '1' }),
+    ).resolves.toEqual({ status: 'staged' });
+    expect(db.writes).toHaveLength(1);
+    expect(JSON.parse(new TextDecoder().decode(db.writes[0].payload))).toEqual({
+      id: '1',
+    });
+    expect(db.flushes).toEqual([1]);
+  });
+
+  it('omits seqNo when the transaction writer does not report one', async () => {
+    const db = fakeTxFactory(false);
+    await expect(
+      publishTopicTrx(topic, db.factory, { id: '1' }),
+    ).resolves.toEqual({ status: 'staged' });
+  });
+
+  it('stages a batch in order with one flush at the end', async () => {
+    const db = fakeTxFactory();
+    await expect(
+      publishManyTopicTrx(topic, db.factory, [
+        { value: { id: '1' } },
+        { value: { id: '2' } },
+      ]),
+    ).resolves.toEqual([{ status: 'staged' }, { status: 'staged' }]);
+    expect(db.flushes).toEqual([2]);
+  });
+
+  it('stages a manual batch and validates all-or-none sequencing', async () => {
+    const db = fakeTxFactory();
+    await expect(
+      publishManyTopicTrx(
         topic,
-        'default',
         db.factory,
-        { id: '1' },
-        { trx: {} as never },
+        [
+          { value: { id: '1' }, seqNo: 5n },
+          { value: { id: '2' }, seqNo: 6n },
+        ],
+        { sequencing: 'manual' },
       ),
-    ).rejects.toBeInstanceOf(TransactionNotSupportedError);
+    ).resolves.toEqual([
+      { seqNo: 5n, status: 'staged' },
+      { seqNo: 6n, status: 'staged' },
+    ]);
+    expect(db.writes.map((write) => write.extra?.seqNo)).toEqual([5n, 6n]);
+
+    await expect(
+      publishManyTopicTrx(
+        topic,
+        db.factory,
+        [{ value: { id: '1' } }, { value: { id: '2' }, seqNo: 2n }] as never,
+        {},
+      ),
+    ).rejects.toBeInstanceOf(MixedSequencingError);
+  });
+
+  it('returns an empty staged batch without creating a writer', async () => {
+    let factoryCalls = 0;
+    const factory: SdkTxWriterFactory = () => {
+      factoryCalls++;
+      return fakeTxFactory().factory({ topic: topic.path });
+    };
+    await expect(publishManyTopicTrx(topic, factory, [])).resolves.toEqual([]);
+    expect(factoryCalls).toBe(0);
+  });
+
+  it('validates a staged value before creating the transaction writer', async () => {
+    let factoryCalls = 0;
+    const factory: SdkTxWriterFactory = () => {
+      factoryCalls++;
+      return fakeTxFactory().factory({ topic: topic.path });
+    };
+    await expect(
+      publishTopicTrx(validatedTopic, factory, { id: 'bad' }),
+    ).rejects.toBeInstanceOf(SchemaValidationError);
+    expect(factoryCalls).toBe(0);
   });
 
   it('validates a publish value before creating the SDK writer', async () => {
@@ -661,7 +883,12 @@ describe('publish and publishMany', () => {
         { id: '2' },
         { producer: 'p1' },
       ),
-    ).resolves.toEqual({ acknowledged: 1, skipped: 0, indeterminate: 0 });
+    ).resolves.toEqual({
+      status: 'aggregate',
+      acknowledged: 1,
+      skipped: 0,
+      indeterminate: 0,
+    });
   });
 
   it('publishes a non-empty auto batch in order as an aggregate', async () => {
@@ -673,7 +900,12 @@ describe('publish and publishMany', () => {
       [{ value: { id: '1' } }, { value: { id: '2' } }],
       {},
     );
-    expect(result).toEqual({ acknowledged: 2, skipped: 0, indeterminate: 0 });
+    expect(result).toEqual({
+      status: 'aggregate',
+      acknowledged: 2,
+      skipped: 0,
+      indeterminate: 0,
+    });
     expect(db.writes.map((write) => write.seqNo)).toEqual([1n, 2n]);
     expect(
       db.writes.map((write) =>

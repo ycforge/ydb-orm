@@ -48,13 +48,6 @@ export class ProducerOwnershipError extends Error {
   }
 }
 
-export class TransactionNotSupportedError extends Error {
-  constructor() {
-    super('Transactional topic operations are not supported yet.');
-    this.name = 'TransactionNotSupportedError';
-  }
-}
-
 export class PublishAcknowledgementError extends Error {
   constructor(
     message: string,

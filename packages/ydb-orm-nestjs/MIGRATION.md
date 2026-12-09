@@ -135,13 +135,13 @@ YdbCoreModule.forRootAsync({
 
 Новые токены и декораторы Nest-пакета:
 
-| API                                            | Назначение                                             |
-| ---------------------------------------------- | ------------------------------------------------------ |
-| `InjectEncryptionManager(name?)`               | инъекция scoped `YdbEncryptionManager`                 |
-| `getEncryptionManagerToken(name?)`             | токен менеджера (всегда symbol)                        |
-| `YDB_ENCRYPTION_MANAGER`                       | базовый токен менеджера                                |
-| `YDB_ENCRYPTION_STRATEGIES`                    | точка замены штатных стратегий (`YdbEncryptionRotationStrategies`) |
-| `getEncryptionStrategiesToken(name?)`          | токен стратегий ротации/переноса tenant-а              |
+| API                                   | Назначение                                                         |
+| ------------------------------------- | ------------------------------------------------------------------ |
+| `InjectEncryptionManager(name?)`      | инъекция scoped `YdbEncryptionManager`                             |
+| `getEncryptionManagerToken(name?)`    | токен менеджера (всегда symbol)                                    |
+| `YDB_ENCRYPTION_MANAGER`              | базовый токен менеджера                                            |
+| `YDB_ENCRYPTION_STRATEGIES`           | точка замены штатных стратегий (`YdbEncryptionRotationStrategies`) |
+| `getEncryptionStrategiesToken(name?)` | токен стратегий ротации/переноса tenant-а                          |
 
 Важные правила:
 
@@ -167,6 +167,30 @@ YdbCoreModule.forRootAsync({
 
 Подробно: [README](README.md#envelope-шифрование) и
 [ядро](../ydb-orm/README.md#envelope-шифрование-mek--tek--eek).
+
+## Топики: ambient-публикация и staged-результат (2.0.0)
+
+`topics.publish()`/`topics.publishMany()` внутри ambient-транзакции теперь
+**присоединяются** к ней и выполняют staged-публикацию вместо ошибки. Сообщение
+фиксируется коммитом транзакции; откат его отбрасывает. Результат
+транзакционной публикации — `{ status: 'staged', seqNo? }` (`seqNo` есть только
+при явной manual-последовательности: auto-writer возвращает placeholder до
+инициализации сессии); обычный агрегат теперь тоже размечен литеральным
+`status: 'aggregate'`. Перегрузка без опций
+возвращает `YdbPublishAggregate | YdbStagedPublishResult` (для `publishMany` —
+`YdbPublishAggregate | readonly YdbStagedPublishResult[]`): сужайте по
+`status`.
+
+Чтобы опубликовать вне транзакции при активном ambient-контексте, вынесите
+вызов из транзакционного контекста (ALS) или используйте `topics.writer()`:
+plain-путь и plain-consumer (`consume`) сохраняют прежний fail-closed guard.
+`TransactionNotSupportedError` удалён из экспортов ядра.
+
+Новое в Nest-пакете: декларативные consumer'ы (`@YdbTopicConsumer`,
+`@OnTopicMessage`/`@OnTopicBatch`, `YdbTopicsModule.forFeature`,
+`@YdbTopicEventsListener`) и транзакционный consumer
+(`{ transactional: true }`, `ctx.trx`). Ручной API остаётся доступным как
+escape hatch.
 
 ## Что не изменилось
 

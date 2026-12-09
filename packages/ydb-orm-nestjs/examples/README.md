@@ -72,6 +72,21 @@ node packages/ydb-orm-nestjs/dist-examples/examples/06-envelope-encryption/main.
 Тип `YdbEncryptionManager` и tenant-декораторы импортируются из
 `@ycforge/ydb-orm`; из Nest-пакета — только `InjectEncryptionManager` и токены.
 
+## Topics (07-topics)
+
+[`07-topics`](07-topics) показывает декларативные consumer'ы топиков:
+
+- `@YdbTopicConsumer` + `@OnTopicMessage` — типизированная доставка;
+- `transactional: true` — сообщение и строка таблицы в одной транзакции
+  (`ctx.trx` обязателен для репозитория);
+- `@YdbTopicEventsListener` — connection-level события consumer'ов;
+- `topics.publish(..., { trx })` — staged-публикация «строка + сообщение»;
+- `manual-consumer.service.ts` — ручной `topics.consume()` как escape hatch.
+
+```bash
+node packages/ydb-orm-nestjs/dist-examples/examples/07-topics/main.js
+```
+
 ## Serverless
 
 [`serverless-nest`](serverless-nest/README.md) показывает сборку

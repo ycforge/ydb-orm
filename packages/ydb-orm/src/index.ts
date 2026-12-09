@@ -764,6 +764,7 @@ export type {
   YdbWriteTicket,
   YdbWriterOptionsBase,
   YdbWriterOptionsPlain,
+  YdbStagedPublishResult,
 } from './topic/publisher.js';
 
 // Topic errors.
@@ -775,7 +776,6 @@ export {
   ProducerOwnershipError,
   PublishAcknowledgementError,
   SchemaValidationError,
-  TransactionNotSupportedError,
 } from './topic/errors.js';
 
 // Plain consumer.
@@ -788,6 +788,15 @@ export type {
   YdbConsumerHandle,
   YdbConsumerStats,
 } from './topic/consumer.js';
+
+// Transactional consumer: one transaction per delivery.
+export {
+  DEFAULT_TRANSACTIONAL_IDLE_BACKOFF_MS,
+  DEFAULT_TRANSACTIONAL_TIMEOUT_MS,
+  MAX_TRANSACTIONAL_BATCH_SIZE,
+  validateTransactionalConsumeOptions,
+} from './topic/transactional-consumer.js';
+export type { YdbTransactionalConsumeOptions } from './topic/transactional-consumer.js';
 
 export { rawJson, RawJson } from './core/json-value.js';
 
