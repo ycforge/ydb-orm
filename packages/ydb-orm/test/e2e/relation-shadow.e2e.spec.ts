@@ -302,11 +302,7 @@ describeE2e()('relation-owned shadow foreign keys e2e', () => {
     const entity = order(org);
 
     await expect(
-      (
-        ctx.executor as unknown as {
-          transaction<T>(fn: (trx: YdbExecutor) => Promise<T>): Promise<T>;
-        }
-      ).transaction(async (trx) => {
+      ctx.executor.transaction().execute(async (trx) => {
         await E2eShadowOrder.insertMany([entity], { trx });
         throw new Error('force rollback');
       }),
