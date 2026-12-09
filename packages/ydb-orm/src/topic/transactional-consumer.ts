@@ -147,7 +147,16 @@ export function validateTransactionalConsumeOptions(
   }
 }
 
-/** Collects one bounded read window into a single batch of SDK messages. */
+/**
+ * Resolves after exactly one read window. The SDK reader is an endless async
+ * iterator: it only ends when the reader closes or the signal aborts, so a
+ * `for await` loop without a break would never finish inside a transaction.
+ *
+ * One yielded batch is the window: an empty batch is a valid idle window, a
+ * non-empty one carries at most `limit` messages. The loop always breaks after
+ * the first batch (and therefore also when the limit is reached); `for await`
+ * closes the iterator on break, releasing the SDK flow-control credit.
+ */
 async function readWindow(
   reader: SdkTxReaderLike,
   options: { limit: number; signal: AbortSignal },
@@ -159,6 +168,10 @@ async function readWindow(
     signal: options.signal,
   })) {
     messages.push(...batch);
+    // The first batch IS the window: an empty batch is a valid idle window,
+    // and a non-empty one already carries at most `limit` messages (the SDK
+    // enforces the limit). Never pull a second batch — the iterator is endless.
+    break;
   }
   return messages;
 }

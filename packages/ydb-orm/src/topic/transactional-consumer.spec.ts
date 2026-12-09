@@ -56,14 +56,19 @@ function scriptedReads(actions: ReadAction[]) {
   ) => {
     reads.push({ options, trx: operation.trx });
     const reader: SdkTxReaderLike = {
+      // Mirrors the real @ydbjs/topic reader: an endless iterator. It yields
+      // scripted windows one by one and never completes on its own; when the
+      // script is exhausted it blocks until the signal aborts.
       async *read(readOptions) {
-        const action = queue.shift();
-        if (action === undefined) {
-          await hang(readOptions.signal);
-          return;
+        for (;;) {
+          const action = queue.shift();
+          if (action === undefined) {
+            await hang(readOptions.signal);
+            return;
+          }
+          if ('error' in action) throw action.error;
+          yield action.batch;
         }
-        if ('error' in action) throw action.error;
-        yield action.batch;
       },
     };
     return reader;
@@ -139,6 +144,47 @@ describe('transactional consumer', () => {
     expect(handle.stats.state).toBe('running');
     await stopCleanly(handle);
     expect(handle.stats.state).toBe('stopped');
+  });
+
+  it('reads exactly one window from the endless SDK iterator', async () => {
+    const { db, handler, handle } = setup([{ batch: [message(1n)] }], {
+      timeout: 150,
+      retry: { maxAttempts: 1 },
+      transactionalIdleBackoffMs: 5,
+    });
+    await waitFor(
+      () => handle.stats.messages > 0,
+      () => JSON.stringify(db.transactionEvents),
+    );
+    // The old code kept pulling the endless iterator and never committed; a
+    // regression would surface as a timeout failure instead of this commit.
+    await new Promise<void>((resolve) => setTimeout(resolve, 50));
+    expect(handler).toHaveBeenCalledTimes(1);
+    expect(handle.stats.failures).toBe(0);
+    expect(db.transactionEvents.slice(0, 2).map((e) => e.type)).toEqual([
+      'begin',
+      'commit',
+    ]);
+    await stopCleanly(handle);
+  });
+
+  it('treats each empty yielded batch as one idle window with backoff', async () => {
+    const onIdle = jest.fn();
+    const actions = Array.from({ length: 100 }, () => ({
+      batch: [] as SdkMessageLike[],
+    }));
+    const { db, handle } = setup(actions, {
+      transactionalIdleBackoffMs: 20,
+      onIdle,
+    });
+    await new Promise<void>((resolve) => setTimeout(resolve, 90));
+    await stopCleanly(handle);
+    const begins = db.transactionEvents.filter((e) => e.type === 'begin');
+    const commits = db.transactionEvents.filter((e) => e.type === 'commit');
+    expect(onIdle.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(commits.length).toBeGreaterThanOrEqual(2);
+    // A busy loop would open one transaction per pending empty batch.
+    expect(begins.length).toBeLessThanOrEqual(8);
   });
 
   it('passes the consumer reader options to the transaction reader', async () => {
