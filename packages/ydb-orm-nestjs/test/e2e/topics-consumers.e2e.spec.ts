@@ -63,6 +63,17 @@ function authOptions() {
   });
 }
 
+/**
+ * CI runs YDB in Docker: discovery returns the container id as a peer address,
+ * which the runner cannot resolve. Every driver in this suite must disable it,
+ * exactly like `nest-bootstrap.e2e.spec.ts` does.
+ */
+function discoveryOptions() {
+  return process.env.YDB_DISABLE_DISCOVERY
+    ? { driverOptions: { 'ydb.sdk.enable_discovery': false } }
+    : {};
+}
+
 const basePath = endpoint ? databasePath(endpoint) : '/local';
 const notificationPath = `${basePath}/nest_topics_consumers_${RUN_ID}`;
 const batchPath = `${basePath}/nest_topics_consumers_batch_${RUN_ID}`;
@@ -150,6 +161,7 @@ class TransactionalConsumer {
         endpoint: endpoint!,
         auth: authOptions(),
         sync: true,
+        ...discoveryOptions(),
       }),
     }),
     YdbOrmModule.forFeature([NotificationEntity]),
@@ -167,6 +179,7 @@ async function withDriver<T>(fn: (driver: Driver) => Promise<T>): Promise<T> {
   const driver = await createDriver({
     endpoint: endpoint!,
     auth: authOptions(),
+    ...discoveryOptions(),
   });
   try {
     return await fn(driver);
