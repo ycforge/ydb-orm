@@ -1674,6 +1674,7 @@ describe('job-owned retired-EEK export sink', () => {
         `${JSON.stringify({
           format: RETIRED_EEK_OWNER_LOCK_FORMAT,
           jobId: 'job-A',
+          pid: 999_999,
         })}\n`,
         { mode: 0o600 },
       );
@@ -1694,6 +1695,70 @@ describe('job-owned retired-EEK export sink', () => {
       ) as { jobId?: string };
       expect(owner.jobId).toBe('job-A');
       await expect(stat(lockPath)).rejects.toThrow();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('fails closed when this process still holds its own acquisition lock', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'rot-escrow-live-lock-'));
+    const path = join(dir, 'live.jsonl');
+    const lockPath = `${path}${RETIRED_EEK_OWNER_SUFFIX}${RETIRED_EEK_OWNER_RECOVERY_SUFFIX}`;
+    try {
+      await writeFile(
+        lockPath,
+        `${JSON.stringify({
+          format: RETIRED_EEK_OWNER_LOCK_FORMAT,
+          jobId: 'job-A',
+          pid: process.pid,
+        })}\n`,
+        { mode: 0o600 },
+      );
+      let error: unknown;
+      try {
+        await openOwnedRetiredEekSink({
+          path,
+          jobId: 'job-A',
+          allowCreate: true,
+        });
+      } catch (caught) {
+        error = caught;
+      }
+      expect(error).toMatchObject({ code: 'ENCRYPTION_ESCROW_WRITE_FAILED' });
+      const message = (error as Error).message;
+      expect(message).toContain(lockPath);
+      expect(message).toContain('current process');
+      expect(message).toContain('delete the lock file manually');
+      // The live lock is not reclaimed.
+      await expect(stat(lockPath)).resolves.toBeDefined();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('reports an unreadable lock distinctly from a malformed one', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'rot-escrow-unreadable-lock-'));
+    const path = join(dir, 'unreadable.jsonl');
+    const lockPath = `${path}${RETIRED_EEK_OWNER_SUFFIX}${RETIRED_EEK_OWNER_RECOVERY_SUFFIX}`;
+    try {
+      // A directory at the lock path: creation sees EEXIST, reading fails.
+      await mkdir(lockPath);
+      let error: unknown;
+      try {
+        await openOwnedRetiredEekSink({
+          path,
+          jobId: 'job-A',
+          allowCreate: true,
+        });
+      } catch (caught) {
+        error = caught;
+      }
+      expect(error).toMatchObject({ code: 'ENCRYPTION_ESCROW_WRITE_FAILED' });
+      const message = (error as Error).message;
+      expect(message).toContain(lockPath);
+      expect(message).toContain('could not be read');
+      expect(message).toContain('delete the lock file manually');
+      expect(message).not.toContain('malformed');
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
