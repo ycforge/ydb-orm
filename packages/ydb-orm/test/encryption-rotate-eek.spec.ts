@@ -26,6 +26,7 @@ import {
 } from '../src/encryption/runtime/entity-envelope-access.js';
 import { createScriptedExecutor } from './helpers/ydb-mock.js';
 import {
+  RETIRED_EEK_OWNER_LOCK_FORMAT,
   RETIRED_EEK_OWNER_RECOVERY_SUFFIX,
   RETIRED_EEK_OWNER_SUFFIX,
   openOwnedRetiredEekSink,
@@ -1104,6 +1105,9 @@ describe('rotateEek', () => {
       db.assertComplete();
       expect(db.calls.some((call) => ROW_UPDATE.test(call.sql))).toBe(false);
       expect(await readFile(path, 'utf8')).toBe('{"foreign":true}\n');
+      // Fail-first ordering: an incomplete marker is not cleared while the
+      // export may already hold records.
+      expect((await stat(`${path}${RETIRED_EEK_OWNER_SUFFIX}`)).size).toBe(0);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -1654,6 +1658,107 @@ describe('job-owned retired-EEK export sink', () => {
         'claimed.jsonl',
         'claimed.jsonl.owner',
       ]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('reclaims a stale acquisition lock left by the same job', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'rot-escrow-stale-lock-'));
+    const path = join(dir, 'stale.jsonl');
+    const lockPath = `${path}${RETIRED_EEK_OWNER_SUFFIX}${RETIRED_EEK_OWNER_RECOVERY_SUFFIX}`;
+    try {
+      // SIGKILL left the lock behind; the lease proves no live worker.
+      await writeFile(
+        lockPath,
+        `${JSON.stringify({
+          format: RETIRED_EEK_OWNER_LOCK_FORMAT,
+          jobId: 'job-A',
+        })}\n`,
+        { mode: 0o600 },
+      );
+      const sink = await openOwnedRetiredEekSink({
+        path,
+        jobId: 'job-A',
+        allowCreate: true,
+      });
+      await sink.write(sampleRecord('eek-reclaimed'));
+      await sink.flush();
+      await sink.close();
+
+      expect(
+        (await readFile(path, 'utf8')).split('\n').filter(Boolean),
+      ).toHaveLength(1);
+      const owner = JSON.parse(
+        await readFile(`${path}${RETIRED_EEK_OWNER_SUFFIX}`, 'utf8'),
+      ) as { jobId?: string };
+      expect(owner.jobId).toBe('job-A');
+      await expect(stat(lockPath)).rejects.toThrow();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('fails closed with an actionable message when another job holds the lock', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'rot-escrow-held-lock-'));
+    const path = join(dir, 'held.jsonl');
+    const lockPath = `${path}${RETIRED_EEK_OWNER_SUFFIX}${RETIRED_EEK_OWNER_RECOVERY_SUFFIX}`;
+    try {
+      await writeFile(
+        lockPath,
+        `${JSON.stringify({
+          format: RETIRED_EEK_OWNER_LOCK_FORMAT,
+          jobId: 'job-other',
+        })}\n`,
+        { mode: 0o600 },
+      );
+      let error: unknown;
+      try {
+        await openOwnedRetiredEekSink({
+          path,
+          jobId: 'job-A',
+          allowCreate: true,
+        });
+      } catch (caught) {
+        error = caught;
+      }
+      expect(error).toMatchObject({ code: 'ENCRYPTION_ESCROW_WRITE_FAILED' });
+      const message = (error as Error).message;
+      expect(message).toContain(lockPath);
+      expect(message).toContain('delete the lock file manually');
+      expect(message).toContain('job "job-other"');
+      await expect(stat(lockPath)).resolves.toBeDefined();
+      await expect(stat(path)).rejects.toThrow();
+      await expect(
+        stat(`${path}${RETIRED_EEK_OWNER_SUFFIX}`),
+      ).rejects.toThrow();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('fails closed and names the lock file when the lock is malformed', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'rot-escrow-bad-lock-'));
+    const path = join(dir, 'bad-lock.jsonl');
+    const lockPath = `${path}${RETIRED_EEK_OWNER_SUFFIX}${RETIRED_EEK_OWNER_RECOVERY_SUFFIX}`;
+    try {
+      await writeFile(lockPath, 'not-a-lock\n', { mode: 0o600 });
+      let error: unknown;
+      try {
+        await openOwnedRetiredEekSink({
+          path,
+          jobId: 'job-A',
+          allowCreate: true,
+        });
+      } catch (caught) {
+        error = caught;
+      }
+      expect(error).toMatchObject({ code: 'ENCRYPTION_ESCROW_WRITE_FAILED' });
+      expect((error as Error).message).toContain(lockPath);
+      expect((error as Error).message).toContain(
+        'delete the lock file manually',
+      );
+      await expect(stat(lockPath)).resolves.toBeDefined();
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
