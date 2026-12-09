@@ -2187,13 +2187,19 @@ await topics.publishMany(
 ```
 
 A staged publish (`{ trx }` or an ambient transaction) passes the group to the
-transaction writer, so ordering survives the commit with the transaction.
+transaction writer. Ordering still holds only within one writer or one
+`publishMany` call: every single `publish` with `{ trx }` creates its own
+tx-writer and can order only its own message.
 
 Validation runs before any SDK resource is created: a non-empty string of at
 most 2048 characters without control characters (`U+0000-U+001F`, `U+007F`).
 Otherwise `TopicMessageGroupError` with code `TOPIC_MESSAGE_GROUP_INVALID`. In
 `topics.raw` `messageGroupId` and `partitionId` are mutually exclusive:
-`TOPIC_MESSAGE_GROUP_CONFLICT` replaces the raw SDK error.
+`TOPIC_MESSAGE_GROUP_CONFLICT` replaces the raw SDK error. The high-level API
+has no partition targeting: a `partitionId` passed to
+`publish`/`publishMany`/`writer` is rejected instead of being dropped silently
+(`TOPIC_MESSAGE_GROUP_CONFLICT` with a group, `TOPIC_MESSAGE_GROUP_INVALID` on
+its own).
 
 #### producer and seqNo
 

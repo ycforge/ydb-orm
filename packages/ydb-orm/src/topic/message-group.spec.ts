@@ -1,6 +1,7 @@
 import { describe, it, expect } from '@jest/globals';
 import {
   assertMessageGroupOptions,
+  assertNoPartitionTargeting,
   TOPIC_MESSAGE_GROUP_MAX_LENGTH,
   TopicMessageGroupError,
 } from './message-group.js';
@@ -93,5 +94,47 @@ describe('assertMessageGroupOptions', () => {
       'TOPIC_MESSAGE_GROUP_INVALID: messageGroupId must be a non-empty string.',
     );
     expect(caught?.name).toBe('TopicMessageGroupError');
+  });
+});
+
+describe('assertNoPartitionTargeting', () => {
+  it('accepts options without a partition selector', () => {
+    expect(() => assertNoPartitionTargeting({})).not.toThrow();
+    expect(() =>
+      assertNoPartitionTargeting({ messageGroupId: 'account-42' }),
+    ).not.toThrow();
+    expect(() =>
+      assertNoPartitionTargeting({ partitionId: undefined }),
+    ).not.toThrow();
+  });
+
+  it('rejects a partition selector on its own as invalid', () => {
+    let caught: TopicMessageGroupError | undefined;
+    try {
+      assertNoPartitionTargeting({ partitionId: 1n });
+    } catch (error) {
+      caught = error as TopicMessageGroupError;
+    }
+    expect(caught).toBeInstanceOf(TopicMessageGroupError);
+    expect(caught?.code).toBe('TOPIC_MESSAGE_GROUP_INVALID');
+    expect(caught?.message).toContain('partitionId is not supported');
+    expect(caught?.message).toContain('topics.raw.createWriter');
+  });
+
+  it('rejects a partition selector together with a group as a conflict', () => {
+    expect(
+      codeOf(() =>
+        assertNoPartitionTargeting({
+          partitionId: 1n,
+          messageGroupId: 'account-42',
+        }),
+      ),
+    ).toBe('TOPIC_MESSAGE_GROUP_CONFLICT');
+    expect(() =>
+      assertNoPartitionTargeting({
+        partitionId: 1n,
+        messageGroupId: 'account-42',
+      }),
+    ).toThrow('messageGroupId="account-42"');
   });
 });

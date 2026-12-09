@@ -92,3 +92,35 @@ export function assertMessageGroupOptions(options: {
     );
   }
 }
+
+/**
+ * The high-level publishing API targets a message group, never a partition: it
+ * does not forward `partitionId` to the SDK, so a JavaScript caller that passes
+ * it must not have it dropped silently.
+ *
+ * With a group as well the pair is a conflict (the raw facade rejects the same
+ * pair); a partition alone is unsupported by this API.
+ */
+export function assertNoPartitionTargeting(options: {
+  partitionId?: unknown;
+  messageGroupId?: unknown;
+}): void {
+  if (options.partitionId === undefined) return;
+  if (options.messageGroupId !== undefined) {
+    const group =
+      typeof options.messageGroupId === 'string'
+        ? `"${options.messageGroupId}"`
+        : `<${typeof options.messageGroupId}>`;
+    throw new TopicMessageGroupError(
+      'TOPIC_MESSAGE_GROUP_CONFLICT',
+      'partitionId is not supported by the high-level API; pass ' +
+        'messageGroupId only, or use topics.raw.createWriter to target a ' +
+        `partition (messageGroupId=${group}).`,
+    );
+  }
+  throw new TopicMessageGroupError(
+    'TOPIC_MESSAGE_GROUP_INVALID',
+    'partitionId is not supported by the high-level API; use ' +
+      'topics.raw.createWriter to target a partition explicitly.',
+  );
+}

@@ -84,8 +84,9 @@ const client = {
     writers.push(writer);
     return writer;
   }),
-  // A transactional writer owns no close(): the SDK finalizes it.
-  createTxWriter: jest.fn((_options?: FakeWriterOptions) => ({
+  // A transactional writer owns no close(): the SDK finalizes it. The mock
+  // keeps the SDK signature so assertions can match the transaction argument.
+  createTxWriter: jest.fn((_tx: unknown, _options?: FakeWriterOptions) => ({
     write: jest.fn(() => 1n),
     flush: jest.fn(() => Promise.resolve(undefined)),
   })),
@@ -866,5 +867,32 @@ describe('YdbTopics: messageGroupId', () => {
     await topics.publish(topic, { id: '1' });
     const [options] = client.createWriter.mock.calls[0];
     expect('messageGroupId' in options).toBe(false);
+  });
+
+  it('rejects a JS-provided partitionId on the high-level writer', () => {
+    const topics = new YdbTopics({} as Driver);
+    expect(() => topics.writer(topic, { partitionId: 1n } as never)).toThrow(
+      'partitionId is not supported',
+    );
+    expect(() =>
+      topics.writer(topic, {
+        partitionId: 1n,
+        messageGroupId: 'account-42',
+      } as never),
+    ).toThrow(/TOPIC_MESSAGE_GROUP_CONFLICT/);
+    expect(client.createWriter).not.toHaveBeenCalled();
+  });
+
+  it('rejects a JS-provided partitionId in publish and publishMany', () => {
+    const topics = new YdbTopics({} as Driver);
+    expect(() =>
+      topics.publish(topic, { id: '1' }, { partitionId: 1n } as never),
+    ).toThrow('partitionId is not supported');
+    expect(() =>
+      topics.publishMany(topic, [{ value: { id: '1' } }], {
+        partitionId: 1n,
+      } as never),
+    ).toThrow('partitionId is not supported');
+    expect(client.createWriter).not.toHaveBeenCalled();
   });
 });

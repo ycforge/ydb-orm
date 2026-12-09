@@ -2283,14 +2283,18 @@ await topics.publishMany(
 ```
 
 Staged-публикация (`{ trx }` или ambient-транзакция) передаёт группу в
-транзакционный writer, поэтому порядок сохраняется и при commit вместе с
-транзакцией.
+транзакционный writer. Порядок по-прежнему держится в пределах одного writer'а
+или одного вызова `publishMany`: каждый одиночный `publish` со `{ trx }` создаёт
+свой tx-writer и упорядочивает только собственное сообщение.
 
 Валидация выполняется до создания SDK-ресурса: непустая строка не длиннее 2048
 символов, без управляющих символов (`U+0000–U+001F`, `U+007F`). Иначе —
 `TopicMessageGroupError` с кодом `TOPIC_MESSAGE_GROUP_INVALID`. В `topics.raw`
 `messageGroupId` и `partitionId` взаимоисключающие: `TOPIC_MESSAGE_GROUP_CONFLICT`
-вместо «сырой» ошибки SDK.
+вместо «сырой» ошибки SDK. Высокоуровневый API не таргетирует партиции:
+`partitionId` в опциях `publish`/`publishMany`/`writer` отклоняется
+(`TOPIC_MESSAGE_GROUP_CONFLICT` вместе с группой, `TOPIC_MESSAGE_GROUP_INVALID`
+отдельно), а не отбрасывается молча.
 
 #### producer и seqNo
 
