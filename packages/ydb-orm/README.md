@@ -4,7 +4,7 @@
 [![NPM](https://img.shields.io/npm/l/@ycforge/ydb-orm)](./LICENSE)
 [![GitHub issues](https://img.shields.io/github/issues/ycforge/ydb-orm)](https://github.com/ycforge/ydb-orm/issues)
 
-TypeORM-like ORM для [YDB (Yandex Database)](https://ydb.tech/) на TypeScript: Active Record, relations, шифрование полей с blind index, schema sync, транзакции и миграции. **Ядро пакета каркасно-нейтральное** — работает без NestJS; интеграция с NestJS вынесена в отдельный пакет [`@ycforge/ydb-orm-nestjs`](https://www.npmjs.com/package/@ycforge/ydb-orm-nestjs).
+TypeORM-like ORM для [YDB (Yandex Database)](https://ydb.tech/) на TypeScript: Active Record, relations, шифрование полей с blind index, schema sync, транзакции, топики YDB и миграции. **Ядро пакета каркасно-нейтральное** — работает без NestJS; интеграция с NestJS вынесена в отдельный пакет [`@ycforge/ydb-orm-nestjs`](https://www.npmjs.com/package/@ycforge/ydb-orm-nestjs).
 
 Принципы: удобство, минимализм (по памяти и CPU) и функционал.
 
@@ -1836,9 +1836,11 @@ await executor.transaction().execute(async (trx) => {
   Обёртки executor'а (логирование, retry-политика) и вложенные вызовы с
   `reuse: true` видят ту же нативную транзакцию.
 - YQL `INSERT INTO topic` **не** заменяет транзакционный writer.
-- Альтернатива: `YdbTopics` из самой ORM уже умеет транзакционные
-  reader/writer через `{ trx }` — `getNativeTransaction` нужен, когда
-  приложение работает с `@ydbjs/topic` напрямую.
+- Альтернатива без прямого SDK: `topics.publish(..., { trx })` выполняет
+  staged-публикацию, `topics.consumeTransactional(...)` читает и обрабатывает
+  в одной транзакции, а `topics.raw` даёт транзакционные reader/writer через
+  `{ trx }`. `getNativeTransaction` нужен, когда приложение работает с
+  `@ydbjs/topic` напрямую.
 
 ### Standalone
 
@@ -2126,6 +2128,592 @@ const result = await runWithRetry(
 ```
 
 Не вкладывайте `runWithRetry()` внутрь уже покрытых политикой executor'а/`runInTransaction()` — это то самое перемножение, которое встроенные интеграции исключают. Точка расширения для нестандартных обёрток ошибок — `shouldRetry(error)`; утилиты `classifyYdbError()` / `isTransientYdbError()` доступны отдельно.
+
+## Топики YDB
+
+`YdbTopics` работает с **уже существующими** топиками и consumers: создание,
+настройка и удаление этих объектов в API не входят. Заведите их заранее,
+например через ydb CLI:
+
+```bash
+ydb -e grpc://localhost:2136/local topic create /local/news \
+  --consumers name=search-indexer
+```
+
+Версии SDK-пакетов `@ydbjs/*` синхронизированы с
+[`packages/ydb-orm/package.json`](package.json); Node.js ≥ 22.18.
+Транзакционные сценарии требуют сервер YDB, поддерживающий транзакционные
+Topics через Query Service и `UpdateOffsetsInTransaction`. Если поддержки
+нет, ошибка сервера передаётся вызывающему коду: подмены общей транзакции
+независимыми операциями нет.
+
+Уровни API:
+
+| Слой | Что даёт | Транзакции |
+| --- | --- | --- |
+| `defineTopic`, `publish`, `publishMany` | типизированные payload'ы (кодек + schema), producer ownership; с `{ trx }` или в ambient-транзакции — **staged**-публикация: commit фиксирует сообщение, rollback его отбрасывает | **да** — `{ trx }` или ambient |
+| `writer`, `consume` | долгоживущий writer с буфером/flush и plain consumer: цикл чтения, commit offset'ов, graceful shutdown | **нет** — plain-ресурс управляет своим жизненным циклом |
+| `consumeTransactional` | транзакционный consumer: батч читается транзакционным reader'ом, handler и коммит offset'ов живут в одной транзакции | **да** — по транзакции на доставку |
+| `topics.raw.*` | прямой SDK: `createWriter`/`createReader`, `commit`, транзакционные writer/reader через `{ trx }` | **да** |
+| `getNativeTransaction(trx)` | нативный объект транзакции `@ydbjs/query` для `createTxWriter`/`createTxReader` из `@ydbjs/topic` | **да** |
+
+Правило: **вне транзакции** — высокоуровневый типизированный API;
+**внутри транзакции** — `publish`/`publishMany` со `{ trx }` (staged),
+`consumeTransactional` для обработки сообщений и `topics.raw` (или нативный
+SDK), если нужен доступ к SDK-ресурсам напрямую. Только `writer()` и
+`consume()` сохраняют запрет на транзакцию: долгоживущий writer нельзя
+«присоединить» к чужому commit, а plain consumer сам управляет offset'ами.
+
+### Определение топика
+
+```ts
+import { defineTopic } from '@ycforge/ydb-orm';
+
+interface NewsEvent {
+  id: string;
+  title: string;
+}
+
+const newsTopic = defineTopic<NewsEvent>({
+  // Путь абсолютный: от корня базы, а не от текущего каталога.
+  path: `${dbPath}/news`,
+  // codec по умолчанию — jsonCodec; есть также textCodec() и bytesCodec().
+  // Любая синхронная Standard Schema (zod, valibot, arktype, ...):
+  // schema: NewsEventSchema,
+});
+```
+
+- `path` обязан начинаться с `/`, иначе `defineTopic` бросает ошибку.
+- `codec` отвечает за `Uint8Array` ↔ значение и за метадату `content-type`
+  (`application/json`, `text/plain; charset=utf-8`,
+  `application/octet-stream`).
+- `schema` валидирует значение **до** кодирования и **до** создания
+  SDK-ресурса. Асинхронная валидация не поддерживается
+  (`AsynchronousSchemaError`), ошибка валидации — `SchemaValidationError` с
+  `issues`.
+
+### Публикация
+
+Одна публикация — один одноразовый writer, который сам делает flush и close:
+
+```ts
+import { YdbTopics } from '@ycforge/ydb-orm';
+
+const topics = new YdbTopics(driver);
+
+const ack = await topics.publish(newsTopic, {
+  id: 'a1',
+  title: 'ORM поддерживает топики',
+});
+// { status: 'aggregate', acknowledged: 1, skipped: 0, indeterminate: 0 }
+```
+
+- `acknowledged` — сообщения, подтверждённые сервером (`written` или
+  `staged`); `skipped` — дедуплицированные YDB по `producer` + `seqNo`;
+  `indeterminate` — подтверждение не получено. Литеральный
+  `status: 'aggregate'` отличает агрегат от staged-результата.
+- Если есть `indeterminate`, `publish()` бросает `PublishAcknowledgementError`:
+  сообщение **могло** быть записано. Повтор автоматической публикации может
+  дать дубль; для replay-safe сценариев используйте `producer` + `seqNo`.
+- `producer` из конструктора `YdbTopics` — значение по умолчанию для
+  публикаций и writer'ов; `options.producer` его переопределяет. Один
+  producer на соединение принадлежит одному активному writer'у (см. «Writer:
+  буфер, flush и закрытие»).
+- Внутри транзакции `publish` становится staged-публикацией: см.
+  «Транзакции: таблица и топик одним commit».
+- Дополнительные метаданные и время создания:
+
+```ts
+await topics.publish(newsTopic, payload, {
+  metadata: { 'trace-id': requestId },
+  createdAt: new Date(),
+});
+```
+
+`content-type` подставляется из кодека, если не задан явно.
+
+Пакетная публикация:
+
+```ts
+const batchAck = await topics.publishMany(
+  newsTopic,
+  events.map((value) => ({ value })),
+);
+```
+
+`publishMany` принимает либо **все** записи с `seqNo` и
+`{ sequencing: 'manual' }`, либо **все** без `seqNo` (автоматическая
+последовательность). Смешивание — `MixedSequencingError`.
+
+**Пакет не атомарен вне транзакции.** Записи уходят в SDK по одной, а flush
+происходит при закрытии writer'а: если поздняя запись упала, ранее принятые
+могут быть опубликованы. Отклонённый batch не означает «ничего не записалось»,
+а повтор автоматического batch может дать дубли.
+
+#### producer и seqNo
+
+YDB дедуплицирует сообщения по паре `producer` + `seqNo`. Это же пара делает
+повторную публикацию replay-safe.
+
+Автонумерация работает корректно: SDK назначает реальный `seqNo` в момент
+отправки, а ORM сопоставляет подтверждения в порядке записи. Поэтому серия
+одноразовых `publish`/`publishMany` с одним и тем же `producer` больше не даёт
+ложный `indeterminate`, а результат несёт фактический `seqNo`. Прежнее
+поведение (предварительный `seqNo` и ложный `indeterminate`) было дефектом —
+исправлено в #301 (закрывает #296).
+
+Для **replay-safe / exactly-once** доставки по-прежнему задавайте явные
+`producer` + `seqNo`:
+
+- `publish(topic, value, { producer, seqNo })`;
+- `publishMany(topic, entries, { sequencing: 'manual' })` и `seqNo` в каждой
+  записи;
+- в транзакции `publishMany(..., { trx, sequencing: 'manual' })` возвращает
+  staged-результаты с явным `seqNo`; одиночный `publish` со `{ trx }` — всегда
+  auto-последовательность, поэтому staged-результат без `seqNo`.
+
+YDB дедуплицирует пару `producer` + `seqNo` в пределах retention: повтор с тем
+же `seqNo` вернёт `skipped`, а auto-последовательность при повторе может дать
+дубль.
+
+Для потока сообщений по-прежнему удобнее один долгоживущий `writer()` с этим
+producer: он держит буфер, делает flush по интервалу и не создаёт SDK-writer на
+каждое сообщение.
+
+### Writer: буфер, flush и закрытие
+
+Для потока сообщений держите один writer:
+
+```ts
+await using writer = topics.writer(newsTopic, {
+  producer: 'news-batcher',
+  maxBufferBytes: 1_048_576n,
+  flushIntervalMs: 1_000,
+});
+
+const { seqNo } = writer.write({ id: 'a2', title: 'Второе событие' });
+const flushAck = await writer.flush(); // aggregate; бросает на indeterminate
+```
+
+- `write()` синхронно валидирует и кодирует значение, возвращает ticket с
+  `seqNo`. Ошибка кодирования/валидации не создаёт SDK-writer.
+- `flush()` дожидается SDK и возвращает результат, очищая буфер; для
+  manual-режима — массив результатов, для auto — aggregate.
+- `writer.outstanding` — сколько результатов ещё не забрано `flush()`.
+- `maxBufferBytes` и `flushIntervalMs` передаются в SDK.
+- `close()` делает flush и закрывает writer; `[Symbol.asyncDispose]` вызывает
+  `close()`, поэтому работает `await using`.
+- `drain()` делает flush, но **не забирает** результаты — их увидит
+  собственный `flush()` публикации. Так shutdown не отнимает результат у
+  незавершённой операции.
+- `abort()` уничтожает writer без flush и сразу освобождает producer.
+- Один `producer` на соединение может принадлежать только одному активному
+  writer'у: второй получит `ProducerOwnershipError`. Для параллельных потоков
+  используйте разные producer ID.
+
+### Consumer
+
+```ts
+const handle = topics.consume(
+  newsTopic,
+  {
+    consumer: 'search-indexer',
+    batchSize: 100,
+    waitMs: 1_000,
+    onInvalidMessage: 'skip',
+    onError: (failure) => logger.error({ failure }, 'topic consumer failed'),
+    readerOptions: { from: new Date(Date.now() - 60_000) },
+  },
+  async (batch, ctx) => {
+    for (const message of batch) {
+      await indexMessage(message.value, message.messageId);
+    }
+  },
+);
+
+await handle.started;
+// ...
+await handle.stop({ mode: 'drain' });
+```
+
+Сообщение (`YdbConsumedMessage`) содержит `value` (результат codec + schema),
+`topicPath`, `partitionId`, `offset`, `producer`, `seqNo`, `createdAt`,
+`metadata` и стабильный `messageId` вида
+`${topicPath}:${partitionId}:${offset}`.
+
+- **Commit — после handler'а.** Сначала вызывается handler для всей порции,
+  затем `reader.commit(batch)`. Это at-least-once: падение между handler'ом и
+  commit'ом приведёт к повторной доставке.
+- **Дедупликация — только внутри порции** по `partitionId:offset`. Между
+  порциями и перезапусками дедупликации нет; для идемпотентной обработки
+  используйте `messageId`/`producer`+`seqNo` в своей таблице.
+- `batchSize` (по умолчанию `1`, целое ≥ 1) и `waitMs` (по умолчанию `1000`,
+  от `0` до `300_000`) ограничивают одно чтение; некорректные значения —
+  `RangeError` до создания reader'а.
+- `onInvalidMessage: 'throw'` (по умолчанию) валит consumer на битом
+  сообщении; `'skip'` пропускает его, но offset всё равно коммитится вместе с
+  порцией.
+- `readerOptions.from` задаёт стартовую позицию; если у consumer'а уже есть
+  сохранённый offset, чтение продолжается с него. `maxLag` и `partitionIds`
+  передаются в SDK.
+- `onError` получает `YdbConsumerFailure` с `phase` (`read`, `decode`,
+  `validate`, `handler`, `offset-staging`, `commit`, `cleanup`), `attempt` и,
+  для ошибки commit, `commitCertainty`/`offsets`. Без `onError` сбой виден
+  только в `handle.stats.lastFailure`, а `handle.done` реджектится.
+- `handle.stats` — `state`, `batches`, `messages`, `deduplicated`, `skipped`,
+  `failures`, `lastSuccessAt`, `lastFailure`.
+- `stop({ mode })`: `'drain'` (по умолчанию) ждёт текущую порцию, `'abort'`
+  отменяет чтение сигналом, если handler не занят. `timeoutMs` по умолчанию
+  `30_000`; по таймауту `stop()` реджектится, а повторный вызов может
+  завершить остановку позже. **Не вызывайте `stop()` из handler'а и не ждите
+  его там** — получите дедлок: handler должен вернуться, чтобы loop дошёл до
+  commit.
+- **Backpressure.** В одном handle одновременно выполняется только один
+  handler: следующая порция не читается, пока текущая не обработана и не
+  закоммичена. Медленный handler = медленное чтение; увеличивайте
+  `batchSize`, распараллеливайте по partitions/процессам, но не запускайте
+  несколько handler'ов на один reader.
+
+#### Offset'ы и watermark
+
+- Commit offset'а — **водяной знак по партиции**: коммит offset'а N
+  подтверждает все offset'ы ≤ N этой партиции. Покоммитного ack по отдельному
+  сообщению нет, поэтому «закоммитить только это сообщение» из середины
+  партиции нельзя.
+- Партиции независимы: коммит одной не двигает offset'ы другой.
+- `partialFailure: 'per-partition'` (только для batch-handler'ов) —
+  единственная честная частичная форма: сбой коммита одной партиции не
+  терминален для остальных, а упавшая партиция будет доставлена повторно
+  (at-least-once). Внутри одной партиции частичного подтверждения не
+  существует.
+- `onIdle` вызывается один раз на каждое пустое окно чтения. Это наблюдатель,
+  а не триггер commit'а.
+
+### Транзакционный consumer (`consumeTransactional`)
+
+`topics.consumeTransactional(topic, options, handler)` обрабатывает каждую
+доставку в собственной транзакции: батч читается транзакционным reader'ом,
+handler выполняется в той же транзакции, а commit транзакции продвигает
+offset'ы. Падение handler'а или commit'а откатывает и строки таблицы, и
+продвижение offset'ов.
+
+```ts
+const handle = topics.consumeTransactional(
+  newsTopic,
+  {
+    consumer: 'search-indexer',
+    transactions, // YdbTransactionManager того же соединения
+    batchSize: 10,
+    timeout: 5_000,
+  },
+  async (messages, ctx) => {
+    for (const message of messages) {
+      await SearchIndexEntity.save(
+        { id: message.messageId, title: message.value.title },
+        { trx: ctx.trx },
+      );
+    }
+  },
+);
+
+await handle.stop({ mode: 'drain' });
+```
+
+- `transactions` обязателен: менеджер транзакций **того же** соединения.
+- `batchSize` — по умолчанию `1`, максимум `100`: размер и время транзакции
+  в YDB ограничены, это не throughput-режим (для пропускной способности —
+  plain consumer или несколько consumer'ов на разные партиции).
+- `waitMs` обязан быть `0`: чтение внутри транзакции удерживает сессию. Пауза
+  после пустого окна задаётся `transactionalIdleBackoffMs` (по умолчанию
+  `250` мс).
+- `timeout` — дедлайн одной попытки, по умолчанию `5000` мс.
+- `retry` — ORM-политика повторов (по умолчанию `{ maxAttempts: 3 }`),
+  `idempotent` — по умолчанию `true` (SDK может повторить тело транзакции).
+  Повтор **перечитывает батч заново** и повторно вызывает handler, поэтому
+  handler должен быть идемпотентным.
+- `onError`/`onIdle`, `onInvalidMessage` и `readerOptions` — как у plain
+  consumer. `partialFailure` не поддерживается: у транзакции единственная
+  точка commit'а.
+- `stop({ mode, timeoutMs })` — тот же контракт, что у plain consumer
+  (по умолчанию `'drain'`, `timeoutMs` `30_000`).
+- Запускать consumer нужно **вне** транзакции: он открывает собственную
+  транзакцию на каждую доставку, и запуск внутри активной транзакции —
+  ошибка.
+- `ctx` в handler'е содержит `trx`: передавайте его во все операции
+  репозитория (`{ trx: ctx.trx }`), иначе запись выйдет из транзакции.
+
+### Декларативные consumer'ы в NestJS
+
+В приложении на NestJS consumer'ы объявляются декларативно — это отдельный
+пакет [`@ycforge/ydb-orm-nestjs`](https://www.npmjs.com/package/@ycforge/ydb-orm-nestjs):
+
+```ts
+@Injectable()
+@YdbTopicConsumer(newsTopic, { consumer: 'search-indexer' })
+export class NewsConsumer {
+  @OnTopicMessage(newsTopic)
+  async onMessage(message: YdbConsumedMessage<NewsEvent>): Promise<void> {
+    await indexMessage(message.value, message.messageId);
+  }
+}
+
+@Module({
+  imports: [YdbTopicsModule.forFeature([NewsConsumer])],
+  providers: [NewsConsumer],
+})
+export class TopicsModule {}
+```
+
+- `YdbTopicsModule.forFeature([...])` регистрирует consumer'ов: они стартуют
+  на bootstrap и drain'ятся на shutdown раньше закрытия `YdbTopics`/`Driver`.
+  Класс обязан быть провайдером своего модуля.
+- `@OnTopicMessage(topic)` — одиночная доставка (`batchSize: 1`),
+  `@OnTopicBatch(topic, { batchSize, waitMs })` — батч. `@InjectTopics()` даёт
+  `YdbTopics` конфигурации; `YdbTopicConsumerHost` — аналог `WorkerHost`.
+- `transactional: true` в `@YdbTopicConsumer` включает транзакционный
+  consumer: handler получает `ctx.trx`, commit фиксирует и offset. Ограничения
+  те же, что у `consumeTransactional`: `batchSize ≤ 100`, `waitMs: 0`,
+  без `partialFailure`.
+- **Осторожно с «одно сообщение — одна транзакция»:** `@OnTopicMessage` всегда
+  читает по одному сообщению, поэтому каждая доставка — отдельная транзакция
+  (больше накладных расходов, но меньше объём отката). Для батча в одной
+  транзакции используйте `@OnTopicBatch` с `batchSize ≤ 100`.
+- Полный справочник (события, dead letter, ручной escape hatch, семантика
+  ошибок) — в
+  [README пакета NestJS](../ydb-orm-nestjs/README.md#topics-consumers).
+
+### Транзакции: таблица и топик одним commit
+
+Высокоуровневый `publish`/`publishMany` принимает `{ trx }` и выполняет
+**staged**-публикацию: сообщение уходит в транзакционный SDK-writer и
+фиксируется вместе с транзакцией. Commit публикует сообщение, rollback его
+отбрасывает.
+
+```ts
+await txManager.runInTransaction(
+  async (trx) => {
+    const row = new NewsEntity();
+    row.title = 'Новость и событие атомарно';
+    await NewsEntity.save(row, { trx });
+
+    const staged = await topics.publish(
+      newsTopic,
+      { id: row.uuid, title: row.title },
+      { trx },
+    );
+    // { status: 'staged' } — сообщение зафиксирует commit транзакции.
+    console.log(staged);
+  },
+  { idempotent: false },
+);
+```
+
+Результат без явных опций — union: `publish` может присоединиться к
+ambient-транзакции и вернуть `YdbPublishAggregate | YdbStagedPublishResult`
+(сужайте по литеральному `status`: `'aggregate'` или `'staged'`). Для
+`publishMany` — `YdbPublishAggregate | readonly YdbStagedPublishResult[]`,
+различайте через `Array.isArray`. Явный `{ trx }` даёт
+`YdbStagedPublishResult` (для `publishMany` — массив staged-результатов).
+
+Пакетная staged-публикация поддерживает manual-последовательность:
+
+```ts
+await topics.publishMany(
+  newsTopic,
+  events.map((event) => ({ value: event, seqNo: event.version })),
+  { trx, sequencing: 'manual' },
+);
+```
+
+Staged-пакет уходит в одну транзакцию: commit фиксирует все его сообщения,
+rollback отбрасывает все — частичной публикации batch'а нет.
+
+Если callback бросит исключение, откатятся **и строка таблицы, и сообщение**;
+входные offset'ы транзакционного reader'а тоже не продвинутся. После ошибки
+commit результат может быть неизвестен — не повторяйте внешние эффекты
+вслепую.
+
+Правила привязки:
+
+- `trx` должен быть получен из `YdbTransactionManager` над `createExecutor()`
+  **того же** `Driver`. Чужой драйвер, завершённая или неподдерживаемая
+  транзакция отклоняются до создания ресурса.
+- Поддерживается только `serializableReadWrite`. Другие уровни изоляции —
+  ошибка.
+- Внутри активной не-ambient транзакции ресурс **без** `{ trx }` бросает
+  ошибку: иначе writer опубликовал бы сообщение даже при rollback таблиц.
+  Явный `{ trx }` разрешён; смешивание с другой активной транзакцией того же
+  драйвера отвергается.
+- С `transactions.ambient` (или `{ ambient: true }` у вызова) `{ trx }` можно
+  не передавать — ресурс присоединится к активной транзакции:
+
+```ts
+await txManager.runInTransaction(
+  async () => {
+    await NewsEntity.save(row); // ambient: без { trx }
+    // publish присоединяется к ambient-транзакции: результат staged.
+    await topics.publish(newsTopic, { id: row.uuid, title: row.title });
+  },
+  { ambient: true, idempotent: false },
+);
+```
+
+- Транзакционные reader/writer создавайте **заново в каждой попытке**
+  callback: при retry это новая транзакция, а ресурсы прошлой попытки уже
+  завершены. Кэшировать их между вызовами нельзя.
+- У транзакционного writer'а нет `close()`, у reader'а нет `commit()`: их
+  жизненным циклом управляет SDK. Раннее закрытие reader'а потеряло бы
+  накопленные offset'ы до commit.
+- Транзакционный reader учитывает **все сообщения каждой выданной порции**.
+  Обработайте порцию целиком или бросьте ошибку для rollback; «пропустить
+  половину порции и успешно закоммитить» нельзя.
+- Вложенные транзакции по умолчанию запрещены. `{ reuse: true }` возвращает
+  ту же транзакцию; топик-ресурсы должны использовать именно её.
+
+Если нужен доступ к самому SDK-ресурсу (например, собственный цикл чтения),
+используйте `topics.raw` с явным `{ trx }`:
+
+```ts
+await txManager.runInTransaction(
+  async (trx) => {
+    const writer = topics.raw.createWriter(
+      { topic: newsTopic.path, producer: 'news-writer' },
+      { trx },
+    );
+    writer.write(newsTopic.codec.encode({ id: 'a1', title: 'Событие' }));
+    // writer.close()/commit() не нужны: SDK сбросит буфер до commit,
+    // а транзакцией управляет ORM/SDK.
+  },
+  { idempotent: false },
+);
+```
+
+Транзакционное чтение: offset входа + таблица + выходной топик в одной
+транзакции:
+
+```ts
+await txManager.runInTransaction(
+  async (trx, signal) => {
+    const reader = topics.raw.createReader(
+      { topic: newsTopic.path, consumer: 'processor' },
+      { trx },
+    );
+    const writer = topics.raw.createWriter(
+      { topic: processedTopic.path, producer: 'processor' },
+      { trx },
+    );
+
+    for await (const batch of reader.read({
+      limit: 10,
+      waitMs: 1_000,
+      signal,
+    })) {
+      for (const message of batch) {
+        await ProcessedEntity.save(
+          { id: message.messageId, payload: message.value },
+          { trx },
+        );
+        writer.write(processedTopic.codec.encode(message.value));
+      }
+    }
+  },
+  { idempotent: false, signal: AbortSignal.timeout(30_000) },
+);
+```
+
+Здесь commit общей транзакции фиксирует и строки таблицы, и выходные
+сообщения, и входные offset'ы. При rollback не сохраняется ничего.
+
+### Нативная транзакция SDK
+
+Если приложение уже работает с `@ydbjs/topic` напрямую, возьмите нативную
+транзакцию через `getNativeTransaction(trx)` и передайте её в
+`createTxWriter`/`createTxReader`:
+
+```ts
+import { topic as createTopicClient } from '@ydbjs/topic';
+import { getNativeTransaction } from '@ycforge/ydb-orm';
+
+const topicClient = createTopicClient(driver);
+
+await txManager.runInTransaction(async (trx) => {
+  await OrderEntity.save(order, { trx });
+
+  const writer = topicClient.createTxWriter(getNativeTransaction(trx), {
+    topic: `${dbPath}/orders`,
+    producer: 'order-service',
+  });
+  writer.write(new TextEncoder().encode(JSON.stringify(orderEvent)));
+});
+```
+
+`getNativeTransaction()` вне транзакции или после её завершения бросает
+понятную ошибку. Обёртки executor'а и `reuse: true` видят ту же нативную
+транзакцию. YQL `INSERT INTO topic` **не** заменяет транзакционный writer.
+
+### Outbox или общая транзакция?
+
+Если таблица и топик живут в одной YDB, общая транзакция заменяет outbox:
+не нужны отдельная таблица исходящих событий, поллер и дедупликация на
+доставке в топик. Это атомарность **изменений YDB**, а не «ровно один раз»
+для внешнего мира: HTTP-вызов, отправка письма или запись во внешний индекс
+в транзакцию не входят и при откате не отменяются. Для внешних систем
+остаются outbox + воркер либо собственная идемпотентность.
+
+### Повторные попытки, ошибки и идемпотентность
+
+- `retry`/`idempotent` у `runInTransaction()` повторяют **весь callback**;
+  lifecycle hooks и запись в топик выполняются заново. Callback должен быть
+  replay-safe.
+- Для replay-safe публикации используйте стабильный `producer` и
+  manual-`seqNo`: YDB дедуплицирует сообщения по этой паре в пределах
+  retention. Автоматическая последовательность при повторе может дать дубль.
+- `PublishAcknowledgementError` означает «судьба сообщения неизвестна».
+  Проверяйте `aggregate`/`results` и повторяйте только идемпотентно.
+- Plain consumer — at-least-once. Падение handler'а или commit'а приводит к
+  повторной доставке; дедупликация в памяти помогает только в пределах одной
+  порции.
+- `consumeTransactional` тоже at-least-once: повтор транзакции перечитывает
+  батч и повторно вызывает handler, а сбой commit'а может доставить батч
+  заново. Handler обязан быть идемпотентным (ключ — `messageId`).
+
+### Shutdown, retention и безопасность
+
+- Порядок остановки: завершить активные транзакции → остановить consumer'ы →
+  drain/close writer'ов → закрыть `YdbTopics` → закрыть `Driver`.
+  `topics.close()` делает это сам: consumer'ы останавливаются с отдельным
+  лимитом (не более 5 с), user-held writer'ы сначала `drain`, при истечении
+  `shutdownTimeoutMs` (по умолчанию `30_000`, максимум `2^31 - 1`) —
+  `abort()` с предупреждением и числом невыданных результатов. Writer'ы
+  одноразовых `publish`/`publishMany` прерываются, чтобы не отнимать
+  результат у незавершённой публикации.
+- `close()` идемпотентен, ошибки закрытия собираются в `AggregateError`.
+  `YdbTopics` **не закрывает** переданный `Driver` — это делает владелец.
+- `messageId`, `producer`, `seqNo` и `metadata` — не секреты, но и не место
+  для паролей: содержимое топика хранится в YDB и доступно всем, у кого есть
+  права на чтение. Шифрование полей ORM на топики не распространяется;
+  шифруйте payload на уровне приложения, если это нужно.
+- Retention и квоты задаются на топике; consumer offset хранится YDB для
+  конкретного consumer'а. Пересоздание consumer'а сбрасывает позицию.
+  Порядок гарантируется внутри partition, не между partitions.
+- Топики и consumers создаются вне ORM (CLI/API/IaC) и требуют прав YDB.
+  Для локального одноузлового YDB может понадобиться
+  `YDB_DISABLE_DISCOVERY=1` (см. примеры).
+
+Готовый сценарий — [`examples/12-topics`](examples/12-topics/main.ts):
+типизированные publish/consume, staged-публикация таблицы и события в одной
+транзакции и проверка rollback.
+
+Интеграционные тесты топиков на подготовленной YDB:
+
+```bash
+YDB_ENDPOINT=grpc://localhost:2136/local YDB_AUTH_TYPE=anonymous \
+  YDB_DISABLE_DISCOVERY=1 \
+  yarn test:e2e --runInBand --runTestsByPath test/e2e/topics.e2e.spec.ts
+```
+
+Тесты создают временные топики, consumer'ов и таблицу и удаляют их; нужна
+тестовая БД и учётная запись с соответствующими правами.
 
 ## Кеширование запросов
 
@@ -2604,183 +3192,6 @@ yarn format            # prettier --write
 
 - Версия `@bufbuild/protobuf` запинена на `2.12.0`: на `^` ломается типизация `anyUnpack` из-за расхождения branded-типов с `@ydbjs/*`.
 - Запросы к YDB параметризованы (`query.parameter(...)`) — значения никогда не конкатенируются в SQL.
-
-## Топики YDB
-
-`YdbTopics` работает с **существующими** топиками и consumers. Создание,
-настройка и удаление этих объектов в API не входят. Используется
-`@ydbjs/topic` 6.1.4 вместе с `@ydbjs/core` 6.3.1 и `@ydbjs/query` 6.3.0;
-Node.js ≥ 22.18. Интеграционные сценарии проверены на YDB 26.2.1.14
-(`ydbplatform/local-ydb`, digest `sha256:9e46fd45875551a75bcf34d0bb9ca0baa1d8763a4ccf2070af45f4467c4b7402`). Сервер должен поддерживать транзакции Topics через Query
-Service и `UpdateOffsetsInTransaction`; доступность зависит от версии и
-конфигурации YDB. При отсутствии поддержки ошибка сервера передаётся вызывающему
-коду: замены общей транзакции независимыми операциями нет.
-
-```ts
-import {
-  YdbTopics,
-  YdbTransactionManager,
-  createDriver,
-  createExecutor,
-} from '@ycforge/ydb-orm';
-
-const driver = await createDriver(options); // endpoint + auth или credentialsProvider
-const executor = createExecutor(driver, options);
-const topics = new YdbTopics(driver);
-const transactions = new YdbTransactionManager(executor);
-
-try {
-  // Вне транзакции: явная отправка и фиксация прочитанного offset.
-  const writer = topics.raw.createWriter({
-    topic: '/local/news',
-    producer: 'publisher-1',
-  });
-  writer.write(new TextEncoder().encode('NewsPublished'));
-  await writer.flush();
-  if ('close' in writer) await writer.close();
-
-  const reader = topics.raw.createReader({
-    topic: '/local/news',
-    consumer: 'search-indexer',
-  });
-  for await (const batch of reader.read({ limit: 10, waitMs: 1000 })) {
-    for (const message of batch) await processMessage(message.payload);
-    if ('commit' in reader) await reader.commit(batch);
-  }
-  if ('close' in reader) await reader.close();
-
-  // Таблица + событие: единый commit или rollback.
-  await transactions.runInTransaction(
-    async (trx) => {
-      await NewsEntity.save(news, { trx });
-      const writer = topics.raw.createWriter(
-        { topic: '/local/news', producer: 'publisher-1' },
-        { trx },
-      );
-      writer.write(
-        new TextEncoder().encode(
-          JSON.stringify({ type: 'NewsPublished', id: news.uuid }),
-        ),
-      );
-      // Перед commit SDK дождётся flush; вручную закрывать этот writer нельзя.
-    },
-    { idempotent: false },
-  );
-
-  // Входной offset + таблица + выходной топик: единая транзакция.
-  await transactions.runInTransaction(
-    async (trx, signal) => {
-      const reader = topics.raw.createReader(
-        { topic: '/local/news', consumer: 'processor' },
-        { trx },
-      );
-      const writer = topics.raw.createWriter({
-        topic: '/local/processed',
-        producer: 'processor-1',
-      });
-      for await (const batch of reader.read({
-        limit: 10,
-        waitMs: 1000,
-        signal,
-      })) {
-        for (const message of batch) {
-          await processInDatabase(message, trx);
-          writer.write(message.payload);
-        }
-      }
-    },
-    { ambient: true, idempotent: false, signal: AbortSignal.timeout(30_000) },
-  );
-} finally {
-  await topics.close(); // также доступен await using
-  driver.close();
-}
-```
-
-`topics.raw.createReader`/`topics.raw.createWriter` принимают вторым аргументом `{ trx }`. Без него
-они присоединяются к активной ambient-транзакции, если она включена. Внутри
-активной транзакции без ambient создание ресурса без `{ trx }` — ошибка:
-ресурс не может тихо выйти из транзакции (writer опубликовал бы сообщение
-даже при rollback таблиц). Явный `{ trx }` в не-ambient транзакции разрешён:
-ресурс привязывается к переданной транзакции (смешивание с другой активной
-транзакцией отвергается). Вне транзакции ресурс создаётся обычным
-(нетранзакционным). `trx` должен быть получен через `YdbTransactionManager`
-над `createExecutor()` с тем же Driver. Поддерживается только
-`serializableReadWrite`. Чужие, завершённые и неподдерживаемые транзакции
-отклоняются до создания ресурса. Привязка сохраняется через логирование и retry
-обёртки ORM.
-
-У обычного reader есть `commit(batch)`; он фиксирует позицию независимо от
-транзакций таблиц. У транзакционного reader метода `commit` нет: **все сообщения
-в каждой выданной порции** учитываются SDK перед commit общей транзакции.
-Обработайте всю порцию или бросьте ошибку для rollback; нельзя пропустить часть
-порции и успешно завершить callback. Размер порций и ожидание ограничивайте через
-`read({ limit, waitMs, signal })`. Транзакционные reader/writer создавайте заново
-в каждой попытке callback; их закрытием управляют хуки SDK. Методы ручного
-закрытия у транзакционных фасадов намеренно отсутствуют: раннее закрытие reader
-удалило бы накопленные offset до commit.
-
-### Высокоуровневый API
-
-Поверх `topics.raw.*` доступен типизированный слой: `defineTopic` (кодек и
-schema), `publish`/`publishMany`, `writer` (собственный буфер, `flush`,
-`abort`) и `consume` (plain consumer: дедупликация в пределах батча, commit,
-`stop`). Он работает вне транзакций; `topics.raw.*` остаётся SDK escape hatch
-для транзакционных сценариев, а `getNativeTransaction(trx)` — доступ к нативной
-транзакции SDK, например для совместной записи в таблицу и топик.
-
-При `topics.close()` потребители останавливаются отдельным ограничением (не
-более 5 с), user-held writer'ы сначала сливаются (`drain`), а при истечении
-`shutdownTimeoutMs` (по умолчанию 30 000, максимум `2^31 - 1`) прерываются
-через `abort()` с предупреждением и числом невыданных результатов. Writer'ы
-одноразовых `publish`/`publishMany` при shutdown прерываются, чтобы не
-отнимать результат у незавершённой публикации. `writer.abort()` освобождает
-producer сразу, не дожидаясь flush.
-
-При rollback изменения таблиц, выходные сообщения и продвижение входного offset
-не сохраняются. После ошибки commit результат может быть неизвестен вызывающему
-коду: не повторяйте внешние эффекты вслепую. Опции `retry`/`idempotent` менеджера
-могут приводить к повторному выполнению **всего callback**. Обеспечьте его
-идемпотентность и используйте стабильные producer IDs согласно модели
-дедупликации YDB. Отправка email и изменения внешнего поискового индекса не
-участвуют в атомарности YDB; для них нужны собственные меры против дублей.
-
-В NestJS `YdbTopics` предоставляется `YdbCoreModule` автоматически:
-
-```ts
-import { Inject, Injectable } from '@nestjs/common';
-import { getTopicsToken } from '@ycforge/ydb-orm-nestjs';
-import { YdbTopics } from '@ycforge/ydb-orm';
-
-@Injectable()
-class NewsService {
-  constructor(
-    private readonly topics: YdbTopics,
-    @Inject(getTopicsToken('reporting'))
-    private readonly reportingTopics: YdbTopics,
-  ) {}
-}
-```
-
-`getTopicsToken()` возвращает токен конфигурации по имени (по умолчанию
-`default`). При shutdown модуль закрывает обычные reader/writer до драйвера.
-При самостоятельной работе закрывайте отдельные ресурсы после использования
-или весь `YdbTopics` в `finally`; `close()` идемпотентен. Активные транзакции
-следует завершить до shutdown. `YdbTopics` не закрывает переданный Driver.
-
-Запуск интеграционных тестов топиков на подготовленной YDB:
-
-```bash
-YDB_ENDPOINT=grpc://localhost:2136/local YDB_AUTH_TYPE=anonymous \
-  YDB_DISABLE_DISCOVERY=1 \
-  yarn test:e2e --runInBand --runTestsByPath test/e2e/topics.e2e.spec.ts
-```
-
-Для локального одноузлового YDB discovery может вернуть недоступный извне адрес;
-`YDB_DISABLE_DISCOVERY=1` заставляет SDK подключаться напрямую к endpoint.
-
-Тесты создают уникальные временные топики, consumer и таблицу, а затем удаляют
-их. Используйте тестовую БД и учётную запись с соответствующими правами.
 
 ## Привязка шифрования к записи
 
