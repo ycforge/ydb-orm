@@ -155,8 +155,9 @@ YdbCoreModule.forRootAsync({
   Legacy-провайдеров, `readFallback`, реестр) проверяются до создания драйвера;
   режим/tenant-binding/ID провайдеров каждой сущности — в
   `YdbOrmModule.forFeature([...])` до того, как репозиторий станет доступен.
-  Коллизии физических имён ловит schema builder (`sync`/`encryption:init`/
-  `migration:generate`).
+  Коллизии физических имён **в пределах одной конфигурации** ловит schema
+  builder (`sync`/`encryption:init`/`migration:generate`); межконфигурационные
+  совпадения job/audit-имён он не проверяет — задайте разные имена таблиц.
 - **Lifecycle.** При shutdown key cache затирается до закрытия owned driver;
   авто-планировщика job-ов нет.
 - **Именованные конфигурации.** У каждой свой менеджер, реестр и key cache;

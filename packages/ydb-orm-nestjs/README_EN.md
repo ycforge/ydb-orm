@@ -178,10 +178,15 @@ Validation happens in two phases:
   provider-ID subset. This runs after the driver exists but before the
   repository becomes usable; a failure rolls back the entity binding and
   triggers cleanup (runtime → driver).
-- **Physical name collisions** (`keysTable`/job/audit) are checked by the
+- **Physical name collisions within one configuration** are checked by the
   expected-schema builder — during `sync`, `encryption:init`,
-  `migration:generate` and `schema:verify`; a violation fails with
-  `ENCRYPTION_MODE_INVALID` naming both owners.
+  `migration:generate` and `schema:verify`. A `keysTable` collision between two
+  keyspaces fails with `ENCRYPTION_MODE_INVALID` naming both owners, while a
+  job/audit table matching an entity table names only the table. The check is
+  **not cross-configuration**: two named configurations sharing the default
+  `ydb_encryption_jobs`/`ydb_encryption_audit` are not rejected by the builder,
+  and `ensureTable` silently accepts the existing table — so configure distinct
+  names (see “Multiple configurations”).
 
 ### Injecting the manager
 
