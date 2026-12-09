@@ -113,23 +113,18 @@ for (const file of codeFiles(join(coreDir, 'src'), ['.ts', '.mts', '.cts'])) {
     }
   }
 }
-for (const file of [
-  ...codeFiles(join(coreDir, 'test'), ['.ts', '.mts', '.cts']),
-  ...codeFiles(join(coreDir, 'examples'), ['.ts', '.mts', '.cts']),
-]) {
+for (const file of codeFiles(join(coreDir, 'test'), ['.ts', '.mts', '.cts'])) {
   const source = readFileSync(file, 'utf8');
   for (const specifier of importSpecifiers(file, source)) {
     if (specifier.startsWith('@nestjs/')) {
-      fail(
-        `${relative(root, file)} must not import NestJS from core tests/examples`,
-      );
+      fail(`${relative(root, file)} must not import NestJS from core tests`);
     }
     if (
       specifier === '@ycforge/ydb-orm-nestjs' ||
       specifier.startsWith('@ycforge/ydb-orm-nestjs/')
     ) {
       fail(
-        `${relative(root, file)} must not import the Nest package from core tests/examples`,
+        `${relative(root, file)} must not import the Nest package from core tests`,
       );
     }
     if (
@@ -137,7 +132,33 @@ for (const file of [
       specifier.startsWith('@ycforge/orm-security-providers/')
     ) {
       fail(
-        `${relative(root, file)} must not import the security providers package from core tests/examples`,
+        `${relative(root, file)} must not import the security providers package from core tests`,
+      );
+    }
+  }
+}
+
+// Examples are documentation, not part of the published core: they may
+// demonstrate the separate provider package. Core sources and tests still must
+// not depend on it (checked above and in the src loop).
+for (const file of codeFiles(join(coreDir, 'examples'), [
+  '.ts',
+  '.mts',
+  '.cts',
+])) {
+  const source = readFileSync(file, 'utf8');
+  for (const specifier of importSpecifiers(file, source)) {
+    if (specifier.startsWith('@nestjs/')) {
+      fail(
+        `${relative(root, file)} must not import NestJS from core examples`,
+      );
+    }
+    if (
+      specifier === '@ycforge/ydb-orm-nestjs' ||
+      specifier.startsWith('@ycforge/ydb-orm-nestjs/')
+    ) {
+      fail(
+        `${relative(root, file)} must not import the Nest package from core examples`,
       );
     }
   }
