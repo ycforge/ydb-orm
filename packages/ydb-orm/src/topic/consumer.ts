@@ -29,6 +29,8 @@ export interface YdbConsumeOptions {
   signal?: AbortSignal;
   onInvalidMessage?: 'throw' | 'skip';
   onError?: (failure: YdbConsumerFailure) => void;
+  /** Called when a read window completes without data; observer errors are counted. */
+  onIdle?: () => void;
   readerOptions?: {
     from?: Date | number;
     maxLag?: number;
@@ -396,8 +398,17 @@ export function startPlainConsumer<T>(
             // normally when it produced nothing; restart it. Yield to the
             // macrotask queue first so an immediate empty completion cannot
             // starve the timers that run stop() and its timeout.
-            if (!yieldedData)
+            if (!yieldedData) {
+              if (options.onIdle) {
+                try {
+                  options.onIdle();
+                } catch {
+                  // An observer callback must never break the read loop.
+                  stats.observerErrors++;
+                }
+              }
               await new Promise<void>((resolve) => setImmediate(resolve));
+            }
             continue outer;
           }
           if (stopRequested || mergedSignal.aborted) break outer;

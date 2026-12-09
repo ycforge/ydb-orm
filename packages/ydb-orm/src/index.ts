@@ -764,6 +764,9 @@ export type {
   YdbWriteTicket,
   YdbWriterOptionsBase,
   YdbWriterOptionsPlain,
+  YdbStagedPublishResult,
+  SdkTxWriterFactory,
+  SdkTxWriterLike,
 } from './topic/publisher.js';
 
 // Topic errors.
@@ -775,7 +778,6 @@ export {
   ProducerOwnershipError,
   PublishAcknowledgementError,
   SchemaValidationError,
-  TransactionNotSupportedError,
 } from './topic/errors.js';
 
 // Plain consumer.

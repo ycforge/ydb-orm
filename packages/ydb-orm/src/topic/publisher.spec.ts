@@ -4,8 +4,11 @@ import { defineTopic } from './topic-definition.js';
 import {
   createPlainWriter,
   publishManyTopic,
+  publishManyTopicTrx,
   publishTopic,
+  publishTopicTrx,
   type PlainTopicWriter,
+  type SdkTxWriterFactory,
   type SdkWriterFactory,
 } from './publisher.js';
 import {
@@ -15,7 +18,6 @@ import {
   ProducerOwnershipError,
   SchemaValidationError,
   MixedSequencingError,
-  TransactionNotSupportedError,
 } from './errors.js';
 
 type AckStatus = 'skipped' | 'written' | 'writtenInTx';
@@ -55,6 +57,33 @@ function fakeFactory(status: AckStatus = 'written', autoAck = true) {
     ack: (seqNo: bigint, status: AckStatus = 'written') => ack(seqNo, status),
     isClosed: () => closed,
   };
+}
+
+function fakeTxFactory(returnSeqNo: boolean = true) {
+  const writes: Array<{
+    payload: Uint8Array;
+    extra?: {
+      seqNo?: bigint;
+      createdAt?: Date;
+      metadataItems?: Record<string, Uint8Array>;
+    };
+  }> = [];
+  const flushes: number[] = [];
+  let next = 0n;
+  const factory: SdkTxWriterFactory = () => ({
+    write(payload, extra) {
+      writes.push({ payload, extra });
+      const seqNo = extra?.seqNo ?? ++next;
+      // A real SDK reports a bigint; the no-seqNo writer models one that does
+      // not, so the staged result must omit the field.
+      return (returnSeqNo ? seqNo : undefined) as unknown as bigint;
+    },
+    flush() {
+      flushes.push(writes.length);
+      return Promise.resolve(undefined);
+    },
+  });
+  return { factory, writes, flushes };
 }
 
 const topic = defineTopic<{ id: string }>({ path: '/local/news' });
@@ -604,17 +633,87 @@ describe('publish and publishMany', () => {
     await writer.close();
   });
 
-  it('rejects trx explicitly in the plain plan', async () => {
-    const db = fakeFactory();
+  it('stages a single value in a transaction writer and flushes once', async () => {
+    const db = fakeTxFactory();
     await expect(
-      publishTopic(
+      publishTopicTrx(topic, db.factory, { id: '1' }),
+    ).resolves.toEqual({ seqNo: 1n, status: 'staged' });
+    expect(db.writes).toHaveLength(1);
+    expect(JSON.parse(new TextDecoder().decode(db.writes[0].payload))).toEqual({
+      id: '1',
+    });
+    expect(db.flushes).toEqual([1]);
+  });
+
+  it('omits seqNo when the transaction writer does not report one', async () => {
+    const db = fakeTxFactory(false);
+    await expect(
+      publishTopicTrx(topic, db.factory, { id: '1' }),
+    ).resolves.toEqual({ status: 'staged' });
+  });
+
+  it('stages a batch in order with one flush at the end', async () => {
+    const db = fakeTxFactory();
+    await expect(
+      publishManyTopicTrx(topic, db.factory, [
+        { value: { id: '1' } },
+        { value: { id: '2' } },
+      ]),
+    ).resolves.toEqual([
+      { seqNo: 1n, status: 'staged' },
+      { seqNo: 2n, status: 'staged' },
+    ]);
+    expect(db.flushes).toEqual([2]);
+  });
+
+  it('stages a manual batch and validates all-or-none sequencing', async () => {
+    const db = fakeTxFactory();
+    await expect(
+      publishManyTopicTrx(
         topic,
-        'default',
         db.factory,
-        { id: '1' },
-        { trx: {} as never },
+        [
+          { value: { id: '1' }, seqNo: 5n },
+          { value: { id: '2' }, seqNo: 6n },
+        ],
+        { sequencing: 'manual' },
       ),
-    ).rejects.toBeInstanceOf(TransactionNotSupportedError);
+    ).resolves.toEqual([
+      { seqNo: 5n, status: 'staged' },
+      { seqNo: 6n, status: 'staged' },
+    ]);
+    expect(db.writes.map((write) => write.extra?.seqNo)).toEqual([5n, 6n]);
+
+    await expect(
+      publishManyTopicTrx(
+        topic,
+        db.factory,
+        [{ value: { id: '1' } }, { value: { id: '2' }, seqNo: 2n }] as never,
+        {},
+      ),
+    ).rejects.toBeInstanceOf(MixedSequencingError);
+  });
+
+  it('returns an empty staged batch without creating a writer', async () => {
+    let factoryCalls = 0;
+    const factory: SdkTxWriterFactory = () => {
+      factoryCalls++;
+      return fakeTxFactory().factory({ topic: topic.path });
+    };
+    await expect(publishManyTopicTrx(topic, factory, [])).resolves.toEqual([]);
+    expect(factoryCalls).toBe(0);
+  });
+
+  it('validates a staged value before creating the transaction writer', async () => {
+    let factoryCalls = 0;
+    const factory: SdkTxWriterFactory = () => {
+      factoryCalls++;
+      return fakeTxFactory().factory({ topic: topic.path });
+    };
+    await expect(
+      publishTopicTrx(validatedTopic, factory, { id: 'bad' }),
+    ).rejects.toBeInstanceOf(SchemaValidationError);
+    expect(factoryCalls).toBe(0);
   });
 
   it('validates a publish value before creating the SDK writer', async () => {

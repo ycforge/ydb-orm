@@ -265,7 +265,7 @@ describe('YdbTopics: высокоуровневый фасад', () => {
     expect(handle.stats.state).toBe('stopped');
   });
 
-  it('отклоняет plain-операции до создания SDK-ресурсов в ambient-транзакции', async () => {
+  it('в ambient-транзакции publish становится staged, а writer/consume остаются под guard', async () => {
     const driver = {} as Driver;
     const trx = Object.assign(() => undefined, {
       sessionId: 'session',
@@ -283,13 +283,14 @@ describe('YdbTopics: высокоуровневый фасад', () => {
       ambient: true,
     });
 
-    await expect(
-      runWithTransactionContext(context, () =>
-        topics.publish(topic, { id: '4' }),
-      ),
-    ).rejects.toThrow('cannot run inside a transaction');
-
     await runWithTransactionContext(context, async () => {
+      await expect(topics.publish(topic, { id: '4' })).resolves.toEqual({
+        seqNo: 1n,
+        status: 'staged',
+      });
+      await expect(
+        topics.publishMany(topic, [{ value: { id: '5' } }]),
+      ).resolves.toEqual([{ seqNo: 1n, status: 'staged' }]);
       expect(() => topics.writer(topic)).toThrow(
         'cannot run inside a transaction',
       );
@@ -299,10 +300,44 @@ describe('YdbTopics: высокоуровневый фасад', () => {
       await Promise.resolve();
     });
 
+    expect(client.createTxWriter).toHaveBeenCalledTimes(2);
     expect(client.createWriter).not.toHaveBeenCalled();
-    expect(client.createTxWriter).not.toHaveBeenCalled();
     expect(client.createReader).not.toHaveBeenCalled();
     expect(client.createTxReader).not.toHaveBeenCalled();
+  });
+
+  it('в не-ambient транзакции publish требует явный { trx }', async () => {
+    const driver = {} as Driver;
+    const trx = Object.assign(() => undefined, {
+      sessionId: 'session',
+      transactionId: 'transaction',
+      onCommit: jest.fn(),
+      onRollback: jest.fn(),
+      onClose: jest.fn(),
+    }) as unknown as YdbExecutor & TX;
+    bindTopicTransaction(trx, trx, driver);
+    const topics = new YdbTopics(driver);
+    const context = createTransactionContext({
+      trx,
+      db: trx,
+      transactionId: Symbol(),
+      ambient: false,
+    });
+
+    await runWithTransactionContext(context, async () => {
+      // The facade resolves the transaction synchronously, so the plain-path
+      // guard throws before a promise is created.
+      expect(() => topics.publish(topic, { id: '4' })).toThrow(
+        'escape the active transaction',
+      );
+      await expect(
+        topics.publish(topic, { id: '5' }, { trx }),
+      ).resolves.toEqual({ seqNo: 1n, status: 'staged' });
+      await Promise.resolve();
+    });
+
+    expect(client.createWriter).not.toHaveBeenCalled();
+    expect(client.createTxWriter).toHaveBeenCalledTimes(1);
   });
 
   it('останавливает consumer до закрытия raw-ресурсов', async () => {

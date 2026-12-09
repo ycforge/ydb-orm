@@ -1,3 +1,4 @@
+import type { YdbExecutor } from '../core/interfaces.js';
 import type { YdbTopicDefinition } from './topic-definition.js';
 import { validateTopicValue } from './topic-definition.js';
 import { acquireProducer } from './producer-registry.js';
@@ -6,7 +7,6 @@ import {
   MissingSequenceNumberError,
   MixedSequencingError,
   PublishAcknowledgementError,
-  TransactionNotSupportedError,
 } from './errors.js';
 
 export type YdbSequencing = 'auto' | 'manual';
@@ -16,6 +16,16 @@ export type YdbPublishStatus =
 export interface YdbPublishResult {
   readonly seqNo: bigint;
   readonly status: YdbPublishStatus;
+}
+
+/**
+ * Result of a transactional (staged) publication: the message is committed
+ * with the transaction. `seqNo` is present only when the SDK transaction
+ * writer reports one.
+ */
+export interface YdbStagedPublishResult {
+  readonly seqNo?: bigint;
+  readonly status: 'staged';
 }
 export interface YdbPublishAggregate {
   readonly acknowledged: number;
@@ -59,6 +69,23 @@ export type SdkWriterFactory = (options: {
   flushIntervalMs?: number;
   onAck?: (seqNo: bigint, status?: AckStatus) => void;
 }) => SdkWriterLike;
+
+/** SDK transaction writer surface used for staged publishing. */
+export interface SdkTxWriterLike {
+  write(
+    payload: Uint8Array,
+    extra?: {
+      seqNo?: bigint;
+      createdAt?: Date;
+      metadataItems?: Record<string, Uint8Array>;
+    },
+  ): bigint;
+  flush(): Promise<bigint | undefined>;
+}
+export type SdkTxWriterFactory = (options: {
+  topic: string;
+  producer?: string;
+}) => SdkTxWriterLike;
 
 interface PublishEntry {
   seqNo: bigint;
@@ -393,7 +420,12 @@ export function createPlainWriter<T>(
 }
 
 export interface YdbPublishOptionsBase {
-  trx?: never;
+  /**
+   * Explicit transaction of the owning configuration. A publish running in an
+   * ambient transaction joins it without this option. A transactional publish
+   * is staged: the message is committed (or discarded) with the transaction.
+   */
+  trx?: YdbExecutor;
   producer?: string;
   metadata?: Record<string, Uint8Array | string>;
   createdAt?: Date;
@@ -409,10 +441,6 @@ export interface YdbManualEntry<T> {
   seqNo: bigint;
   metadata?: Record<string, Uint8Array | string>;
   createdAt?: Date;
-}
-
-function assertNoTrx(options: { trx?: unknown }): void {
-  if (options.trx !== undefined) throw new TransactionNotSupportedError();
 }
 
 // Array.isArray does not narrow a readonly array out of a union, so a
@@ -480,7 +508,6 @@ export async function publishTopic<T>(
   // Shutdown tracking hook: the writer is registered before the first write.
   onWriter?: (writer: PlainTopicWriter<T>) => void,
 ): Promise<YdbPublishResult | YdbPublishAggregate> {
-  assertNoTrx(options);
   const manual = options.seqNo !== undefined;
   // Validate and encode before the SDK writer exists: an invalid value must
   // not allocate (and then have to tear down) a writer.
@@ -518,7 +545,6 @@ export async function publishManyTopic<T>(
   // Shutdown tracking hook: the writer is registered before the first write.
   onWriter?: (writer: PlainTopicWriter<T>) => void,
 ): Promise<readonly YdbPublishResult[] | YdbPublishAggregate> {
-  assertNoTrx(options);
   const mode = options.sequencing ?? 'auto';
   if (entries.length === 0) {
     return mode === 'manual'
@@ -563,4 +589,92 @@ export async function publishManyTopic<T>(
       });
     }
   });
+}
+
+/** Maps the SDK writer return value to a staged result, omitting a missing seqNo. */
+function stagedResult(seqNo: unknown): YdbStagedPublishResult {
+  return typeof seqNo === 'bigint'
+    ? { seqNo, status: 'staged' }
+    : { status: 'staged' };
+}
+
+/**
+ * Stages a single message in an SDK transaction writer owned by the caller's
+ * transaction. The message is published only when the transaction commits.
+ *
+ * The value is validated and encoded before the SDK writer is created, so an
+ * invalid payload cannot allocate a transaction resource.
+ */
+export async function publishTopicTrx<T>(
+  topic: YdbTopicDefinition<T>,
+  factory: SdkTxWriterFactory,
+  value: T,
+  options: YdbPublishOptionsBase = {},
+): Promise<YdbStagedPublishResult> {
+  const prepared = prepareTopicWrite(topic, value, options.metadata);
+  const writer = factory({
+    topic: topic.path,
+    ...(options.producer ? { producer: options.producer } : {}),
+  });
+  const seqNo = writer.write(prepared.payload, {
+    ...(options.createdAt ? { createdAt: options.createdAt } : {}),
+    metadataItems: prepared.metadata,
+  });
+  await writer.flush();
+  return stagedResult(seqNo);
+}
+
+/**
+ * Stages a batch in one SDK transaction writer: entries are written in order,
+ * then flushed once, so the whole batch is committed (or discarded) with the
+ * transaction. Manual sequencing keeps the same all-or-none validation as the
+ * plain batch.
+ */
+export async function publishManyTopicTrx<T>(
+  topic: YdbTopicDefinition<T>,
+  factory: SdkTxWriterFactory,
+  entries: readonly (YdbAutoEntry<T> | YdbManualEntry<T>)[],
+  options: YdbPublishOptionsBase & { sequencing?: YdbSequencing } = {},
+): Promise<readonly YdbStagedPublishResult[]> {
+  const mode = options.sequencing ?? 'auto';
+  if (entries.length === 0) return [];
+  const allManual = entries.every((e) => e.seqNo !== undefined);
+  const allAuto = entries.every((e) => e.seqNo === undefined);
+  if (!allManual && !allAuto) {
+    throw new MixedSequencingError(
+      'publishMany requires either all or none of the entries to have seqNo.',
+    );
+  }
+  if ((mode === 'manual') !== allManual) {
+    throw new MixedSequencingError(
+      `Sequencing mode "${mode}" does not match the entries.`,
+    );
+  }
+  const prepared = entries.map((entry) => ({
+    write: prepareTopicWrite(topic, entry.value, {
+      ...(options.metadata ?? {}),
+      ...(entry.metadata ?? {}),
+    }),
+    ...(entry.seqNo !== undefined ? { seqNo: entry.seqNo } : {}),
+    ...((entry.createdAt ?? options.createdAt)
+      ? { createdAt: entry.createdAt ?? options.createdAt }
+      : {}),
+  }));
+  const writer = factory({
+    topic: topic.path,
+    ...(options.producer ? { producer: options.producer } : {}),
+  });
+  const results = prepared.map((entry) =>
+    stagedResult(
+      writer.write(entry.write.payload, {
+        ...(entry.seqNo !== undefined ? { seqNo: entry.seqNo } : {}),
+        ...(entry.createdAt !== undefined
+          ? { createdAt: entry.createdAt }
+          : {}),
+        metadataItems: entry.write.metadata,
+      }),
+    ),
+  );
+  await writer.flush();
+  return results;
 }

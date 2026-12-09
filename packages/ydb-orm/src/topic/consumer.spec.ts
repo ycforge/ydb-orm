@@ -850,6 +850,26 @@ describe('plain consumer', () => {
     ).not.toThrow();
   });
 
+  it('calls onIdle for every empty window and counts observer errors', async () => {
+    const db = fruitlessReader(3);
+    const onIdle = jest.fn(() => {
+      throw new Error('observer boom');
+    });
+    const handle = startPlainConsumer(
+      { reader: db.reader, connectionName: 'default' },
+      topic,
+      { consumer: 'c', onIdle },
+      () => Promise.resolve(),
+    );
+    await db.stalled;
+    expect(onIdle.mock.calls.length).toBeGreaterThanOrEqual(3);
+    // A throwing observer callback never breaks the loop and is observable.
+    expect(handle.stats.observerErrors).toBeGreaterThanOrEqual(3);
+    await handle.stop({ mode: 'abort' });
+    await handle.done;
+    expect(handle.stats.state).toBe('stopped');
+  });
+
   it('yields to the macrotask queue before restarting a fruitless read', async () => {
     const db = fruitlessReader(3);
     const setImmediateSpy = jest.spyOn(globalThis, 'setImmediate');
