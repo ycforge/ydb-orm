@@ -1,6 +1,6 @@
 {
   "name": "@ycforge/ydb-orm",
-  "version": "2.0.0",
+  "version": "2.0.0-rc.2",
   "description": "TypeORM-like ORM for YDB (Yandex Database): Active Record, relations, field encryption, schema sync, transactions, migrations and CLI. NestJS integration is available separately as @ycforge/ydb-orm-nestjs.",
   "keywords": [
     "ydb",
