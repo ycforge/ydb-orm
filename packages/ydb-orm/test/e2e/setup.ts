@@ -4,11 +4,11 @@ import * as path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { Driver } from '@ydbjs/core';
-import { query } from '@ydbjs/query';
 import { CredentialsProvider } from '@ydbjs/auth';
 import { createAuth, authKeyFromFile, YDB_AUTH_USAGE } from '@ycforge/auth';
 import { createYdbCredentialsProvider } from '@ycforge/auth/ydb';
 import type { YdbExecutor } from '../../src/core/interfaces.js';
+import { createExecutor } from '../../src/core/driver.js';
 import { TestOnlyEncryptionProvider } from '@ycforge/js-dev-tools';
 import type {
   YdbEncryptionProvider,
@@ -150,7 +150,13 @@ export async function createE2eContext(): Promise<E2eContext | null> {
   });
   await driver.ready();
 
-  const executor = query(driver) as unknown as YdbExecutor;
+  // ORM adapter: adds `transaction(options).execute(fn)`, retry/native-tx
+  // bindings and logging. The raw @ydbjs/query client has a different
+  // transaction API and cannot be used directly as YdbExecutor.
+  const executor = createExecutor(driver, {
+    endpoint,
+    credentialsProvider,
+  });
   const encryptionProvider = new TestOnlyEncryptionProvider();
 
   // Extract the database path from the endpoint: either an explicit

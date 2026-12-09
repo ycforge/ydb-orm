@@ -85,7 +85,7 @@ beforeAll(async () => {
   for (const id of [ORG_A, ORG_B]) {
     const org = new E2eMvjOrg();
     org.id = id;
-    await E2eMvjOrg.save(org);
+    await E2eMvjOrg.insertMany([org]);
   }
   for (const [id, orgId, secret] of [
     [ORDER_A, ORG_A, 'order-a-secret'],
@@ -95,7 +95,7 @@ beforeAll(async () => {
     order.id = id;
     order.orgId = orgId;
     order.secret = secret;
-    await E2eMvjOrder.save(order);
+    await E2eMvjOrder.insertMany([order]);
   }
 });
 

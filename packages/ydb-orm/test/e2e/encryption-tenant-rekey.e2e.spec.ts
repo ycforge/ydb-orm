@@ -120,7 +120,7 @@ describeE2e()('Encryption tenant rekey e2e', () => {
     order.organizationId = ORG_A;
     order.name = 'rekey-order';
     order.secret = 'rekey-secret';
-    await E2eRekeyOrder.save(order);
+    await E2eRekeyOrder.insertMany([order]);
 
     const repo = getOrCreateRepository(E2eRekeyOrder);
     const mover = repo.createTenantMoveRows({ executor: ctx!.executor });

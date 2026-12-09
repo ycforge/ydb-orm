@@ -112,19 +112,19 @@ beforeAll(async () => {
 
   const org = new E2eRotOrg();
   org.id = ORG_ID;
-  await E2eRotOrg.save(org);
+  await E2eRotOrg.insertMany([org]);
 
   const document = new E2eRotDocument();
   document.id = DOC_ID;
   document.orgId = ORG_ID;
   document.secret = 'rotation-secret';
   document.lazySecret = 'rotation-lazy';
-  await E2eRotDocument.save(document);
+  await E2eRotDocument.insertMany([document]);
 
   const device = new E2eRotDevice();
   device.id = DEVICE_ID;
   device.secret = 'device-secret';
-  await E2eRotDevice.save(device);
+  await E2eRotDevice.insertMany([device]);
 });
 
 afterAll(async () => {
