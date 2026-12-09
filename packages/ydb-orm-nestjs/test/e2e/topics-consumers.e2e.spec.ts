@@ -1,5 +1,6 @@
 import 'reflect-metadata';
 import { afterAll, beforeAll, describe, expect, it } from '@jest/globals';
+import { randomUUID } from 'node:crypto';
 import { create } from '@bufbuild/protobuf';
 import {
   Injectable,
@@ -72,13 +73,16 @@ const batchTopic = defineTopic<{ id: string; text: string }>({
   path: batchPath,
 });
 
-@YdbEntity('nest_topic_consumer_rows')
+@YdbEntity(`nest_topic_consumer_rows_${RUN_ID}`)
 class NotificationEntity extends YdbBaseEntity {
   @YdbPrimaryColumn('Uuid')
   uuid!: string;
 
   @YdbColumn('Utf8')
   text!: string;
+
+  @YdbColumn('Utf8')
+  messageId!: string;
 }
 
 const delivered: Array<{ id: string; text: string }> = [];
@@ -133,6 +137,7 @@ class TransactionalConsumer {
     }
     const entity = new NotificationEntity();
     entity.text = message.value.text;
+    entity.messageId = message.value.id;
     // The row and the consumer offset commit atomically with the transaction.
     await this.notifications.save(entity, { trx: ctx.trx });
   }
@@ -252,8 +257,9 @@ describeE2e('NestJS declarative topic consumers against a real YDB', () => {
 
   it('commits the table row and the offset atomically', async () => {
     const topics = app.get(YdbTopics);
+    const messageId = randomUUID();
     await topics.publish(notificationTopic, {
-      id: 'tx-ok',
+      id: messageId,
       text: 'committed',
     });
     const repository = app.get<YdbRepository<NotificationEntity>>(
@@ -261,7 +267,9 @@ describeE2e('NestJS declarative topic consumers against a real YDB', () => {
     );
     await waitFor(async () => {
       const rows = await repository.findAll();
-      return rows.some((row: NotificationEntity) => row.text === 'committed');
+      return rows.some(
+        (row: NotificationEntity) => row.messageId === messageId,
+      );
     }, 'transactional row was not committed');
   });
 
@@ -270,7 +278,8 @@ describeE2e('NestJS declarative topic consumers against a real YDB', () => {
     const manager = app.get<YdbTopicsConsumerManager>(
       getTopicsConsumerManagerToken(),
     );
-    await topics.publish(notificationTopic, { id: 'tx-bad', text: 'fail' });
+    const messageId = randomUUID();
+    await topics.publish(notificationTopic, { id: messageId, text: 'fail' });
     await waitFor(
       () => transactionalFailures > 0,
       'transactional failure was not observed',
@@ -280,7 +289,7 @@ describeE2e('NestJS declarative topic consumers against a real YDB', () => {
     );
     expect(
       (await repository.findAll()).some(
-        (row: NotificationEntity) => row.text === 'fail',
+        (row: NotificationEntity) => row.messageId === messageId,
       ),
     ).toBe(false);
 

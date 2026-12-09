@@ -317,10 +317,7 @@ export function resolveTopicPlans(deps: ResolveTopicPlansDeps): TopicPlan[] {
   }
 
   const plans: TopicPlan[] = [];
-  const consumerNames = new Map<
-    string,
-    { className: string; connectionName: string }
-  >();
+  const consumerNames = new Map<string, string>();
   for (const cls of deps.specs) {
     const meta = getConsumerMeta(cls);
     const listener = isTopicEventsListener(cls);
@@ -350,14 +347,13 @@ export function resolveTopicPlans(deps: ResolveTopicPlansDeps): TopicPlan[] {
     const key = `${plan.connectionName}\u0000${plan.consumerName}`;
     const duplicate = consumerNames.get(key);
     if (duplicate !== undefined)
-      throw duplicateConsumerNameError(plan.consumerName, duplicate, {
-        className: cls.name,
-        connectionName: plan.connectionName,
-      });
-    consumerNames.set(key, {
-      className: cls.name,
-      connectionName: plan.connectionName,
-    });
+      throw duplicateConsumerNameError(
+        plan.consumerName,
+        plan.connectionName,
+        duplicate,
+        cls.name,
+      );
+    consumerNames.set(key, cls.name);
     plans.push(plan);
   }
   return plans;

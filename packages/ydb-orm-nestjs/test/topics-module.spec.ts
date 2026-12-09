@@ -83,13 +83,19 @@ class OnlyListener {
 const sharedTopicA = defineTopic<{ id: string }>({ path: '/local/a' });
 const sharedTopicB = defineTopic<{ id: string }>({ path: '/local/b' });
 
-@YdbTopicConsumer(sharedTopicA, { consumer: 'shared-name' })
+@YdbTopicConsumer(sharedTopicA, {
+  consumer: 'shared-name',
+  connection: 'conn-a',
+})
 class SameNameOnA {
   @OnTopicMessage(sharedTopicA)
   onMessage(): void {}
 }
 
-@YdbTopicConsumer(sharedTopicB, { consumer: 'shared-name' })
+@YdbTopicConsumer(sharedTopicB, {
+  consumer: 'shared-name',
+  connection: 'conn-b',
+})
 class SameNameOnB {
   @OnTopicMessage(sharedTopicB)
   onMessage(): void {}
@@ -185,8 +191,7 @@ describe('YdbTopicsModule.forFeature', () => {
     openModules.push(module);
     await expect(module.init()).rejects.toThrow(
       'Duplicate topic consumer name "duplicate-name" for connection ' +
-        '"duplicate-conn": "DuplicateA" (connection "duplicate-conn") and ' +
-        '"DuplicateB" (connection "duplicate-conn")',
+        '"duplicate-conn": "DuplicateA" and "DuplicateB"',
     );
   });
 
@@ -243,15 +248,16 @@ describe('YdbTopicsModule.forFeature', () => {
     );
   });
 
-  it('allows the same consumer name on different connections', async () => {
+  it('tracks the same consumer name on two connections and stops both', async () => {
     const fakeA = new FakeTopics();
     const fakeB = new FakeTopics();
+    // One list, one manager: the registry key is connection + name, so the
+    // duplicate check must not reject this pair.
     const module = await Test.createTestingModule({
       imports: [
         YdbCoreModule.forRootAsync(coreOptions('conn-a')),
         YdbCoreModule.forRootAsync(coreOptions('conn-b')),
-        YdbTopicsModule.forFeature([SameNameOnA], 'conn-a'),
-        YdbTopicsModule.forFeature([SameNameOnB], 'conn-b'),
+        YdbTopicsModule.forFeature([SameNameOnA, SameNameOnB]),
       ],
       providers: [SameNameOnA, SameNameOnB],
     })
@@ -266,12 +272,35 @@ describe('YdbTopicsModule.forFeature', () => {
       .compile();
     openModules.push(module);
     await module.init();
+
+    const manager = module.get<YdbTopicsConsumerManager>(
+      getTopicsConsumerManagerToken(),
+    );
     expect(fakeA.plain.map((entry) => entry.options.consumer)).toEqual([
       'shared-name',
     ]);
     expect(fakeB.plain.map((entry) => entry.options.consumer)).toEqual([
       'shared-name',
     ]);
+    expect([...manager.handles().keys()].sort()).toEqual([
+      'conn-a\u0000shared-name',
+      'conn-b\u0000shared-name',
+    ]);
+
+    // An ambiguous name must not silently pick a connection.
+    await expect(manager.start('shared-name')).rejects.toThrow(
+      'exists on several connections',
+    );
+
+    await manager.stop('shared-name', { mode: 'drain' });
+    expect(manager.handles().size).toBe(0);
+    expect(fakeA.plain[0].handle.stopCalls).toEqual([{ mode: 'drain' }]);
+    expect(fakeB.plain[0].handle.stopCalls).toEqual([{ mode: 'drain' }]);
+
+    // An explicit connection addresses the restarted consumer.
+    const restarted = await manager.start('shared-name', 'conn-a');
+    expect(restarted).toBe(fakeA.plain[1].handle);
+    expect(manager.handles().has('conn-a\u0000shared-name')).toBe(true);
   });
 
   it('reports an unknown configuration on bootstrap', async () => {

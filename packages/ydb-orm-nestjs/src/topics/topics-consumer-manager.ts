@@ -43,6 +43,30 @@ interface ConsumerRecord {
 interface StopOptions {
   mode?: 'drain' | 'abort';
   timeoutMs?: number;
+  /** Restrict a name lookup to one configuration. */
+  connection?: string;
+}
+
+/** Upper bound of the wait for a stopping handle before a restart. */
+const START_WHILE_STOPPING_TIMEOUT_MS = 30_000;
+
+function compositeName(connectionName: string, consumerName: string): string {
+  return `${connectionName}\u0000${consumerName}`;
+}
+
+/** Resolves true when the promise settles within the bound. */
+function settlesWithin(
+  promise: Promise<unknown>,
+  timeoutMs: number,
+): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(false), timeoutMs);
+    timer.unref?.();
+  });
+  return Promise.race([promise.then(() => true), timeout]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
 }
 
 function topicError(error: unknown): Error {
@@ -59,11 +83,16 @@ export class YdbTopicsConsumerManager
 {
   private readonly logger: Logger;
   private readonly records = new Map<Type<unknown>, ConsumerRecord>();
+  /** Records keyed by `${connectionName}\0${consumerName}`. */
+  private readonly recordsByName = new Map<string, ConsumerRecord>();
   private readonly activeHandles = new Map<string, YdbConsumerHandle>();
   private readonly releaseRegistration: () => void;
   private plans?: readonly TopicPlan[];
-  /** Exceptions thrown by user event/onError callbacks (never fatal). */
-  private observerErrors = 0;
+  /**
+   * Upper bound of the start-while-stopping wait. It matches the 30 s stop
+   * deadline used by shutdown; a hung drain must not block start() forever.
+   */
+  startWhileStoppingTimeoutMs = START_WHILE_STOPPING_TIMEOUT_MS;
 
   constructor(
     private readonly moduleRef: ModuleRef,
@@ -112,26 +141,55 @@ export class YdbTopicsConsumerManager
     this.releaseRegistration();
   }
 
-  /** Starts one consumer (by class or name); idempotent while running. */
-  async start(target: Type<unknown> | string): Promise<YdbConsumerHandle> {
-    const record = this.findRecord(target);
+  /**
+   * Starts one consumer (by class or name); idempotent while running.
+   *
+   * A consumer name is unique per connection, so a name used by consumers of
+   * several connections requires the explicit `connection` argument; without
+   * it the call fails instead of silently picking one.
+   */
+  async start(
+    target: Type<unknown> | string,
+    connection?: string,
+  ): Promise<YdbConsumerHandle> {
+    const matches = this.findRecords(target, connection);
+    if (matches.length > 1) {
+      throw new Error(
+        `Topic consumer "${String(target)}" exists on several connections ` +
+          `(${matches
+            .map((record) => `"${record.plan.connectionName}"`)
+            .join(', ')}); pass the connection name to manager.start().`,
+      );
+    }
+    const record = matches[0];
     if (record.handle !== undefined && record.state === 'running')
       return record.handle;
     return this.startPlan(record);
   }
 
-  /** Stops one consumer; options are forwarded to handle.stop(). */
+  /**
+   * Stops consumers by class or name; options are forwarded to handle.stop().
+   * A name without `connection` stops every consumer with that name in this
+   * configuration (the only safe bulk form).
+   */
   async stop(
     target: Type<unknown> | string,
     options: StopOptions = {},
   ): Promise<void> {
-    const record = this.findRecord(target);
-    if (record.handle === undefined) return;
-    record.state = 'stopping';
-    await record.handle.stop(options);
+    const matches = this.findRecords(target, options.connection);
+    await Promise.all(
+      matches.map(async (record) => {
+        if (record.handle === undefined) return;
+        record.state = 'stopping';
+        await record.handle.stop(options);
+      }),
+    );
   }
 
-  /** Active handles keyed by consumer name. */
+  /**
+   * Active handles keyed by `${connectionName}\0${consumerName}`: a consumer
+   * name alone is not unique across configurations.
+   */
   handles(): ReadonlyMap<string, YdbConsumerHandle> {
     return new Map(this.activeHandles);
   }
@@ -214,24 +272,47 @@ export class YdbTopicsConsumerManager
     this.plans = plans;
     for (const plan of plans) {
       if (plan.kind !== 'consumer') continue;
-      this.records.set(plan.cls, { plan, state: 'idle' });
+      const record: ConsumerRecord = { plan, state: 'idle' };
+      this.records.set(plan.cls, record);
+      this.recordsByName.set(
+        compositeName(plan.connectionName, plan.consumerName),
+        record,
+      );
     }
     return plans;
   }
 
-  private findRecord(target: Type<unknown> | string): ConsumerRecord {
+  private findRecords(
+    target: Type<unknown> | string,
+    connection?: string,
+  ): ConsumerRecord[] {
     this.ensurePlans();
     if (typeof target === 'string') {
-      for (const record of this.records.values())
-        if (
+      const matches = [...this.records.values()].filter(
+        (record) =>
           record.plan.kind === 'consumer' &&
-          record.plan.consumerName === target
-        )
-          return record;
-      throw new Error(`Unknown topic consumer "${target}".`);
+          record.plan.consumerName === target &&
+          (connection === undefined ||
+            record.plan.connectionName === connection),
+      );
+      if (matches.length > 0) return matches;
+      const suffix =
+        connection !== undefined ? ` on connection "${connection}"` : '';
+      throw new Error(`Unknown topic consumer "${target}"${suffix}.`);
     }
     const record = this.records.get(target);
-    if (record !== undefined) return record;
+    if (record !== undefined) {
+      if (
+        connection !== undefined &&
+        record.plan.connectionName !== connection
+      ) {
+        throw new Error(
+          `Unknown topic consumer "${target.name}" on connection ` +
+            `"${connection}".`,
+        );
+      }
+      return [record];
+    }
     const listener = this.plans?.find(
       (plan) => plan.kind === 'listener' && plan.cls === target,
     );
@@ -247,13 +328,31 @@ export class YdbTopicsConsumerManager
     // A stop is still draining the previous handle: wait for it before
     // installing a new one, so a record never owns two live handles.
     if (record.state === 'stopping' && record.handle !== undefined) {
-      await record.handle.done.catch(() => undefined);
+      const settled = await settlesWithin(
+        record.handle.done.catch(() => undefined),
+        this.startWhileStoppingTimeoutMs,
+      );
+      if (!settled) {
+        this.logger.error(
+          `consumer "${plan.consumerName}" is still stopping after ` +
+            `${this.startWhileStoppingTimeoutMs}ms; refusing to install a ` +
+            'second handle.',
+        );
+        throw new Error(
+          `Topic consumer "${plan.consumerName}" is still stopping after ` +
+            `${this.startWhileStoppingTimeoutMs}ms; retry manager.start() ` +
+            'later.',
+        );
+      }
     }
     const handle = this.createHandle(plan, record);
     record.handle = handle;
     record.stats = handle.stats;
     record.state = 'running';
-    this.activeHandles.set(plan.consumerName, handle);
+    this.activeHandles.set(
+      compositeName(plan.connectionName, plan.consumerName),
+      handle,
+    );
     void handle.done.then(
       () => this.finish(plan, record, handle, undefined),
       (error: unknown) => this.finish(plan, record, handle, error),
@@ -392,7 +491,9 @@ export class YdbTopicsConsumerManager
     error: unknown,
   ): void {
     record.state = 'failed';
-    this.activeHandles.delete(plan.consumerName);
+    this.activeHandles.delete(
+      compositeName(plan.connectionName, plan.consumerName),
+    );
     const failure = startFailure(error, {
       connectionName: plan.connectionName,
       topicPath: plan.topicPath,
@@ -418,7 +519,9 @@ export class YdbTopicsConsumerManager
     // one or overwrite its state.
     if (record.handle !== handle) return;
     record.handle = undefined;
-    this.activeHandles.delete(plan.consumerName);
+    this.activeHandles.delete(
+      compositeName(plan.connectionName, plan.consumerName),
+    );
     if (error === undefined) {
       record.state = 'stopped';
       const stats = record.stats;
@@ -504,7 +607,6 @@ export class YdbTopicsConsumerManager
     try {
       policy(failure);
     } catch (error) {
-      this.observerErrors++;
       this.logger.error(
         `consumer "${plan.consumerName}" onError callback failed: ` +
           `${topicError(error).message}`,

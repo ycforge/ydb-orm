@@ -412,7 +412,10 @@ export class TopicsModule {}
 DI: `@InjectTopics()` for the configuration's `YdbTopics`,
 `@InjectTopicsConsumerManager()` for `YdbTopicsConsumerManager`
 (`start`/`stop`/`handles`/`stats`/`healthSummary`); the token is
-`getTopicsConsumerManagerToken(connectionName)`. Consumers start on bootstrap in
+`getTopicsConsumerManagerToken(connectionName)`. Consumer names are unique per
+connection: `handles()` is keyed by `${connectionName}\0${consumerName}`,
+`start(name)` requires an explicit connection when the name exists on several
+configurations, and `stop(name)` without one stops every match. Consumers start on bootstrap in
 `forFeature` order; shutdown drains them before `YdbTopics`/the driver closes. A
 start failure does not crash the application: the consumer becomes `failed` and
 is logged; restart it with `manager.start(...)` (also useful after a terminal
@@ -467,9 +470,9 @@ await this.tx.runInTransaction(async (trx) => {
 ```
 
 Without explicit options a publish can join an ambient transaction and then
-resolves a staged result. Narrow the union on the literal `status`:
-`result.status === 'staged'` for a staged publish, `'aggregate'` for the usual
-aggregate result (`publishMany` returns an array of staged results).
+resolves a staged result. For `publish` narrow the union on the literal
+`status` (`'staged'` or `'aggregate'`); for `publishMany` use
+`Array.isArray(result)` to tell the staged array from the aggregate object.
 
 The manual API (`topics.consume`, `topics.writer`, `topics.raw.*`) remains
 available as an escape hatch — see

@@ -397,11 +397,14 @@ export class TopicsModule {}
 - `@YdbTopicEventsListener()` + `@OnTopicEvent('consumer-started' |
 'consumer-stopped' | 'consumer-failed')` — connection-level события всех
   consumer'ов конфигурации. На consumer-классе доступны `started`/`idle`/
-  `error`/`stop`.
+  `error`/`stop`; `idle` срабатывает один раз на каждое пустое окно чтения.
 
 DI: `@InjectTopics()` — `YdbTopics` конфигурации, `@InjectTopicsConsumerManager()`
 — `YdbTopicsConsumerManager` (`start`/`stop`/`handles`/`stats`/
 `healthSummary`). Токены — `getTopicsConsumerManagerToken(connectionName)`.
+Имена consumer'ов уникальны в пределах конфигурации: `handles()` ключуется
+`${connectionName}\0${consumerName}`, `start(name)` требует явную конфигурацию,
+если имя есть в нескольких, а `stop(name)` без неё останавливает все совпадения.
 Менеджер стартует consumer'ов на bootstrap в порядке списка `forFeature` и
 делает graceful drain на shutdown до закрытия `YdbTopics`/Driver'а. Сбой старта
 одного consumer'а не роняет приложение: он попадает в состояние `failed` и
@@ -439,8 +442,11 @@ consumer'а (state → `failed`), `onError` не ретраит и не пере
 handler внутри одной транзакции: `ctx.trx` **обязателен** для операций
 репозитория (`save(entity, { trx: ctx.trx })`), commit транзакции фиксирует и
 offset. Ограничения: `batchSize ≤ 100`, `waitMs: 0`, `partialFailure` не
-поддерживается. Повторные попытки транзакции могут повторить побочные эффекты
-handler'а — он должен быть идемпотентным.
+поддерживается. Доступны `timeout` (на попытку, по умолчанию 5000 мс),
+`transactionalIdleBackoffMs` (пауза после пустого окна, по умолчанию 250 мс) и
+`retry` (политика ORM, по умолчанию `{ maxAttempts: 3 }`). Повторные попытки
+транзакции могут повторить побочные эффекты handler'а — он должен быть
+идемпотентным.
 
 В обратную сторону staged-публикация внутри транзакции:
 
@@ -457,9 +463,9 @@ await this.tx.runInTransaction(async (trx) => {
 ```
 
 Без явных опций `publish` может присоединиться к ambient-транзакции и вернуть
-staged-результат. Сужайте union по литеральному `status`:
-`result.status === 'staged'` для staged-публикации и `'aggregate'` для обычного
-агрегата (`publishMany` возвращает массив staged-результатов).
+staged-результат. Для `publish` сужайте union по литеральному `status`
+(`'staged'` или `'aggregate'`); для `publishMany` используйте
+`Array.isArray(result)`, чтобы отличить массив staged-результатов от агрегата.
 
 Ручной API (`topics.consume`, `topics.writer`, `topics.raw.*`) остаётся
 доступным как escape hatch — см.

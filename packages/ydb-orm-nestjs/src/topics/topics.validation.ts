@@ -33,14 +33,14 @@ export function unlistedConsumerError(
 
 export function duplicateConsumerNameError(
   name: string,
-  first: { className: string; connectionName: string },
-  second: { className: string; connectionName: string },
+  connectionName: string,
+  firstClassName: string,
+  secondClassName: string,
 ): Error {
   return new Error(
     `Duplicate topic consumer name "${name}" for connection ` +
-      `"${first.connectionName}": "${first.className}" (connection ` +
-      `"${first.connectionName}") and "${second.className}" (connection ` +
-      `"${second.connectionName}"). Rename one of them via { consumer }.`,
+      `"${connectionName}": "${firstClassName}" and "${secondClassName}". ` +
+      'Rename one of them via { consumer }.',
   );
 }
 

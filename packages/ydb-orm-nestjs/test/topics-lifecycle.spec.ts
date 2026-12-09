@@ -110,7 +110,10 @@ describe('topic consumer lifecycle', () => {
       stopped: 1,
       starting: 0,
     });
-    expect([...manager.handles().keys()]).toEqual(['first', 'second']);
+    expect([...manager.handles().keys()]).toEqual([
+      'default\u0000first',
+      'default\u0000second',
+    ]);
   });
 
   it('keeps starting the rest when one consumer fails to start', async () => {
@@ -141,7 +144,7 @@ describe('topic consumer lifecycle', () => {
       running: 1,
       failed: 1,
     });
-    expect([...manager.handles().keys()]).toEqual(['second']);
+    expect([...manager.handles().keys()]).toEqual(['default\u0000second']);
     expect(errorSpy).toHaveBeenCalledWith(
       expect.stringContaining(
         'consumer "first" failed on "/local/notifications"',
@@ -214,7 +217,33 @@ describe('topic consumer lifecycle', () => {
     expect(
       fake.plain.filter((entry) => entry.options.consumer === 'first'),
     ).toHaveLength(2);
-    expect(manager.handles().get('first')).toBe(restarted);
+    expect(manager.handles().get('default\u0000first')).toBe(restarted);
+  });
+
+  it('bounds start() when the previous stop never settles', async () => {
+    errorSpy = jest
+      .spyOn(Logger.prototype, 'error')
+      .mockImplementation(() => undefined);
+    const { module, fake } = await buildModule();
+    await module.init();
+    const manager = module.get<YdbTopicsConsumerManager>(
+      getTopicsConsumerManagerToken(),
+    );
+    manager.startWhileStoppingTimeoutMs = 20;
+    const handle = fake.plain.find(
+      (entry) => entry.options.consumer === 'first',
+    )!.handle;
+    const originalStop = handle.stop.bind(handle);
+    handle.stop = () => new Promise<void>(() => undefined);
+    void manager.stop(FirstConsumer, { mode: 'drain' }).catch(() => undefined);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    await expect(manager.start(FirstConsumer)).rejects.toThrow(
+      'still stopping after 20ms; retry manager.start() later',
+    );
+
+    // Let the shutdown path stop the consumer normally.
+    handle.stop = originalStop;
   });
 
   it('returns a snapshot from stats()', async () => {
@@ -296,7 +325,7 @@ describe('topic consumer lifecycle', () => {
     const manager = module.get<YdbTopicsConsumerManager>(
       getTopicsConsumerManagerToken(),
     );
-    const first = manager.handles().get('first')!;
+    const first = manager.handles().get('default\u0000first')!;
     (first as unknown as { fail: () => void }).fail();
     await new Promise<void>((resolve) => setImmediate(resolve));
     expect(manager.healthSummary()).toMatchObject({ failed: 1, running: 1 });
@@ -308,6 +337,6 @@ describe('topic consumer lifecycle', () => {
       'second',
       'first',
     ]);
-    expect(manager.handles().get('first')).toBe(restarted);
+    expect(manager.handles().get('default\u0000first')).toBe(restarted);
   });
 });
