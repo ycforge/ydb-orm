@@ -14,11 +14,7 @@ import {
   type YdbExecutor,
   type YdbTopicDefinition,
 } from '../../src/index.js';
-import {
-  createE2eContext,
-  hasYdbCredentials,
-  type E2eContext,
-} from './setup.js';
+import { createE2eContext, type E2eContext } from './setup.js';
 
 interface Payload {
   n: number;
@@ -45,8 +41,121 @@ const CONSUMER = 'processor';
 /** Several active partitions prove that a group really pins one partition. */
 const PARTITIONS = 4n;
 const DELIVERY_TIMEOUT_MS = 20_000;
+const PROBE_GROUP = 'probe';
 
-const suite = hasYdbCredentials() ? describe : describe.skip;
+/** Flattens an error and its cause chain into searchable text. */
+function errorText(error: unknown): string {
+  const parts: string[] = [];
+  let current: unknown = error;
+  // SDK errors may be wrapped (writer -> flush -> init request): walk the
+  // cause chain so the server issue is still visible.
+  for (let depth = 0; current !== undefined && depth < 5; depth++) {
+    if (!(current instanceof Error)) {
+      parts.push(typeof current === 'string' ? current : typeof current);
+      break;
+    }
+    parts.push(current.name, current.message);
+    // YDBError keeps the structured issues: the server code lives there even
+    // when the message is truncated by an intermediate wrapper.
+    const issues = (current as { issues?: unknown }).issues;
+    if (issues !== undefined) {
+      try {
+        parts.push(JSON.stringify(issues));
+      } catch {
+        // Non-serializable issues are ignored: the message is authoritative.
+      }
+    }
+    current = (current as { cause?: unknown }).cause;
+  }
+  return parts.join(' ');
+}
+
+/**
+ * A server capability failure, not a client bug: YDB < 26.4 answers the
+ * grouped writer init with `BAD_REQUEST ... ERROR(500003): unsupported
+ * producer_id / message_group_id / partition_id settings in init request`.
+ * Anything else is a real failure and is rethrown by the probe.
+ */
+const UNSUPPORTED_MESSAGE_GROUP = /500003|message_group_id|unsupported/i;
+
+function isUnsupportedMessageGroupError(error: unknown): boolean {
+  return UNSUPPORTED_MESSAGE_GROUP.test(errorText(error));
+}
+
+/**
+ * YDB before 26.4 rejects a grouped writer init request outright, so the
+ * feature cannot be exercised against a pinned older image. The suite is
+ * capability-gated by this runtime probe instead of assuming a server version:
+ * an old image skips the suite (with a warning) while a newer one runs it. The
+ * CI image is bumped to 26.4.1.4 for that reason; the gate only protects local
+ * runs (and accidental downgrades) against an older server.
+ */
+async function probeMessageGroupSupport(): Promise<boolean> {
+  const ctx = await createE2eContext();
+  if (!ctx) return false;
+  const path = `${ctx.dbPath}/orm_topic_group_probe_${Date.now()}`;
+  const client = ctx.driver.createClient(TopicServiceDefinition);
+  const definition = defineTopic<Payload>({ path });
+  const topics = new YdbTopics(ctx.driver);
+  let failure: unknown;
+  try {
+    const created = await client.createTopic(
+      create(CreateTopicRequestSchema, {
+        path,
+        partitioningSettings: { minActivePartitions: 1n },
+      }),
+    );
+    expect(created.operation?.status).toBe(400000);
+    const writer = topics.writer(definition, { messageGroupId: PROBE_GROUP });
+    try {
+      writer.write({ n: 0 });
+      await writer.flush();
+    } catch (error) {
+      failure = error;
+    }
+    try {
+      await writer.close();
+    } catch (error) {
+      failure ??= error;
+    }
+  } catch (error) {
+    failure = error;
+  } finally {
+    try {
+      await topics.close();
+    } catch {
+      // A failed probe writer may reject the shutdown drain; cleanup must not
+      // mask the probe result.
+    }
+    try {
+      await client.dropTopic(create(DropTopicRequestSchema, { path }));
+    } catch {
+      // The topic may not exist when creation failed; the driver still closes.
+    }
+    ctx.driver.close();
+  }
+  if (failure === undefined) return true;
+  if (isUnsupportedMessageGroupError(failure)) {
+    console.warn(
+      'Skipping the messageGroupId e2e suite: this YDB server rejects the ' +
+        'grouped writer init (unsupported message_group_id settings); a ' +
+        'server with message group support (26.4+) is required.',
+    );
+    return false;
+  }
+  throw failure instanceof Error
+    ? failure
+    : new Error(
+        `messageGroupId capability probe failed: ${errorText(failure)}`,
+      );
+}
+
+const endpoint = process.env.YDB_ENDPOINT?.trim() || undefined;
+// Top-level await is supported by the ESM Jest setup (see other specs that
+// import dynamically at module scope).
+const supported =
+  endpoint === undefined ? false : await probeMessageGroupSupport();
+const suite = endpoint && supported ? describe : describe.skip;
 
 suite('YDB Topics: messageGroupId ordering and affinity (#305)', () => {
   let ctx: E2eContext;

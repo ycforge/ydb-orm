@@ -121,13 +121,17 @@ jobs:
       - run: corepack install
       - run: yarn install --immutable
       - run: yarn build
+      # 26.4.1.4: first pinned image with message group support
+      # (message_group_id) needed by the #305 e2e. The digest pin keeps the
+      # image reproducible; that suite is capability-gated at runtime, so an
+      # older image skips it instead of failing.
       - name: Start local YDB (2GB tmpfs)
         run: |
           docker run -d --name ydb-e2e \
             --tmpfs /ydb_data:rw,size=2g \
             -p 2136:2136 -p 2135:2135 \
             -e YDB_GRPC_ENABLE_TLS=false \
-            ydbplatform/local-ydb@sha256:9e46fd45875551a75bcf34d0bb9ca0baa1d8763a4ccf2070af45f4467c4b7402
+            ydbplatform/local-ydb@sha256:784ffa2b41775daf3d253fde0170cd1ef1c5421ef7071b4477509cb43193c8b5
           for i in $(seq 1 60); do
             if docker exec ydb-e2e /ydb -e grpc://localhost:2136 -d /local --no-discovery scheme ls . >/dev/null 2>&1; then
               echo "YDB is ready"
