@@ -394,20 +394,118 @@ export class NotificationsConsumer {
 export class TopicsModule {}
 ```
 
-- `@YdbTopicConsumer(topic | 'absolute/raw/path', options)`: `raw: true` — raw
-  mode (`Uint8Array`); `consumer` defaults to the class name; `connection`
-  selects another configuration (#199); `manualRegistration` disables
-  auto-start; `batchSize`/`waitMs` define the read window.
+- `@YdbTopicConsumer(topicOrTopics, options)` — one topic or an array
+  (`YdbTopicDefinition`/raw path; definitions and strings cannot be mixed):
+  `raw: true` — raw mode (`Uint8Array`); `consumer` defaults to the class name;
+  `connection` selects another configuration (#199); `manualRegistration`
+  disables auto-start; `batchSize`/`waitMs` define the read window; `critical`
+  marks the consumer as readiness-critical; `restart` configures the restart
+  policy (below).
 - `@OnTopicMessage(topic)` — single delivery (always `batchSize: 1`);
-  `@OnTopicBatch(topic, { batchSize, waitMs })` — batch delivery. `idle`
-  (`@OnTopicEvent('idle')`) fires once per empty read window.
+  `@OnTopicBatch(topic, { batchSize, waitMs })` — batch delivery. In
+  multi-topic mode the argument is required and selects the topic (a raw path
+  string is allowed in raw mode). Every topic has exactly one handler;
+  a duplicate, a foreign topic or a topic without a handler is a deterministic
+  bootstrap error. `idle` (`@OnTopicEvent('idle')`) fires once per empty read
+  window.
 - `YdbTopicConsumerHost` — the `WorkerHost` analogue: implement `process()`
-  instead of `@OnTopicMessage`; hooks `onStarted`/`onIdle`/`onError`/`onStop`
-  are optional.
+  instead of `@OnTopicMessage`; in multi-topic mode `process()` serves every
+  topic of the consumer. Hooks `onStarted`/`onIdle`/`onError`/`onStop` are
+  optional.
 - `@YdbTopicEventsListener()` + `@OnTopicEvent('consumer-started' |
 'consumer-stopped' | 'consumer-failed')` — connection-level events of all
   consumers of the configuration. A consumer class may listen to
   `started`/`idle`/`error`/`stop`.
+
+### Several topics per consumer (#303)
+
+One logical consumer (connection + `consumer`) may read N topics. Offsets stay
+per topic/partition and the consumer name is shared. Each topic has its own
+reader, so handlers are selected by topic:
+
+```ts
+@YdbTopicConsumer([ordersTopic, refundsTopic], { consumer: 'billing-worker' })
+export class BillingConsumer {
+  @OnTopicMessage(ordersTopic)
+  async onOrder(msg: YdbConsumedMessage<OrderEvent>): Promise<void> {}
+
+  @OnTopicMessage(refundsTopic)
+  async onRefund(msg: YdbConsumedMessage<RefundEvent>): Promise<void> {}
+}
+```
+
+The manager aggregates by logical consumer: `stats()` returns one entry with
+counters summed across topics and per-topic `topics[]` details; `healthSummary()`
+counts the consumer once; `start(name)`/`stop(name)` start/stop every topic.
+`handles()` returns a `YdbConsumerGroupHandle` — structurally compatible with the
+old `YdbConsumerHandle` (`started`/`done`/`stop`/`stats`) — and the per-topic
+handles are exposed in `group.handles` (topic path → `YdbConsumerHandle`).
+Single-topic consumers keep the previous shape and behaviour.
+
+### Restart policy (#303)
+
+By default a consumer is restarted after a terminal failure with exponential
+backoff and jitter:
+
+```ts
+@YdbTopicConsumer(eventsTopic, {
+  consumer: 'events-worker',
+  critical: true,
+  restart: {
+    maxAttempts: 10,      // default 5; 0 disables restarts
+    backoffMs: 250,       // default 500
+    maxBackoffMs: 20_000, // default 30_000
+    resetAfterMs: 30_000, // default 60_000
+  },
+})
+export class EventsConsumer {}
+```
+
+Formula: `base = min(maxBackoffMs, backoffMs * 2^(attempts-1))`,
+`delay = round(base/2 + random * base/2)` — between 50% and 100% of the base.
+With the defaults that is 250–500, 500–1000, 1000–2000, 2000–4000, 4000–8000 ms.
+`restart: false` equals `maxAttempts: 0`.
+
+States: `idle → starting → running`; on failure `restarting` (a retry timer is
+armed) or `failed` once `maxAttempts` is exhausted (circuit breaker);
+`stop`/shutdown → `stopping → stopped`. `stats()` and `healthSummary()` expose
+`attempts`, `nextRetryAt` and `lastFailure`; `restarting` is transient and never
+flaps readiness. `resetAfterMs` of a stable run resets the attempt counter. An
+open circuit breaker is closed only by a manual `manager.start(name)` (which
+resets the counter). Timers are cancelled by `stop()` and on shutdown — nothing
+restarts after a stop. Only the failed topic is restarted; the others keep
+reading. The policy covers plain, batch and transactional consumers, and a
+#304 DLQ fail-closed failure is an ordinary terminal failure for it.
+
+### Readiness (#303)
+
+`healthSummary()` is the single readiness source: `running`, `starting`,
+`restarting`, `failed`, `stopped`, `criticalDown` and `details` (name, state,
+`attempts`, `nextRetryAt`, `lastFailure`). `criticalDown` counts **critical**
+consumers (`critical: true`) in the `failed` state; transient `restarting` is
+not included. There is no runtime `@nestjs/terminus` dependency — wire the
+indicator in the application:
+
+```ts
+@Injectable()
+export class TopicConsumersHealthIndicator {
+  constructor(
+    private readonly health: HealthIndicatorService,
+    private readonly manager: YdbTopicsConsumerManager,
+  ) {}
+
+  check(key = 'topic-consumers') {
+    const indicator = this.health.check(key);
+    const summary = this.manager.healthSummary();
+    return summary.criticalDown > 0
+      ? indicator.down({
+          criticalDown: summary.criticalDown,
+          details: summary.details,
+        })
+      : indicator.up({ ...summary });
+  }
+}
+```
 
 DI: `@InjectTopics()` for the configuration's `YdbTopics`,
 `@InjectTopicsConsumerManager()` for `YdbTopicsConsumerManager`
@@ -417,9 +515,9 @@ connection: `handles()` is keyed by `${connectionName}\0${consumerName}`,
 `start(name)` requires an explicit connection when the name exists on several
 configurations, and `stop(name)` without one stops every match. Consumers start on bootstrap in
 `forFeature` order; shutdown drains them before `YdbTopics`/the driver closes. A
-start failure does not crash the application: the consumer becomes `failed` and
-is logged; restart it with `manager.start(...)` (also useful after a terminal
-delivery failure).
+start failure does not crash the application: the consumer enters the restart
+policy (`restarting`/`failed`) and is logged; restart it manually with
+`manager.start(...)`.
 
 ### Commit/offset semantics
 
@@ -431,26 +529,27 @@ partial ack inside one partition's batch is impossible;
 partial form — one partition's commit failure is not terminal for the others.
 
 Error policy (`onError`): `'log'` (default), `'stop'` (abort the handle), or
-`fn(failure)`. A delivery failure is always terminal for the consumer (state →
-`failed`); `onError` neither retries nor restarts. `deadLetter(messages,
-failure)` is called only for a `handler`-phase failure and neither swallows the
-failure nor commits offsets.
+`fn(failure)`. A delivery failure is terminal for the current handle
+(`restarting` with the restart policy enabled, otherwise `failed`); `onError`
+does not retry on its own. `deadLetter(messages, failure)` is called only for a
+`handler`-phase failure and neither swallows the failure nor commits offsets.
 
 ### Poison messages
 
 `onInvalidMessage` decides the fate of a message the codec cannot decode or the
 schema rejects:
 
-- `'throw'` (default) — the consumer fails terminally (`state → failed`) and the
-  offset never moves; the message is re-read on the next start. Fail-fast for
-  streams where stopping beats losing data.
+- `'throw'` (default) — the current delivery fails and the offset never moves;
+  the message is re-read on the next start. By default the consumer is restarted
+  by the #303 policy (`restarting`), then `failed` once attempts are exhausted.
+  Fail-fast for streams where stopping beats losing data.
 - `'skip'` — the message is lost and the offset advances. Acceptable for
   optional streams (telemetry).
 - `'dead-letter'` — requires `deadLetterInvalid(invalid, failure)`: valid
   messages of the batch go to the handler, invalid ones go to the hook, and the
   batch commits only after **both** succeed (fail-closed). A hook failure means
-  no commit, the consumer becomes `failed`, and `onError` receives the message
-  phase (`decode`/`validate`), its `offsets` and
+  no commit, the failure enters the restart policy (`restarting` / `failed`), and
+  `onError` receives the message phase (`decode`/`validate`), its `offsets` and
   `commitCertainty: 'not-applied'`.
 
 A hook failure surfaces as a `TopicConsumerError` whose `phase` is the message
@@ -467,9 +566,9 @@ with `topicPath`, `partitionId`, `offset`, `producer`, `seqNo`, `createdAt?`,
 the ORM never re-encodes them. Make the DLQ write idempotent (key it by
 `partitionId:offset`): delivery is at-least-once.
 
-Automatic consumer restart after a failure is a separate policy (issue #303);
-until it lands a failure is terminal (`failed`) and needs `manager.start()`. An
-uncommitted batch is re-read on the next start either way.
+Automatic restart after a failure is governed by the `restart` policy (see
+"Restart policy"); it is enabled by default. An uncommitted batch is re-read on
+the next delivery either way.
 
 ```ts
 @YdbTopicConsumer(eventsTopic, {
@@ -551,7 +650,12 @@ available as an escape hatch — see
 - Topics consumers: `YdbTopicsModule`, `YdbTopicConsumer`, `OnTopicMessage`,
   `OnTopicBatch`, `OnTopicEvent`, `YdbTopicEventsListener`,
   `YdbTopicConsumerHost`, `YdbTopicsConsumerManager`, `InjectTopics`,
-  `InjectTopicsConsumerManager`
+  `InjectTopicsConsumerManager`, `DEFAULT_RESTART_POLICY`, `backoffDelay`,
+  `resolveRestartPolicy`
+- Topics types: `YdbConsumerGroupHandle`, `YdbConsumerManagedState`,
+  `YdbManagedConsumerSnapshot`, `YdbManagedConsumerStats`,
+  `YdbManagedTopicSnapshot`, `YdbConsumerHealthSummary`,
+  `YdbConsumerHealthDetail`, `YdbConsumerRestartOptions`, `YdbConsumerTopic`
 - Envelope encryption: `YDB_ENCRYPTION_MANAGER`, `YDB_ENCRYPTION_STRATEGIES`,
   `InjectEncryptionManager`
 - Health checks: `YdbHealthIndicator`, `DEFAULT_YDB_HEALTH_TIMEOUT_MS`

@@ -111,7 +111,8 @@ export interface YdbConsumerFailure {
 }
 
 export interface YdbConsumerStats {
-  state: 'starting' | 'running' | 'stopping' | 'stopped' | 'failed';
+  state:
+    'starting' | 'running' | 'restarting' | 'stopping' | 'stopped' | 'failed';
   batches: number;
   messages: number;
   deduplicated: number;

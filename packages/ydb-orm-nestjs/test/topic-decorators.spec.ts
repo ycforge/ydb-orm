@@ -90,7 +90,7 @@ describe('topic consumer decorators and metadata', () => {
 
     const meta = getConsumerMeta(Worker);
     expect(meta).toMatchObject({
-      topicPath: '/local/notifications',
+      topicPaths: ['/local/notifications'],
       raw: false,
       options: { consumer: 'worker' },
     });
@@ -141,7 +141,7 @@ describe('topic consumer decorators and metadata', () => {
     const plan = consumerPlan(resolve([DefaultNamedWorker]));
     expect(plan.consumerName).toBe('DefaultNamedWorker');
     expect(plan.connectionName).toBe('default');
-    expect(plan.topic.path).toBe('/local/notifications');
+    expect(plan.topics[0].topic.path).toBe('/local/notifications');
   });
 
   it('supports the host process() as the single handler', () => {
@@ -150,7 +150,7 @@ describe('topic consumer decorators and metadata', () => {
       process(): void {}
     }
     const plan = consumerPlan(resolve([HostWorker]));
-    expect(plan.handler).toMatchObject({
+    expect(plan.topics[0].handler).toMatchObject({
       kind: 'message',
       methodName: 'process',
       fromHost: true,

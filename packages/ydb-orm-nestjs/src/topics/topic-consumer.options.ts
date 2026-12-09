@@ -16,6 +16,23 @@ export type YdbTopicConsumerEventName = 'started' | 'idle' | 'error' | 'stop';
 export type YdbTopicListenerEventName =
   'consumer-started' | 'consumer-stopped' | 'consumer-failed';
 
+/**
+ * Restart policy of one logical consumer (NestJS-owned lifecycle). A consumer
+ * that fails terminally is restarted with exponential backoff until
+ * `maxAttempts` consecutive attempts are exhausted; then the circuit breaker
+ * opens (`failed`) until a manual `manager.start()`.
+ */
+export interface YdbConsumerRestartOptions {
+  /** Attempts before the circuit breaker opens. Default 5; 0 disables restarts. */
+  maxAttempts?: number;
+  /** Base backoff. Default 500 ms. */
+  backoffMs?: number;
+  /** Backoff ceiling. Default 30_000 ms. */
+  maxBackoffMs?: number;
+  /** Stable run time that resets attempts. Default 60_000 ms. */
+  resetAfterMs?: number;
+}
+
 export interface YdbTopicConsumerOptions {
   /**
    * Consumer name (the required core `YdbConsumeOptions.consumer`). Defaults
@@ -95,6 +112,18 @@ export interface YdbTopicConsumerOptions {
   partialFailure?: 'per-partition';
   /** Forwards the core readerOptions (from/maxLag/partitionIds). */
   readerOptions?: YdbConsumeOptions['readerOptions'];
+  /**
+   * Restart policy of this logical consumer. Default: enabled with
+   * `{ maxAttempts: 5, backoffMs: 500, maxBackoffMs: 30_000, resetAfterMs:
+   * 60_000 }`. `false` (or `maxAttempts: 0`) fails the consumer immediately.
+   */
+  restart?: YdbConsumerRestartOptions | false;
+  /**
+   * Readiness: a `failed` (circuit breaker open) critical consumer is counted
+   * in `healthSummary().criticalDown`. A transient `restarting` state never
+   * flaps readiness.
+   */
+  critical?: boolean;
   // ---- transactional: true only ----
   /** Transaction isolation. The only allowed value is 'serializableReadWrite'. */
   isolation?: 'serializableReadWrite';

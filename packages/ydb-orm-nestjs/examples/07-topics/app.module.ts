@@ -9,6 +9,7 @@
 import { Module } from '@nestjs/common';
 import { YdbOrmModule, YdbTopicsModule } from '@ycforge/ydb-orm-nestjs';
 import { buildYdbOptions } from '../shared/options.js';
+import { BillingConsumer } from './billing.consumer.js';
 import { DeadLetterConsumer } from './dead-letter.consumer.js';
 import { ManualConsumerService } from './manual-consumer.service.js';
 import { NotificationEntity } from './notification.entity.js';
@@ -31,6 +32,7 @@ import { TransactionalNotificationsConsumer } from './transactional-notification
       NotificationsConsumer,
       TransactionalNotificationsConsumer,
       DeadLetterConsumer,
+      BillingConsumer,
       TopicOpsListener,
     ]),
   ],
@@ -39,6 +41,7 @@ import { TransactionalNotificationsConsumer } from './transactional-notification
     NotificationsConsumer,
     TransactionalNotificationsConsumer,
     DeadLetterConsumer,
+    BillingConsumer,
     TopicOpsListener,
     NotificationsService,
     ManualConsumerService,

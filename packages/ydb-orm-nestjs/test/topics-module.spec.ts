@@ -299,7 +299,9 @@ describe('YdbTopicsModule.forFeature', () => {
 
     // An explicit connection addresses the restarted consumer.
     const restarted = await manager.start('shared-name', 'conn-a');
-    expect(restarted).toBe(fakeA.plain[1].handle);
+    expect(restarted.handles.get(sharedTopicA.path)).toBe(
+      fakeA.plain[1].handle,
+    );
     expect(manager.handles().has('conn-a\u0000shared-name')).toBe(true);
   });
 

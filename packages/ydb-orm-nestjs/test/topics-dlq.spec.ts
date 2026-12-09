@@ -304,7 +304,7 @@ describe('topic consumer decode-aware DLQ', () => {
     );
   });
 
-  it('a dead-letter failure keeps the Nest error in the core cause chain and leaves the consumer failed', async () => {
+  it('a dead-letter failure keeps the Nest error in the core cause chain and schedules a restart', async () => {
     const { fake, manager } = await activeModule([FailingDlqConsumer]);
     const entry = fake.plain[0];
     const nestError = await entry.options
@@ -341,9 +341,12 @@ describe('topic consumer decode-aware DLQ', () => {
     entry.handle.fail(wrapped);
     await new Promise<void>((resolve) => setImmediate(resolve));
 
-    expect(manager.healthSummary()).toMatchObject({ failed: 1, running: 0 });
+    expect(manager.healthSummary()).toMatchObject({
+      restarting: 1,
+      running: 0,
+    });
     expect(manager.stats()[0].stats).toMatchObject({
-      state: 'failed',
+      state: 'restarting',
       deadLettered: 0,
       lastFailure: {
         phase: 'decode',

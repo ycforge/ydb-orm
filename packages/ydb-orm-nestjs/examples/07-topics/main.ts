@@ -13,6 +13,7 @@ import { NestFactory } from '@nestjs/core';
 import { AppModule } from './app.module.js';
 import { ManualConsumerService } from './manual-consumer.service.js';
 import { NotificationsConsumer } from './notifications.consumer.js';
+import { BillingConsumer } from './billing.consumer.js';
 import { NotificationsController } from './notifications.controller.js';
 import { TopicOpsListener } from './topic-ops.listener.js';
 import { TransactionalNotificationsConsumer } from './transactional-notifications.consumer.js';
@@ -30,6 +31,7 @@ async function bootstrap(): Promise<void> {
       const transactional = app.get(TransactionalNotificationsConsumer);
       const manual = app.get(ManualConsumerService);
       const listener = app.get(TopicOpsListener);
+      const billing = app.get(BillingConsumer);
 
       const ack = await controller.publish({
         text: 'Событие через high-level publish',
@@ -53,6 +55,15 @@ async function bootstrap(): Promise<void> {
         (await controller.list()).map((row) => row.text),
       );
       console.log('Ручной consumer получил:', manual.receivedCount);
+
+      // Multi-topic consumer: одно сообщение в каждый из двух топиков.
+      await controller.publish({ text: 'Multi-topic: notification' });
+      await controller.publishAudit({ action: 'multi-topic: audit' });
+      await consumer.waitForMessages(3);
+      const billingDeadline = Date.now() + 5_000;
+      while (billing.counts.audits < 1 && Date.now() < billingDeadline)
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      console.log('Multi-topic consumer:', billing.counts);
       console.log("События listener'а:", listener.events);
 
       await controller.cleanup();
