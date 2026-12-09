@@ -1,0 +1,133 @@
+name: Release candidate
+
+# Publishes a semver prerelease (for example 2.0.0-rc.1) under the `next`
+# npm dist-tag. Trigger it explicitly:
+#   - add the `release-candidate` label to a PR targeting release/2.0.0
+#     (run it only after the CI checks are green), or
+#   - Actions → Release candidate → Run workflow (version/ref inputs).
+#
+# The workflow never touches `latest`: stable releases still go through the
+# tag-driven Release workflow.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Semver prerelease, e.g. 2.0.0-rc.1'
+        required: true
+        default: '2.0.0-rc.1'
+      ref:
+        description: 'Git ref to release'
+        required: true
+        default: 'dev'
+  pull_request:
+    types: [labeled]
+    branches: [release/2.0.0]
+
+permissions:
+  contents: write
+  id-token: write
+  pull-requests: read
+
+env:
+  COREPACK_ENABLE_DOWNLOAD_PROMPT: '0'
+
+jobs:
+  candidate:
+    name: Publish release candidate
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' &&
+       github.event.label.name == 'release-candidate')
+    runs-on: ubuntu-latest
+    environment: release
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.event.pull_request.head.sha }}
+          fetch-depth: 0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22.18.0
+
+      - run: corepack enable
+      - run: corepack install
+      - run: yarn install --immutable
+
+      - name: Resolve version
+        id: version
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            version="${{ inputs.version }}"
+          else
+            version="2.0.0-rc.1"
+          fi
+          echo "value=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+
+      - name: Refuse to overwrite an existing release
+        run: |
+          tag="${{ steps.version.outputs.tag }}"
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            echo "Tag $tag already exists locally." >&2
+            exit 1
+          fi
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1; then
+            echo "Tag $tag already exists on origin." >&2
+            exit 1
+          fi
+
+      - name: Set package versions
+        run: node scripts/set-release-version.mjs "${{ steps.version.outputs.value }}"
+
+      - run: yarn check:versions
+      - run: yarn test
+      - run: yarn test:package
+      - run: yarn examples:build
+      - run: yarn verify:packs
+
+      - name: Commit the release version and tag locally
+        run: |
+          version="${{ steps.version.outputs.value }}"
+          tag="${{ steps.version.outputs.tag }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -C "release/$version"
+          git add packages/ydb-orm/package.json \
+            packages/orm-security-providers/package.json \
+            packages/ydb-orm-nestjs/package.json
+          git commit -m "chore(release): $version"
+          git tag -a "$tag" -m "$version"
+
+      - name: Publish core
+        working-directory: packages/ydb-orm
+        run: yarn npm publish --tag next --access public --provenance --tolerate-republish
+        env:
+          YARN_NPM_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      - name: Publish security providers
+        working-directory: packages/orm-security-providers
+        run: yarn npm publish --tag next --access public --provenance --tolerate-republish
+        env:
+          YARN_NPM_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      - name: Publish Nest integration
+        working-directory: packages/ydb-orm-nestjs
+        run: yarn npm publish --tag next --access public --provenance --tolerate-republish
+        env:
+          YARN_NPM_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      - name: Push the release branch and tag
+        run: |
+          version="${{ steps.version.outputs.value }}"
+          tag="${{ steps.version.outputs.tag }}"
+          git push origin "HEAD:release/$version" "$tag"
+
+      - name: Create GitHub prerelease
+        run: |
+          tag="${{ steps.version.outputs.tag }}"
+          gh release view "$tag" >/dev/null 2>&1 ||
+            gh release create "$tag" --prerelease --generate-notes --verify-tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

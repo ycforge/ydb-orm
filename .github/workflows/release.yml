@@ -59,7 +59,11 @@ jobs:
       - name: Determine npm tag
         id: npm-tag
         run: |
-          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+          if [[ "$GITHUB_REF_NAME" == *-rc.* ]]; then
+            # Semver release candidate: expose it on the `next` channel only.
+            echo "tag=next" >> "$GITHUB_OUTPUT"
+            echo "prerelease=--prerelease" >> "$GITHUB_OUTPUT"
+          elif [[ "$GITHUB_REF_NAME" == *-* ]]; then
             echo "tag=beta" >> "$GITHUB_OUTPUT"
             echo "prerelease=--prerelease" >> "$GITHUB_OUTPUT"
           else
