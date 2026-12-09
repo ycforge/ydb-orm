@@ -87,6 +87,17 @@ jobs:
       - run: yarn examples:build
       - run: yarn verify:packs
 
+      - name: Verify npm credentials
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "::error::NPM_TOKEN is not available to this repository. Grant the organization secret to ycforge/ydb-orm (or add a repository/'release' environment secret) before releasing."
+            exit 1
+          fi
+          npm config set //registry.npmjs.org/:_authToken "$NODE_AUTH_TOKEN"
+          npm whoami
+
       - name: Commit the release version and tag locally
         run: |
           version="${{ steps.version.outputs.value }}"
