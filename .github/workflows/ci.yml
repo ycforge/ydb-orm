@@ -84,8 +84,32 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  e2e-gate:
+    name: E2E gate
+    runs-on: ubuntu-latest
+    outputs:
+      enabled: ${{ steps.gate.outputs.enabled }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          # PR events must inspect the actual head commit, not the merge commit.
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 1
+      - id: gate
+        shell: bash
+        run: |
+          message="$(git log -1 --pretty=%B)"
+          if [[ "$message" == *"[skip e2e]"* ]]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "E2E skipped: [skip e2e] in the head commit message."
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
   e2e:
     name: E2E (YDB in-memory)
+    needs: e2e-gate
+    if: needs.e2e-gate.outputs.enabled == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
