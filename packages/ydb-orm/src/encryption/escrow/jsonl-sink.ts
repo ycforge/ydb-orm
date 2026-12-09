@@ -1311,13 +1311,16 @@ async function publishOwnerFile(
 interface OwnerLockRecord {
   format: typeof RETIRED_EEK_OWNER_LOCK_FORMAT;
   jobId: string;
+  pid?: number;
 }
 
 type OwnerLockState =
   | { kind: 'missing' }
-  | { kind: 'same' }
+  | { kind: 'same'; pid?: number }
   | { kind: 'other'; jobId: string }
-  | { kind: 'malformed' };
+  | { kind: 'malformed' }
+  /** Present but unreadable (permissions, directory, I/O error). */
+  | { kind: 'unreadable'; reason: string };
 
 function parseLockFile(content: string): OwnerLockRecord | undefined {
   let parsed: CanonicalJsonValue;
@@ -1330,11 +1333,19 @@ function parseLockFile(content: string): OwnerLockRecord | undefined {
     !isRecord(parsed) ||
     parsed.format !== RETIRED_EEK_OWNER_LOCK_FORMAT ||
     typeof parsed.jobId !== 'string' ||
-    parsed.jobId.length === 0
+    parsed.jobId.length === 0 ||
+    (parsed.pid !== undefined &&
+      (typeof parsed.pid !== 'number' ||
+        !Number.isInteger(parsed.pid) ||
+        parsed.pid <= 0))
   ) {
     return undefined;
   }
-  return { format: RETIRED_EEK_OWNER_LOCK_FORMAT, jobId: parsed.jobId };
+  return {
+    format: RETIRED_EEK_OWNER_LOCK_FORMAT,
+    jobId: parsed.jobId,
+    ...(typeof parsed.pid === 'number' ? { pid: parsed.pid } : {}),
+  };
 }
 
 async function readLockState(
@@ -1348,12 +1359,17 @@ async function readLockState(
     if ((error as { code?: unknown } | undefined)?.code === 'ENOENT') {
       return { kind: 'missing' };
     }
-    return { kind: 'malformed' };
+    // Not a lock with bad content but a lock we cannot read at all: report the
+    // condition distinctly (still fail closed with manual recovery).
+    return { kind: 'unreadable', reason: describeError(error) };
   }
   const record = parseLockFile(content);
   if (record === undefined) return { kind: 'malformed' };
   return record.jobId === jobId
-    ? { kind: 'same' }
+    ? {
+        kind: 'same',
+        ...(record.pid !== undefined ? { pid: record.pid } : {}),
+      }
     : { kind: 'other', jobId: record.jobId };
 }
 
@@ -1362,6 +1378,16 @@ function lockConflict(path: string, lockPath: string, holder: string): never {
     'ENCRYPTION_ESCROW_WRITE_FAILED',
     `escrow export ownership lock "${lockPath}" is held by ${holder}; ` +
       'if no worker is running for that job, delete the lock file manually ' +
+      '(operator recovery, like migration:repair) and retry',
+    { path, lock: lockPath },
+  );
+}
+
+function lockUnreadable(path: string, lockPath: string, reason: string): never {
+  return fail(
+    'ENCRYPTION_ESCROW_WRITE_FAILED',
+    `escrow export ownership lock "${lockPath}" could not be read (${reason}); ` +
+      'if no worker is running, delete the lock file manually ' +
       '(operator recovery, like migration:repair) and retry',
     { path, lock: lockPath },
   );
@@ -1403,11 +1429,15 @@ async function createLockFile(
  * zero-length recovery, marker publication and failure cleanup) for one export
  * path.
  *
- * The lock names its owning job. A crash may leave it behind (SIGKILL, OOM,
- * termination grace expiry): the DB lease guarantees one live worker per job,
- * so the same job reclaims its own stale lock. A lock owned by another job, or
- * a malformed one, fails closed with the lock path and the manual recovery
- * step (mirroring migration:repair) instead of hanging forever.
+ * The lock names its owning job (plus pid/startedAt for diagnostics). A crash
+ * may leave it behind (SIGKILL, OOM, termination grace expiry). Reclaim relies
+ * on the job lease contract: at most one LIVE worker exists per job, so a lock
+ * naming this job can only be a crash leftover once we were able to attempt the
+ * claim. The recorded pid is used as a cheap same-process guard: a lock held by
+ * THIS process means a live nested/concurrent acquisition, which fails closed
+ * instead of being reclaimed. A lock owned by another job, a malformed one, or
+ * one that cannot be read (permissions/directory) also fails closed with the
+ * lock path and the manual recovery step (mirroring migration:repair).
  */
 async function withOwnerLock<T>(
   path: string,
@@ -1426,12 +1456,23 @@ async function withOwnerLock<T>(
       const state = await readLockState(lockPath, jobId);
       if (state.kind === 'missing') continue;
       if (state.kind === 'same') {
-        // Stale lock of our own job (the lease proves no live holder).
+        if (state.pid !== undefined && state.pid === process.pid) {
+          // Live holder in this process: never reclaim a nested acquisition.
+          return lockConflict(
+            path,
+            lockPath,
+            'the current process (live acquisition in progress)',
+          );
+        }
+        // Stale lock of our own job: the lease proves no other live worker.
         await unlinkIfPresent(lockPath);
         continue;
       }
       if (state.kind === 'other') {
         return lockConflict(path, lockPath, `job "${state.jobId}"`);
+      }
+      if (state.kind === 'unreadable') {
+        return lockUnreadable(path, lockPath, state.reason);
       }
       return lockConflict(path, lockPath, 'a malformed or unknown owner');
     }
