@@ -12,6 +12,8 @@
  *  - типизированный publish({ trx }) откладывает сообщение до commit, а при
  *    rollback сообщение и строка откатываются вместе;
  *  - messageGroupId: партиционная близость и порядок внутри одного writer'а.
+ *  - decode-aware DLQ: битый payload уходит в deadLetterInvalid, а не в
+ *    вечный цикл перечитывания.
  */
 import { create } from '@bufbuild/protobuf';
 import type { Driver } from '@ydbjs/core';
@@ -31,6 +33,7 @@ import {
   YdbTopics,
   YdbTransactionManager,
   type YdbConsumedMessage,
+  type YdbInvalidMessage,
   type YdbStagedPublishResult,
 } from '../../src/index.js';
 import { buildYdbOptions } from '../shared/options.js';
@@ -148,6 +151,53 @@ async function consumeEvents(
   try {
     await withTimeout(delivered, 10_000);
     return received;
+  } finally {
+    await handle.stop();
+  }
+}
+
+/**
+ * Проверяет декод-aware DLQ: битый payload не залипает в цикле перечитывания,
+ * а уходит в dead-letter-хук; валидные сообщения той же порции обрабатываются,
+ * и только после успеха обоих шагов батч коммитится.
+ *
+ * Возвращает битое сообщение, которое получил хук.
+ */
+async function consumePoisoned(topics: YdbTopics): Promise<YdbInvalidMessage> {
+  // Сырой writer нужен, чтобы записать именно невалидные для jsonCodec байты.
+  const writer = topics.raw.createWriter({
+    topic: newsTopic.path,
+    producer: 'poison-source',
+  });
+  try {
+    writer.write(new Uint8Array([0xff, 0xfe]));
+    await writer.flush();
+  } finally {
+    if ('close' in writer) await writer.close();
+  }
+
+  let resolveInvalid!: (invalid: YdbInvalidMessage) => void;
+  const deadLettered = new Promise<YdbInvalidMessage>((resolve) => {
+    resolveInvalid = resolve;
+  });
+  const handle = topics.consume(
+    newsTopic,
+    {
+      consumer: CONSUMER,
+      waitMs: 500,
+      onInvalidMessage: 'dead-letter',
+      // Хук выполняется до commit: ошибка здесь оставит батч незакоммиченным.
+      deadLetterInvalid: (invalid) => resolveInvalid(invalid),
+      onError: (failure) => {
+        throw failure.error;
+      },
+    },
+    () => {
+      // Валидные сообщения этой порции обрабатываются как обычно.
+    },
+  );
+  try {
+    return await withTimeout(deadLettered, 10_000);
   } finally {
     await handle.stop();
   }
@@ -296,6 +346,15 @@ async function main(): Promise<void> {
     );
     if (ordered[0]?.value.title !== 'Порядок: шаг 1')
       throw new Error('messageGroupId не сохранил порядок записи.');
+    // --- DLQ: битый payload не зацикливает consumer ---
+    const poisoned = await consumePoisoned(topics);
+    console.log('DLQ-хук получил битое сообщение:', {
+      phase: poisoned.phase,
+      partitionId: poisoned.partitionId.toString(),
+      offset: poisoned.offset.toString(),
+      bytes: poisoned.payload.length,
+      reason: String(poisoned.error),
+    });
   } finally {
     try {
       for (const id of createdIds) {

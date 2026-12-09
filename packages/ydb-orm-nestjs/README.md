@@ -429,12 +429,55 @@ consumer'а (state → `failed`), `onError` не ретраит и не пере
 
 ### Ядовитые сообщения
 
-С `onInvalidMessage: 'throw'` (по умолчанию) битый payload приводит к вечному
-циклу перечитывания при каждом старте consumer'а: offset не двигается. Это
-честная at-least-once семантика. Легальные выходы: `onInvalidMessage: 'skip'`
-(сообщение теряется, offset продвигается) или `deadLetter` + `'throw'`
-(зафиксировать в DLQ и алертить). Автоматического движения offset'а для
-ядовитых сообщений нет.
+`onInvalidMessage` задаёт судьбу сообщения, которое не декодируется codec'ом
+или не проходит schema:
+
+- `'throw'` (по умолчанию) — consumer падает терминально (`state → failed`),
+  offset не двигается; при следующем старте сообщение перечитается. Это
+  fail-fast для потоков, где остановка лучше потери.
+- `'skip'` — сообщение теряется, offset продвигается. Допустимо для
+  необязательных потоков (телеметрия).
+- `'dead-letter'` — требует `deadLetterInvalid(invalid, failure)`: валидные
+  сообщения порции обрабатываются handler'ом, битые передаются в хук, и только
+  после успеха **обоих** шагов батч коммитится (fail-closed). Сбой хука —
+  commit не выполняется, consumer становится `failed`, а `onError` получает
+  фазу `decode`/`validate`, `offsets` битого сообщения и
+  `commitCertainty: 'not-applied'`.
+
+`deadLetter(messages, failure)` остаётся хуком только для сбоя фазы `handler`
+и не вызывается для битых сообщений. `deadLetterInvalid` получает
+`YdbInvalidMessage`: `topicPath`, `partitionId`, `offset`, `producer`,
+`seqNo`, `createdAt?`, `metadata`, `error`, `phase` и `payload` — **сырые
+байты ровно в том виде, в каком они прочитаны**; ORM их не перекодирует.
+Запись в DLQ делайте идемпотентной (ключ `partitionId:offset`): доставка
+at-least-once.
+
+Автоматический рестарт consumer'а после сбоя — отдельная политика (issue
+#303); до неё сбой терминален (`failed`) и требует `manager.start()`.
+Незакоммиченный батч при этом будет перечитан при следующем старте.
+
+```ts
+@YdbTopicConsumer(eventsTopic, {
+  consumer: 'events-worker',
+  onInvalidMessage: 'dead-letter',
+  async deadLetterInvalid(invalid, failure) {
+    await DlqEntity.save({
+      id: `${invalid.partitionId}:${invalid.offset}`,
+      topic: invalid.topicPath,
+      phase: invalid.phase,
+      payload: invalid.payload, // Uint8Array как есть
+      reason: String(invalid.error),
+      commitCertainty: failure.commitCertainty,
+    });
+  },
+})
+export class EventsConsumer {
+  @OnTopicMessage(eventsTopic)
+  async onMessage(message: YdbConsumedMessage<Event>): Promise<void> {
+    await this.service.apply(message.value);
+  }
+}
+```
 
 ### Транзакционный consumer и публикация
 
@@ -447,6 +490,13 @@ offset. Ограничения: `batchSize ≤ 100`, `waitMs: 0`, `partialFailur
 `retry` (политика ORM, по умолчанию `{ maxAttempts: 3 }`). Повторные попытки
 транзакции могут повторить побочные эффекты handler'а — он должен быть
 идемпотентным.
+
+С `onInvalidMessage: 'dead-letter'` хук `deadLetterInvalid` выполняется
+**внутри транзакции доставки** после handler'а. Запись в DLQ через
+сущность/репозиторий присоединится к транзакции только при включённых
+ambient-транзакциях (`transactions: { ambient: true }`); без них это отдельная
+best-effort запись (at-least-once, возможны дубликаты при повторе тела
+транзакции — делайте её идемпотентной по `partitionId:offset`).
 
 В обратную сторону staged-публикация внутри транзакции:
 

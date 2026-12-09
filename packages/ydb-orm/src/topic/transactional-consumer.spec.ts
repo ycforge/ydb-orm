@@ -7,6 +7,7 @@ import type {
   YdbConsumedMessage,
   YdbConsumeContext,
   YdbConsumerHandle,
+  YdbInvalidMessage,
 } from './consumer.js';
 import {
   MAX_TRANSACTIONAL_BATCH_SIZE,
@@ -466,5 +467,139 @@ describe('transactional consumer', () => {
         ),
       }),
     ).not.toThrow();
+  });
+
+  it('rejects dead-letter without a hook before creating a reader', () => {
+    const createReader = jest.fn<TransactionalConsumerDeps['createReader']>();
+    expect(() =>
+      startTransactionalConsumer(
+        { connectionName: 'default', createReader },
+        topic,
+        {
+          consumer: 'tx-consumer',
+          transactions: new YdbTransactionManager(
+            createScriptedExecutor().executor,
+          ),
+          onInvalidMessage: 'dead-letter',
+        },
+        () => Promise.resolve(),
+      ),
+    ).toThrow(
+      `Topic consumer "tx-consumer": onInvalidMessage 'dead-letter' requires a deadLetterInvalid hook.`,
+    );
+    expect(createReader).not.toHaveBeenCalled();
+  });
+
+  it('rejects a hook without the dead-letter policy', () => {
+    expect(() =>
+      validateTransactionalConsumeOptions({
+        consumer: 'tx-consumer',
+        transactions: new YdbTransactionManager(
+          createScriptedExecutor().executor,
+        ),
+        deadLetterInvalid: () => undefined,
+      }),
+    ).toThrow(
+      `Topic consumer "tx-consumer": deadLetterInvalid requires onInvalidMessage 'dead-letter'.`,
+    );
+  });
+
+  it('runs the dead-letter hook inside the delivery transaction', async () => {
+    const malformed = message(1n);
+    malformed.payload = new Uint8Array([0xff]);
+    const state: { db?: ReturnType<typeof createScriptedExecutor> } = {};
+    const seen: YdbInvalidMessage[] = [];
+    const eventsAtHook: string[][] = [];
+    const { db, handler, handle } = setup([{ batch: [malformed] }], {
+      onInvalidMessage: 'dead-letter',
+      deadLetterInvalid: (invalid) => {
+        seen.push(invalid);
+        eventsAtHook.push(
+          (state.db?.transactionEvents ?? []).map((entry) => entry.type),
+        );
+      },
+    });
+    state.db = db;
+
+    await waitFor(() => handle.stats.deadLettered > 0);
+    expect(handler).not.toHaveBeenCalled();
+    expect(seen.map((invalid) => invalid.offset)).toEqual([1n]);
+    // The hook runs after the transaction opened and before its commit.
+    expect(eventsAtHook[0]).toEqual(['begin']);
+    expect(db.transactionEvents.slice(0, 2).map((e) => e.type)).toEqual([
+      'begin',
+      'commit',
+    ]);
+    expect(handle.stats.deadLettered).toBe(1);
+    expect(handle.stats.messages).toBe(0);
+    await stopCleanly(handle);
+  });
+
+  it('commits offsets only after the handler and the dead-letter hook succeed', async () => {
+    const malformed = message(1n);
+    malformed.payload = new Uint8Array([0xff]);
+    const order: string[] = [];
+    const { handler, handle } = setup([{ batch: [message(2n), malformed] }], {
+      onInvalidMessage: 'dead-letter',
+      deadLetterInvalid: () => {
+        order.push('dlq');
+      },
+    });
+    handler.mockImplementation(() => {
+      order.push('handler');
+      return Promise.resolve();
+    });
+    await waitFor(() => handle.stats.deadLettered > 0);
+    expect(order).toEqual(['handler', 'dlq']);
+    expect(handle.stats.messages).toBe(1);
+    expect(handle.stats.deadLettered).toBe(1);
+    await stopCleanly(handle);
+  });
+
+  it('rolls back when the dead-letter hook fails', async () => {
+    const malformed = message(1n);
+    malformed.payload = new Uint8Array([0xff]);
+    const hookError = new Error('dlq unavailable');
+    const { db, handle } = setup([{ batch: [malformed] }], {
+      onInvalidMessage: 'dead-letter',
+      deadLetterInvalid: () => Promise.reject(hookError),
+    });
+
+    const error = await handle.done.catch((reason: unknown) => reason);
+    expect(error).toBeInstanceOf(TopicConsumerError);
+    expect((error as TopicConsumerError).phase).toBe('decode');
+    expect((error as TopicConsumerError).cause).toBe(hookError);
+    expect(db.transactionEvents.map((e) => e.type)).toEqual([
+      'begin',
+      'rollback',
+    ]);
+    expect(handle.stats.deadLettered).toBe(0);
+    expect(handle.stats.lastFailure).toMatchObject({
+      phase: 'decode',
+      commitCertainty: 'not-applied',
+      offsets: [
+        { topicPath: '/local/news', partitionId: 1n, first: 1n, last: 1n },
+      ],
+    });
+    expect(handle.stats.state).toBe('failed');
+  });
+
+  it('does not dead-letter invalid messages when the handler fails', async () => {
+    const malformed = message(1n);
+    malformed.payload = new Uint8Array([0xff]);
+    const hook = jest.fn((_invalid: YdbInvalidMessage) => undefined);
+    const { db, handler, handle } = setup(
+      [{ batch: [message(2n), malformed] }],
+      { onInvalidMessage: 'dead-letter', deadLetterInvalid: hook },
+    );
+    handler.mockImplementation(() => Promise.reject(new Error('handler boom')));
+
+    await expect(handle.done).rejects.toMatchObject({ phase: 'handler' });
+    expect(hook).not.toHaveBeenCalled();
+    expect(db.transactionEvents.map((e) => e.type)).toEqual([
+      'begin',
+      'rollback',
+    ]);
+    expect(handle.stats.deadLettered).toBe(0);
   });
 });

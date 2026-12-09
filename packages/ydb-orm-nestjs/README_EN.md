@@ -438,11 +438,54 @@ failure nor commits offsets.
 
 ### Poison messages
 
-With `onInvalidMessage: 'throw'` (default) a malformed payload creates an
-endless re-read loop on every consumer restart: the offset never advances. This
-is honest at-least-once behaviour. Legal exits: `onInvalidMessage: 'skip'`
-(lose the message but advance the offset) or `deadLetter` + `'throw'` (record it
-and alert). There is no automatic offset movement for poison messages.
+`onInvalidMessage` decides the fate of a message the codec cannot decode or the
+schema rejects:
+
+- `'throw'` (default) — the consumer fails terminally (`state → failed`) and the
+  offset never moves; the message is re-read on the next start. Fail-fast for
+  streams where stopping beats losing data.
+- `'skip'` — the message is lost and the offset advances. Acceptable for
+  optional streams (telemetry).
+- `'dead-letter'` — requires `deadLetterInvalid(invalid, failure)`: valid
+  messages of the batch go to the handler, invalid ones go to the hook, and the
+  batch commits only after **both** succeed (fail-closed). A hook failure means
+  no commit, the consumer becomes `failed`, and `onError` receives the message
+  phase (`decode`/`validate`), its `offsets` and
+  `commitCertainty: 'not-applied'`.
+
+`deadLetter(messages, failure)` remains a `handler`-phase-only hook and is never
+called for invalid messages. `deadLetterInvalid` receives a `YdbInvalidMessage`
+with `topicPath`, `partitionId`, `offset`, `producer`, `seqNo`, `createdAt?`,
+`metadata`, `error`, `phase` and `payload` — **the raw bytes exactly as read**;
+the ORM never re-encodes them. Make the DLQ write idempotent (key it by
+`partitionId:offset`): delivery is at-least-once.
+
+Automatic consumer restart after a failure is a separate policy (issue #303);
+until it lands a failure is terminal (`failed`) and needs `manager.start()`. An
+uncommitted batch is re-read on the next start either way.
+
+```ts
+@YdbTopicConsumer(eventsTopic, {
+  consumer: 'events-worker',
+  onInvalidMessage: 'dead-letter',
+  async deadLetterInvalid(invalid, failure) {
+    await DlqEntity.save({
+      id: `${invalid.partitionId}:${invalid.offset}`,
+      topic: invalid.topicPath,
+      phase: invalid.phase,
+      payload: invalid.payload, // the Uint8Array as-is
+      reason: String(invalid.error),
+      commitCertainty: failure.commitCertainty,
+    });
+  },
+})
+export class EventsConsumer {
+  @OnTopicMessage(eventsTopic)
+  async onMessage(message: YdbConsumedMessage<Event>): Promise<void> {
+    await this.service.apply(message.value);
+  }
+}
+```
 
 ### Transactional consumer and publishing
 
@@ -454,6 +497,13 @@ is not supported; `timeout` (per attempt, default 5000 ms),
 `transactionalIdleBackoffMs` (pause after an empty window, default 250 ms) and
 `retry` (ORM policy, default `{ maxAttempts: 3 }`) are available. Transaction
 retries may repeat handler side effects — make the handler idempotent.
+
+With `onInvalidMessage: 'dead-letter'` the `deadLetterInvalid` hook runs
+**inside the delivery transaction** after the handler. A DLQ write through an
+entity/repository joins that transaction only with ambient transactions enabled
+(`transactions: { ambient: true }`); otherwise it is a separate best-effort call
+(at-least-once, possibly duplicated when the transaction body is retried — key
+it by `partitionId:offset`).
 
 The reverse direction is a staged publish inside a transaction:
 

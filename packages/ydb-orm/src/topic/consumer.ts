@@ -21,13 +21,53 @@ export interface YdbConsumeContext {
   signal: AbortSignal;
 }
 
-/** Handler delivery is deduplicated within a batch only, not across batches. */
+/**
+ * One undecodable or unvalidatable message, handed to the dead-letter hook
+ * before the batch may commit.
+ *
+ * `payload` is the raw byte sequence exactly as read from the topic: the ORM
+ * never re-encodes it, so a DLQ writer stores the original bytes. `error` is
+ * the codec/schema failure that rejected the message.
+ */
+export interface YdbInvalidMessage {
+  readonly topicPath: string;
+  readonly partitionId: bigint;
+  readonly offset: bigint;
+  readonly producer: string;
+  readonly seqNo: bigint;
+  readonly createdAt?: Date;
+  readonly metadata: Readonly<Record<string, Uint8Array>>;
+  /** Raw payload exactly as read; the ORM never re-encodes it. */
+  readonly payload: Uint8Array;
+  readonly error: unknown;
+  readonly phase: 'decode' | 'validate';
+}
+
+/**
+ * Handler delivery is deduplicated within a batch only, not across batches.
+ */
 export interface YdbConsumeOptions {
   consumer: string;
   batchSize?: number;
   waitMs?: number;
   signal?: AbortSignal;
-  onInvalidMessage?: 'throw' | 'skip';
+  /**
+   * Behavior on an invalid message (codec/schema). Default 'throw'.
+   *
+   * - 'throw' — the consumer fails terminally and nothing is committed.
+   * - 'skip' — the message is dropped and its offset advances with the batch.
+   * - 'dead-letter' — `deadLetterInvalid` runs for every invalid message; the
+   *   batch commits only after the handler and every hook call succeed.
+   */
+  onInvalidMessage?: 'throw' | 'skip' | 'dead-letter';
+  /**
+   * Called for every invalid message before the batch may commit. A thrown or
+   * rejected hook prevents the commit and fails the delivery with the original
+   * message phase, its offsets and `commitCertainty: 'not-applied'`.
+   *
+   * Required when `onInvalidMessage` is 'dead-letter'; forbidden otherwise.
+   */
+  deadLetterInvalid?: (invalid: YdbInvalidMessage) => void | Promise<void>;
   onError?: (failure: YdbConsumerFailure) => void;
   /** Called when a read window completes without data; observer errors are counted. */
   onIdle?: () => void;
@@ -73,6 +113,8 @@ export interface YdbConsumerStats {
   messages: number;
   deduplicated: number;
   skipped: number;
+  /** Invalid messages accepted into the DLQ and committed (dead-letter). */
+  deadLettered: number;
   observerErrors: number;
   failures: number;
   lastSuccessAt?: Date;
@@ -94,6 +136,17 @@ export class TopicConsumerError extends Error {
     readonly phase: YdbConsumerFailure['phase'],
     message: string,
     readonly cause?: unknown,
+    /**
+     * Coordinates of the message whose delivery failed, when known. For an
+     * invalid-message failure this is the single poisoned message; for a commit
+     * failure it lists every unconfirmed partition window.
+     */
+    readonly offsets?: ReadonlyArray<{
+      topicPath: string;
+      partitionId: bigint;
+      first: bigint;
+      last: bigint;
+    }>,
   ) {
     super(message);
     this.name = 'TopicConsumerError';
@@ -120,6 +173,19 @@ export interface SdkReaderLike {
   close(): Promise<void>;
 }
 
+/** One decoded, validated window: valid messages and poisoned ones side by side. */
+export interface YdbDecodedBatch<T> {
+  readonly messages: YdbConsumedMessage<T>[];
+  readonly invalid: YdbInvalidMessage[];
+  readonly skipped: number;
+  readonly deduplicated: number;
+  /** Counts per partition, used to score a partial commit accurately. */
+  readonly perPartition: ReadonlyMap<
+    bigint,
+    { messages: number; invalid: number; skipped: number; deduplicated: number }
+  >;
+}
+
 /**
  * Async-iterable reader surface of a transactional topic read. There is no
  * commit/close: the SDK transaction owns the reader and its offset staging.
@@ -143,12 +209,49 @@ export const DEFAULT_CONSUME_WAIT_MS = 1000;
 export const MAX_CONSUME_WAIT_MS = 300_000;
 
 /**
+ * Validates the invalid-message policy pairing before any SDK resource is
+ * created: a 'dead-letter' policy without a hook would silently lose messages,
+ * and a hook without the policy would never run.
+ */
+export function validateInvalidMessageOptions(options: {
+  consumer: string;
+  onInvalidMessage?: YdbConsumeOptions['onInvalidMessage'];
+  deadLetterInvalid?: YdbConsumeOptions['deadLetterInvalid'];
+}): void {
+  // Widened on purpose: the public type is a union, but decorator/JS callers
+  // can still pass an arbitrary string at runtime.
+  const policy: unknown = options.onInvalidMessage ?? 'throw';
+  if (policy !== 'throw' && policy !== 'skip' && policy !== 'dead-letter') {
+    throw new RangeError(
+      `Topic consumer "${options.consumer}": onInvalidMessage must be ` +
+        `'throw', 'skip' or 'dead-letter', got "${String(policy)}".`,
+    );
+  }
+  if (
+    policy === 'dead-letter' &&
+    typeof options.deadLetterInvalid !== 'function'
+  ) {
+    throw new Error(
+      `Topic consumer "${options.consumer}": onInvalidMessage 'dead-letter' ` +
+        'requires a deadLetterInvalid hook.',
+    );
+  }
+  if (policy !== 'dead-letter' && options.deadLetterInvalid !== undefined) {
+    throw new Error(
+      `Topic consumer "${options.consumer}": deadLetterInvalid requires ` +
+        "onInvalidMessage 'dead-letter'.",
+    );
+  }
+}
+
+/**
  * Validates the bounded-read options before any SDK resource is created.
  * `limit: -1` completes immediately and `limit: 0` means unlimited in the SDK,
  * so a non-positive batch size would turn the restart loop into a busy loop.
  */
 export function validateConsumeOptions(options: YdbConsumeOptions): void {
   const { batchSize, waitMs } = options;
+  validateInvalidMessageOptions(options);
   if (
     batchSize !== undefined &&
     (!Number.isInteger(batchSize) || batchSize < 1)
@@ -254,31 +357,28 @@ async function commitBySession(
 /**
  * Decodes and validates one SDK batch. Exported for the transactional consumer
  * (same delivery contract); not part of the package public API.
+ *
+ * With 'dead-letter' an undecodable/unvalidatable message is collected as a
+ * `YdbInvalidMessage` instead of throwing, so the loop can hand it to the DLQ
+ * hook; 'skip' counts it and advances the offset; 'throw' stays terminal and
+ * carries the failing offset.
  */
 export function decodeBatch<T>(
   batch: readonly SdkMessageLike[],
   topic: YdbTopicDefinition<T>,
   policy: YdbConsumeOptions['onInvalidMessage'],
-): {
-  messages: YdbConsumedMessage<T>[];
-  skipped: number;
-  deduplicated: number;
-  /** Counts per partition, used to score a partial commit accurately. */
-  perPartition: Map<
-    bigint,
-    { messages: number; skipped: number; deduplicated: number }
-  >;
-} {
+): YdbDecodedBatch<T> {
   const decoded: YdbConsumedMessage<T>[] = [];
+  const invalidMessages: YdbInvalidMessage[] = [];
   const seen = new Set<string>();
   const perPartition = new Map<
     bigint,
-    { messages: number; skipped: number; deduplicated: number }
+    { messages: number; invalid: number; skipped: number; deduplicated: number }
   >();
   const tally = (partitionId: bigint) => {
     let entry = perPartition.get(partitionId);
     if (entry === undefined) {
-      entry = { messages: 0, skipped: 0, deduplicated: 0 };
+      entry = { messages: 0, invalid: 0, skipped: 0, deduplicated: 0 };
       perPartition.set(partitionId, entry);
     }
     return entry;
@@ -302,15 +402,41 @@ export function decodeBatch<T>(
         value = validateTopicValue(topic.schema, value);
       }
     } catch (error) {
+      if (policy === 'dead-letter') {
+        tally(session.partitionId).invalid++;
+        invalidMessages.push({
+          topicPath: topic.path,
+          partitionId: session.partitionId,
+          offset: raw.offset,
+          producer: raw.producer,
+          seqNo: raw.seqNo,
+          ...(raw.createdAt ? { createdAt: raw.createdAt } : {}),
+          metadata: raw.metadataItems ?? {},
+          // The raw bytes are handed over as-is: the DLQ owns the encoding.
+          payload: raw.payload,
+          error,
+          phase,
+        });
+        continue;
+      }
       if (policy === 'skip') {
         skipped++;
         tally(session.partitionId).skipped++;
+        tally(session.partitionId).invalid++;
         continue;
       }
       throw new TopicConsumerError(
         phase,
         'Failed to decode or validate a topic message.',
         error,
+        [
+          {
+            topicPath: topic.path,
+            partitionId: session.partitionId,
+            first: raw.offset,
+            last: raw.offset,
+          },
+        ],
       );
     }
     const key = `${session.partitionId}:${raw.offset}`;
@@ -334,7 +460,13 @@ export function decodeBatch<T>(
       messageId: `${topic.path}:${key}`,
     });
   }
-  return { messages: decoded, skipped, deduplicated, perPartition };
+  return {
+    messages: decoded,
+    invalid: invalidMessages,
+    skipped,
+    deduplicated,
+    perPartition,
+  };
 }
 
 function abortReason(signal: AbortSignal): Error {
@@ -395,6 +527,7 @@ export function startPlainConsumer<T>(
     messages: 0,
     deduplicated: 0,
     skipped: 0,
+    deadLettered: 0,
     observerErrors: 0,
     failures: 0,
   };
@@ -497,23 +630,51 @@ export function startPlainConsumer<T>(
           }
           yieldedData = true;
           stats.batches++;
-          const {
-            messages: batch,
-            skipped,
-            deduplicated,
-            perPartition,
-          } = decodeBatch(sdkBatch, topic, options.onInvalidMessage);
+          const decoded = decodeBatch(
+            sdkBatch,
+            topic,
+            options.onInvalidMessage,
+          );
           busy = true;
           try {
-            if (batch.length > 0) {
+            if (decoded.messages.length > 0) {
               try {
-                await handler(batch, ctx);
+                await handler(decoded.messages, ctx);
               } catch (error) {
                 throw new TopicConsumerError(
                   'handler',
                   'Topic handler failed.',
                   error,
                 );
+              }
+            }
+            // The DLQ hook runs only after the handler succeeded: a batch that
+            // will be re-read must not write duplicates. A hook failure is a
+            // pre-commit failure of the whole batch (fail-closed).
+            if (decoded.invalid.length > 0) {
+              const deadLetter = options.deadLetterInvalid;
+              if (deadLetter !== undefined) {
+                for (const invalid of decoded.invalid) {
+                  try {
+                    await deadLetter(invalid);
+                  } catch (error) {
+                    throw new TopicConsumerError(
+                      invalid.phase,
+                      'Topic dead-letter hook failed for ' +
+                        `${invalid.topicPath}:${invalid.partitionId}:` +
+                        `${invalid.offset}.`,
+                      error,
+                      [
+                        {
+                          topicPath: invalid.topicPath,
+                          partitionId: invalid.partitionId,
+                          first: invalid.offset,
+                          last: invalid.offset,
+                        },
+                      ],
+                    );
+                  }
+                }
               }
             }
             const commit = await commitBySession(
@@ -533,19 +694,23 @@ export function startPlainConsumer<T>(
               let committedMessages = 0;
               let committedSkipped = 0;
               let committedDeduplicated = 0;
-              for (const [partitionId, counts] of perPartition) {
+              let committedDeadLettered = 0;
+              for (const [partitionId, counts] of decoded.perPartition) {
                 if (!confirmed.has(partitionId)) continue;
                 committedMessages += counts.messages;
                 committedSkipped += counts.skipped;
                 committedDeduplicated += counts.deduplicated;
+                committedDeadLettered += counts.invalid;
               }
               stats.messages += committedMessages;
               stats.skipped += committedSkipped;
               stats.deduplicated += committedDeduplicated;
+              stats.deadLettered += committedDeadLettered;
               if (
                 committedMessages > 0 ||
                 committedSkipped > 0 ||
-                committedDeduplicated > 0
+                committedDeduplicated > 0 ||
+                committedDeadLettered > 0
               ) {
                 stats.lastSuccessAt = new Date();
               }
@@ -570,9 +735,10 @@ export function startPlainConsumer<T>(
             } else {
               // Counters describe committed work: a skipped, deduplicated or
               // handled batch that never commits is not progress.
-              stats.messages += batch.length;
-              stats.deduplicated += deduplicated;
-              stats.skipped += skipped;
+              stats.messages += decoded.messages.length;
+              stats.deduplicated += decoded.deduplicated;
+              stats.skipped += decoded.skipped;
+              stats.deadLettered += decoded.invalid.length;
               stats.lastSuccessAt = new Date();
             }
           } finally {
@@ -584,6 +750,8 @@ export function startPlainConsumer<T>(
     } catch (error) {
       failed = true;
       const phase = error instanceof TopicConsumerError ? error.phase : 'read';
+      const notApplied =
+        phase === 'handler' || phase === 'decode' || phase === 'validate';
       notify({
         phase,
         error,
@@ -591,7 +759,7 @@ export function startPlainConsumer<T>(
         topicPath: ctx.topicPath,
         consumer: ctx.consumer,
         attempt: ctx.attempt,
-        ...(phase === 'handler' ? { commitCertainty: 'not-applied' } : {}),
+        ...(notApplied ? { commitCertainty: 'not-applied' } : {}),
         ...(error instanceof SessionCommitError
           ? {
               commitCertainty: 'unknown',
@@ -604,7 +772,9 @@ export function startPlainConsumer<T>(
                   last,
                 })),
             }
-          : {}),
+          : error instanceof TopicConsumerError && error.offsets !== undefined
+            ? { offsets: error.offsets }
+            : {}),
       });
       throw error;
     } finally {

@@ -6,6 +6,7 @@ import type {
   YdbConsumerHandle,
   YdbConsumerStats,
   YdbExecutor,
+  YdbInvalidMessage,
   YdbRetryPolicyInput,
 } from '@ycforge/ydb-orm';
 
@@ -49,8 +50,28 @@ export interface YdbTopicConsumerOptions {
   waitMs?: number;
   /** Do not start on bootstrap; start explicitly with manager.start(). */
   manualRegistration?: boolean;
-  /** Behavior on an invalid message (codec/schema). Default 'throw'. */
-  onInvalidMessage?: 'throw' | 'skip';
+  /**
+   * Behavior on an invalid message (codec/schema). Default 'throw'.
+   *
+   * - 'throw' — the consumer fails terminally and nothing commits.
+   * - 'skip' — the message is dropped and the offset advances with the batch.
+   * - 'dead-letter' — `deadLetterInvalid` runs before the commit; the batch
+   *   commits only after the handler and every hook call succeed.
+   */
+  onInvalidMessage?: 'throw' | 'skip' | 'dead-letter';
+  /**
+   * Dead-letter hook for an undecodable/unvalidatable message. Runs before the
+   * batch commit; a rejection prevents the commit and fails the delivery with
+   * the message phase, its offset and `commitCertainty: 'not-applied'`.
+   *
+   * Required by `onInvalidMessage: 'dead-letter'`. For a transactional
+   * consumer the hook runs inside the delivery transaction: a DLQ write joins
+   * it only with ambient transactions enabled.
+   */
+  deadLetterInvalid?(
+    invalid: YdbInvalidMessage,
+    failure: YdbConsumerFailure,
+  ): void | Promise<void>;
   /** Error policy. Default 'log'. */
   onError?: 'log' | 'stop' | ((failure: YdbConsumerFailure) => void);
   /**
