@@ -114,6 +114,18 @@ export interface SdkReaderLike {
   close(): Promise<void>;
 }
 
+/**
+ * Async-iterable reader surface of a transactional topic read. There is no
+ * commit/close: the SDK transaction owns the reader and its offset staging.
+ */
+export interface SdkTxReaderLike {
+  read(options: {
+    limit?: number;
+    waitMs?: number;
+    signal?: AbortSignal;
+  }): AsyncIterable<readonly SdkMessageLike[]>;
+}
+
 type PartitionSession = NonNullable<
   ReturnType<SdkMessageLike['partitionSession']['deref']>
 >;
@@ -212,7 +224,11 @@ async function commitBySession(
   return outcomes;
 }
 
-function decodeBatch<T>(
+/**
+ * Decodes and validates one SDK batch. Exported for the transactional consumer
+ * (same delivery contract); not part of the package public API.
+ */
+export function decodeBatch<T>(
   batch: readonly SdkMessageLike[],
   topic: YdbTopicDefinition<T>,
   policy: YdbConsumeOptions['onInvalidMessage'],

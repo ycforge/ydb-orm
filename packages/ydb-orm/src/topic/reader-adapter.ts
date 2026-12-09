@@ -1,6 +1,10 @@
 import type { TopicMessage } from '@ydbjs/topic/message';
-import type { SdkMessageLike, SdkReaderLike } from './consumer.js';
-import type { YdbTopicReader } from './sdk-facade.js';
+import type {
+  SdkMessageLike,
+  SdkReaderLike,
+  SdkTxReaderLike,
+} from './consumer.js';
+import type { YdbTopicReader, YdbTopicTxReader } from './sdk-facade.js';
 
 /**
  * Adapts a plain SDK reader to the consumer's reader contract: API-level
@@ -52,5 +56,31 @@ export function adaptPlainReader(reader: YdbTopicReader): SdkReaderLike {
       return reader.commit(sdkMessages);
     },
     close: () => reader.close(),
+  };
+}
+
+/**
+ * Adapts an SDK transaction reader: the same message mapping as the plain
+ * reader, but without commit/close — those belong to the SDK transaction.
+ */
+export function adaptTxReader(reader: YdbTopicTxReader): SdkTxReaderLike {
+  return {
+    async *read(options) {
+      for await (const batch of reader.read(options)) {
+        yield batch.map((message: TopicMessage): SdkMessageLike => ({
+          partitionSession: message.partitionSession,
+          ...(message.offset !== undefined ? { offset: message.offset } : {}),
+          producer: message.producer,
+          seqNo: message.seqNo,
+          ...(message.createdAt !== undefined
+            ? { createdAt: new Date(message.createdAt) }
+            : {}),
+          ...(message.metadataItems
+            ? { metadataItems: message.metadataItems }
+            : {}),
+          payload: message.payload,
+        }));
+      }
+    },
   };
 }

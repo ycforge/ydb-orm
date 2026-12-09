@@ -791,6 +791,15 @@ export type {
   YdbConsumerStats,
 } from './topic/consumer.js';
 
+// Transactional consumer: one transaction per delivery.
+export {
+  DEFAULT_TRANSACTIONAL_IDLE_BACKOFF_MS,
+  DEFAULT_TRANSACTIONAL_TIMEOUT_MS,
+  MAX_TRANSACTIONAL_BATCH_SIZE,
+  validateTransactionalConsumeOptions,
+} from './topic/transactional-consumer.js';
+export type { YdbTransactionalConsumeOptions } from './topic/transactional-consumer.js';
+
 export { rawJson, RawJson } from './core/json-value.js';
 
 export { serverlessYdbOptions } from './core/serverless-options.js';

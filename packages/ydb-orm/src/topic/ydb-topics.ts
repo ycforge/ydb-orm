@@ -30,9 +30,14 @@ import type {
   YdbStagedPublishResult,
   YdbWriterOptionsPlain,
 } from './publisher.js';
-import { adaptPlainReader } from './reader-adapter.js';
+import { adaptPlainReader, adaptTxReader } from './reader-adapter.js';
 import { YdbTopicSdkFacade } from './sdk-facade.js';
 import type { YdbTopicDefinition } from './topic-definition.js';
+import {
+  startTransactionalConsumer,
+  validateTransactionalConsumeOptions,
+  type YdbTransactionalConsumeOptions,
+} from './transactional-consumer.js';
 
 /** A high-level writer tracked for shutdown. */
 type ClosableTopicWriter = {
@@ -307,6 +312,50 @@ export class YdbTopics implements AsyncDisposable {
     }
     const handle = startPlainConsumer(
       { reader: adapted, connectionName: this.connectionName },
+      topic,
+      options,
+      handler,
+    );
+    this.registerConsumer(handle);
+    return handle;
+  }
+
+  /**
+   * Starts a consumer whose every delivery is one transaction: the batch is
+   * read through a transaction reader, the handler runs inside the same
+   * transaction, and the commit advances the offsets.
+   *
+   * Starting is forbidden inside an already-active transaction: the consumer
+   * opens its own transaction per delivery.
+   */
+  consumeTransactional<T>(
+    topic: YdbTopicDefinition<T>,
+    options: YdbTransactionalConsumeOptions,
+    handler: (
+      messages: readonly YdbConsumedMessage<T>[],
+      ctx: YdbConsumeContext & { trx: YdbExecutor },
+    ) => void | Promise<void>,
+  ): YdbConsumerHandle {
+    this.assertOpen();
+    validateTransactionalConsumeOptions(options);
+    if (this.raw.usesTransaction())
+      throw new Error(
+        'Transactional topic consumer cannot start inside an active ' +
+          'transaction: start it outside transactions.',
+      );
+    const handle = startTransactionalConsumer(
+      {
+        connectionName: this.connectionName,
+        createReader: (readerOptions, operation) => {
+          const reader = this.raw.createReader(readerOptions, operation);
+          if ('commit' in reader)
+            throw new Error(
+              'Transactional topic consumer requires an SDK transaction ' +
+                'reader.',
+            );
+          return adaptTxReader(reader);
+        },
+      },
       topic,
       options,
       handler,

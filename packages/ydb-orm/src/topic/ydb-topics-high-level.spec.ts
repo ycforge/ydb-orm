@@ -340,6 +340,43 @@ describe('YdbTopics: высокоуровневый фасад', () => {
     expect(client.createTxWriter).toHaveBeenCalledTimes(1);
   });
 
+  it('запрещает запуск транзакционного consumer внутри активной транзакции', async () => {
+    const driver = {} as Driver;
+    const trx = Object.assign(() => undefined, {
+      sessionId: 'session',
+      transactionId: 'transaction',
+      onCommit: jest.fn(),
+      onRollback: jest.fn(),
+      onClose: jest.fn(),
+    }) as unknown as YdbExecutor & TX;
+    bindTopicTransaction(trx, trx, driver);
+    const { YdbTransactionManager } =
+      await import('../transaction/transaction.manager.js');
+    const topics = new YdbTopics(driver);
+    const transactions = new YdbTransactionManager(
+      (() => undefined) as unknown as YdbExecutor,
+    );
+    const context = createTransactionContext({
+      trx,
+      db: trx,
+      transactionId: Symbol(),
+      ambient: true,
+    });
+
+    await runWithTransactionContext(context, async () => {
+      expect(() =>
+        topics.consumeTransactional(
+          topic,
+          { consumer: 'processor', transactions },
+          () => undefined,
+        ),
+      ).toThrow('cannot start inside an active transaction');
+      await Promise.resolve();
+    });
+    expect(client.createTxReader).not.toHaveBeenCalled();
+    await topics.close();
+  });
+
   it('останавливает consumer до закрытия raw-ресурсов', async () => {
     const events: string[] = [];
     const reader = idleReader(events);
