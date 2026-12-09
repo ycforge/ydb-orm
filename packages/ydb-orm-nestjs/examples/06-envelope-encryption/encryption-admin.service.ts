@@ -27,10 +27,10 @@ export class EncryptionAdminService {
   }
 
   async status(): Promise<YdbEncryptionStatus | undefined> {
-    return this.manager?.status();
+    return await this.manager?.status();
   }
 
   async verify(): Promise<YdbEncryptionVerification | undefined> {
-    return this.manager?.verify();
+    return await this.manager?.verify();
   }
 }
