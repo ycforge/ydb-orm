@@ -20,6 +20,8 @@ import {
 type FakeWriterOptions = {
   topic?: string;
   producer?: string;
+  partitionId?: bigint;
+  messageGroupId?: string;
   onAck?: (seqNo: bigint, status?: 'written') => void;
 };
 
@@ -82,8 +84,9 @@ const client = {
     writers.push(writer);
     return writer;
   }),
-  // A transactional writer owns no close(): the SDK finalizes it.
-  createTxWriter: jest.fn(() => ({
+  // A transactional writer owns no close(): the SDK finalizes it. The mock
+  // keeps the SDK signature so assertions can match the transaction argument.
+  createTxWriter: jest.fn((_tx: unknown, _options?: FakeWriterOptions) => ({
     write: jest.fn(() => 1n),
     flush: jest.fn(() => Promise.resolve(undefined)),
   })),
@@ -731,5 +734,290 @@ describe('YdbTopics: высокоуровневый фасад', () => {
     expect(handlerFinished).toBe(true);
     expect(handle.stats.state).toBe('stopped');
     expect(warn).toHaveBeenCalled();
+  });
+});
+
+describe('YdbTopics: messageGroupId', () => {
+  function boundTransaction(driver: Driver): YdbExecutor & TX {
+    const trx = Object.assign(() => undefined, {
+      sessionId: 'session',
+      transactionId: 'transaction',
+      onCommit: jest.fn(),
+      onRollback: jest.fn(),
+      onClose: jest.fn(),
+    }) as unknown as YdbExecutor & TX;
+    bindTopicTransaction(trx, trx, driver);
+    return trx;
+  }
+
+  it('publish forwards the group to the SDK writer', async () => {
+    const topics = new YdbTopics({} as Driver);
+    await topics.publish(topic, { id: '1' }, { messageGroupId: 'account-42' });
+    expect(client.createWriter).toHaveBeenCalledTimes(1);
+    expect(client.createWriter).toHaveBeenCalledWith(
+      expect.objectContaining({ messageGroupId: 'account-42' }),
+    );
+  });
+
+  it('publishMany forwards the group once per writer, not per message', async () => {
+    const topics = new YdbTopics({} as Driver);
+    await topics.publishMany(
+      topic,
+      [{ value: { id: '1' } }, { value: { id: '2' } }],
+      { messageGroupId: 'account-42' },
+    );
+    expect(client.createWriter).toHaveBeenCalledTimes(1);
+    expect(client.createWriter).toHaveBeenCalledWith(
+      expect.objectContaining({ messageGroupId: 'account-42' }),
+    );
+    expect(writers[0].write).toHaveBeenCalledTimes(2);
+  });
+
+  it('staged publish forwards the group to the transaction writer', async () => {
+    const driver = {} as Driver;
+    const trx = boundTransaction(driver);
+    const topics = new YdbTopics(driver);
+    await expect(
+      topics.publish(topic, { id: '1' }, { trx, messageGroupId: 'account-42' }),
+    ).resolves.toEqual({ status: 'staged' });
+    expect(client.createTxWriter).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ messageGroupId: 'account-42' }),
+    );
+    expect(client.createWriter).not.toHaveBeenCalled();
+  });
+
+  it('staged publishMany forwards the group to the transaction writer', async () => {
+    const driver = {} as Driver;
+    const trx = boundTransaction(driver);
+    const topics = new YdbTopics(driver);
+    await expect(
+      topics.publishMany(
+        topic,
+        [{ value: { id: '1' } }, { value: { id: '2' } }],
+        { trx, messageGroupId: 'account-42' },
+      ),
+    ).resolves.toEqual([{ status: 'staged' }, { status: 'staged' }]);
+    expect(client.createTxWriter).toHaveBeenCalledTimes(1);
+    expect(client.createTxWriter).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ messageGroupId: 'account-42' }),
+    );
+  });
+
+  it('raw createWriter forwards the group', () => {
+    const topics = new YdbTopics({} as Driver);
+    topics.raw.createWriter({
+      topic: '/local/news',
+      messageGroupId: 'account-42',
+    });
+    expect(client.createWriter).toHaveBeenCalledWith(
+      expect.objectContaining({ messageGroupId: 'account-42' }),
+    );
+  });
+
+  it('raw createWriter rejects the group together with partitionId before any SDK call', () => {
+    const topics = new YdbTopics({} as Driver);
+    expect(() =>
+      topics.raw.createWriter({
+        topic: '/local/news',
+        partitionId: 1n,
+        messageGroupId: 'account-42',
+      }),
+    ).toThrow(/TOPIC_MESSAGE_GROUP_CONFLICT/);
+    expect(client.createWriter).not.toHaveBeenCalled();
+  });
+
+  it('rejects an invalid group before any SDK writer exists', async () => {
+    const topics = new YdbTopics({} as Driver);
+    await expect(
+      topics.publish(topic, { id: '1' }, { messageGroupId: '' }),
+    ).rejects.toMatchObject({
+      name: 'TopicMessageGroupError',
+      code: 'TOPIC_MESSAGE_GROUP_INVALID',
+    });
+    expect(client.createWriter).not.toHaveBeenCalled();
+  });
+
+  it('creates one writer per publish call, each with its own group', async () => {
+    const topics = new YdbTopics({} as Driver);
+    await topics.publish(topic, { id: '1' }, { messageGroupId: 'group-a' });
+    await topics.publish(topic, { id: '2' }, { messageGroupId: 'group-b' });
+    expect(client.createWriter).toHaveBeenCalledTimes(2);
+    expect(
+      client.createWriter.mock.calls.map(([options]) => options.messageGroupId),
+    ).toEqual(['group-a', 'group-b']);
+  });
+
+  it('keeps one group for the whole writer handle', async () => {
+    const topics = new YdbTopics({} as Driver);
+    const writer = topics.writer(topic, { messageGroupId: 'account-42' });
+    writer.write({ id: '1' });
+    writer.write({ id: '2' });
+    await writer.flush();
+    await writer.close();
+    expect(client.createWriter).toHaveBeenCalledTimes(1);
+    expect(client.createWriter).toHaveBeenCalledWith(
+      expect.objectContaining({ messageGroupId: 'account-42' }),
+    );
+  });
+
+  it('omits messageGroupId from SDK options when it is not provided', async () => {
+    const topics = new YdbTopics({} as Driver);
+    await topics.publish(topic, { id: '1' });
+    const [options] = client.createWriter.mock.calls[0];
+    expect('messageGroupId' in options).toBe(false);
+  });
+
+  it('rejects a JS-provided partitionId on the high-level writer', () => {
+    const topics = new YdbTopics({} as Driver);
+    expect(() => topics.writer(topic, { partitionId: 1n } as never)).toThrow(
+      'partitionId is not supported',
+    );
+    expect(() =>
+      topics.writer(topic, {
+        partitionId: 1n,
+        messageGroupId: 'account-42',
+      } as never),
+    ).toThrow(/TOPIC_MESSAGE_GROUP_CONFLICT/);
+    expect(client.createWriter).not.toHaveBeenCalled();
+  });
+
+  it('rejects a JS-provided partitionId in publish and publishMany', () => {
+    const topics = new YdbTopics({} as Driver);
+    expect(() =>
+      topics.publish(topic, { id: '1' }, { partitionId: 1n } as never),
+    ).toThrow('partitionId is not supported');
+    expect(() =>
+      topics.publishMany(topic, [{ value: { id: '1' } }], {
+        partitionId: 1n,
+      } as never),
+    ).toThrow('partitionId is not supported');
+    expect(client.createWriter).not.toHaveBeenCalled();
+  });
+
+  it('defaults the producer of a grouped writer and publish to the group', async () => {
+    const topics = new YdbTopics({} as Driver);
+    const writer = topics.writer(topic, { messageGroupId: 'group-high-level' });
+    writer.write({ id: '1' });
+    await writer.flush();
+    await writer.close();
+    expect(client.createWriter).toHaveBeenCalledWith(
+      expect.objectContaining({
+        producer: 'group-high-level',
+        messageGroupId: 'group-high-level',
+      }),
+    );
+
+    await topics.publish(
+      topic,
+      { id: '2' },
+      {
+        messageGroupId: 'group-publish',
+      },
+    );
+    expect(client.createWriter).toHaveBeenCalledWith(
+      expect.objectContaining({
+        producer: 'group-publish',
+        messageGroupId: 'group-publish',
+      }),
+    );
+  });
+
+  it('raw createWriter defaults the producer to the group', () => {
+    const topics = new YdbTopics({} as Driver);
+    topics.raw.createWriter({
+      topic: '/local/news',
+      messageGroupId: 'group-raw',
+    });
+    expect(client.createWriter).toHaveBeenCalledWith(
+      expect.objectContaining({
+        producer: 'group-raw',
+        messageGroupId: 'group-raw',
+      }),
+    );
+  });
+
+  it('accepts a constructor default producer equal to the group', async () => {
+    const topics = new YdbTopics({} as Driver, { producer: 'group-default' });
+    await topics.publish(
+      topic,
+      { id: '1' },
+      {
+        messageGroupId: 'group-default',
+      },
+    );
+    expect(client.createWriter).toHaveBeenCalledWith(
+      expect.objectContaining({
+        producer: 'group-default',
+        messageGroupId: 'group-default',
+      }),
+    );
+  });
+
+  it('lets an explicit producer override the constructor default', async () => {
+    const topics = new YdbTopics({} as Driver, {
+      producer: 'default-producer',
+    });
+    await topics.publish(
+      topic,
+      { id: '1' },
+      {
+        producer: 'group-explicit',
+        messageGroupId: 'group-explicit',
+      },
+    );
+    expect(client.createWriter).toHaveBeenCalledWith(
+      expect.objectContaining({
+        producer: 'group-explicit',
+        messageGroupId: 'group-explicit',
+      }),
+    );
+  });
+
+  it('rejects a constructor default producer that differs from the group', async () => {
+    const topics = new YdbTopics({} as Driver, {
+      producer: 'default-producer',
+    });
+    await expect(
+      topics.publish(topic, { id: '1' }, { messageGroupId: 'group-other' }),
+    ).rejects.toMatchObject({ code: 'TOPIC_MESSAGE_GROUP_CONFLICT' });
+    expect(() =>
+      topics.writer(topic, { messageGroupId: 'group-writer-other' }),
+    ).toThrow(/TOPIC_MESSAGE_GROUP_CONFLICT/);
+    expect(client.createWriter).not.toHaveBeenCalled();
+  });
+
+  it('defaults the producer of staged publish and publishMany', async () => {
+    const driver = {} as Driver;
+    const trx = boundTransaction(driver);
+    const topics = new YdbTopics(driver);
+    await topics.publish(
+      topic,
+      { id: '1' },
+      {
+        trx,
+        messageGroupId: 'group-staged',
+      },
+    );
+    expect(client.createTxWriter).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        producer: 'group-staged',
+        messageGroupId: 'group-staged',
+      }),
+    );
+
+    await topics.publishMany(topic, [{ value: { id: '2' } }], {
+      trx,
+      messageGroupId: 'group-staged-batch',
+    });
+    expect(client.createTxWriter).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        producer: 'group-staged-batch',
+        messageGroupId: 'group-staged-batch',
+      }),
+    );
   });
 });

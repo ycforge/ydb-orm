@@ -2250,6 +2250,60 @@ const batchAck = await topics.publishMany(
 могут быть опубликованы. Отклонённый batch не означает «ничего не записалось»,
 а повтор автоматического batch может дать дубли.
 
+#### messageGroupId: affinity и порядок
+
+`messageGroupId` привязывает запись к группе сообщений YDB
+(`message_group_id`): группа даёт **партиционную близость** — сообщения группы
+попадают в один раздел.
+
+**Порядок гарантирован только внутри одного writer'а** для пары
+`(producer, messageGroupId)`, в порядке записи. Отсюда:
+
+- `writer({ messageGroupId })` — упорядоченный поток одной группы: пока
+  writer жив, его сообщения сохраняют порядок записи;
+- `publishMany(..., { messageGroupId })` — весь batch уходит в один writer в
+  порядке записей, поэтому тоже упорядочен;
+- одиночный `publish(..., { messageGroupId })` создаёт свой writer на вызов:
+  это даёт только affinity, но **не** порядок между вызовами.
+
+```ts
+await using writer = topics.writer(eventsTopic, {
+  producer: 'ledger-writer',
+  messageGroupId: 'account-42',
+});
+writer.write({ id: 'a1', amount: 10 });
+writer.write({ id: 'a2', amount: -3 });
+await writer.flush(); // порядок a1 -> a2
+
+await topics.publishMany(
+  eventsTopic,
+  [{ value: { id: 'b1' } }, { value: { id: 'b2' } }],
+  { messageGroupId: 'account-42' },
+);
+```
+
+Staged-публикация (`{ trx }` или ambient-транзакция) передаёт группу в
+транзакционный writer. Порядок по-прежнему держится в пределах одного writer'а
+или одного вызова `publishMany`: каждый одиночный `publish` со `{ trx }` создаёт
+свой tx-writer и упорядочивает только собственное сообщение.
+
+YDB требует, чтобы `producer` и `messageGroupId` в init-запросе writer'а
+совпадали (ограничение временное — YDB снимет его позже). Поэтому если
+`messageGroupId` задан, а `producer` нет, ORM подставляет
+`producer = messageGroupId`; если заданы оба и они различаются, запись падает
+детерминированно — `TopicMessageGroupError` с кодом
+`TOPIC_MESSAGE_GROUP_CONFLICT` до создания SDK-ресурса и producer-claim.
+`topics.raw.createWriter` ведёт себя так же.
+
+Валидация выполняется до создания SDK-ресурса: непустая строка не длиннее 2048
+символов, без управляющих символов (`U+0000–U+001F`, `U+007F`). Иначе —
+`TopicMessageGroupError` с кодом `TOPIC_MESSAGE_GROUP_INVALID`. В `topics.raw`
+`messageGroupId` и `partitionId` взаимоисключающие: `TOPIC_MESSAGE_GROUP_CONFLICT`
+вместо «сырой» ошибки SDK. Высокоуровневый API не таргетирует партиции:
+`partitionId` в опциях `publish`/`publishMany`/`writer` отклоняется
+(`TOPIC_MESSAGE_GROUP_CONFLICT` вместе с группой, `TOPIC_MESSAGE_GROUP_INVALID`
+отдельно), а не отбрасывается молча.
+
 #### producer и seqNo
 
 YDB дедуплицирует сообщения по паре `producer` + `seqNo`. Это же пара делает

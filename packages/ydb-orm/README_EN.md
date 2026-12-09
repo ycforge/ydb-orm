@@ -2154,6 +2154,61 @@ one by one and the writer flushes on close: when a later entry fails, earlier
 accepted entries may still be published. A rejected batch does not mean nothing
 was written, and retrying an auto-sequenced batch can duplicate messages.
 
+#### messageGroupId: affinity and ordering
+
+`messageGroupId` binds a write to a YDB message group (`message_group_id`): the
+group gives **partition affinity** — messages of one group land in one
+partition.
+
+**Ordering is guaranteed only within one writer** for the
+`(producer, messageGroupId)` pair, in write order. Therefore:
+
+- `writer({ messageGroupId })` is an ordered stream of one group: while the
+  writer lives, its messages keep their write order;
+- `publishMany(..., { messageGroupId })` hands the whole batch to one writer in
+  entry order, so it is ordered too;
+- a one-shot `publish(..., { messageGroupId })` creates its own writer per
+  call: that gives affinity only, **not** ordering between calls.
+
+```ts
+await using writer = topics.writer(eventsTopic, {
+  producer: 'ledger-writer',
+  messageGroupId: 'account-42',
+});
+writer.write({ id: 'a1', amount: 10 });
+writer.write({ id: 'a2', amount: -3 });
+await writer.flush(); // order a1 -> a2
+
+await topics.publishMany(
+  eventsTopic,
+  [{ value: { id: 'b1' } }, { value: { id: 'b2' } }],
+  { messageGroupId: 'account-42' },
+);
+```
+
+A staged publish (`{ trx }` or an ambient transaction) passes the group to the
+transaction writer. Ordering still holds only within one writer or one
+`publishMany` call: every single `publish` with `{ trx }` creates its own
+tx-writer and can order only its own message.
+
+YDB requires `producer` and `messageGroupId` in the writer init request to be
+equal (a temporary restriction YDB will lift later). So when `messageGroupId` is
+set and `producer` is omitted, the ORM defaults `producer = messageGroupId`;
+when both are set and differ, the write fails deterministically with
+`TopicMessageGroupError` code `TOPIC_MESSAGE_GROUP_CONFLICT` before any SDK
+resource or producer claim is created. `topics.raw.createWriter` behaves the
+same way.
+
+Validation runs before any SDK resource is created: a non-empty string of at
+most 2048 characters without control characters (`U+0000-U+001F`, `U+007F`).
+Otherwise `TopicMessageGroupError` with code `TOPIC_MESSAGE_GROUP_INVALID`. In
+`topics.raw` `messageGroupId` and `partitionId` are mutually exclusive:
+`TOPIC_MESSAGE_GROUP_CONFLICT` replaces the raw SDK error. The high-level API
+has no partition targeting: a `partitionId` passed to
+`publish`/`publishMany`/`writer` is rejected instead of being dropped silently
+(`TOPIC_MESSAGE_GROUP_CONFLICT` with a group, `TOPIC_MESSAGE_GROUP_INVALID` on
+its own).
+
 #### producer and seqNo
 
 YDB deduplicates messages by the `producer` + `seqNo` pair, and the same pair

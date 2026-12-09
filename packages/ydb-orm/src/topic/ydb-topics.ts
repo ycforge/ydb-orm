@@ -2,6 +2,7 @@ import type { Driver } from '@ydbjs/core';
 import type { YdbExecutor } from '../core/interfaces.js';
 import type { YdbTransactionManager } from '../transaction/transaction.manager.js';
 import { startPlainConsumer, validateConsumeOptions } from './consumer.js';
+import { assertNoPartitionTargeting } from './message-group.js';
 import type {
   YdbConsumeContext,
   YdbConsumeOptions,
@@ -137,6 +138,26 @@ export class YdbTopics implements AsyncDisposable {
     return writer;
   };
 
+  /**
+   * Publishes one value through a one-shot writer.
+   *
+   * With `{ trx }` (or an ambient transaction) the message is staged in the
+   * transaction writer and committed with the transaction.
+   *
+   * `messageGroupId` binds the call to a YDB message group: the group has
+   * partition affinity, but each call creates its own writer, so consecutive
+   * calls are not ordered relative to each other. Use one `writer()` or a
+   * single `publishMany()` for ordered delivery of one group.
+   *
+   * YDB requires `producer` to equal `messageGroupId` in the writer init
+   * request (a temporary restriction): an omitted producer defaults to the
+   * group, and a mismatched pair is rejected with `TopicMessageGroupError`
+   * (`TOPIC_MESSAGE_GROUP_CONFLICT`) before any SDK resource exists.
+   *
+   * This API has no partition targeting: a JavaScript-provided `partitionId`
+   * is rejected (`TopicMessageGroupError`), not dropped. Use
+   * `topics.raw.createWriter` to target a partition explicitly.
+   */
   publish<T>(
     topic: YdbTopicDefinition<T>,
     value: T,
@@ -159,6 +180,7 @@ export class YdbTopics implements AsyncDisposable {
     value: T,
     options: YdbPublishOptionsBase & { seqNo?: bigint } = {},
   ): Promise<YdbPublishResult | YdbPublishAggregate | YdbStagedPublishResult> {
+    assertNoPartitionTargeting(options);
     const withProducer = {
       ...options,
       producer: options.producer ?? this.producer,
@@ -183,6 +205,18 @@ export class YdbTopics implements AsyncDisposable {
     );
   }
 
+  /**
+   * Publishes a batch through a single writer and closes it.
+   *
+   * `messageGroupId` is applied to that one writer, so entries are ordered
+   * within the group: this is the supported way to get ordering without a
+   * long-lived writer. The batch itself is not atomic outside a transaction.
+   *
+   * YDB requires `producer` to equal `messageGroupId` in the writer init
+   * request (a temporary restriction): an omitted producer defaults to the
+   * group, and a mismatched pair is rejected with `TopicMessageGroupError`
+   * (`TOPIC_MESSAGE_GROUP_CONFLICT`) before any SDK resource exists.
+   */
   publishMany<T>(
     topic: YdbTopicDefinition<T>,
     entries: readonly (YdbAutoEntry<T> | YdbManualEntry<T>)[],
@@ -212,6 +246,7 @@ export class YdbTopics implements AsyncDisposable {
     | YdbPublishAggregate
     | readonly YdbStagedPublishResult[]
   > {
+    assertNoPartitionTargeting(options);
     const withProducer = {
       ...options,
       producer: options.producer ?? this.producer,
@@ -255,6 +290,26 @@ export class YdbTopics implements AsyncDisposable {
     };
   }
 
+  /**
+   * Creates a long-lived writer.
+   *
+   * `messageGroupId` binds the writer to a YDB message group. YDB keeps the
+   * write order of the `(producer, messageGroupId)` pair for the lifetime of
+   * the writer, so an ordered stream needs one writer per group (or one active
+   * writer per producer). A separate `publish()` call with the same group gets
+   * partition affinity only.
+   *
+   * YDB requires `producer` to equal `messageGroupId` in the writer init
+   * request (a temporary restriction): an omitted producer defaults to the
+   * group, and a mismatched pair is rejected with `TopicMessageGroupError`
+   * (`TOPIC_MESSAGE_GROUP_CONFLICT`) before any SDK resource exists.
+   *
+   * This API has no partition targeting: a JavaScript-provided `partitionId`
+   * is rejected (`TopicMessageGroupError`) instead of being dropped silently —
+   * `TOPIC_MESSAGE_GROUP_CONFLICT` together with a group,
+   * `TOPIC_MESSAGE_GROUP_INVALID` on its own. Use `topics.raw.createWriter` to
+   * target a partition explicitly.
+   */
   writer<T>(
     topic: YdbTopicDefinition<T>,
     options?: YdbWriterOptionsPlain & { sequencing?: 'auto' },
@@ -267,6 +322,9 @@ export class YdbTopics implements AsyncDisposable {
     topic: YdbTopicDefinition<T>,
     options: YdbWriterOptionsPlain & { sequencing?: YdbSequencing } = {},
   ): PlainTopicWriter<T> {
+    // The high-level writer never forwards a partition selector: reject a
+    // JavaScript-provided partitionId instead of dropping it.
+    assertNoPartitionTargeting(options);
     const writer = createPlainWriter(
       topic,
       this.connectionName,
