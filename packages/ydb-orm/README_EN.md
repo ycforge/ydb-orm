@@ -2154,6 +2154,47 @@ one by one and the writer flushes on close: when a later entry fails, earlier
 accepted entries may still be published. A rejected batch does not mean nothing
 was written, and retrying an auto-sequenced batch can duplicate messages.
 
+#### messageGroupId: affinity and ordering
+
+`messageGroupId` binds a write to a YDB message group (`message_group_id`): the
+group gives **partition affinity** — messages of one group land in one
+partition.
+
+**Ordering is guaranteed only within one writer** for the
+`(producer, messageGroupId)` pair, in write order. Therefore:
+
+- `writer({ messageGroupId })` is an ordered stream of one group: while the
+  writer lives, its messages keep their write order;
+- `publishMany(..., { messageGroupId })` hands the whole batch to one writer in
+  entry order, so it is ordered too;
+- a one-shot `publish(..., { messageGroupId })` creates its own writer per
+  call: that gives affinity only, **not** ordering between calls.
+
+```ts
+await using writer = topics.writer(eventsTopic, {
+  producer: 'ledger-writer',
+  messageGroupId: 'account-42',
+});
+writer.write({ id: 'a1', amount: 10 });
+writer.write({ id: 'a2', amount: -3 });
+await writer.flush(); // order a1 -> a2
+
+await topics.publishMany(
+  eventsTopic,
+  [{ value: { id: 'b1' } }, { value: { id: 'b2' } }],
+  { messageGroupId: 'account-42' },
+);
+```
+
+A staged publish (`{ trx }` or an ambient transaction) passes the group to the
+transaction writer, so ordering survives the commit with the transaction.
+
+Validation runs before any SDK resource is created: a non-empty string of at
+most 2048 characters without control characters (`U+0000-U+001F`, `U+007F`).
+Otherwise `TopicMessageGroupError` with code `TOPIC_MESSAGE_GROUP_INVALID`. In
+`topics.raw` `messageGroupId` and `partitionId` are mutually exclusive:
+`TOPIC_MESSAGE_GROUP_CONFLICT` replaces the raw SDK error.
+
 #### producer and seqNo
 
 YDB deduplicates messages by the `producer` + `seqNo` pair, and the same pair

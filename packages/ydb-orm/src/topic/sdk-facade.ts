@@ -13,6 +13,7 @@ import type {
 import type { YdbExecutor } from '../core/interfaces.js';
 import { getActiveTransaction } from '../transaction/transaction-context.js';
 import type { YdbTransactionManager } from '../transaction/transaction.manager.js';
+import { assertMessageGroupOptions } from './message-group.js';
 import {
   getTopicTransactionBinding,
   resolveTopicTransaction,
@@ -21,7 +22,17 @@ import {
 export interface YdbTopicOperationOptions {
   trx?: YdbExecutor;
 }
-export type YdbTopicWriterOptions = Omit<TopicWriterOptions, 'tx'>;
+/**
+ * Writer options accepted by the raw facade.
+ *
+ * `partitionId` and `messageGroupId` are honoured by the SDK writer at runtime
+ * but are missing from the `@ydbjs/topic/writer` typings, so they are declared
+ * here. The two options are mutually exclusive.
+ */
+export type YdbTopicWriterOptions = Omit<TopicWriterOptions, 'tx'> & {
+  partitionId?: bigint;
+  messageGroupId?: string;
+};
 export type YdbTopicTxReader = Pick<TopicTxReader, 'read'>;
 export type YdbTopicTxWriter = Pick<TopicTxWriter, 'write' | 'flush'>;
 export type YdbTopicReader = TopicReader | YdbTopicTxReader;
@@ -120,6 +131,12 @@ export class YdbTopicSdkFacade implements AsyncDisposable {
     operation?: YdbTopicOperationOptions,
   ): YdbTopicWriter {
     this.assertOpen();
+    // Reject an invalid or conflicting group before any SDK resource exists:
+    // the SDK itself rejects partitionId + messageGroupId with a bare Error.
+    assertMessageGroupOptions({
+      messageGroupId: options.messageGroupId,
+      partitionId: options.partitionId,
+    });
     // Even a JS caller cannot bypass the transaction check via SDK options.tx.
     const sdkOptions = options as TopicWriterOptions;
     if (sdkOptions.tx !== undefined)

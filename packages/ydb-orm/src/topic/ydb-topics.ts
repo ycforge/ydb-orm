@@ -137,6 +137,17 @@ export class YdbTopics implements AsyncDisposable {
     return writer;
   };
 
+  /**
+   * Publishes one value through a one-shot writer.
+   *
+   * With `{ trx }` (or an ambient transaction) the message is staged in the
+   * transaction writer and committed with the transaction.
+   *
+   * `messageGroupId` binds the call to a YDB message group: the group has
+   * partition affinity, but each call creates its own writer, so consecutive
+   * calls are not ordered relative to each other. Use one `writer()` or a
+   * single `publishMany()` for ordered delivery of one group.
+   */
   publish<T>(
     topic: YdbTopicDefinition<T>,
     value: T,
@@ -183,6 +194,13 @@ export class YdbTopics implements AsyncDisposable {
     );
   }
 
+  /**
+   * Publishes a batch through a single writer and closes it.
+   *
+   * `messageGroupId` is applied to that one writer, so entries are ordered
+   * within the group: this is the supported way to get ordering without a
+   * long-lived writer. The batch itself is not atomic outside a transaction.
+   */
   publishMany<T>(
     topic: YdbTopicDefinition<T>,
     entries: readonly (YdbAutoEntry<T> | YdbManualEntry<T>)[],
@@ -255,6 +273,15 @@ export class YdbTopics implements AsyncDisposable {
     };
   }
 
+  /**
+   * Creates a long-lived writer.
+   *
+   * `messageGroupId` binds the writer to a YDB message group. YDB keeps the
+   * write order of the `(producer, messageGroupId)` pair for the lifetime of
+   * the writer, so an ordered stream needs one writer per group (or one active
+   * writer per producer). A separate `publish()` call with the same group gets
+   * partition affinity only.
+   */
   writer<T>(
     topic: YdbTopicDefinition<T>,
     options?: YdbWriterOptionsPlain & { sequencing?: 'auto' },

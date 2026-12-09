@@ -2250,6 +2250,48 @@ const batchAck = await topics.publishMany(
 могут быть опубликованы. Отклонённый batch не означает «ничего не записалось»,
 а повтор автоматического batch может дать дубли.
 
+#### messageGroupId: affinity и порядок
+
+`messageGroupId` привязывает запись к группе сообщений YDB
+(`message_group_id`): группа даёт **партиционную близость** — сообщения группы
+попадают в один раздел.
+
+**Порядок гарантирован только внутри одного writer'а** для пары
+`(producer, messageGroupId)`, в порядке записи. Отсюда:
+
+- `writer({ messageGroupId })` — упорядоченный поток одной группы: пока
+  writer жив, его сообщения сохраняют порядок записи;
+- `publishMany(..., { messageGroupId })` — весь batch уходит в один writer в
+  порядке записей, поэтому тоже упорядочен;
+- одиночный `publish(..., { messageGroupId })` создаёт свой writer на вызов:
+  это даёт только affinity, но **не** порядок между вызовами.
+
+```ts
+await using writer = topics.writer(eventsTopic, {
+  producer: 'ledger-writer',
+  messageGroupId: 'account-42',
+});
+writer.write({ id: 'a1', amount: 10 });
+writer.write({ id: 'a2', amount: -3 });
+await writer.flush(); // порядок a1 -> a2
+
+await topics.publishMany(
+  eventsTopic,
+  [{ value: { id: 'b1' } }, { value: { id: 'b2' } }],
+  { messageGroupId: 'account-42' },
+);
+```
+
+Staged-публикация (`{ trx }` или ambient-транзакция) передаёт группу в
+транзакционный writer, поэтому порядок сохраняется и при commit вместе с
+транзакцией.
+
+Валидация выполняется до создания SDK-ресурса: непустая строка не длиннее 2048
+символов, без управляющих символов (`U+0000–U+001F`, `U+007F`). Иначе —
+`TopicMessageGroupError` с кодом `TOPIC_MESSAGE_GROUP_INVALID`. В `topics.raw`
+`messageGroupId` и `partitionId` взаимоисключающие: `TOPIC_MESSAGE_GROUP_CONFLICT`
+вместо «сырой» ошибки SDK.
+
 #### producer и seqNo
 
 YDB дедуплицирует сообщения по паре `producer` + `seqNo`. Это же пара делает

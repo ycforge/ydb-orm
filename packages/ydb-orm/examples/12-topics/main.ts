@@ -10,7 +10,8 @@
  *  - consume: handler, commit offset'а после handler'а, stop;
  *  - staged-публикация: таблица и топик в одной транзакции, commit и rollback;
  *  - типизированный publish({ trx }) откладывает сообщение до commit, а при
- *    rollback сообщение и строка откатываются вместе.
+ *    rollback сообщение и строка откатываются вместе;
+ *  - messageGroupId: партиционная близость и порядок внутри одного writer'а.
  */
 import { create } from '@bufbuild/protobuf';
 import type { Driver } from '@ydbjs/core';
@@ -275,6 +276,26 @@ async function main(): Promise<void> {
     if (leakedRow) throw new Error('Rollback не отменил строку таблицы.');
     if (leakedMessages > 0)
       throw new Error('Rollback не отменил сообщение топика.');
+
+    // --- Группа сообщений: affinity и порядок внутри одного writer'а ---
+    // messageGroupId даёт партиционную близость. Порядок гарантирован только
+    // внутри одного writer'а: одиночный publish() на каждый вызов его не даёт.
+    const grouped = topics.writer(newsTopic, { messageGroupId: 'account-42' });
+    try {
+      grouped.write({ id: 'ordered-1', title: 'Порядок: шаг 1' });
+      grouped.write({ id: 'ordered-2', title: 'Порядок: шаг 2' });
+      await grouped.flush();
+    } finally {
+      await grouped.close();
+    }
+
+    const ordered = await consumeEvents(topics, 2);
+    console.log(
+      'Порядок в группе:',
+      ordered.map((message) => message.value.title),
+    );
+    if (ordered[0]?.value.title !== 'Порядок: шаг 1')
+      throw new Error('messageGroupId не сохранил порядок записи.');
   } finally {
     try {
       for (const id of createdIds) {

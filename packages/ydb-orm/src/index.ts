@@ -778,6 +778,15 @@ export {
   SchemaValidationError,
 } from './topic/errors.js';
 
+// Message group option (`message_group_id`): validation and deterministic errors.
+export {
+  assertMessageGroupOptions,
+  TOPIC_MESSAGE_GROUP_ERROR_CODES,
+  TOPIC_MESSAGE_GROUP_MAX_LENGTH,
+  TopicMessageGroupError,
+} from './topic/message-group.js';
+export type { TopicMessageGroupErrorCode } from './topic/message-group.js';
+
 // Plain consumer.
 export { TopicConsumerError } from './topic/consumer.js';
 export type {
