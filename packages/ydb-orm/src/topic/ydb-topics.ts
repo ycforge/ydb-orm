@@ -149,6 +149,11 @@ export class YdbTopics implements AsyncDisposable {
    * calls are not ordered relative to each other. Use one `writer()` or a
    * single `publishMany()` for ordered delivery of one group.
    *
+   * YDB requires `producer` to equal `messageGroupId` in the writer init
+   * request (a temporary restriction): an omitted producer defaults to the
+   * group, and a mismatched pair is rejected with `TopicMessageGroupError`
+   * (`TOPIC_MESSAGE_GROUP_CONFLICT`) before any SDK resource exists.
+   *
    * This API has no partition targeting: a JavaScript-provided `partitionId`
    * is rejected (`TopicMessageGroupError`), not dropped. Use
    * `topics.raw.createWriter` to target a partition explicitly.
@@ -206,6 +211,11 @@ export class YdbTopics implements AsyncDisposable {
    * `messageGroupId` is applied to that one writer, so entries are ordered
    * within the group: this is the supported way to get ordering without a
    * long-lived writer. The batch itself is not atomic outside a transaction.
+   *
+   * YDB requires `producer` to equal `messageGroupId` in the writer init
+   * request (a temporary restriction): an omitted producer defaults to the
+   * group, and a mismatched pair is rejected with `TopicMessageGroupError`
+   * (`TOPIC_MESSAGE_GROUP_CONFLICT`) before any SDK resource exists.
    */
   publishMany<T>(
     topic: YdbTopicDefinition<T>,
@@ -288,6 +298,11 @@ export class YdbTopics implements AsyncDisposable {
    * the writer, so an ordered stream needs one writer per group (or one active
    * writer per producer). A separate `publish()` call with the same group gets
    * partition affinity only.
+   *
+   * YDB requires `producer` to equal `messageGroupId` in the writer init
+   * request (a temporary restriction): an omitted producer defaults to the
+   * group, and a mismatched pair is rejected with `TopicMessageGroupError`
+   * (`TOPIC_MESSAGE_GROUP_CONFLICT`) before any SDK resource exists.
    *
    * This API has no partition targeting: a JavaScript-provided `partitionId`
    * is rejected (`TopicMessageGroupError`) instead of being dropped silently —

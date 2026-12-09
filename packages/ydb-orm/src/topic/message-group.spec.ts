@@ -2,6 +2,7 @@ import { describe, it, expect } from '@jest/globals';
 import {
   assertMessageGroupOptions,
   assertNoPartitionTargeting,
+  resolveMessageGroupProducer,
   TOPIC_MESSAGE_GROUP_MAX_LENGTH,
   TopicMessageGroupError,
 } from './message-group.js';
@@ -136,5 +137,38 @@ describe('assertNoPartitionTargeting', () => {
         messageGroupId: 'account-42',
       }),
     ).toThrow('messageGroupId="account-42"');
+  });
+});
+
+describe('resolveMessageGroupProducer', () => {
+  it('keeps an explicit producer when no group is set', () => {
+    expect(resolveMessageGroupProducer({ producer: 'p1' })).toBe('p1');
+    expect(resolveMessageGroupProducer({})).toBeUndefined();
+  });
+
+  it('defaults an omitted producer to the group', () => {
+    expect(resolveMessageGroupProducer({ messageGroupId: 'g1' })).toBe('g1');
+  });
+
+  it('accepts an explicit producer equal to the group', () => {
+    expect(
+      resolveMessageGroupProducer({ producer: 'g1', messageGroupId: 'g1' }),
+    ).toBe('g1');
+  });
+
+  it('rejects a producer that differs from the group', () => {
+    let caught: TopicMessageGroupError | undefined;
+    try {
+      resolveMessageGroupProducer({ producer: 'p1', messageGroupId: 'g1' });
+    } catch (error) {
+      caught = error as TopicMessageGroupError;
+    }
+    expect(caught).toBeInstanceOf(TopicMessageGroupError);
+    expect(caught?.code).toBe('TOPIC_MESSAGE_GROUP_CONFLICT');
+    expect(caught?.messageGroupId).toBe('g1');
+    expect(caught?.message).toContain('must be equal');
+    expect(caught?.message).toContain('producer="p1"');
+    expect(caught?.message).toContain('messageGroupId="g1"');
+    expect(caught?.message).toContain('lifted');
   });
 });

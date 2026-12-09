@@ -2191,10 +2191,13 @@ transaction writer. Ordering still holds only within one writer or one
 `publishMany` call: every single `publish` with `{ trx }` creates its own
 tx-writer and can order only its own message.
 
-Server requirement: the client always sends the group, but a write works only
-against a YDB server that accepts `message_group_id` in the writer init request.
-The available `local-ydb` images (26.2.1.14, 26.4.1.4, trunk) answer
-`ERROR(500003)` and the grouped write fails with `BAD_REQUEST`.
+YDB requires `producer` and `messageGroupId` in the writer init request to be
+equal (a temporary restriction YDB will lift later). So when `messageGroupId` is
+set and `producer` is omitted, the ORM defaults `producer = messageGroupId`;
+when both are set and differ, the write fails deterministically with
+`TopicMessageGroupError` code `TOPIC_MESSAGE_GROUP_CONFLICT` before any SDK
+resource or producer claim is created. `topics.raw.createWriter` behaves the
+same way.
 
 Validation runs before any SDK resource is created: a non-empty string of at
 most 2048 characters without control characters (`U+0000-U+001F`, `U+007F`).

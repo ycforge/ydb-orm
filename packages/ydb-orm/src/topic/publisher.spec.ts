@@ -1105,16 +1105,20 @@ describe('publish and publishMany', () => {
 });
 
 describe('messageGroupId', () => {
-  it('forwards the group from a writer to the SDK writer factory', () => {
+  it('defaults the writer producer to the group', async () => {
     const db = fakeFactory();
-    createPlainWriter(topic, 'default', db.factory, {
-      messageGroupId: 'account-42',
+    const writer = createPlainWriter(topic, 'default', db.factory, {
+      messageGroupId: 'group-writer',
     });
     expect(db.options).toHaveLength(1);
-    expect(db.options[0].messageGroupId).toBe('account-42');
+    expect(db.options[0]).toMatchObject({
+      producer: 'group-writer',
+      messageGroupId: 'group-writer',
+    });
+    await writer.close();
   });
 
-  it('forwards the group from publish', async () => {
+  it('defaults the producer of a one-shot publish', async () => {
     const db = fakeFactory();
     await publishTopic(
       topic,
@@ -1122,62 +1126,190 @@ describe('messageGroupId', () => {
       db.factory,
       { id: '1' },
       {
-        messageGroupId: 'account-42',
+        messageGroupId: 'group-publish',
       },
     );
     expect(db.options).toHaveLength(1);
-    expect(db.options[0].messageGroupId).toBe('account-42');
+    expect(db.options[0]).toMatchObject({
+      producer: 'group-publish',
+      messageGroupId: 'group-publish',
+    });
   });
 
-  it('forwards the group once per writer from publishMany, not per message', async () => {
+  it('defaults the producer once per publishMany writer, not per message', async () => {
     const db = fakeFactory();
     await publishManyTopic(
       topic,
       'default',
       db.factory,
       [{ value: { id: '1' } }, { value: { id: '2' } }, { value: { id: '3' } }],
-      { messageGroupId: 'account-42' },
+      { messageGroupId: 'group-batch' },
     );
     expect(db.options).toHaveLength(1);
-    expect(db.options[0].messageGroupId).toBe('account-42');
+    expect(db.options[0]).toMatchObject({
+      producer: 'group-batch',
+      messageGroupId: 'group-batch',
+    });
     expect(db.writes).toHaveLength(3);
   });
 
-  it('forwards the group to the transaction writer from publish', async () => {
-    const db = fakeTxFactory();
+  it('defaults the producer of a staged publish and publishMany', async () => {
+    const single = fakeTxFactory();
     await publishTopicTrx(
       topic,
+      single.factory,
+      { id: '1' },
+      {
+        messageGroupId: 'group-trx-single',
+      },
+    );
+    expect(single.options).toHaveLength(1);
+    expect(single.options[0]).toMatchObject({
+      producer: 'group-trx-single',
+      messageGroupId: 'group-trx-single',
+    });
+
+    const batch = fakeTxFactory();
+    await publishManyTopicTrx(
+      topic,
+      batch.factory,
+      [{ value: { id: '1' } }, { value: { id: '2' } }],
+      { messageGroupId: 'group-trx-batch' },
+    );
+    expect(batch.options).toHaveLength(1);
+    expect(batch.options[0]).toMatchObject({
+      producer: 'group-trx-batch',
+      messageGroupId: 'group-trx-batch',
+    });
+  });
+
+  it('accepts an explicit producer equal to the group', async () => {
+    const db = fakeFactory();
+    await publishTopic(
+      topic,
+      'default',
       db.factory,
       { id: '1' },
       {
-        messageGroupId: 'account-42',
+        producer: 'group-equal',
+        messageGroupId: 'group-equal',
       },
     );
-    expect(db.options).toHaveLength(1);
-    expect(db.options[0].messageGroupId).toBe('account-42');
+    expect(db.options[0]).toMatchObject({
+      producer: 'group-equal',
+      messageGroupId: 'group-equal',
+    });
   });
 
-  it('forwards the group to the transaction writer from publishMany', async () => {
-    const db = fakeTxFactory();
-    await publishManyTopicTrx(
+  it('rejects a producer that differs from the group before any side effect', async () => {
+    let factoryCalls = 0;
+    const factory: SdkWriterFactory = (options) => {
+      factoryCalls++;
+      return fakeFactory().factory(options);
+    };
+    await expect(
+      publishTopic(
+        topic,
+        'default',
+        factory,
+        { id: '1' },
+        {
+          producer: 'p1',
+          messageGroupId: 'group-mismatch',
+        },
+      ),
+    ).rejects.toMatchObject({
+      name: 'TopicMessageGroupError',
+      code: 'TOPIC_MESSAGE_GROUP_CONFLICT',
+    });
+    expect(factoryCalls).toBe(0);
+    // No producer claim was taken before the conflict.
+    const writer = createPlainWriter(topic, 'default', fakeFactory().factory, {
+      producer: 'p1',
+    });
+    await writer.close();
+  });
+
+  it('rejects a mismatched staged pair before the transaction writer', async () => {
+    let factoryCalls = 0;
+    const factory: SdkTxWriterFactory = () => {
+      factoryCalls++;
+      return fakeTxFactory().factory({ topic: topic.path });
+    };
+    await expect(
+      publishTopicTrx(
+        topic,
+        factory,
+        { id: '1' },
+        {
+          producer: 'p1',
+          messageGroupId: 'group-trx-mismatch',
+        },
+      ),
+    ).rejects.toBeInstanceOf(TopicMessageGroupError);
+    await expect(
+      publishManyTopicTrx(topic, factory, [{ value: { id: '1' } }], {
+        producer: 'p1',
+        messageGroupId: 'group-trx-mismatch',
+      }),
+    ).rejects.toBeInstanceOf(TopicMessageGroupError);
+    expect(factoryCalls).toBe(0);
+  });
+
+  it('keys producer claims by the resolved producer', async () => {
+    const first = createPlainWriter(topic, 'default', fakeFactory().factory, {
+      messageGroupId: 'group-claim-a',
+    });
+    const second = createPlainWriter(topic, 'default', fakeFactory().factory, {
+      messageGroupId: 'group-claim-b',
+    });
+    // The same group is the same producer claim: a second writer conflicts.
+    expect(() =>
+      createPlainWriter(topic, 'default', fakeFactory().factory, {
+        messageGroupId: 'group-claim-a',
+      }),
+    ).toThrow(ProducerOwnershipError);
+    await first.close();
+    await second.close();
+  });
+
+  it('releases the group producer after a one-shot publish so it can be reused', async () => {
+    const db = fakeFactory();
+    await publishTopic(
       topic,
+      'default',
       db.factory,
-      [{ value: { id: '1' } }, { value: { id: '2' } }],
-      { messageGroupId: 'account-42' },
+      { id: '1' },
+      {
+        messageGroupId: 'group-reuse',
+      },
     );
-    expect(db.options).toHaveLength(1);
-    expect(db.options[0].messageGroupId).toBe('account-42');
+    await publishTopic(
+      topic,
+      'default',
+      db.factory,
+      { id: '2' },
+      {
+        messageGroupId: 'group-reuse',
+      },
+    );
+    expect(db.options.map((options) => options.producer)).toEqual([
+      'group-reuse',
+      'group-reuse',
+    ]);
   });
 
-  it('omits the key entirely when the group is not provided', async () => {
+  it('omits both keys when the group is not provided', async () => {
     const plain = fakeFactory();
     const writer = createPlainWriter(topic, 'default', plain.factory, {});
     expect('messageGroupId' in plain.options[0]).toBe(false);
+    expect('producer' in plain.options[0]).toBe(false);
     await writer.close();
 
     const tx = fakeTxFactory();
     await publishTopicTrx(topic, tx.factory, { id: '1' });
     expect('messageGroupId' in tx.options[0]).toBe(false);
+    expect('producer' in tx.options[0]).toBe(false);
   });
 
   it('rejects an empty and a whitespace-only group before the SDK writer exists', async () => {
@@ -1221,7 +1353,7 @@ describe('messageGroupId', () => {
     expect(factoryCalls).toBe(0);
   });
 
-  it('rejects a group longer than 2048 characters and accepts exactly 2048', () => {
+  it('rejects a group longer than 2048 characters and accepts exactly 2048', async () => {
     const db = fakeFactory();
     expect(() =>
       createPlainWriter(topic, 'default', db.factory, {
@@ -1230,12 +1362,14 @@ describe('messageGroupId', () => {
     ).toThrow(TopicMessageGroupError);
     expect(db.options).toHaveLength(0);
 
-    createPlainWriter(topic, 'default', db.factory, {
+    const writer = createPlainWriter(topic, 'default', db.factory, {
       messageGroupId: 'x'.repeat(TOPIC_MESSAGE_GROUP_MAX_LENGTH),
     });
     expect(db.options[0].messageGroupId).toHaveLength(
       TOPIC_MESSAGE_GROUP_MAX_LENGTH,
     );
+    expect(db.options[0].producer).toHaveLength(TOPIC_MESSAGE_GROUP_MAX_LENGTH);
+    await writer.close();
   });
 
   it('rejects control characters', () => {
@@ -1278,31 +1412,10 @@ describe('messageGroupId', () => {
     await writer.close();
   });
 
-  it('keeps producer ownership independent of the group', async () => {
-    const first = createPlainWriter(topic, 'default', fakeFactory().factory, {
-      producer: 'p1',
-      messageGroupId: 'group-a',
-    });
-    expect(() =>
-      createPlainWriter(topic, 'default', fakeFactory().factory, {
-        producer: 'p1',
-        messageGroupId: 'group-b',
-      }),
-    ).toThrow(ProducerOwnershipError);
-
-    // Same group, different producers: no ownership conflict.
-    const second = createPlainWriter(topic, 'default', fakeFactory().factory, {
-      producer: 'p2',
-      messageGroupId: 'group-a',
-    });
-    await first.close();
-    await second.close();
-  });
-
   it('keeps one writer and one group for the whole handle', async () => {
     const db = fakeFactory();
     const writer = createPlainWriter(topic, 'default', db.factory, {
-      messageGroupId: 'account-42',
+      messageGroupId: 'group-handle',
     });
     writer.write({ id: 'a1' });
     writer.write({ id: 'a2' });
@@ -1332,6 +1445,10 @@ describe('messageGroupId', () => {
       },
     );
     expect(db.options.map((options) => options.messageGroupId)).toEqual([
+      'group-a',
+      'group-b',
+    ]);
+    expect(db.options.map((options) => options.producer)).toEqual([
       'group-a',
       'group-b',
     ]);

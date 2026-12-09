@@ -94,6 +94,39 @@ export function assertMessageGroupOptions(options: {
 }
 
 /**
+ * Resolves the producer of a grouped write.
+ *
+ * YDB currently requires the writer init request to carry equal `producer_id`
+ * and `message_group_id` (the restriction is documented as temporary). The
+ * client therefore defaults an omitted producer to the group and rejects a
+ * mismatched pair before any SDK resource or producer claim exists.
+ *
+ * Returns the effective producer: the explicit one when no group is set, the
+ * group when the producer is omitted, or the (equal) producer otherwise.
+ */
+export function resolveMessageGroupProducer(options: {
+  producer?: string;
+  messageGroupId?: string;
+}): string | undefined {
+  const { producer, messageGroupId } = options;
+  if (messageGroupId === undefined) return producer;
+  if (producer === undefined) return messageGroupId;
+  if (producer !== messageGroupId) {
+    throw new TopicMessageGroupError(
+      'TOPIC_MESSAGE_GROUP_CONFLICT',
+      'producer and messageGroupId must be equal: YDB currently requires ' +
+        'the writer init request to use the same producer_id and ' +
+        'message_group_id (got producer=' +
+        `${JSON.stringify(producer)}, messageGroupId=` +
+        `${JSON.stringify(messageGroupId)}); the restriction will be lifted ` +
+        'in a future YDB release.',
+      messageGroupId,
+    );
+  }
+  return producer;
+}
+
+/**
  * The high-level publishing API targets a message group, never a partition: it
  * does not forward `partitionId` to the SDK, so a JavaScript caller that passes
  * it must not have it dropped silently.

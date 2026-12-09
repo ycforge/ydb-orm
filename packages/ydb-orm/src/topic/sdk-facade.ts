@@ -13,7 +13,10 @@ import type {
 import type { YdbExecutor } from '../core/interfaces.js';
 import { getActiveTransaction } from '../transaction/transaction-context.js';
 import type { YdbTransactionManager } from '../transaction/transaction.manager.js';
-import { assertMessageGroupOptions } from './message-group.js';
+import {
+  assertMessageGroupOptions,
+  resolveMessageGroupProducer,
+} from './message-group.js';
 import {
   getTopicTransactionBinding,
   resolveTopicTransaction,
@@ -137,21 +140,31 @@ export class YdbTopicSdkFacade implements AsyncDisposable {
       messageGroupId: options.messageGroupId,
       partitionId: options.partitionId,
     });
+    // YDB requires producer === messageGroupId: default an omitted producer to
+    // the group, so the raw facade matches the high-level behaviour.
+    const producer = resolveMessageGroupProducer({
+      producer: options.producer,
+      messageGroupId: options.messageGroupId,
+    });
+    const resolved: YdbTopicWriterOptions = {
+      ...options,
+      ...(producer !== undefined ? { producer } : {}),
+    };
     // Even a JS caller cannot bypass the transaction check via SDK options.tx.
-    const sdkOptions = options as TopicWriterOptions;
+    const sdkOptions = resolved as TopicWriterOptions;
     if (sdkOptions.tx !== undefined)
       throw new Error(
         'Pass the ORM transaction via { trx }, not writer options.tx.',
       );
     const tx = this.resolveTransaction(operation);
     if (tx) {
-      const writer = this.client.createTxWriter(tx, { ...options });
+      const writer = this.client.createTxWriter(tx, { ...resolved });
       return {
         write: (payload, extra) => writer.write(payload, extra),
         flush: () => writer.flush(),
       };
     }
-    const writer = this.client.createWriter({ ...options });
+    const writer = this.client.createWriter({ ...resolved });
     return this.track(writer);
   }
 

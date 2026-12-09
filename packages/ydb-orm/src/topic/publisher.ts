@@ -2,7 +2,10 @@ import type { YdbExecutor } from '../core/interfaces.js';
 import type { YdbTopicDefinition } from './topic-definition.js';
 import { validateTopicValue } from './topic-definition.js';
 import { acquireProducer } from './producer-registry.js';
-import { assertMessageGroupOptions } from './message-group.js';
+import {
+  assertMessageGroupOptions,
+  resolveMessageGroupProducer,
+} from './message-group.js';
 import {
   DuplicateSequenceNumberError,
   MissingSequenceNumberError,
@@ -65,11 +68,12 @@ export interface YdbWriterOptionsBase {
    * `U+007F`). Invalid values throw `TopicMessageGroupError`
    * (`TOPIC_MESSAGE_GROUP_INVALID`) before an SDK writer is created.
    *
-   * Server requirement: the client always sends the group, so it works only
-   * against a YDB server that accepts `message_group_id` in the writer init
-   * request. The available `local-ydb` images (26.2.1.14, 26.4.1.4, trunk)
-   * reject it with `ERROR(500003)` and the grouped write fails with
-   * `BAD_REQUEST`.
+   * YDB currently requires the writer init request to use the same
+   * `producer_id` and `message_group_id` (the restriction will be lifted in a
+   * future YDB release). An omitted `producer` therefore defaults to the group;
+   * a mismatched pair throws `TopicMessageGroupError`
+   * (`TOPIC_MESSAGE_GROUP_CONFLICT`) before an SDK writer or a producer claim
+   * is created.
    */
   messageGroupId?: string;
 }
@@ -206,14 +210,20 @@ export class PlainTopicWriter<T> implements AsyncDisposable {
     assertMessageGroupOptions({ messageGroupId: options.messageGroupId });
     this.mode = options.sequencing ?? 'auto';
     this.connectionName = connectionName;
-    this.producer = options.producer;
-    const releaseOwnership = options.producer
-      ? acquireProducer(connectionName, options.producer)
+    // YDB requires producer === messageGroupId: default an omitted producer to
+    // the group and reject a mismatched pair before claiming anything.
+    const producer = resolveMessageGroupProducer({
+      producer: options.producer,
+      messageGroupId: options.messageGroupId,
+    });
+    this.producer = producer;
+    const releaseOwnership = producer
+      ? acquireProducer(connectionName, producer)
       : undefined;
     try {
       this.sdk = factory({
         topic: topic.path,
-        ...(options.producer ? { producer: options.producer } : {}),
+        ...(producer ? { producer } : {}),
         ...(options.maxBufferBytes
           ? { maxBufferBytes: options.maxBufferBytes }
           : {}),
@@ -519,11 +529,11 @@ export interface YdbPublishOptionsBase {
    * (`writer({ messageGroupId })`) or a single `publishMany()` call, which
    * hands the whole batch to one writer in entry order.
    *
-   * Server requirement: the client always sends the group, so it works only
-   * against a YDB server that accepts `message_group_id` in the writer init
-   * request. The available `local-ydb` images (26.2.1.14, 26.4.1.4, trunk)
-   * reject it with `ERROR(500003)` and the grouped write fails with
-   * `BAD_REQUEST`.
+   * YDB currently requires the writer init request to use the same
+   * `producer_id` and `message_group_id` (the restriction will be lifted in a
+   * future YDB release). An omitted `producer` therefore defaults to the group;
+   * a mismatched pair throws `TopicMessageGroupError`
+   * (`TOPIC_MESSAGE_GROUP_CONFLICT`) before any SDK resource is created.
    */
   messageGroupId?: string;
 }
@@ -607,11 +617,15 @@ export async function publishTopic<T>(
 ): Promise<YdbPublishResult | YdbPublishAggregate> {
   const manual = options.seqNo !== undefined;
   assertMessageGroupOptions({ messageGroupId: options.messageGroupId });
+  const producer = resolveMessageGroupProducer({
+    producer: options.producer,
+    messageGroupId: options.messageGroupId,
+  });
   // Validate and encode before the SDK writer exists: an invalid value must
   // not allocate (and then have to tear down) a writer.
   const prepared = prepareTopicWrite(topic, value, options.metadata);
   const writer = createPlainWriter(topic, connectionName, factory, {
-    ...(options.producer ? { producer: options.producer } : {}),
+    ...(producer ? { producer } : {}),
     ...(options.messageGroupId !== undefined
       ? { messageGroupId: options.messageGroupId }
       : {}),
@@ -648,6 +662,10 @@ export async function publishManyTopic<T>(
 ): Promise<readonly YdbPublishResult[] | YdbPublishAggregate> {
   const mode = options.sequencing ?? 'auto';
   assertMessageGroupOptions({ messageGroupId: options.messageGroupId });
+  const producer = resolveMessageGroupProducer({
+    producer: options.producer,
+    messageGroupId: options.messageGroupId,
+  });
   if (entries.length === 0) {
     return mode === 'manual'
       ? []
@@ -677,7 +695,7 @@ export async function publishManyTopic<T>(
       : {}),
   }));
   const writer = createPlainWriter(topic, connectionName, factory, {
-    ...(options.producer ? { producer: options.producer } : {}),
+    ...(producer ? { producer } : {}),
     ...(options.messageGroupId !== undefined
       ? { messageGroupId: options.messageGroupId }
       : {}),
@@ -720,10 +738,14 @@ export async function publishTopicTrx<T>(
   options: YdbPublishOptionsBase = {},
 ): Promise<YdbStagedPublishResult> {
   assertMessageGroupOptions({ messageGroupId: options.messageGroupId });
+  const producer = resolveMessageGroupProducer({
+    producer: options.producer,
+    messageGroupId: options.messageGroupId,
+  });
   const prepared = prepareTopicWrite(topic, value, options.metadata);
   const writer = factory({
     topic: topic.path,
-    ...(options.producer ? { producer: options.producer } : {}),
+    ...(producer ? { producer } : {}),
     ...(options.messageGroupId !== undefined
       ? { messageGroupId: options.messageGroupId }
       : {}),
@@ -752,6 +774,10 @@ export async function publishManyTopicTrx<T>(
 ): Promise<readonly YdbStagedPublishResult[]> {
   const mode = options.sequencing ?? 'auto';
   assertMessageGroupOptions({ messageGroupId: options.messageGroupId });
+  const producer = resolveMessageGroupProducer({
+    producer: options.producer,
+    messageGroupId: options.messageGroupId,
+  });
   if (entries.length === 0) return [];
   const allManual = entries.every((e) => e.seqNo !== undefined);
   const allAuto = entries.every((e) => e.seqNo === undefined);
@@ -777,7 +803,7 @@ export async function publishManyTopicTrx<T>(
   }));
   const writer = factory({
     topic: topic.path,
-    ...(options.producer ? { producer: options.producer } : {}),
+    ...(producer ? { producer } : {}),
     ...(options.messageGroupId !== undefined
       ? { messageGroupId: options.messageGroupId }
       : {}),

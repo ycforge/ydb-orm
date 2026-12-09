@@ -895,4 +895,129 @@ describe('YdbTopics: messageGroupId', () => {
     ).toThrow('partitionId is not supported');
     expect(client.createWriter).not.toHaveBeenCalled();
   });
+
+  it('defaults the producer of a grouped writer and publish to the group', async () => {
+    const topics = new YdbTopics({} as Driver);
+    const writer = topics.writer(topic, { messageGroupId: 'group-high-level' });
+    writer.write({ id: '1' });
+    await writer.flush();
+    await writer.close();
+    expect(client.createWriter).toHaveBeenCalledWith(
+      expect.objectContaining({
+        producer: 'group-high-level',
+        messageGroupId: 'group-high-level',
+      }),
+    );
+
+    await topics.publish(
+      topic,
+      { id: '2' },
+      {
+        messageGroupId: 'group-publish',
+      },
+    );
+    expect(client.createWriter).toHaveBeenCalledWith(
+      expect.objectContaining({
+        producer: 'group-publish',
+        messageGroupId: 'group-publish',
+      }),
+    );
+  });
+
+  it('raw createWriter defaults the producer to the group', () => {
+    const topics = new YdbTopics({} as Driver);
+    topics.raw.createWriter({
+      topic: '/local/news',
+      messageGroupId: 'group-raw',
+    });
+    expect(client.createWriter).toHaveBeenCalledWith(
+      expect.objectContaining({
+        producer: 'group-raw',
+        messageGroupId: 'group-raw',
+      }),
+    );
+  });
+
+  it('accepts a constructor default producer equal to the group', async () => {
+    const topics = new YdbTopics({} as Driver, { producer: 'group-default' });
+    await topics.publish(
+      topic,
+      { id: '1' },
+      {
+        messageGroupId: 'group-default',
+      },
+    );
+    expect(client.createWriter).toHaveBeenCalledWith(
+      expect.objectContaining({
+        producer: 'group-default',
+        messageGroupId: 'group-default',
+      }),
+    );
+  });
+
+  it('lets an explicit producer override the constructor default', async () => {
+    const topics = new YdbTopics({} as Driver, {
+      producer: 'default-producer',
+    });
+    await topics.publish(
+      topic,
+      { id: '1' },
+      {
+        producer: 'group-explicit',
+        messageGroupId: 'group-explicit',
+      },
+    );
+    expect(client.createWriter).toHaveBeenCalledWith(
+      expect.objectContaining({
+        producer: 'group-explicit',
+        messageGroupId: 'group-explicit',
+      }),
+    );
+  });
+
+  it('rejects a constructor default producer that differs from the group', async () => {
+    const topics = new YdbTopics({} as Driver, {
+      producer: 'default-producer',
+    });
+    await expect(
+      topics.publish(topic, { id: '1' }, { messageGroupId: 'group-other' }),
+    ).rejects.toMatchObject({ code: 'TOPIC_MESSAGE_GROUP_CONFLICT' });
+    expect(() =>
+      topics.writer(topic, { messageGroupId: 'group-writer-other' }),
+    ).toThrow(/TOPIC_MESSAGE_GROUP_CONFLICT/);
+    expect(client.createWriter).not.toHaveBeenCalled();
+  });
+
+  it('defaults the producer of staged publish and publishMany', async () => {
+    const driver = {} as Driver;
+    const trx = boundTransaction(driver);
+    const topics = new YdbTopics(driver);
+    await topics.publish(
+      topic,
+      { id: '1' },
+      {
+        trx,
+        messageGroupId: 'group-staged',
+      },
+    );
+    expect(client.createTxWriter).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        producer: 'group-staged',
+        messageGroupId: 'group-staged',
+      }),
+    );
+
+    await topics.publishMany(topic, [{ value: { id: '2' } }], {
+      trx,
+      messageGroupId: 'group-staged-batch',
+    });
+    expect(client.createTxWriter).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        producer: 'group-staged-batch',
+        messageGroupId: 'group-staged-batch',
+      }),
+    );
+  });
 });
