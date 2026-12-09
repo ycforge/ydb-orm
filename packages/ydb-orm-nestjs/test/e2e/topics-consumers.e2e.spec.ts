@@ -334,16 +334,25 @@ describeE2e('NestJS declarative topic consumers against a real YDB', () => {
       'staged publish was not committed',
     );
 
-    await expect(
-      transactions.runInTransaction(async (trx: YdbExecutor) => {
+    const rollbackError = await transactions
+      .runInTransaction(async (trx: YdbExecutor) => {
         await topics.publish(
           notificationTopic,
           { id: 'publish-rollback', text: 'rollback' },
           { trx },
         );
         throw new Error('rollback');
-      }),
-    ).rejects.toThrow('rollback');
+      })
+      .catch((error: unknown) => error);
+    // The SDK wraps the callback error as `Transaction failed.` and keeps the
+    // original error in the cause chain (the repository convention).
+    const messages: string[] = [];
+    let current: unknown = rollbackError;
+    for (let depth = 0; depth < 8 && current instanceof Error; depth += 1) {
+      messages.push(current.message);
+      current = current.cause;
+    }
+    expect(messages).toContain('rollback');
     await new Promise<void>((resolve) => setTimeout(resolve, 500));
     expect(delivered.some((entry) => entry.id === 'publish-rollback')).toBe(
       false,

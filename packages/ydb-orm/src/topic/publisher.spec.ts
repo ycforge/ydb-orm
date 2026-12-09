@@ -603,6 +603,127 @@ describe('publish and publishMany', () => {
     expect(factoryCalls).toBe(0);
   });
 
+  it('matches late acks by write order when auto write() returns the pre-init guess', async () => {
+    let releaseFlush!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseFlush = resolve;
+    });
+    let ack: ((seqNo: bigint, status?: AckStatus) => void) | undefined;
+    const factory: SdkWriterFactory = (options) => {
+      ack = (seqNo, status) => options.onAck?.(seqNo, status);
+      return {
+        write() {
+          // Both writes happen before the session is initialized: the SDK
+          // returns the placeholder 1n for each.
+          return 1n;
+        },
+        async flush() {
+          ack?.(1n, 'written');
+          ack?.(2n, 'written');
+          await gate;
+          return 2n;
+        },
+        close() {
+          return Promise.resolve();
+        },
+      };
+    };
+    const writer = createPlainWriter(topic, 'default', factory, {});
+    writer.write({ id: '1' });
+    writer.write({ id: '2' });
+    const flushing = writer.flush();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const entries = (
+      writer as unknown as {
+        entries: Array<{ seqNo: bigint; status?: string }>;
+      }
+    ).entries;
+    expect(entries.map((entry) => entry.seqNo)).toEqual([1n, 2n]);
+    expect(entries.map((entry) => entry.status)).toEqual([
+      'written',
+      'written',
+    ]);
+    releaseFlush();
+    await expect(flushing).resolves.toEqual({
+      status: 'aggregate',
+      acknowledged: 2,
+      skipped: 0,
+      indeterminate: 0,
+    });
+  });
+
+  it('matches a batch of acks delivered during the next write', async () => {
+    let writes = 0;
+    const factory: SdkWriterFactory = (options) => ({
+      write() {
+        writes++;
+        if (writes === 2) {
+          // The SDK emits the in-flight prefix in message order, all at once.
+          options.onAck?.(1n, 'written');
+          options.onAck?.(2n, 'skipped');
+        }
+        return 1n;
+      },
+      flush() {
+        return Promise.resolve(2n);
+      },
+      close() {
+        return Promise.resolve();
+      },
+    });
+    const writer = createPlainWriter(topic, 'default', factory, {});
+    writer.write({ id: '1' });
+    writer.write({ id: '2' });
+    const entries = (
+      writer as unknown as {
+        entries: Array<{ seqNo: bigint; status?: string }>;
+      }
+    ).entries;
+    expect(entries.map((entry) => entry.seqNo)).toEqual([1n, 2n]);
+    expect(entries.map((entry) => entry.status)).toEqual([
+      'written',
+      'skipped',
+    ]);
+    await expect(writer.flush()).resolves.toEqual({
+      status: 'aggregate',
+      acknowledged: 1,
+      skipped: 1,
+      indeterminate: 0,
+    });
+  });
+
+  it('does not register guessed auto seqNos as producer claims', async () => {
+    const factory: SdkWriterFactory = (options) => ({
+      write() {
+        return 1n;
+      },
+      flush() {
+        options.onAck?.(1n, 'written');
+        options.onAck?.(2n, 'written');
+        return Promise.resolve(2n);
+      },
+      close() {
+        return Promise.resolve();
+      },
+    });
+    for (let run = 0; run < 2; run += 1) {
+      await expect(
+        publishManyTopic(
+          topic,
+          'default',
+          factory,
+          [{ value: { id: '1' } }, { value: { id: '2' } }],
+          { producer: 'p1' },
+        ),
+      ).resolves.toEqual({
+        status: 'aggregate',
+        acknowledged: 2,
+        skipped: 0,
+        indeterminate: 0,
+      });
+    }
+  });
+
   it('rejects mixed entries and mismatched mode', async () => {
     const db = fakeFactory();
     await expect(
@@ -642,7 +763,7 @@ describe('publish and publishMany', () => {
     const db = fakeTxFactory();
     await expect(
       publishTopicTrx(topic, db.factory, { id: '1' }),
-    ).resolves.toEqual({ seqNo: 1n, status: 'staged' });
+    ).resolves.toEqual({ status: 'staged' });
     expect(db.writes).toHaveLength(1);
     expect(JSON.parse(new TextDecoder().decode(db.writes[0].payload))).toEqual({
       id: '1',
@@ -664,10 +785,7 @@ describe('publish and publishMany', () => {
         { value: { id: '1' } },
         { value: { id: '2' } },
       ]),
-    ).resolves.toEqual([
-      { seqNo: 1n, status: 'staged' },
-      { seqNo: 2n, status: 'staged' },
-    ]);
+    ).resolves.toEqual([{ status: 'staged' }, { status: 'staged' }]);
     expect(db.flushes).toEqual([2]);
   });
 

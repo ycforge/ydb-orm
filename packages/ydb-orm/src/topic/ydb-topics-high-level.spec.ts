@@ -286,12 +286,11 @@ describe('YdbTopics: высокоуровневый фасад', () => {
 
     await runWithTransactionContext(context, async () => {
       await expect(topics.publish(topic, { id: '4' })).resolves.toEqual({
-        seqNo: 1n,
         status: 'staged',
       });
       await expect(
         topics.publishMany(topic, [{ value: { id: '5' } }]),
-      ).resolves.toEqual([{ seqNo: 1n, status: 'staged' }]);
+      ).resolves.toEqual([{ status: 'staged' }]);
       expect(() => topics.writer(topic)).toThrow(
         'cannot run inside a transaction',
       );
@@ -333,7 +332,7 @@ describe('YdbTopics: высокоуровневый фасад', () => {
       );
       await expect(
         topics.publish(topic, { id: '5' }, { trx }),
-      ).resolves.toEqual({ seqNo: 1n, status: 'staged' });
+      ).resolves.toEqual({ status: 'staged' });
       await Promise.resolve();
     });
 

@@ -173,8 +173,10 @@ YdbCoreModule.forRootAsync({
 `topics.publish()`/`topics.publishMany()` внутри ambient-транзакции теперь
 **присоединяются** к ней и выполняют staged-публикацию вместо ошибки. Сообщение
 фиксируется коммитом транзакции; откат его отбрасывает. Результат
-транзакционной публикации — `{ status: 'staged', seqNo? }`; обычный агрегат
-теперь тоже размечен литеральным `status: 'aggregate'`. Перегрузка без опций
+транзакционной публикации — `{ status: 'staged', seqNo? }` (`seqNo` есть только
+при явной manual-последовательности: auto-writer возвращает placeholder до
+инициализации сессии); обычный агрегат теперь тоже размечен литеральным
+`status: 'aggregate'`. Перегрузка без опций
 возвращает `YdbPublishAggregate | YdbStagedPublishResult` (для `publishMany` —
 `YdbPublishAggregate | readonly YdbStagedPublishResult[]`): сужайте по
 `status`.

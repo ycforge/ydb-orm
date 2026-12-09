@@ -260,7 +260,7 @@ describe('YdbTopics: маршрутизация SDK', () => {
 
     await expect(
       topics.publish(topicDefinition, { id: '1' }, { trx }),
-    ).resolves.toEqual({ seqNo: 9n, status: 'staged' });
+    ).resolves.toEqual({ status: 'staged' });
     expect(client.createWriter).not.toHaveBeenCalled();
     expect(client.createTxWriter).toHaveBeenCalledTimes(1);
     expect(txWriter.write).toHaveBeenCalledTimes(1);
@@ -286,7 +286,7 @@ describe('YdbTopics: маршрутизация SDK', () => {
       async () => {
         await expect(
           topics.publish(topicDefinition, { id: '1' }),
-        ).resolves.toEqual({ seqNo: 1n, status: 'staged' });
+        ).resolves.toEqual({ status: 'staged' });
       },
     );
     expect(client.createWriter).not.toHaveBeenCalled();
