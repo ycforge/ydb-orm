@@ -1113,9 +1113,10 @@ export class YdbSchemaSyncer {
       if (!check.primaryKeyMatches) {
         throw new Error(
           `Schema sync failed for table "${expected.tableName}": ` +
-            `primary key mismatch (expected [${expected.primaryKey.join(', ')}], ` +
-            `actual [${existing.primaryKey.join(', ')}]). ` +
-            `YDB cannot alter a primary key — migrate the table manually.`,
+            `${describePrimaryKeyMismatch(check)}. ` +
+            `YDB cannot alter or reorder a primary key in place — rebuild the table ` +
+            `(create a new table with the expected order, copy the data, drop and rename the old one) ` +
+            `and run schema sync again.`,
         );
       }
 

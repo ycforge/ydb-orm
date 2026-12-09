@@ -637,6 +637,30 @@ schemas and error messages stay as before.
 - `@YdbEntity('table')` — the table name; the class goes into the global entity registry (used by schema sync).
 - `@YdbColumn('Uuid' | 'Utf8' | 'Bytes' | 'Int32' | 'Int64' | 'Bool' | 'Double' | 'Float' | 'Date' | 'Datetime' | 'Timestamp' | 'Json' | 'JsonDocument')` — a column. Date types accept `Date`, a number (ms since the epoch), or an ISO string; **`Timestamp` precision is limited to milliseconds**: a JS `Date` stores only ms, so sub-millisecond values (micro-/nanoseconds) are not persisted — on read, the low-order YDB microseconds are lost.
 - `@YdbPrimaryColumn(type)` — a primary key column (composite PK is supported: several such columns). **A PK is required**: an entity without `@YdbPrimaryColumn` cannot be initialized — `validateEntityMetadata` (at module startup), schema sync, and runtime operations throw the error `must declare at least one primary key via @YdbPrimaryColumn or a primary relation ({ primary: true })`. There is no «default `uuid` PK». If a column named `uuid` of type `Uuid` is declared among the PK columns, its value is generated automatically on insert (UUID v7 by default, configurable via the `uuidVersion` option).
+- `@YdbEntity('table', { primaryKeyOrder?: readonly string[] })` — explicit physical PK column order. YDB stores rows sorted by PK, and the leading column determines data locality and sharding, so `[tenant_id, id]` and `[id, tenant_id]` are physically different tables. `primaryKeyOrder` lists **physical (database) column names**, not property names: when a column's database name differs from its property name, the order must use the database name. When set, the order MUST list **every** physical PK column exactly once: declared `@YdbPrimaryColumn` properties and relation-owned shadow components (`@ManyToOne(..., { primary: true })`, `@YdbTenant(..., { primary: true })`). A missing, extra or unknown name raises `PRIMARY_KEY_ORDER_MISMATCH` while metadata is resolved (`forFeature`/`configureEntities`, before the first DB query); a duplicate or an invalid shape raises `PRIMARY_KEY_ORDER_INVALID` at decoration time. Without the option the order is unchanged: declared PKs, then shadow components in relation declaration order. `primaryKeyOrder` is not inherited by a subclass (like `tableName`); a subclass with its own `@YdbEntity` may reorder inherited PKs by listing all columns, including added ones. The order is fixed before the first write: YDB cannot alter a primary key in place — an existing table needs a rebuild, and per-tenant encrypted data also needs re-encryption (`pk:v1`/AAD are bound to the order).
+
+```ts
+import {
+  describeEntityPrimaryKey,
+  getEntityPrimaryKeyColumns,
+} from '@ycforge/ydb-orm';
+
+@YdbEntity('orders', { primaryKeyOrder: ['tenant_id', 'order_id'] })
+class Order extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid') order_id!: string;
+  @YdbPrimaryColumn('Utf8') tenant_id!: string;
+}
+
+getEntityPrimaryKeyColumns(Order); // ['tenant_id', 'order_id']
+describeEntityPrimaryKey(Order);
+// { entity: 'Order', tableName: 'orders', explicit: true,
+//   order: ['tenant_id', 'order_id'],
+//   columns: [
+//     { name: 'tenant_id', type: 'Utf8', source: 'declared' },
+//     { name: 'order_id', type: 'Uuid', source: 'declared' },
+//   ] }
+```
+
 - `@YdbEncrypted({ blindIndex, lazy })` — the field is encrypted before write and decrypted after read; `blindIndex: true` (by default) adds a synthetic `{field}_bi` column for hash-based lookup. The ciphertext is stored in a `Bytes` column (raw bytes); for such fields, the type from `@YdbColumn` is ignored. With `lazy: true` decryption is deferred: the field is not decrypted on SELECT (CPU savings), the plaintext is returned by `await entity.decryptField('field')` / `await entity.decryptLazyFields()` (the result is cached on the instance); `toJSON()`/`JSON.stringify()` throw an error while lazy fields are not decrypted.
 - `@YdbSecurityAAD()` — an unencrypted field participates in AAD (can only be applied to PK columns).
 - `@YdbJson()` — the field is stored as a JSON string in `Utf8`; the ORM serializes/parses values automatically. Native `Json`/`JsonDocument` are available via `@YdbColumn('Json')` / `@YdbColumn('JsonDocument')`.
@@ -651,7 +675,7 @@ schemas and error messages stay as before.
 
 Decorator inheritance rules between a parent and a child class (#92):
 
-- **`@YdbEntity` is not inherited.** Only the class directly decorated with `@YdbEntity` is an entity. A subclass without its own `@YdbEntity` is not an entity: it does not inherit the parent's tableName, does not get into the registry or into the expected schemas of schema sync/migrations, and Active Record calls on it fail with a clear error «is not decorated with @YdbEntity». Such a class must not be passed to `forFeature`/`configureEntities`/entity lists.
+- **`@YdbEntity` is not inherited.** Only the class directly decorated with `@YdbEntity` is an entity. A subclass without its own `@YdbEntity` is not an entity: it does not inherit the parent's tableName, does not get into the registry or into the expected schemas of schema sync/migrations, and Active Record calls on it fail with a clear error «is not decorated with @YdbEntity». Such a class must not be passed to `forFeature`/`configureEntities`/entity lists. `@YdbEntity` options, including `primaryKeyOrder`, are own metadata too: a subclass with its own `@YdbEntity` does not inherit the order and must set it explicitly.
 - **Columns are inherited** (`@YdbColumn`, `@YdbPrimaryColumn`, `@YdbEncrypted`, `@YdbSecurityAAD`, `@YdbJson`, `@YdbEnum`, timestamp decorators, lifecycle hooks): a child class gets the union of the ancestors' metadata; overriding on the child does not change the parent (copy-on-write). Duplicates and overrides: `@YdbEnum` — last-write-wins, AAD/PK — deduplicated by field name.
 - **`@YdbIndex` and `@YdbTtl` are not inherited** — they are bound to the physical table of the class. A class with its own `@YdbEntity` starts without indexes and TTL and declares its own explicitly; this guarantees that the parent's indexes/TTL (possibly over foreign or overridden columns) never get into the child table's DDL.
 - **`@EagerLoad` is inherited by union**: the parent's relations are preserved, the child's list extends them without duplicates (the first declaration wins).
@@ -2966,7 +2990,7 @@ it adds `tenantDescriptors` (name, source, keysTable, PK) and the entity
 tenant binding, envelope columns), plus `domain` on encrypted fields.
 For each entity the following is dumped:
 
-- class and table names; columns with YDB types (including the synthetic `{field}_bi` blind-index columns, `_ydb_enc_scheme`/`_ydb_envelope` and their `synthetic`/`encryptionRole`) and the PK with column order;
+- class and table names; columns with YDB types (including the synthetic `{field}_bi` blind-index columns, `_ydb_enc_scheme`/`_ydb_envelope` and their `synthetic`/`encryptionRole`) and the PK in effective column order; with an explicit `@YdbEntity({ primaryKeyOrder })` an additional `primaryKeyExplicit: true` is emitted (without the option the field is absent, so the format version stays **3** and the output for entities without the option is byte-identical);
 - relations of all types: type, target entity/table, join column, inverse property (`inverseProperty`), for many-to-many — a reference to the join table; physical descriptions of the join tables are in a separate `joinTables` list (columns, types from the actual PKs, owner);
 - indexes (name, columns with order, unique) and TTL (column, ISO 8601 interval, unit);
 - encryption without secrets: mode, `eekLifetime`, provider IDs (strings only), tenant binding, envelope columns and declarative field flags (blind index + the `_bi` column name, lazy, aadOverride) with AAD PK fields; provider instances, secrets, key and runtime material are never exported;
@@ -2987,7 +3011,7 @@ ydb-orm entity:diagram --output docs/schema.mmd # to a file (overwrite is forbid
 
 What is on the diagram:
 
-- all entities from the config's `entities` — as blocks with columns and YDB types; PK columns come first **in declaration order** (the composite PK order is significant, #89) with the `PK` marker;
+- all entities from the config's `entities` — as blocks with columns and YDB types; PK columns come first **in effective order** (explicit `primaryKeyOrder` or declaration order; the composite PK order is significant, #89) with the `PK` marker;
 - one-to-many / many-to-one relations over a single join column give one `||--o{` line; a unidirectional one-to-many is drawn from the parent; one-to-one — `||--o|`; FK columns are marked `FK`;
 - many-to-many — through the physical join table (#90/#139): a separate block with both columns (`PK, FK`) and two owner → join → inverse lines;
 - determinism: the order of blocks/lines is stable and independent of the input list order — a repeated run gives byte-identical output;

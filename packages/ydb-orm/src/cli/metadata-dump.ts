@@ -227,8 +227,10 @@ export type DumpedCachePolicy =
 export interface DumpedEntity {
   className: string;
   table: string;
-  /** PK columns in declaration order (YDB PK order is significant, #89). */
+  /** PK columns in effective order (YDB PK order is significant, #89). */
   primaryKey: string[];
+  /** Present only when `@YdbEntity({ primaryKeyOrder })` set the order (#300). */
+  primaryKeyExplicit?: true;
   columns: DumpedColumn[];
   indexes: DumpedIndex[];
   ttl: DumpedTtl | null;
@@ -420,6 +422,9 @@ function dumpEntity(
     className: meta.target.name,
     table: meta.tableName,
     primaryKey: [...expected.primaryKey],
+    ...(meta.primaryKeyOrder !== undefined
+      ? { primaryKeyExplicit: true as const }
+      : {}),
     columns,
     indexes: expected.indexes
       .map((idx) => ({

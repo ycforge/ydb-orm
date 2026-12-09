@@ -128,7 +128,8 @@ export function planMigration(
       // migration required.
       warnings.push(
         `Table "${schema.tableName}": ${describePrimaryKeyMismatch(check)} — ` +
-          `YDB cannot alter a primary key, manual migration required`,
+          `YDB cannot alter or reorder a primary key, manual rebuild required ` +
+          `(create/copy/rename); no DDL is generated`,
       );
     }
     for (const mismatch of check.typeMismatches) {

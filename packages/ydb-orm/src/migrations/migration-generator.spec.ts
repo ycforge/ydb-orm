@@ -391,7 +391,8 @@ describe('planMigration composite primary key order (#89)', () => {
     expect(plan.warnings).toEqual([
       'Table "tenant_objects": primary key column order mismatch: ' +
         'expected [tenant_id, id], actual [id, tenant_id] — ' +
-        'YDB cannot alter a primary key, manual migration required',
+        'YDB cannot alter or reorder a primary key, manual rebuild required ' +
+        '(create/copy/rename); no DDL is generated',
     ]);
   });
 
@@ -409,9 +410,7 @@ describe('planMigration composite primary key order (#89)', () => {
     expect(
       plan.warnings.some((w) => w.includes('unexpected [legacy_id]')),
     ).toBe(true);
-    expect(plan.warnings.every((w) => w.includes('manual migration'))).toBe(
-      true,
-    );
+    expect(plan.warnings.every((w) => w.includes('manual rebuild'))).toBe(true);
   });
 });
 
