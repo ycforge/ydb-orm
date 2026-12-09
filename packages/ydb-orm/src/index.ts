@@ -813,6 +813,8 @@ export type {
   YdbConsumerFailure,
   YdbConsumerHandle,
   YdbConsumerStats,
+  YdbDecodedBatch,
+  YdbInvalidMessage,
 } from './topic/consumer.js';
 
 // Transactional consumer: one transaction per delivery.

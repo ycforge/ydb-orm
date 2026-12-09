@@ -41,6 +41,7 @@ import {
   unknownConfigurationError,
   unknownTopicEventError,
   unlistedConsumerError,
+  validateInvalidMessagePolicy,
 } from './topics.validation.js';
 
 export interface ConsumerPlan {
@@ -174,6 +175,7 @@ function buildConsumerPlan(
     throw unknownConfigurationError(connectionName);
   const consumerName = options.consumer ?? className;
   ensureNonEmptyString(consumerName, 'consumer');
+  validateInvalidMessagePolicy(consumerName, options);
 
   const handlerMetas = getHandlerMetas(cls.prototype);
   const host = instance instanceof YdbTopicConsumerHost;

@@ -8,7 +8,9 @@ import {
   type SdkMessageLike,
   type YdbConsumedMessage,
   type YdbConsumeContext,
+  type YdbConsumeOptions,
   type YdbConsumerFailure,
+  type YdbInvalidMessage,
 } from './consumer.js';
 
 type Handler = (
@@ -347,6 +349,13 @@ describe('plain consumer', () => {
     await expect(handle.done).rejects.toMatchObject({ phase: 'decode' });
     expect(handler).not.toHaveBeenCalled();
     expect(db.commits).toHaveLength(0);
+    expect(handle.stats.lastFailure).toMatchObject({
+      phase: 'decode',
+      commitCertainty: 'not-applied',
+      offsets: [
+        { topicPath: '/local/news', partitionId: 1n, first: 1n, last: 1n },
+      ],
+    });
   });
 
   it('deduplicates within a batch, not across batches or partitions', async () => {
@@ -985,5 +994,425 @@ describe('plain consumer', () => {
     );
     expect(handle.stats.messages).toBe(0);
     expect(handle.stats.deduplicated).toBe(0);
+  });
+});
+
+describe('invalid message policy', () => {
+  const encoder = new TextEncoder();
+  const createdAt = new Date('2026-12-09T00:00:00.000Z');
+  const metadata = { trace: new Uint8Array([1, 2, 3]) };
+
+  const validatedTopic = defineTopic<{ id: string }>({
+    path: topic.path,
+    schema: {
+      '~standard': {
+        version: 1,
+        vendor: 'test',
+        validate: (value) =>
+          typeof value === 'object' &&
+          value !== null &&
+          'id' in value &&
+          typeof value.id === 'string'
+            ? { value: { id: value.id } }
+            : { issues: [{ message: 'Expected a string id' }] },
+      },
+    },
+  });
+
+  function poisoned(
+    offset: bigint,
+    partitionId = 1n,
+    partitionSession: Session = session(partitionId),
+  ): SdkMessageLike {
+    return {
+      partitionSession,
+      offset,
+      producer: 'producer-a',
+      seqNo: offset,
+      createdAt,
+      metadataItems: metadata,
+      payload: new Uint8Array([0xff, 0xfe]),
+    };
+  }
+
+  function mismatched(
+    offset: bigint,
+    partitionId = 1n,
+    partitionSession: Session = session(partitionId),
+  ): SdkMessageLike {
+    return {
+      partitionSession,
+      offset,
+      producer: 'producer-a',
+      seqNo: offset,
+      createdAt,
+      metadataItems: metadata,
+      payload: encoder.encode('{"id":0}'),
+    };
+  }
+
+  it('collects invalid messages instead of throwing and keeps the raw bytes', async () => {
+    const bad = poisoned(1n);
+    const db = fakeReader([[bad]]);
+    const seen: YdbInvalidMessage[] = [];
+    const handler = jest.fn<Handler>(() => Promise.resolve());
+    const handle = startPlainConsumer(
+      { reader: db.reader, connectionName: 'default' },
+      topic,
+      {
+        consumer: 'c',
+        onInvalidMessage: 'dead-letter',
+        deadLetterInvalid: (invalid) => {
+          seen.push(invalid);
+        },
+      },
+      handler,
+    );
+    await nextTick();
+    await handle.stop();
+    await handle.done;
+
+    expect(handler).not.toHaveBeenCalled();
+    expect(seen).toHaveLength(1);
+    const invalid = seen[0];
+    expect(invalid).toMatchObject({
+      topicPath: topic.path,
+      partitionId: 1n,
+      offset: 1n,
+      producer: 'producer-a',
+      seqNo: 1n,
+      phase: 'decode',
+    });
+    expect(invalid.createdAt).toEqual(createdAt);
+    expect(invalid.metadata).toBe(metadata);
+    // Exactly the read bytes: the ORM never re-encodes the payload.
+    expect(invalid.payload).toBe(bad.payload);
+    expect(invalid.error).toBeInstanceOf(Error);
+  });
+
+  it('reports the validate phase for a schema mismatch', async () => {
+    const db = fakeReader([[mismatched(1n)]]);
+    const seen: YdbInvalidMessage[] = [];
+    const handle = startPlainConsumer(
+      { reader: db.reader, connectionName: 'default' },
+      validatedTopic,
+      {
+        consumer: 'c',
+        onInvalidMessage: 'dead-letter',
+        deadLetterInvalid: (invalid) => {
+          seen.push(invalid);
+        },
+      },
+      () => Promise.resolve(),
+    );
+    await nextTick();
+    await handle.stop();
+    await handle.done;
+    expect(seen.map((invalid) => invalid.phase)).toEqual(['validate']);
+  });
+
+  it('runs the hook for every invalid message before the commit', async () => {
+    const db = fakeReader([[poisoned(1n), mismatched(2n)]]);
+    const commitsAtHook: number[] = [];
+    let committed = false;
+    db.reader.commit = () => {
+      committed = true;
+      return Promise.resolve();
+    };
+    const handle = startPlainConsumer(
+      { reader: db.reader, connectionName: 'default' },
+      validatedTopic,
+      {
+        consumer: 'c',
+        onInvalidMessage: 'dead-letter',
+        deadLetterInvalid: () => {
+          commitsAtHook.push(committed ? 1 : 0);
+        },
+      },
+      () => Promise.resolve(),
+    );
+    await nextTick();
+    await handle.stop();
+    await handle.done;
+    expect(commitsAtHook).toEqual([0, 0]);
+    expect(committed).toBe(true);
+    expect(handle.stats.deadLettered).toBe(2);
+    expect(handle.stats.skipped).toBe(0);
+  });
+
+  it('handles valid messages and dead-letters invalid ones in one batch', async () => {
+    const shared = session();
+    const db = fakeReader([
+      [
+        poisoned(1n, 1n, shared),
+        messageIn(shared, 2n),
+        mismatched(3n, 1n, shared),
+      ],
+    ]);
+    const seen: YdbInvalidMessage[] = [];
+    const handler = jest.fn<Handler>(() => Promise.resolve());
+    const handle = startPlainConsumer(
+      { reader: db.reader, connectionName: 'default' },
+      validatedTopic,
+      {
+        consumer: 'c',
+        onInvalidMessage: 'dead-letter',
+        deadLetterInvalid: (invalid) => {
+          seen.push(invalid);
+        },
+      },
+      handler,
+    );
+    await nextTick();
+    await handle.stop();
+    await handle.done;
+    expect(handler.mock.calls[0][0].map((m) => m.offset)).toEqual([2n]);
+    expect(seen.map((invalid) => invalid.offset)).toEqual([1n, 3n]);
+    expect(db.commits).toHaveLength(1);
+    expect(handle.stats.messages).toBe(1);
+    expect(handle.stats.deadLettered).toBe(2);
+  });
+
+  it('does not commit when the dead-letter hook fails', async () => {
+    const db = fakeReader([[poisoned(1n)]]);
+    const hookError = new Error('dlq unavailable');
+    const handle = startPlainConsumer(
+      { reader: db.reader, connectionName: 'default' },
+      topic,
+      {
+        consumer: 'c',
+        onInvalidMessage: 'dead-letter',
+        deadLetterInvalid: () => Promise.reject(hookError),
+      },
+      () => Promise.resolve(),
+    );
+    await expect(handle.done).rejects.toMatchObject({ phase: 'decode' });
+    expect(db.commits).toHaveLength(0);
+    expect(handle.stats.deadLettered).toBe(0);
+    expect(handle.stats.lastFailure).toMatchObject({
+      phase: 'decode',
+      commitCertainty: 'not-applied',
+      offsets: [
+        { topicPath: topic.path, partitionId: 1n, first: 1n, last: 1n },
+      ],
+    });
+  });
+
+  it('keeps the hook error as the failure cause', async () => {
+    const hookError = new Error('dlq write rejected');
+    const db = fakeReader([[poisoned(1n)]]);
+    const handle = startPlainConsumer(
+      { reader: db.reader, connectionName: 'default' },
+      topic,
+      {
+        consumer: 'c',
+        onInvalidMessage: 'dead-letter',
+        deadLetterInvalid: () => Promise.reject(hookError),
+      },
+      () => Promise.resolve(),
+    );
+    const error = await handle.done.catch((reason: unknown) => reason);
+    expect(error).toBeInstanceOf(TopicConsumerError);
+    const failure = error as TopicConsumerError;
+    expect(failure.message).toBe(
+      'Topic dead-letter hook failed for /local/news:1:1.',
+    );
+    expect(failure.cause).toBe(hookError);
+  });
+
+  it('does not call the dead-letter hook when the handler fails', async () => {
+    const db = fakeReader([[poisoned(1n), message(2n)]]);
+    const hook = jest.fn((_invalid: YdbInvalidMessage) => undefined);
+    const handler = jest.fn<Handler>(() =>
+      Promise.reject(new Error('handler boom')),
+    );
+    const handle = startPlainConsumer(
+      { reader: db.reader, connectionName: 'default' },
+      topic,
+      {
+        consumer: 'c',
+        onInvalidMessage: 'dead-letter',
+        deadLetterInvalid: hook,
+      },
+      handler,
+    );
+    await expect(handle.done).rejects.toMatchObject({ phase: 'handler' });
+    expect(hook).not.toHaveBeenCalled();
+    expect(db.commits).toHaveLength(0);
+    expect(handle.stats.lastFailure).toMatchObject({
+      phase: 'handler',
+      commitCertainty: 'not-applied',
+    });
+  });
+
+  it('counts deadLettered only for committed partitions under partialFailure', async () => {
+    const db = fakeReader([
+      [poisoned(1n, 1n), poisoned(2n, 2n), poisoned(3n, 1n)],
+    ]);
+    db.reader.commit = jest
+      .fn<SdkReaderLike['commit']>()
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error('partition 2 commit failed'));
+    const handle = startPlainConsumer(
+      { reader: db.reader, connectionName: 'default' },
+      topic,
+      {
+        consumer: 'c',
+        onInvalidMessage: 'dead-letter',
+        partialFailure: 'per-partition',
+        deadLetterInvalid: () => Promise.resolve(),
+      },
+      () => Promise.resolve(),
+    );
+    await nextTick();
+    await handle.stop();
+    await handle.done;
+    // Partition 1 was confirmed (two invalid messages), partition 2 was not.
+    expect(handle.stats.deadLettered).toBe(2);
+    expect(handle.stats.lastFailure).toMatchObject({ phase: 'commit' });
+  });
+
+  it('does not count skipped messages as dead-lettered under partialFailure', async () => {
+    const partitionA = session(1n);
+    const partitionB = session(2n);
+    const db = fakeReader([
+      [
+        poisoned(1n, 1n, partitionA),
+        messageIn(partitionA, 2n),
+        poisoned(3n, 2n, partitionB),
+        messageIn(partitionB, 4n),
+      ],
+    ]);
+    db.reader.commit = jest
+      .fn<SdkReaderLike['commit']>()
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error('partition 2 commit failed'));
+    const handler = jest.fn<Handler>(() => Promise.resolve());
+    const handle = startPlainConsumer(
+      { reader: db.reader, connectionName: 'default' },
+      topic,
+      {
+        consumer: 'c',
+        onInvalidMessage: 'skip',
+        partialFailure: 'per-partition',
+      },
+      handler,
+    );
+    await nextTick();
+    await handle.stop();
+    await handle.done;
+
+    // Partition 1 was confirmed: its skipped message counts, but 'skip' is not
+    // a dead-letter and must never inflate that counter.
+    expect(handle.stats.deadLettered).toBe(0);
+    expect(handle.stats.skipped).toBe(1);
+    expect(handle.stats.messages).toBe(1);
+    expect(handle.stats.lastFailure).toMatchObject({ phase: 'commit' });
+  });
+
+  it('counts deadLettered for every invalid message after a full commit', async () => {
+    const partitionSession = session();
+    const db = fakeReader([
+      [
+        poisoned(1n, 1n, partitionSession),
+        messageIn(partitionSession, 2n),
+        mismatched(3n, 1n, partitionSession),
+        poisoned(4n, 1n, partitionSession),
+      ],
+    ]);
+    const handle = startPlainConsumer(
+      { reader: db.reader, connectionName: 'default' },
+      validatedTopic,
+      {
+        consumer: 'c',
+        onInvalidMessage: 'dead-letter',
+        deadLetterInvalid: () => Promise.resolve(),
+      },
+      () => Promise.resolve(),
+    );
+    await nextTick();
+    await handle.stop();
+    await handle.done;
+    expect(db.commits).toHaveLength(1);
+    expect(handle.stats.deadLettered).toBe(3);
+    expect(handle.stats.messages).toBe(1);
+  });
+
+  it('counts no dead-lettered messages when the commit fails without partialFailure', async () => {
+    const partitionSession = session();
+    const db = fakeReader([
+      [poisoned(1n, 1n, partitionSession), messageIn(partitionSession, 2n)],
+    ]);
+    const hook = jest.fn((_invalid: YdbInvalidMessage) => undefined);
+    db.reader.commit = () => Promise.reject(new Error('commit boom'));
+    const handle = startPlainConsumer(
+      { reader: db.reader, connectionName: 'default' },
+      topic,
+      {
+        consumer: 'c',
+        onInvalidMessage: 'dead-letter',
+        deadLetterInvalid: hook,
+      },
+      () => Promise.resolve(),
+    );
+
+    await expect(handle.done).rejects.toMatchObject({ phase: 'commit' });
+    // The hook ran before the failed commit, but a failed commit is not
+    // progress: no counter may move.
+    expect(hook).toHaveBeenCalledTimes(1);
+    expect(handle.stats.deadLettered).toBe(0);
+    expect(handle.stats.messages).toBe(0);
+    expect(handle.stats.skipped).toBe(0);
+    expect(handle.stats.lastFailure).toMatchObject({
+      phase: 'commit',
+      commitCertainty: 'unknown',
+    });
+  });
+
+  it('rejects dead-letter without a hook before the reader exists', () => {
+    const reader = jest.fn();
+    expect(() =>
+      startPlainConsumer(
+        {
+          reader: reader as unknown as SdkReaderLike,
+          connectionName: 'default',
+        },
+        topic,
+        { consumer: 'dlq-worker', onInvalidMessage: 'dead-letter' },
+        () => Promise.resolve(),
+      ),
+    ).toThrow(
+      `Topic consumer "dlq-worker": onInvalidMessage 'dead-letter' requires a deadLetterInvalid hook.`,
+    );
+    expect(reader).not.toHaveBeenCalled();
+  });
+
+  it('rejects a hook without the dead-letter policy', () => {
+    expect(() =>
+      validateConsumeOptions({
+        consumer: 'dlq-worker',
+        deadLetterInvalid: () => undefined,
+      }),
+    ).toThrow(
+      `Topic consumer "dlq-worker": deadLetterInvalid requires onInvalidMessage 'dead-letter'.`,
+    );
+    expect(() =>
+      validateConsumeOptions({
+        consumer: 'dlq-worker',
+        onInvalidMessage: 'skip',
+        deadLetterInvalid: () => undefined,
+      }),
+    ).toThrow(/deadLetterInvalid requires/);
+  });
+
+  it('rejects an unknown invalid-message policy', () => {
+    expect(() =>
+      validateConsumeOptions({
+        consumer: 'dlq-worker',
+        onInvalidMessage: 'drop' as YdbConsumeOptions['onInvalidMessage'],
+      }),
+    ).toThrow(
+      `Topic consumer "dlq-worker": onInvalidMessage must be 'throw', 'skip' or 'dead-letter', got "drop".`,
+    );
   });
 });

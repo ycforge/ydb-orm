@@ -66,6 +66,53 @@ export function partialFailureRequiresBatchError(className: string): Error {
   );
 }
 
+export function deadLetterPolicyRequiresHookError(name: string): Error {
+  return new Error(
+    `Topic consumer "${name}": onInvalidMessage 'dead-letter' requires a ` +
+      'deadLetterInvalid hook.',
+  );
+}
+
+export function deadLetterHookRequiresPolicyError(name: string): Error {
+  return new Error(
+    `Topic consumer "${name}": deadLetterInvalid requires ` +
+      "onInvalidMessage 'dead-letter'.",
+  );
+}
+
+export function invalidMessagePolicyError(name: string, value: unknown): Error {
+  return new RangeError(
+    `Topic consumer "${name}": onInvalidMessage must be 'throw', 'skip' or ` +
+      `'dead-letter', got "${String(value)}".`,
+  );
+}
+
+/**
+ * Validates the invalid-message policy pairing before any SDK resource exists:
+ * a 'dead-letter' policy without a hook would silently lose messages, and a
+ * hook without the policy would never run.
+ */
+export function validateInvalidMessagePolicy(
+  name: string,
+  options: {
+    onInvalidMessage?: 'throw' | 'skip' | 'dead-letter';
+    deadLetterInvalid?: unknown;
+  },
+): void {
+  // Widened on purpose: the decorator type is a union, but a JS caller can
+  // still pass an arbitrary string at runtime.
+  const policy: unknown = options.onInvalidMessage ?? 'throw';
+  if (policy !== 'throw' && policy !== 'skip' && policy !== 'dead-letter')
+    throw invalidMessagePolicyError(name, policy);
+  if (
+    policy === 'dead-letter' &&
+    typeof options.deadLetterInvalid !== 'function'
+  )
+    throw deadLetterPolicyRequiresHookError(name);
+  if (policy !== 'dead-letter' && options.deadLetterInvalid !== undefined)
+    throw deadLetterHookRequiresPolicyError(name);
+}
+
 export function transactionalWaitMsError(name: string): Error {
   return new Error(
     `Transactional topic consumer "${name}": waitMs must be 0 — reading inside ` +

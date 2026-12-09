@@ -2428,18 +2428,25 @@ await handle.stop({ mode: 'drain' });
 - `batchSize` (по умолчанию `1`, целое ≥ 1) и `waitMs` (по умолчанию `1000`,
   от `0` до `300_000`) ограничивают одно чтение; некорректные значения —
   `RangeError` до создания reader'а.
-- `onInvalidMessage: 'throw'` (по умолчанию) валит consumer на битом
-  сообщении; `'skip'` пропускает его, но offset всё равно коммитится вместе с
-  порцией.
+- `onInvalidMessage` управляет битыми сообщениями (ошибка codec или schema):
+  - `'throw'` (по умолчанию) — consumer падает терминально, offset не
+    двигается, `YdbConsumerFailure` несёт `offsets` битого сообщения и
+    `commitCertainty: 'not-applied'`;
+  - `'skip'` — сообщение теряется, `stats.skipped` растёт, offset коммитится
+    вместе с порцией;
+  - `'dead-letter'` — для каждого битого сообщения вызывается
+    `deadLetterInvalid(invalid)`; коммит происходит только после успешного
+    handler'а **и** всех вызовов хука.
 - `readerOptions.from` задаёт стартовую позицию; если у consumer'а уже есть
   сохранённый offset, чтение продолжается с него. `maxLag` и `partitionIds`
   передаются в SDK.
 - `onError` получает `YdbConsumerFailure` с `phase` (`read`, `decode`,
   `validate`, `handler`, `offset-staging`, `commit`, `cleanup`), `attempt` и,
-  для ошибки commit, `commitCertainty`/`offsets`. Без `onError` сбой виден
-  только в `handle.stats.lastFailure`, а `handle.done` реджектится.
+  для ошибки invalid/handler/commit, `commitCertainty`/`offsets`. Без `onError`
+  сбой виден только в `handle.stats.lastFailure`, а `handle.done`
+  реджектится.
 - `handle.stats` — `state`, `batches`, `messages`, `deduplicated`, `skipped`,
-  `failures`, `lastSuccessAt`, `lastFailure`.
+  `deadLettered`, `failures`, `lastSuccessAt`, `lastFailure`.
 - `stop({ mode })`: `'drain'` (по умолчанию) ждёт текущую порцию, `'abort'`
   отменяет чтение сигналом, если handler не занят. `timeoutMs` по умолчанию
   `30_000`; по таймауту `stop()` реджектится, а повторный вызов может
@@ -2466,6 +2473,63 @@ await handle.stop({ mode: 'drain' });
   существует.
 - `onIdle` вызывается один раз на каждое пустое окно чтения. Это наблюдатель,
   а не триггер commit'а.
+
+#### Ядовитые сообщения и DLQ
+
+Битое сообщение (не декодируется codec'ом или не проходит schema) — единственный
+случай, когда consumer может встать навсегда: без движения offset'а он
+перечитывает его при каждом старте. Выбор политики:
+
+- `'throw'` (по умолчанию) — fail-fast. Consumer терминально падает, offset не
+  двигается: сообщение останется в топике, пока его не исправят или не
+  разберут вручную. Подходит, если остановка потока лучше потери.
+- `'skip'` — потерять сообщение, но продвинуть offset. Допустимо для
+  необязательных потоков (телеметрия), где потеря лучше остановки. Счётчик —
+  `stats.skipped`.
+- `'dead-letter'` — обработать валидные, отдать битые в `deadLetterInvalid` и
+  закоммитить оба результата. Это рекомендуемый путь для «ядовитых» сообщений.
+
+Гарантия fail-closed: батч коммитится только после успешного handler'а **и**
+успешного вызова хука для каждого битого сообщения. Если хук бросил ошибку,
+commit не выполняется ни для одной партиции (даже с
+`partialFailure: 'per-partition'`), `YdbConsumerFailure` получает фазу битого
+сообщения (`decode`/`validate`), его `offsets` и
+`commitCertainty: 'not-applied'`. Счётчик `stats.deadLettered` растёт только
+для закоммиченных партиций.
+
+`YdbInvalidMessage` содержит `topicPath`, `partitionId`, `offset`, `producer`,
+`seqNo`, `createdAt?`, `metadata`, `error`, `phase` и `payload` — **сырые
+байты ровно в том виде, в каком они прочитаны**; ORM их не перекодирует.
+Пишите в DLQ оригинальный `payload`: ключ идемпотентности удобно строить из
+`partitionId:offset` (доставка at-least-once, дубликаты возможны).
+
+```ts
+const handle = topics.consume(
+  newsTopic,
+  {
+    consumer: 'search-indexer',
+    onInvalidMessage: 'dead-letter',
+    async deadLetterInvalid(invalid) {
+      await DlqEntity.save({
+        id: `${invalid.partitionId}:${invalid.offset}`,
+        topic: invalid.topicPath,
+        phase: invalid.phase,
+        payload: invalid.payload, // Uint8Array как есть
+        reason: String(invalid.error),
+      });
+    },
+    onError: (failure) => logger.error({ failure }, 'invalid message failed'),
+  },
+  async (batch) => {
+    for (const message of batch) await indexMessage(message.value);
+  },
+);
+```
+
+В NestJS-пакете автоматический рестарт consumer'а после сбоя — отдельная
+политика (issue #303); до её появления сбой остаётся терминальным (`failed`) и
+требует `manager.start()`. DLQ-политика от этого не зависит: незакоммиченный
+батч будет перечитан при следующем старте.
 
 ### Транзакционный consumer (`consumeTransactional`)
 
@@ -2512,6 +2576,12 @@ await handle.stop({ mode: 'drain' });
 - `onError`/`onIdle`, `onInvalidMessage` и `readerOptions` — как у plain
   consumer. `partialFailure` не поддерживается: у транзакции единственная
   точка commit'а.
+- С `onInvalidMessage: 'dead-letter'` хук `deadLetterInvalid` выполняется
+  **внутри транзакции доставки** после handler'а. Запись в DLQ через
+  сущность/репозиторий присоединится к транзакции только при включённых
+  ambient-транзакциях (`transactions: { ambient: true }`); без них это
+  отдельная best-effort запись (at-least-once, дубликаты при повторе тела
+  транзакции — делайте запись идемпотентной по `partitionId:offset`).
 - `stop({ mode, timeoutMs })` — тот же контракт, что у plain consumer
   (по умолчанию `'drain'`, `timeoutMs` `30_000`).
 - Запускать consumer нужно **вне** транзакции: он открывает собственную

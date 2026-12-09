@@ -51,6 +51,7 @@ export class FakeConsumerHandle implements YdbConsumerHandle {
       messages: 0,
       deduplicated: 0,
       skipped: 0,
+      deadLettered: 0,
       observerErrors: 0,
       failures: 0,
     };

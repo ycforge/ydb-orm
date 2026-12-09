@@ -7,6 +7,7 @@ import {
   DEFAULT_CONSUME_BATCH_SIZE,
   TopicConsumerError,
   decodeBatch,
+  validateInvalidMessageOptions,
   type SdkMessageLike,
   type SdkTxReaderLike,
   type YdbConsumeContext,
@@ -15,6 +16,7 @@ import {
   type YdbConsumerFailure,
   type YdbConsumerHandle,
   type YdbConsumerStats,
+  type YdbInvalidMessage,
 } from './consumer.js';
 import type { YdbTopicDefinition } from './topic-definition.js';
 
@@ -50,7 +52,16 @@ export interface YdbTransactionalConsumeOptions {
   retry?: YdbRetryPolicyInput;
   /** Default true: the SDK may replay the transaction body. */
   idempotent?: boolean;
-  onInvalidMessage?: 'throw' | 'skip';
+  /**
+   * Behavior on an invalid message (codec/schema). Default 'throw'. With
+   * 'dead-letter' the hook runs inside the delivery transaction: its write and
+   * the offsets commit or roll back together (through ambient transactions) or
+   * the write is a separate best-effort call (at-least-once, may duplicate on
+   * a retried transaction body).
+   */
+  onInvalidMessage?: YdbConsumeOptions['onInvalidMessage'];
+  /** Required by 'dead-letter'; runs inside the delivery transaction. */
+  deadLetterInvalid?: (invalid: YdbInvalidMessage) => void | Promise<void>;
   onError?: (failure: YdbConsumerFailure) => void;
   onIdle?: () => void;
   /** Non-transactional pause after an empty window. Default 250 ms. */
@@ -155,6 +166,7 @@ export function validateTransactionalConsumeOptions(
         'supported — a transaction has a single commit unit.',
     );
   }
+  validateInvalidMessageOptions(options);
 }
 
 /**
@@ -235,6 +247,7 @@ function isTransactionFailure(error: unknown): boolean {
 interface DeliveryOutcome {
   messages: number;
   skipped: number;
+  deadLettered: number;
   deduplicated: number;
   counted: boolean;
 }
@@ -265,6 +278,7 @@ export function startTransactionalConsumer<T>(
     messages: 0,
     deduplicated: 0,
     skipped: 0,
+    deadLettered: 0,
     observerErrors: 0,
     failures: 0,
   };
@@ -300,11 +314,17 @@ export function startTransactionalConsumer<T>(
   };
 
   const countCommitted = (outcome: DeliveryOutcome): void => {
-    if (outcome.messages === 0 && outcome.skipped === 0) return;
+    if (
+      outcome.messages === 0 &&
+      outcome.skipped === 0 &&
+      outcome.deadLettered === 0
+    )
+      return;
     stats.batches++;
     stats.messages += outcome.messages;
     stats.deduplicated += outcome.deduplicated;
     stats.skipped += outcome.skipped;
+    stats.deadLettered += outcome.deadLettered;
     stats.lastSuccessAt = new Date();
   };
 
@@ -321,6 +341,7 @@ export function startTransactionalConsumer<T>(
         phase: error.phase,
         error,
         commitCertainty: 'not-applied',
+        ...(error.offsets !== undefined ? { offsets: error.offsets } : {}),
       };
     }
     // A genuine transaction/commit failure is reported as `commit` (the commit
@@ -394,9 +415,39 @@ export function startTransactionalConsumer<T>(
                   busy = false;
                 }
               }
+              // The hook shares the delivery transaction: with ambient
+              // transactions a DLQ write joins it and commits/rolls back with
+              // the offsets. It runs only after the handler succeeded.
+              if (decoded.invalid.length > 0) {
+                const deadLetter = options.deadLetterInvalid;
+                if (deadLetter !== undefined) {
+                  for (const invalid of decoded.invalid) {
+                    try {
+                      await deadLetter(invalid);
+                    } catch (error) {
+                      throw new TopicConsumerError(
+                        invalid.phase,
+                        'Topic dead-letter hook failed for ' +
+                          `${invalid.topicPath}:${invalid.partitionId}:` +
+                          `${invalid.offset}.`,
+                        error,
+                        [
+                          {
+                            topicPath: invalid.topicPath,
+                            partitionId: invalid.partitionId,
+                            first: invalid.offset,
+                            last: invalid.offset,
+                          },
+                        ],
+                      );
+                    }
+                  }
+                }
+              }
               const delivery: DeliveryOutcome = {
                 messages: decoded.messages.length,
                 skipped: decoded.skipped,
+                deadLettered: decoded.invalid.length,
                 deduplicated: decoded.deduplicated,
                 counted: false,
               };

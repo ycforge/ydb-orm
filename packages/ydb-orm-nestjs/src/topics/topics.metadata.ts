@@ -1,4 +1,4 @@
-import type { YdbConsumerFailure } from '@ycforge/ydb-orm';
+import type { YdbConsumerFailure, YdbInvalidMessage } from '@ycforge/ydb-orm';
 import type {
   YdbTopicConsumerEventName,
   YdbTopicListenerEventName,
@@ -122,5 +122,32 @@ export function startFailure(
     topicPath: context.topicPath,
     consumer: context.consumer,
     attempt: 1,
+  };
+}
+
+/**
+ * Failure shape passed to `deadLetterInvalid`: the poisoned message's own
+ * phase and coordinates, with the commit still not applied.
+ */
+export function invalidFailure(
+  invalid: YdbInvalidMessage,
+  context: { connectionName: string; consumer: string },
+): YdbConsumerFailure {
+  return {
+    phase: invalid.phase,
+    error: invalid.error,
+    connectionName: context.connectionName,
+    topicPath: invalid.topicPath,
+    consumer: context.consumer,
+    attempt: 1,
+    offsets: [
+      {
+        topicPath: invalid.topicPath,
+        partitionId: invalid.partitionId,
+        first: invalid.offset,
+        last: invalid.offset,
+      },
+    ],
+    commitCertainty: 'not-applied',
   };
 }

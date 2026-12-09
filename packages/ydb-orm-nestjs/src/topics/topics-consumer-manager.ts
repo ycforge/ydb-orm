@@ -12,6 +12,7 @@ import type {
   YdbConsumerHandle,
   YdbConsumerStats,
   YdbExecutor,
+  YdbInvalidMessage,
   YdbTopics,
   YdbTransactionalConsumeOptions,
   YdbTransactionManager,
@@ -27,7 +28,7 @@ import {
   type ConsumerPlan,
   type TopicPlan,
 } from './topic-consumer.registry.js';
-import { startFailure } from './topics.metadata.js';
+import { startFailure, invalidFailure } from './topics.metadata.js';
 import type { YdbTopicConsumerEvent } from './topic-consumer.options.js';
 
 type ConsumerState = 'idle' | 'running' | 'stopping' | 'stopped' | 'failed';
@@ -376,6 +377,11 @@ export class YdbTopicsConsumerManager
     const batchSize = this.effectiveBatchSize(plan);
     const waitMs = this.effectiveWaitMs(plan);
     const options = plan.options;
+    const deadLetterInvalid =
+      options.deadLetterInvalid === undefined
+        ? undefined
+        : (invalid: YdbInvalidMessage): void | Promise<void> =>
+            this.handleInvalid(plan, invalid);
 
     if (options.transactional === true) {
       const transactions = plan.transactions;
@@ -392,6 +398,7 @@ export class YdbTopicsConsumerManager
         ...(options.onInvalidMessage !== undefined
           ? { onInvalidMessage: options.onInvalidMessage }
           : {}),
+        ...(deadLetterInvalid !== undefined ? { deadLetterInvalid } : {}),
         ...(options.readerOptions !== undefined
           ? { readerOptions: options.readerOptions }
           : {}),
@@ -413,6 +420,7 @@ export class YdbTopicsConsumerManager
         ...(options.onInvalidMessage !== undefined
           ? { onInvalidMessage: options.onInvalidMessage }
           : {}),
+        ...(deadLetterInvalid !== undefined ? { deadLetterInvalid } : {}),
         ...(options.readerOptions !== undefined
           ? { readerOptions: options.readerOptions }
           : {}),
@@ -610,6 +618,38 @@ export class YdbTopicsConsumerManager
       this.logger.error(
         `consumer "${plan.consumerName}" onError callback failed: ` +
           `${topicError(error).message}`,
+      );
+    }
+  }
+
+  /**
+   * Builds the invalid-message failure, forwards the poisoned message to the
+   * user hook and rethrows a deterministic error so the core loop skips the
+   * commit (fail-closed).
+   */
+  private async handleInvalid(
+    plan: ConsumerPlan,
+    invalid: YdbInvalidMessage,
+  ): Promise<void> {
+    const options = plan.options;
+    if (options.deadLetterInvalid === undefined) return;
+    const deadLetter = options.deadLetterInvalid.bind(options);
+    const failure = invalidFailure(invalid, {
+      connectionName: plan.connectionName,
+      consumer: plan.consumerName,
+    });
+    const coordinates = `${invalid.topicPath}:${invalid.partitionId}:${invalid.offset}`;
+    try {
+      await deadLetter(invalid, failure);
+    } catch (error) {
+      this.logger.error(
+        `consumer "${plan.consumerName}" deadLetterInvalid failed for ` +
+          `${coordinates}: ${topicError(error).message}`,
+      );
+      throw new Error(
+        `Topic consumer "${plan.consumerName}" deadLetterInvalid failed for ` +
+          `${coordinates}.`,
+        { cause: error },
       );
     }
   }
