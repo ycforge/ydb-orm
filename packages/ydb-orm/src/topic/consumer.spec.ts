@@ -850,6 +850,36 @@ describe('plain consumer', () => {
     ).not.toThrow();
   });
 
+  it('continues after a per-partition commit failure with partialFailure', async () => {
+    const db = fakeReader([[message(1n, 1n)], [message(2n, 2n)]]);
+    db.reader.commit = jest
+      .fn<SdkReaderLike['commit']>()
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error('commit boom'))
+      .mockResolvedValue(undefined);
+    const second = deferred();
+    const handler = jest.fn<Handler>(() => {
+      if (handler.mock.calls.length === 2) second.resolve();
+      return Promise.resolve();
+    });
+    const handle = startPlainConsumer(
+      { reader: db.reader, connectionName: 'default' },
+      topic,
+      { consumer: 'c', partialFailure: 'per-partition' },
+      handler,
+    );
+    await second.promise;
+    await handle.stop({ mode: 'abort' });
+    await handle.done;
+    expect(handler).toHaveBeenCalledTimes(2);
+    expect(handle.stats.failures).toBe(1);
+    expect(handle.stats.lastFailure).toMatchObject({
+      phase: 'commit',
+      commitCertainty: 'unknown',
+    });
+    expect(handle.stats.state).toBe('stopped');
+  });
+
   it('calls onIdle for every empty window and counts observer errors', async () => {
     const db = fruitlessReader(3);
     const onIdle = jest.fn(() => {

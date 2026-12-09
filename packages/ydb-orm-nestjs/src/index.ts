@@ -30,6 +30,7 @@ export {
   getScopedToken,
   getTransactionManagerToken,
   getTopicsToken,
+  getTopicsConsumerManagerToken,
   getCoreCleanupToken,
 } from './constants.js';
 export type { YdbOptionsFactory, YdbModuleAsyncOptions } from './interfaces.js';
@@ -57,3 +58,23 @@ export type {
   YdbPingCheckSettings,
   YdbHealthIndicatorOptions,
 } from './health/ydb-health-indicator.js';
+export {
+  YdbTopicsModule,
+  YdbTopicConsumer,
+  OnTopicMessage,
+  OnTopicBatch,
+  OnTopicEvent,
+  YdbTopicEventsListener,
+  YdbTopicConsumerHost,
+  YdbTopicsConsumerManager,
+  InjectTopics,
+  InjectTopicsConsumerManager,
+} from './topics/index.js';
+export type {
+  YdbTopicBatchHandler,
+  YdbTopicConsumerEvent,
+  YdbTopicConsumerEventName,
+  YdbTopicConsumerOptions,
+  YdbTopicListenerEventName,
+  YdbTopicMessageHandler,
+} from './topics/index.js';

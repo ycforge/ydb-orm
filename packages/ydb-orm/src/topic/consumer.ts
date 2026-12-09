@@ -31,6 +31,12 @@ export interface YdbConsumeOptions {
   onError?: (failure: YdbConsumerFailure) => void;
   /** Called when a read window completes without data; observer errors are counted. */
   onIdle?: () => void;
+  /**
+   * Batch handlers only: a commit failure of one partition is not terminal for
+   * the other partitions of the batch. YDB commits offsets as independent
+   * per-partition watermarks, so this is the only honest partial form.
+   */
+  partialFailure?: 'per-partition';
   readerOptions?: {
     from?: Date | number;
     maxLag?: number;
@@ -180,10 +186,17 @@ class SessionCommitError extends TopicConsumerError {
   }
 }
 
+interface SessionCommitResult {
+  readonly outcomes: readonly CommitOutcome[];
+  /** Present when some partition failed and partialFailure kept the loop alive. */
+  readonly failure?: SessionCommitError;
+}
+
 async function commitBySession(
   reader: SdkReaderLike,
   batch: readonly SdkMessageLike[],
-): Promise<CommitOutcome[]> {
+  partialFailure = false,
+): Promise<SessionCommitResult> {
   // Deduplicate per partition session by offset and keep the original SDK
   // message objects: the real SDK rejects a duplicate offset in one commit.
   const groups = new Map<PartitionSession, Map<bigint, SdkMessageLike>>();
@@ -204,6 +217,7 @@ async function commitBySession(
   }
 
   const outcomes: CommitOutcome[] = [];
+  let failure: SessionCommitError | undefined;
   for (const [session, byOffset] of groups) {
     const group = [...byOffset.values()].sort((a, b) =>
       Number(a.offset! - b.offset!),
@@ -218,10 +232,14 @@ async function commitBySession(
       outcomes.push({ ...coordinates, outcome: 'confirmed' });
     } catch (error) {
       outcomes.push({ ...coordinates, outcome: 'unknown' });
-      throw new SessionCommitError(error, outcomes);
+      const commitError = new SessionCommitError(error, outcomes);
+      if (!partialFailure) throw commitError;
+      // Independent partitions: the other partitions of this batch can still
+      // be committed; the unknown one may be redelivered (at-least-once).
+      failure = commitError;
     }
   }
-  return outcomes;
+  return failure === undefined ? { outcomes } : { outcomes, failure };
 }
 
 /**
@@ -450,13 +468,40 @@ export function startPlainConsumer<T>(
                 );
               }
             }
-            await commitBySession(deps.reader, sdkBatch);
-            // Counters describe committed work: a skipped, deduplicated or
-            // handled batch that never commits is not progress.
-            stats.messages += batch.length;
-            stats.deduplicated += deduplicated;
-            stats.skipped += skipped;
-            stats.lastSuccessAt = new Date();
+            const commit = await commitBySession(
+              deps.reader,
+              sdkBatch,
+              options.partialFailure === 'per-partition',
+            );
+            if (commit.failure !== undefined) {
+              // A failed partition is reported but the consumer keeps running:
+              // confirmed partitions stay committed, the unknown one may be
+              // redelivered when the reader restarts.
+              notify({
+                phase: 'commit',
+                error: commit.failure,
+                connectionName: ctx.connectionName,
+                topicPath: ctx.topicPath,
+                consumer: ctx.consumer,
+                attempt: ctx.attempt,
+                commitCertainty: 'unknown',
+                offsets: commit.outcomes
+                  .filter((entry) => entry.outcome === 'unknown')
+                  .map(({ partitionId, first, last }) => ({
+                    topicPath: ctx.topicPath,
+                    partitionId,
+                    first,
+                    last,
+                  })),
+              });
+            } else {
+              // Counters describe committed work: a skipped, deduplicated or
+              // handled batch that never commits is not progress.
+              stats.messages += batch.length;
+              stats.deduplicated += deduplicated;
+              stats.skipped += skipped;
+              stats.lastSuccessAt = new Date();
+            }
           } finally {
             busy = false;
             if (stopRequested) controller.abort();

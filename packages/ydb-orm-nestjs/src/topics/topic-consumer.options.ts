@@ -1,0 +1,111 @@
+import type {
+  YdbConsumedMessage,
+  YdbConsumeContext,
+  YdbConsumeOptions,
+  YdbConsumerFailure,
+  YdbConsumerHandle,
+  YdbConsumerStats,
+  YdbExecutor,
+  YdbRetryPolicyInput,
+  YdbTopicDefinition,
+} from '@ycforge/ydb-orm';
+
+/** Event name on a consumer class (@OnTopicEvent). */
+export type YdbTopicConsumerEventName = 'started' | 'idle' | 'error' | 'stop';
+/** Event name on a connection-level listener. */
+export type YdbTopicListenerEventName =
+  'consumer-started' | 'consumer-stopped' | 'consumer-failed';
+
+export interface YdbTopicConsumerOptions {
+  /**
+   * Consumer name (the required core `YdbConsumeOptions.consumer`). Defaults
+   * to the class name. Unique within one configuration.
+   */
+  consumer?: string;
+  /**
+   * Configuration name (#199). Defaults to the second argument of
+   * YdbTopicsModule.forFeature; an option lets one service consume topics of
+   * two configurations.
+   */
+  connection?: string;
+  /**
+   * Raw mode: the decorator's first argument is an absolute topic path and the
+   * handler receives value = Uint8Array (no codec/schema).
+   */
+  raw?: boolean;
+  /**
+   * Transactional consumer: a batch is read and handled inside one
+   * runInTransaction, and the offsets are committed by that transaction.
+   */
+  transactional?: boolean;
+  /**
+   * Read batch size. Single delivery always uses batchSize = 1; the batch mode
+   * defaults to the core value (1). Transactional mode is capped at 100.
+   */
+  batchSize?: number;
+  /**
+   * Read window in milliseconds. Single/batch mode defaults to the core value
+   * (1000). Transactional mode requires 0.
+   */
+  waitMs?: number;
+  /** Do not start on bootstrap; start explicitly with manager.start(). */
+  manualRegistration?: boolean;
+  /** Behavior on an invalid message (codec/schema). Default 'throw'. */
+  onInvalidMessage?: 'throw' | 'skip';
+  /** Error policy. Default 'log'. */
+  onError?: 'log' | 'stop' | ((failure: YdbConsumerFailure) => void);
+  /**
+   * Dead-letter hook: called on a terminal 'handler' phase failure with the
+   * decoded batch. It does not swallow the failure and does not commit.
+   */
+  deadLetter?(
+    messages: readonly YdbConsumedMessage<unknown>[],
+    failure: YdbConsumerFailure,
+  ): void | Promise<void>;
+  /**
+   * Batch handlers only: a commit failure of one partition is not terminal for
+   * the other partitions of the batch (the only honest partial form — YDB
+   * commits offsets as independent per-partition watermarks).
+   */
+  partialFailure?: 'per-partition';
+  /** Forwards the core readerOptions (from/maxLag/partitionIds). */
+  readerOptions?: YdbConsumeOptions['readerOptions'];
+  // ---- transactional: true only ----
+  /** Transaction isolation. The only allowed value is 'serializableReadWrite'. */
+  isolation?: 'serializableReadWrite';
+  /** Per-attempt transaction timeout in milliseconds. Default 5000. */
+  timeout?: number;
+  /** ORM retry policy (#27) for the transaction body. Default { maxAttempts: 3 }. */
+  retry?: YdbRetryPolicyInput;
+  /** Non-transactional pause after an empty transactional window. Default 250ms. */
+  transactionalIdleBackoffMs?: number;
+}
+
+export type YdbTopicMessageHandler<T> = (
+  msg: YdbConsumedMessage<T>,
+  ctx: YdbConsumeContext & { trx?: YdbExecutor },
+) => void | Promise<void>;
+
+export type YdbTopicBatchHandler<T> = (
+  messages: readonly YdbConsumedMessage<T>[],
+  ctx: YdbConsumeContext & { trx?: YdbExecutor },
+) => void | Promise<void>;
+
+/** Payload of a connection-level listener event. */
+export interface YdbTopicConsumerEvent {
+  readonly connectionName: string;
+  readonly consumer: string;
+  readonly topicPath: string;
+  /** Present once a handle exists (absent on a bootstrap start failure). */
+  readonly handle?: YdbConsumerHandle;
+  /** Only for consumer-failed. */
+  readonly failure?: YdbConsumerFailure;
+  readonly stats?: Readonly<YdbConsumerStats>;
+}
+
+/** Consumer definition plus its typed topic, as stored by the decorator. */
+export interface YdbTopicConsumerDefinition {
+  readonly topicPath: string;
+  readonly raw: boolean;
+  readonly definition: YdbTopicDefinition<unknown>;
+}

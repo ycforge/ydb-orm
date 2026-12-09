@@ -1,5 +1,6 @@
 import { YdbTopics, YdbTransactionManager } from '@ycforge/ydb-orm';
 import { YDB_CACHE_PROVIDER } from '@ycforge/ydb-orm';
+import { YdbTopicsConsumerManager } from './topics/topics-consumer-manager.js';
 
 export { YDB_CACHE_PROVIDER };
 
@@ -82,6 +83,19 @@ export function getTopicsToken(
   return name === DEFAULT_CONNECTION_NAME
     ? YdbTopics
     : getScopedToken(YDB_TOPICS_BASE, name);
+}
+
+const YDB_TOPICS_CONSUMER_MANAGER_BASE = Symbol('YDB_TOPICS_CONSUMER_MANAGER');
+
+/**
+ * DI token of the topic-consumer manager of a configuration: for 'default' —
+ * the manager class token, for named configurations — a memoized scoped symbol.
+ */
+export function getTopicsConsumerManagerToken(
+  name: string = DEFAULT_CONNECTION_NAME,
+): symbol | typeof YdbTopicsConsumerManager {
+  if (name === DEFAULT_CONNECTION_NAME) return YdbTopicsConsumerManager;
+  return getScopedToken(YDB_TOPICS_CONSUMER_MANAGER_BASE, name);
 }
 
 /** DI token of the idempotent cleanup function of a specific configuration. */
