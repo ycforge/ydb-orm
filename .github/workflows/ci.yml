@@ -31,6 +31,9 @@ jobs:
       - run: corepack enable
       - run: corepack install
       - run: yarn install --immutable
+      # Examples import public package types; build dist before lint so
+      # `@ycforge/ydb-orm`/Nest type-only imports resolve without stale types.
+      - run: yarn build
       - run: yarn check:versions
       - run: yarn check:boundaries
       - run: yarn tsc -p packages/ydb-orm/tsconfig.test.json --noEmit

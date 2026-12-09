@@ -23,6 +23,8 @@ jobs:
       - run: corepack enable
       - run: corepack install
       - run: yarn install --immutable
+      # Type-only imports in examples consume the public package types.
+      - run: yarn build
       - run: yarn check:versions
       - run: yarn check:boundaries
       - run: yarn tsc -p packages/ydb-orm/tsconfig.test.json --noEmit
