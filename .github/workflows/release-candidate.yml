@@ -87,19 +87,18 @@ jobs:
       - run: yarn examples:build
       - run: yarn verify:packs
 
-      - name: Commit the release version and tag
+      - name: Commit the release version and tag locally
         run: |
           version="${{ steps.version.outputs.value }}"
           tag="${{ steps.version.outputs.tag }}"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git switch -c "release/$version"
+          git switch -C "release/$version"
           git add packages/ydb-orm/package.json \
             packages/orm-security-providers/package.json \
             packages/ydb-orm-nestjs/package.json
           git commit -m "chore(release): $version"
           git tag -a "$tag" -m "$version"
-          git push origin "HEAD:release/$version" "$tag"
 
       - name: Publish core
         working-directory: packages/ydb-orm
@@ -118,6 +117,12 @@ jobs:
         run: yarn npm publish --tag next --access public --provenance --tolerate-republish
         env:
           YARN_NPM_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      - name: Push the release branch and tag
+        run: |
+          version="${{ steps.version.outputs.value }}"
+          tag="${{ steps.version.outputs.tag }}"
+          git push origin "HEAD:release/$version" "$tag"
 
       - name: Create GitHub prerelease
         run: |
