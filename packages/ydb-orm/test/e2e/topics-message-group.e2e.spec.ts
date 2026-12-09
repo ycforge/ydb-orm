@@ -71,10 +71,12 @@ function errorText(error: unknown): string {
 }
 
 /**
- * A server capability failure, not a client bug: YDB < 26.4 answers the
- * grouped writer init with `BAD_REQUEST ... ERROR(500003): unsupported
- * producer_id / message_group_id / partition_id settings in init request`.
- * Anything else is a real failure and is rethrown by the probe.
+ * The capability marker: the server rejects a grouped writer init with
+ * `BAD_REQUEST ... ERROR(500003): unsupported producer_id / message_group_id /
+ * partition_id settings in init request`. Every locally available `local-ydb`
+ * image checked (26.4.1.4 and trunk) answers this way, so a match means "the
+ * server does not implement message groups", not a client bug. Anything else
+ * is a real failure and is rethrown by the probe.
  */
 const UNSUPPORTED_MESSAGE_GROUP = /500003|message_group_id|unsupported/i;
 
@@ -83,12 +85,13 @@ function isUnsupportedMessageGroupError(error: unknown): boolean {
 }
 
 /**
- * YDB before 26.4 rejects a grouped writer init request outright, so the
- * feature cannot be exercised against a pinned older image. The suite is
- * capability-gated by this runtime probe instead of assuming a server version:
- * an old image skips the suite (with a warning) while a newer one runs it. The
- * CI image is bumped to 26.4.1.4 for that reason; the gate only protects local
- * runs (and accidental downgrades) against an older server.
+ * No available `local-ydb` image accepts `message_group_id` in the writer init
+ * request (checked 26.4.1.4 and trunk: `ERROR(500003)`), so a grouped write
+ * fails with `BAD_REQUEST` even though the client always sends the group and
+ * the feature is implemented client-side. The suite is therefore
+ * capability-gated by this runtime probe: a server that rejects the grouped
+ * init skips the suite (with a warning) instead of failing the build. The gate
+ * stays until a server implements message groups.
  */
 async function probeMessageGroupSupport(): Promise<boolean> {
   const ctx = await createE2eContext();
@@ -137,9 +140,10 @@ async function probeMessageGroupSupport(): Promise<boolean> {
   if (failure === undefined) return true;
   if (isUnsupportedMessageGroupError(failure)) {
     console.warn(
-      'Skipping the messageGroupId e2e suite: this YDB server rejects the ' +
-        'grouped writer init (unsupported message_group_id settings); a ' +
-        'server with message group support (26.4+) is required.',
+      'Skipping the messageGroupId e2e suite: no available local-ydb image ' +
+        'accepts message_group_id in the writer init request (checked ' +
+        '26.4.1.4 and trunk, ERROR(500003)); the suite runs once a server ' +
+        'implements message groups.',
     );
     return false;
   }

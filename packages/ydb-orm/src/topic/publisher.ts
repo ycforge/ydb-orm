@@ -64,6 +64,12 @@ export interface YdbWriterOptionsBase {
    * At most 2048 characters, no control characters (`U+0000-U+001F`,
    * `U+007F`). Invalid values throw `TopicMessageGroupError`
    * (`TOPIC_MESSAGE_GROUP_INVALID`) before an SDK writer is created.
+   *
+   * Server requirement: the client always sends the group, so it works only
+   * against a YDB server that accepts `message_group_id` in the writer init
+   * request. The available `local-ydb` images (26.2.1.14, 26.4.1.4, trunk)
+   * reject it with `ERROR(500003)` and the grouped write fails with
+   * `BAD_REQUEST`.
    */
   messageGroupId?: string;
 }
@@ -512,6 +518,12 @@ export interface YdbPublishOptionsBase {
    * relative to each other. Cross-message ordering requires one writer
    * (`writer({ messageGroupId })`) or a single `publishMany()` call, which
    * hands the whole batch to one writer in entry order.
+   *
+   * Server requirement: the client always sends the group, so it works only
+   * against a YDB server that accepts `message_group_id` in the writer init
+   * request. The available `local-ydb` images (26.2.1.14, 26.4.1.4, trunk)
+   * reject it with `ERROR(500003)` and the grouped write fails with
+   * `BAD_REQUEST`.
    */
   messageGroupId?: string;
 }
