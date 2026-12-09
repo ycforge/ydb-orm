@@ -1,6 +1,6 @@
 {
   "name": "@ycforge/ydb-orm-nestjs",
-  "version": "2.0.0",
+  "version": "2.0.0-rc.1",
   "description": "NestJS integration for @ycforge/ydb-orm: YdbOrmModule, YdbCoreModule, DI tokens and repositories.",
   "keywords": [
     "ydb",
@@ -63,7 +63,7 @@
   "peerDependencies": {
     "@nestjs/common": ">=10.0.0",
     "@nestjs/core": ">=10.0.0",
-    "@ycforge/ydb-orm": "workspace:^",
+    "@ycforge/ydb-orm": "^2.0.0-rc.1",
     "class-validator": "*",
     "reflect-metadata": ">=0.2.0",
     "rxjs": ">=7.0.0"
@@ -87,7 +87,7 @@
     "@types/node": "^22.10.7",
     "@ycforge/auth": "0.3.0",
     "@ycforge/js-dev-tools": "^0.1.1",
-    "@ycforge/ydb-orm": "workspace:^",
+    "@ycforge/ydb-orm": "^2.0.0-rc.1",
     "@ydbjs/api": "6.1.0",
     "@ydbjs/auth": "6.3.2",
     "@ydbjs/core": "6.3.2",

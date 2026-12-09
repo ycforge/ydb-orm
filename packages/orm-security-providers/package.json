@@ -1,6 +1,6 @@
 {
   "name": "@ycforge/orm-security-providers",
-  "version": "2.0.0",
+  "version": "2.0.0-rc.1",
   "description": "Local envelope-encryption providers for @ycforge/ydb-orm: raw master key (MEK), AES-256-GCM data crypto and HMAC blind index. Not a production KMS substitute.",
   "keywords": [
     "ydb",
@@ -61,13 +61,13 @@
     "test:package": "node scripts/package-smoke.mjs"
   },
   "peerDependencies": {
-    "@ycforge/ydb-orm": "workspace:^"
+    "@ycforge/ydb-orm": "^2.0.0-rc.1"
   },
   "devDependencies": {
     "@jest/globals": "^30.0.0",
     "@types/jest": "^30.0.0",
     "@types/node": "^22.10.7",
-    "@ycforge/ydb-orm": "workspace:^",
+    "@ycforge/ydb-orm": "^2.0.0-rc.1",
     "jest": "^30.0.0",
     "ts-jest": "^29.2.5",
     "typescript": "^5.7.3"
