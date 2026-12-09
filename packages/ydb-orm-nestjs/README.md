@@ -439,10 +439,16 @@ consumer'а (state → `failed`), `onError` не ретраит и не пере
   необязательных потоков (телеметрия).
 - `'dead-letter'` — требует `deadLetterInvalid(invalid, failure)`: валидные
   сообщения порции обрабатываются handler'ом, битые передаются в хук, и только
-  после успеха **обоих** шагов батч коммитится (fail-closed). Сбой хука —
+  after успеха **обоих** шагов батч коммитится (fail-closed). Сбой хука —
   commit не выполняется, consumer становится `failed`, а `onError` получает
   фазу `decode`/`validate`, `offsets` битого сообщения и
   `commitCertainty: 'not-applied'`.
+
+Сбой хука всплывает как `TopicConsumerError` с `phase` битого сообщения;
+детерминированный текст `Topic consumer "<name>" deadLetterInvalid failed for
+<topicPath>:<partitionId>:<offset>.` и исходная ошибка хука лежат в цепочке
+`cause` (`failure.error.cause.cause`). Это сделано намеренно: сбой остаётся
+fail-closed, а `phase`/`offsets` берутся из самого сообщения.
 
 `deadLetter(messages, failure)` остаётся хуком только для сбоя фазы `handler`
 и не вызывается для битых сообщений. `deadLetterInvalid` получает

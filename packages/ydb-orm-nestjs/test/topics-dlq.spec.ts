@@ -12,6 +12,7 @@ import { Test, type TestingModule } from '@nestjs/testing';
 import { createAuth } from '@ycforge/auth';
 import {
   defineTopic,
+  TopicConsumerError,
   YdbTopics,
   type YdbConsumerFailure,
   type YdbInvalidMessage,
@@ -303,18 +304,41 @@ describe('topic consumer decode-aware DLQ', () => {
     );
   });
 
-  it('a dead-letter failure fails the hook call with a deterministic error and leaves the consumer failed', async () => {
+  it('a dead-letter failure keeps the Nest error in the core cause chain and leaves the consumer failed', async () => {
     const { fake, manager } = await activeModule([FailingDlqConsumer]);
     const entry = fake.plain[0];
-    await expect(
-      entry.options.deadLetterInvalid(invalidMessage),
-    ).rejects.toThrow(
+    const nestError = await entry.options
+      .deadLetterInvalid(invalidMessage)
+      .catch((error: unknown) => error);
+    expect(nestError).toBeInstanceOf(Error);
+    expect((nestError as Error).message).toBe(
       `Topic consumer "dlq-fail" deadLetterInvalid failed for ${topic.path}:3:7.`,
     );
+    expect(((nestError as Error).cause as Error).message).toBe(
+      'dlq unavailable',
+    );
 
-    // The core reports the failed delivery (no commit) and the terminal state.
-    entry.options.onError(decodeFailure());
-    entry.handle.fail(decodeFailure());
+    // The core wraps the manager error into a TopicConsumerError and reports
+    // the failed delivery (no commit) and the terminal state.
+    const failure = decodeFailure();
+    const wrapped: YdbConsumerFailure = {
+      ...failure,
+      error: new TopicConsumerError(
+        'decode',
+        `Topic dead-letter hook failed for ${topic.path}:3:7.`,
+        nestError,
+        [
+          {
+            topicPath: topic.path,
+            partitionId: 3n,
+            first: 7n,
+            last: 7n,
+          },
+        ],
+      ),
+    };
+    entry.options.onError(wrapped);
+    entry.handle.fail(wrapped);
     await new Promise<void>((resolve) => setImmediate(resolve));
 
     expect(manager.healthSummary()).toMatchObject({ failed: 1, running: 0 });
@@ -326,6 +350,20 @@ describe('topic consumer decode-aware DLQ', () => {
         commitCertainty: 'not-applied',
       },
     });
+    const lastFailure = manager.stats()[0].stats.lastFailure!;
+    expect(lastFailure.error).toBeInstanceOf(TopicConsumerError);
+    expect((lastFailure.error as Error).message).toBe(
+      `Topic dead-letter hook failed for ${topic.path}:3:7.`,
+    );
+    expect(((lastFailure.error as Error).cause as Error).message).toBe(
+      `Topic consumer "dlq-fail" deadLetterInvalid failed for ${topic.path}:3:7.`,
+    );
+    expect(((lastFailure.error as Error).cause as Error).cause).toBeInstanceOf(
+      Error,
+    );
+    expect(
+      (((lastFailure.error as Error).cause as Error).cause as Error).message,
+    ).toBe('dlq unavailable');
   });
 
   it('onError receives phase, offsets and commitCertainty for an invalid failure', async () => {

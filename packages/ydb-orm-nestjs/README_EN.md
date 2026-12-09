@@ -453,6 +453,13 @@ schema rejects:
   phase (`decode`/`validate`), its `offsets` and
   `commitCertainty: 'not-applied'`.
 
+A hook failure surfaces as a `TopicConsumerError` whose `phase` is the message
+phase; the deterministic
+`Topic consumer "<name>" deadLetterInvalid failed for
+<topicPath>:<partitionId>:<offset>.` text and the original hook error live in
+the `cause` chain (`failure.error.cause.cause`). This is deliberate: the
+failure stays fail-closed while `phase`/`offsets` describe the message.
+
 `deadLetter(messages, failure)` remains a `handler`-phase-only hook and is never
 called for invalid messages. `deadLetterInvalid` receives a `YdbInvalidMessage`
 with `topicPath`, `partitionId`, `offset`, `producer`, `seqNo`, `createdAt?`,

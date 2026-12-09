@@ -64,6 +64,11 @@ export interface YdbTopicConsumerOptions {
    * batch commit; a rejection prevents the commit and fails the delivery with
    * the message phase, its offset and `commitCertainty: 'not-applied'`.
    *
+   * A hook failure is wrapped twice: the core returns a `TopicConsumerError`
+   * (`phase` = message phase, core message) whose `cause` is this manager's
+   * deterministic `Topic consumer "<name>" deadLetterInvalid failed for ...`
+   * error, whose own `cause` is the hook error.
+   *
    * Required by `onInvalidMessage: 'dead-letter'`. For a transactional
    * consumer the hook runs inside the delivery transaction: a DLQ write joins
    * it only with ambient transactions enabled.

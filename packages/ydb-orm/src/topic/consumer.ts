@@ -65,6 +65,9 @@ export interface YdbConsumeOptions {
    * rejected hook prevents the commit and fails the delivery with the original
    * message phase, its offsets and `commitCertainty: 'not-applied'`.
    *
+   * The delivery failure surfaces as `TopicConsumerError` whose `phase` is the
+   * message phase; the hook's own error is available as its `cause`.
+   *
    * Required when `onInvalidMessage` is 'dead-letter'; forbidden otherwise.
    */
   deadLetterInvalid?: (invalid: YdbInvalidMessage) => void | Promise<void>;
@@ -179,7 +182,11 @@ export interface YdbDecodedBatch<T> {
   readonly invalid: YdbInvalidMessage[];
   readonly skipped: number;
   readonly deduplicated: number;
-  /** Counts per partition, used to score a partial commit accurately. */
+  /**
+   * Counts per partition, used to score a partial commit accurately. `invalid`
+   * counts the messages collected for the dead-letter hook ('dead-letter'
+   * policy); 'skip' counts them in `skipped` only.
+   */
   readonly perPartition: ReadonlyMap<
     bigint,
     { messages: number; invalid: number; skipped: number; deduplicated: number }
@@ -422,7 +429,8 @@ export function decodeBatch<T>(
       if (policy === 'skip') {
         skipped++;
         tally(session.partitionId).skipped++;
-        tally(session.partitionId).invalid++;
+        // `invalid` tracks messages collected for the DLQ only; under 'skip'
+        // the message is dropped and must not inflate `stats.deadLettered`.
         continue;
       }
       throw new TopicConsumerError(
@@ -700,6 +708,7 @@ export function startPlainConsumer<T>(
                 committedMessages += counts.messages;
                 committedSkipped += counts.skipped;
                 committedDeduplicated += counts.deduplicated;
+                // Only 'dead-letter' messages are tallied in `invalid`.
                 committedDeadLettered += counts.invalid;
               }
               stats.messages += committedMessages;

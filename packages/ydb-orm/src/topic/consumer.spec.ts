@@ -1272,6 +1272,103 @@ describe('invalid message policy', () => {
     expect(handle.stats.lastFailure).toMatchObject({ phase: 'commit' });
   });
 
+  it('does not count skipped messages as dead-lettered under partialFailure', async () => {
+    const partitionA = session(1n);
+    const partitionB = session(2n);
+    const db = fakeReader([
+      [
+        poisoned(1n, 1n, partitionA),
+        messageIn(partitionA, 2n),
+        poisoned(3n, 2n, partitionB),
+        messageIn(partitionB, 4n),
+      ],
+    ]);
+    db.reader.commit = jest
+      .fn<SdkReaderLike['commit']>()
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error('partition 2 commit failed'));
+    const handler = jest.fn<Handler>(() => Promise.resolve());
+    const handle = startPlainConsumer(
+      { reader: db.reader, connectionName: 'default' },
+      topic,
+      {
+        consumer: 'c',
+        onInvalidMessage: 'skip',
+        partialFailure: 'per-partition',
+      },
+      handler,
+    );
+    await nextTick();
+    await handle.stop();
+    await handle.done;
+
+    // Partition 1 was confirmed: its skipped message counts, but 'skip' is not
+    // a dead-letter and must never inflate that counter.
+    expect(handle.stats.deadLettered).toBe(0);
+    expect(handle.stats.skipped).toBe(1);
+    expect(handle.stats.messages).toBe(1);
+    expect(handle.stats.lastFailure).toMatchObject({ phase: 'commit' });
+  });
+
+  it('counts deadLettered for every invalid message after a full commit', async () => {
+    const partitionSession = session();
+    const db = fakeReader([
+      [
+        poisoned(1n, 1n, partitionSession),
+        messageIn(partitionSession, 2n),
+        mismatched(3n, 1n, partitionSession),
+        poisoned(4n, 1n, partitionSession),
+      ],
+    ]);
+    const handle = startPlainConsumer(
+      { reader: db.reader, connectionName: 'default' },
+      validatedTopic,
+      {
+        consumer: 'c',
+        onInvalidMessage: 'dead-letter',
+        deadLetterInvalid: () => Promise.resolve(),
+      },
+      () => Promise.resolve(),
+    );
+    await nextTick();
+    await handle.stop();
+    await handle.done;
+    expect(db.commits).toHaveLength(1);
+    expect(handle.stats.deadLettered).toBe(3);
+    expect(handle.stats.messages).toBe(1);
+  });
+
+  it('counts no dead-lettered messages when the commit fails without partialFailure', async () => {
+    const partitionSession = session();
+    const db = fakeReader([
+      [poisoned(1n, 1n, partitionSession), messageIn(partitionSession, 2n)],
+    ]);
+    const hook = jest.fn((_invalid: YdbInvalidMessage) => undefined);
+    db.reader.commit = () => Promise.reject(new Error('commit boom'));
+    const handle = startPlainConsumer(
+      { reader: db.reader, connectionName: 'default' },
+      topic,
+      {
+        consumer: 'c',
+        onInvalidMessage: 'dead-letter',
+        deadLetterInvalid: hook,
+      },
+      () => Promise.resolve(),
+    );
+
+    await expect(handle.done).rejects.toMatchObject({ phase: 'commit' });
+    // The hook ran before the failed commit, but a failed commit is not
+    // progress: no counter may move.
+    expect(hook).toHaveBeenCalledTimes(1);
+    expect(handle.stats.deadLettered).toBe(0);
+    expect(handle.stats.messages).toBe(0);
+    expect(handle.stats.skipped).toBe(0);
+    expect(handle.stats.lastFailure).toMatchObject({
+      phase: 'commit',
+      commitCertainty: 'unknown',
+    });
+  });
+
   it('rejects dead-letter without a hook before the reader exists', () => {
     const reader = jest.fn();
     expect(() =>
