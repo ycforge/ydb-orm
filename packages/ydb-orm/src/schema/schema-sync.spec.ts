@@ -2565,3 +2565,33 @@ describe('rename-suggestion diagnostics consistency (#23)', () => {
     expect(issues.map((i) => i.kind)).toEqual(['missing-table']);
   });
 });
+
+describe('encryption schema integration (contract E/M)', () => {
+  it('appends internal tables only when encryption options are supplied', () => {
+    const withoutEncryption = buildExpectedSchemas([TestUserEntity]);
+    expect(withoutEncryption.map((schema) => schema.tableName)).toEqual([
+      'test_users',
+    ]);
+
+    const withEncryption = buildExpectedSchemas([TestUserEntity], {
+      encryption: { mode: 'legacy', tenantDescriptors: [] },
+    });
+    expect(withEncryption.map((schema) => schema.tableName)).toEqual([
+      'test_users',
+      'ydb_encryption_jobs',
+      'ydb_encryption_audit',
+    ]);
+  });
+
+  it('renders nullable columns with the optional marker', () => {
+    const ddl = generateCreateTableYql({
+      tableName: 'nullable_table',
+      columns: { id: 'Uuid', scheme: 'Utf8' },
+      primaryKey: ['id'],
+      indexes: [],
+      optionalColumns: ['scheme'],
+    });
+    expect(ddl).toContain('`id` Uuid');
+    expect(ddl).toContain('`scheme` Utf8?');
+  });
+});

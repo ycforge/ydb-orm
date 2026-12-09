@@ -23,10 +23,13 @@ jobs:
       - run: corepack enable
       - run: corepack install
       - run: yarn install --immutable
+      # Type-only imports in examples consume the public package types.
+      - run: yarn build
       - run: yarn check:versions
       - run: yarn check:boundaries
       - run: yarn tsc -p packages/ydb-orm/tsconfig.test.json --noEmit
       - run: yarn tsc -p packages/ydb-orm-nestjs/tsconfig.test.json --noEmit
+      - run: yarn tsc -p packages/orm-security-providers/tsconfig.test.json --noEmit
       - run: yarn lint
       - run: git diff --exit-code
       - run: yarn test
@@ -66,6 +69,12 @@ jobs:
 
       - name: Publish core
         working-directory: packages/ydb-orm
+        run: yarn npm publish --tag "${{ steps.npm-tag.outputs.tag }}" --access public --provenance --tolerate-republish
+        env:
+          YARN_NPM_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      - name: Publish security providers
+        working-directory: packages/orm-security-providers
         run: yarn npm publish --tag "${{ steps.npm-tag.outputs.tag }}" --access public --provenance --tolerate-republish
         env:
           YARN_NPM_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

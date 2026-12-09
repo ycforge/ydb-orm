@@ -25,6 +25,19 @@ import {
   type YdbOrmScope,
 } from './orm-scope.js';
 import { v4 as uuidv4, v7 as uuidv7 } from 'uuid';
+import type { YdbEncryptionOptions } from '../encryption/config/ydb-encryption-options.js';
+import type { ResolvedEntityEncryptionConfig } from '../encryption/config/effective-config.js';
+import {
+  attachEncryptionRuntime,
+  createEncryptionRuntime,
+} from '../encryption/runtime/encryption-runtime.js';
+import {
+  createEncryptionManager,
+  detachEncryptionManager,
+  type YdbEncryptionRotationStrategies,
+  type YdbEncryptionSchemaInspector,
+} from '../encryption/runtime/ydb-encryption-manager.js';
+import { validateEncryptionNamespaces } from '../encryption/config/bootstrap.js';
 
 /**
  * Entity configuration for programmatic use without NestJS.
@@ -73,6 +86,17 @@ export function configureEntities(
      */
     aadReadFallback?: boolean;
     /**
+     * Three-level envelope encryption configuration (spec §7). Absent ⇒
+     * `mode: 'legacy'` and the top-level providers behave exactly as before.
+     * When present, `mode` is required and providers are validated before any
+     * entity is bound to the scope.
+     */
+    encryption?: YdbEncryptionOptions;
+    /** Rotation/move strategies attached to the scope's manager (WS4b2). */
+    encryptionStrategies?: YdbEncryptionRotationStrategies;
+    /** Authoritative schema inspector used by the manager's `init()`. */
+    encryptionSchemaInspector?: YdbEncryptionSchemaInspector;
+    /**
      * Scope of an independent ORM configuration (#199), created via
      * createOrmScope(). Defaults to the process-wide 'default' scope
      * (legacy single-configuration behavior). An entity class can belong
@@ -90,25 +114,65 @@ export function configureEntities(
 
   const scope = options.scope ?? getDefaultOrmScope();
 
-  // 1. Validate all entities BEFORE binding to scope: an invalid
-  // entity does not receive executor/providers and leaves no ownership.
-  for (const entity of entities) {
-    assertEntityClass(entity);
-    const issues = validateEntityMetadataIssues(
-      entity as unknown as typeof YdbBaseEntity,
-      {
-        encryptionProviderConfigured: Boolean(options.encryptionProvider),
-        blindIndexProviderConfigured: Boolean(options.blindIndexProvider),
-      },
-    );
-    if (issues.length) {
-      throw new Error(
-        `configureEntities(): metadata validation failed for ${entity.name}:\n` +
-          validationIssuesToMessages(issues)
-            .map((i) => `  - ${i}`)
-            .join('\n'),
-      );
+  // Effective Legacy providers may be supplied top-level or through
+  // `encryption.legacy`. The runtime normalizes/validates the sources, and the
+  // entity runtime must install the same resolved instances (otherwise a
+  // legacy-only configuration through `encryption.legacy` saves without a
+  // provider).
+  const legacyEncryptionProvider =
+    options.encryptionProvider ??
+    options.encryption?.legacy?.encryptionProvider;
+  const legacyBlindIndexProvider =
+    options.blindIndexProvider ??
+    options.encryption?.legacy?.blindIndexProvider;
+
+  // 1. Validate all entities AND the encryption bootstrap BEFORE binding to
+  // scope: an invalid entity does not receive the executor/providers and
+  // leaves no ownership or attached runtime behind.
+  const encryptionRuntime = createEncryptionRuntime(scope, options.encryption, {
+    encryptionProvider: options.encryptionProvider,
+    blindIndexProvider: options.blindIndexProvider,
+  });
+  const encryptionConfigs = new Map<
+    typeof YdbBaseEntity,
+    ResolvedEntityEncryptionConfig
+  >();
+  try {
+    for (const entity of entities) {
+      assertEntityClass(entity);
     }
+    validateEncryptionNamespaces(
+      entities as unknown as (typeof YdbBaseEntity)[],
+      options.encryption,
+    );
+    for (const entity of entities) {
+      const entityClass = entity as unknown as typeof YdbBaseEntity;
+      const resolvedEncryptionConfig =
+        encryptionRuntime.getEntityConfig(entityClass);
+      encryptionConfigs.set(entityClass, resolvedEncryptionConfig);
+      const issues = validateEntityMetadataIssues(entityClass, {
+        encryptionProviderConfigured: Boolean(
+          options.encryptionProvider ??
+          options.encryption?.legacy?.encryptionProvider,
+        ),
+        blindIndexProviderConfigured: Boolean(
+          options.blindIndexProvider ??
+          options.encryption?.legacy?.blindIndexProvider,
+        ),
+        resolvedEncryptionConfig,
+      });
+      if (issues.length) {
+        throw new Error(
+          `configureEntities(): metadata validation failed for ${entity.name}:\n` +
+            validationIssuesToMessages(issues)
+              .map((i) => `  - ${i}`)
+              .join('\n'),
+        );
+      }
+    }
+  } catch (error) {
+    void encryptionRuntime.dispose().catch(() => undefined);
+    throw error;
   }
 
   // 2. Bind entities to scope (idempotently) and remember
@@ -135,8 +199,8 @@ export function configureEntities(
       runtime.transactions = scope.transactions;
 
       entityClass.setExecutor(options.executor);
-      entityClass.setEncryptionProvider(options.encryptionProvider);
-      entityClass.setBlindIndexProvider(options.blindIndexProvider);
+      entityClass.setEncryptionProvider(legacyEncryptionProvider);
+      entityClass.setBlindIndexProvider(legacyBlindIndexProvider);
       entityClass.setValidationProvider(options.validationProvider);
       entityClass.setCacheProvider(
         options.cacheProvider ?? options.cache?.provider,
@@ -144,7 +208,52 @@ export function configureEntities(
       entityClass.setAadFormat(options.aadFormat);
       entityClass.setAadReadFallback(options.aadReadFallback);
 
+      const encryptionConfig = encryptionConfigs.get(entityClass);
+      if (encryptionConfig) {
+        runtime.encryption = {
+          runtime: encryptionRuntime,
+          config: encryptionConfig,
+        };
+      }
+
       getOrCreateRepository(entityClass);
+    }
+    // Attach only after every entity was configured: a failed bootstrap leaves
+    // the scope without a runtime attached (nothing to reuse or dispose).
+    attachEncryptionRuntime(scope, encryptionRuntime);
+    if (options.encryption !== undefined) {
+      // Scope-owned manager (contract K.1): shares the executor, runtime,
+      // registry, key cache and configured table names built above. A
+      // legacy-only configuration has no envelope providers, so no manager is
+      // attached (there is no key hierarchy to manage).
+      const envelopeMode = encryptionRuntime.options?.mode;
+      const hasEnvelopeProviders =
+        envelopeMode !== undefined &&
+        envelopeMode !== 'legacy' &&
+        encryptionRuntime.registry.masterWriteId !== undefined &&
+        encryptionRuntime.registry.dataWriteId !== undefined;
+      if (hasEnvelopeProviders) {
+        createEncryptionManager({
+          executor: options.executor,
+          scope,
+          runtime: encryptionRuntime,
+          entities: entities as unknown as readonly (typeof YdbBaseEntity)[],
+          ...(options.encryptionStrategies !== undefined
+            ? { strategies: options.encryptionStrategies }
+            : {}),
+          ...(options.encryptionSchemaInspector !== undefined
+            ? { schemaInspector: options.encryptionSchemaInspector }
+            : {}),
+        });
+      } else {
+        // Reconfiguring without envelope encryption must not leave the previous
+        // manager (old executor/runtime) reachable through the scope.
+        detachEncryptionManager(scope);
+      }
+    } else {
+      // A legacy-only reconfiguration replaces the attached runtime as well, so
+      // a manager from an earlier envelope configuration is stale.
+      detachEncryptionManager(scope);
     }
   } catch (e) {
     for (const entity of entities) {
@@ -155,6 +264,7 @@ export function configureEntities(
       }
     }
     releaseEntitiesFromScope(scope, newlyClaimed);
+    void encryptionRuntime.dispose().catch(() => undefined);
     throw e;
   }
 }

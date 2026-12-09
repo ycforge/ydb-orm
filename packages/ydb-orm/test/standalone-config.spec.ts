@@ -15,6 +15,7 @@ import { TestOnlyEncryptionProvider } from '@ycforge/js-dev-tools';
 import { configureEntities } from '../src/core/standalone.js';
 import { getEntityRuntime } from '../src/entity/entity-runtime.js';
 import { createMockExecutor } from './helpers/mock-executor.js';
+import { createScriptedExecutor } from './helpers/ydb-mock.js';
 
 @YdbEntity('test_users')
 class TestUser extends YdbBaseEntity {
@@ -573,5 +574,265 @@ describe('configureEntities: атомарность runtime-конфигурац
     const postRuntime = getEntityRuntime(TestPost);
     expect(simpleRuntime.executor).toBe(secondExecutor.executor);
     expect(postRuntime.executor).toBe(secondExecutor.executor);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Envelope encryption wiring (WS1, contracts A.12 / C.1 / K.1)
+// ─────────────────────────────────────────────────────────────────────────────
+import { YdbEncryption, YdbTenant, YdbTenantEntity } from '../src/index.js';
+import type {
+  YdbEncryptionOptions,
+  YdbEncryptionProvider,
+} from '../src/index.js';
+import { getAttachedEncryptionRuntime } from '../src/internal.js';
+import {
+  StubBlindIndexProvider,
+  StubDataCryptoProvider,
+  StubMasterKeyProvider,
+} from './helpers/envelope-providers.js';
+
+@YdbTenantEntity()
+@YdbEntity('sw_tenant_orgs')
+class SwTenantOrg extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  uuid!: string;
+}
+
+@YdbEntity('sw_tenant_orders')
+class SwTenantOrder extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  uuid!: string;
+
+  @YdbTenant(() => SwTenantOrg)
+  organization!: SwTenantOrg;
+
+  @YdbEncrypted({ blindIndex: false })
+  secret?: string;
+}
+
+@YdbEntity('sw_unbound')
+class SwUnbound extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  uuid!: string;
+
+  @YdbEncrypted({ blindIndex: false })
+  secret?: string;
+}
+
+@YdbEntity('sw_plain')
+class SwPlain extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  uuid!: string;
+
+  @YdbColumn('Utf8')
+  value!: string;
+}
+
+@YdbEntity('sw_legacy_secret')
+class SwLegacySecret extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  uuid!: string;
+
+  @YdbEncrypted({ blindIndex: false })
+  secret?: string;
+}
+
+const swLegacyProvider: YdbEncryptionProvider = {
+  encrypt: () => Promise.resolve(new Uint8Array([1])),
+  decrypt: () => Promise.resolve('legacy'),
+};
+
+function swConnection(): YdbEncryptionOptions {
+  const master = new StubMasterKeyProvider('sw.mek:v1');
+  const data = new StubDataCryptoProvider('sw.data:v1');
+  const blindIndex = new StubBlindIndexProvider('sw.bi:v1');
+  return {
+    mode: 'full',
+    master: { readProviders: [master], writeProvider: master },
+    data: { readProviders: [data], writeProvider: data },
+    blindIndex: { readProviders: [blindIndex], writeProvider: blindIndex },
+  };
+}
+
+const swEntities = [
+  SwTenantOrg,
+  SwTenantOrder,
+  SwUnbound,
+  SwPlain,
+  SwLegacySecret,
+];
+
+describe('configureEntities: envelope encryption wiring', () => {
+  afterEach(() => {
+    for (const entity of swEntities) {
+      const scope = getEntityOrmScope(entity);
+      if (scope) releaseEntitiesFromScope(scope, [entity]);
+      entity.setExecutor(undefined);
+      entity.setEncryptionProvider(undefined);
+      entity.setBlindIndexProvider(undefined);
+    }
+  });
+
+  it('attaches a runtime and the resolved per-entity config', () => {
+    const scope = createOrmScope('sw-wiring');
+    const { executor } = createMockExecutor();
+    configureEntities([SwTenantOrder], {
+      executor,
+      scope,
+      encryption: swConnection(),
+    });
+
+    const runtime = getAttachedEncryptionRuntime(scope);
+    expect(runtime).toBeDefined();
+    const entityRuntime = getEntityRuntime(SwTenantOrder);
+    expect(entityRuntime.encryption?.runtime).toBe(runtime);
+    expect(entityRuntime.encryption?.config.mode).toBe('full');
+    expect(entityRuntime.encryption?.config.tenantBinding?.kind).toBe(
+      'navigation',
+    );
+  });
+
+  it('attaches a legacy runtime when no encryption options are passed', () => {
+    const scope = createOrmScope('sw-legacy-runtime');
+    const { executor } = createMockExecutor();
+    configureEntities([SwPlain], { executor, scope });
+
+    const runtime = getAttachedEncryptionRuntime(scope);
+    expect(runtime?.options).toBeUndefined();
+    expect(getEntityRuntime(SwPlain).encryption?.config.mode).toBe('legacy');
+  });
+
+  it('accepts a legacy provider from encryption.legacy for legacy entities', () => {
+    const scope = createOrmScope('sw-legacy-coexistence');
+    const { executor } = createMockExecutor();
+    expect(() =>
+      configureEntities([SwLegacySecret], {
+        executor,
+        scope,
+        encryption: {
+          ...swConnection(),
+          mode: 'per-entity',
+          legacy: { encryptionProvider: swLegacyProvider, readFallback: true },
+        },
+      }),
+    ).not.toThrow();
+  });
+
+  it('uses encryption.legacy providers when no top-level providers are passed', async () => {
+    const scope = createOrmScope('sw-legacy-only-provider');
+    const db = createScriptedExecutor();
+    configureEntities([SwLegacySecret], {
+      executor: db.executor,
+      scope,
+      encryption: {
+        mode: 'legacy',
+        legacy: { encryptionProvider: swLegacyProvider },
+      } as never,
+    });
+
+    db.expect(/UPSERT INTO `sw_legacy_secret`/).returnsRows();
+    const instance = new SwLegacySecret();
+    instance.uuid = '11111111-1111-4111-8111-111111111111';
+    instance.secret = 's';
+    await SwLegacySecret.insertMany([instance]);
+
+    db.expect(/SELECT .* FROM `sw_legacy_secret`/).returnsRows({
+      uuid: instance.uuid,
+      secret: new Uint8Array([1]),
+    });
+    const found = await SwLegacySecret.find({ uuid: instance.uuid });
+    expect(found?.secret).toBe('legacy');
+    db.assertComplete();
+  });
+
+  it('fails before binding when the mode is missing', () => {
+    const scope = createOrmScope('sw-missing-mode');
+    const { executor } = createMockExecutor();
+    expect(() =>
+      configureEntities([SwPlain], {
+        executor,
+        scope,
+        encryption: { master: undefined, data: undefined } as never,
+      }),
+    ).toThrow(/ENCRYPTION_MODE_INVALID[\s\S]*"encryption.mode" is required/);
+    expect(getEntityOrmScope(SwPlain)).toBeUndefined();
+    expect(getAttachedEncryptionRuntime(scope)).toBeUndefined();
+  });
+
+  it('fails before binding when a full-mode entity has no tenant binding', () => {
+    const scope = createOrmScope('sw-tenant-required');
+    const { executor } = createMockExecutor();
+    expect(() =>
+      configureEntities([SwUnbound], {
+        executor,
+        scope,
+        encryption: swConnection(),
+      }),
+    ).toThrow(/ENCRYPTION_TENANT_REQUIRED/);
+    expect(getEntityOrmScope(SwUnbound)).toBeUndefined();
+    expect(getAttachedEncryptionRuntime(scope)).toBeUndefined();
+    expect(getEntityRuntime(SwUnbound).executor).toBeUndefined();
+  });
+
+  it('restores the previous encryption wiring when a later entity fails', () => {
+    const scope = createOrmScope('sw-rollback');
+    const first = createMockExecutor();
+    configureEntities([SwTenantOrder], {
+      executor: first.executor,
+      scope,
+      encryption: swConnection(),
+    });
+    const previousRuntime = getEntityRuntime(SwTenantOrder).encryption?.runtime;
+    expect(previousRuntime).toBeDefined();
+
+    const second = createMockExecutor();
+    const spy = jest.spyOn(SwPlain, 'setExecutor');
+    spy.mockImplementationOnce(() => {
+      throw new Error('simulated wiring failure');
+    });
+    try {
+      expect(() =>
+        configureEntities([SwTenantOrder, SwPlain], {
+          executor: second.executor,
+          scope,
+          encryption: { ...swConnection(), mode: 'per-entity' },
+        }),
+      ).toThrow('simulated wiring failure');
+    } finally {
+      spy.mockRestore();
+    }
+
+    // The already-configured entity is rolled back to the previous runtime and
+    // the failed candidate runtime was never attached.
+    expect(getEntityRuntime(SwTenantOrder).encryption?.runtime).toBe(
+      previousRuntime,
+    );
+    expect(getAttachedEncryptionRuntime(scope)).toBe(previousRuntime);
+    expect(getEntityRuntime(SwTenantOrder).executor).toBe(first.executor);
+    expect(getEntityOrmScope(SwPlain)).toBeUndefined();
+  });
+
+  it('supports an entity-level per-entity mode inside a full connection', () => {
+    @YdbEncryption({ mode: 'per-entity' })
+    @YdbEntity('sw_per_entity')
+    class SwPerEntity extends YdbBaseEntity {
+      @YdbPrimaryColumn('Uuid')
+      uuid!: string;
+
+      @YdbEncrypted({ blindIndex: false })
+      secret?: string;
+    }
+    const scope = createOrmScope('sw-per-entity');
+    const { executor } = createMockExecutor();
+    configureEntities([SwPerEntity], {
+      executor,
+      scope,
+      encryption: swConnection(),
+    });
+    expect(getEntityRuntime(SwPerEntity).encryption?.config.mode).toBe(
+      'per-entity',
+    );
+    releaseEntitiesFromScope(scope, [SwPerEntity]);
   });
 });

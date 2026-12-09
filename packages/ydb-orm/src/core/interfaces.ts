@@ -7,6 +7,7 @@ import {
   YdbEncryptionProvider,
 } from '../encryption/ydb-encryption-provider.interface.js';
 import type { AadFormat } from '../encryption/aad.js';
+import type { YdbEncryptionOptions } from '../encryption/config/ydb-encryption-options.js';
 import type { YdbValidationProvider } from '../validation/ydb-validate.interface.js';
 import type { YdbQueryCacheProvider } from './query-cache.js';
 import type { QueryLogger, YdbLogParamValues } from './query-logger.js';
@@ -65,6 +66,16 @@ export interface YdbModuleOptions {
   poolOptions?: SessionPoolOptions;
   encryptionProvider?: YdbEncryptionProvider;
   blindIndexProvider?: YdbBlindIndexProvider;
+  /**
+   * Three-level envelope encryption configuration (MEK → TEK → EEK, spec §7).
+   *
+   * - Absent ⇒ `mode: 'legacy'`: the top-level `encryptionProvider` /
+   *   `blindIndexProvider` behave exactly as before.
+   * - Present ⇒ `mode` is required (no silent new-scheme default). Legacy
+   *   providers for transitional reads are supplied through
+   *   `encryption.legacy` or keep working through the top-level options.
+   */
+  encryption?: YdbEncryptionOptions;
   /**
    * Security AAD serialization format (#165): 'v2' (default) — canonical
    * self-delimiting serialization with no collisions from nested delimiters,

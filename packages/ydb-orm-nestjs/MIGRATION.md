@@ -113,6 +113,61 @@ const { YdbCoreModule } = await load();
 
 Синхронный `require()` ESM-пакета не поддерживается и не обещается.
 
+## Envelope-шифрование (новое в 2.0.0)
+
+В 2.0.0 ядро получило трёхуровневое envelope-шифрование (`MEK → TEK → EEK`).
+Nest-пакет добавляет к нему только DI и lifecycle; включается оно опцией
+`encryption` в `YdbModuleOptions`:
+
+```ts
+YdbCoreModule.forRootAsync({
+  useFactory: () => ({
+    endpoint,
+    auth,
+    encryption: {
+      mode: 'full',
+      master: { readProviders: [master], writeProvider: master },
+      data: { readProviders: [data], writeProvider: data },
+    },
+  }),
+});
+```
+
+Новые токены и декораторы Nest-пакета:
+
+| API                                            | Назначение                                             |
+| ---------------------------------------------- | ------------------------------------------------------ |
+| `InjectEncryptionManager(name?)`               | инъекция scoped `YdbEncryptionManager`                 |
+| `getEncryptionManagerToken(name?)`             | токен менеджера (всегда symbol)                        |
+| `YDB_ENCRYPTION_MANAGER`                       | базовый токен менеджера                                |
+| `YDB_ENCRYPTION_STRATEGIES`                    | точка замены штатных стратегий (`YdbEncryptionRotationStrategies`) |
+| `getEncryptionStrategiesToken(name?)`          | токен стратегий ротации/переноса tenant-а              |
+
+Важные правила:
+
+- **Ядро не реэкспортируется.** Тип `YdbEncryptionManager`, контракты
+  провайдеров, режимы, `YdbEncryptionError` и декораторы tenant-ов
+  импортируются из `@ycforge/ydb-orm`; из Nest-пакета — только токены и
+  `InjectEncryptionManager`.
+- **Legacy-конфигурация не ломается.** Без `encryption` (или с
+  `mode: 'legacy'`) токен менеджера резолвится в `undefined`, а не падает.
+- **Bootstrap-валидация.** Опции подключения (`mode`, совместимость
+  Legacy-провайдеров, `readFallback`, реестр) проверяются до создания драйвера;
+  режим/tenant-binding/ID провайдеров каждой сущности — в
+  `YdbOrmModule.forFeature([...])` до того, как репозиторий станет доступен.
+  Коллизии физических имён **в пределах одной конфигурации** ловит schema
+  builder (`sync`/`encryption:init`/`migration:generate`); межконфигурационные
+  совпадения job/audit-имён он не проверяет — задайте разные имена таблиц.
+- **Lifecycle.** При shutdown key cache затирается до закрытия owned driver;
+  авто-планировщика job-ов нет.
+- **Именованные конфигурации.** У каждой свой менеджер, реестр и key cache;
+  физические имена job/audit/keyspace-таблиц по умолчанию общие, поэтому в
+  одной БД задайте разные `jobs.tableName`, `audit.tableName` и `keysTable`:
+  `@InjectEncryptionManager('reporting')`.
+
+Подробно: [README](README.md#envelope-шифрование) и
+[ядро](../ydb-orm/README.md#envelope-шифрование-mek--tek--eek).
+
 ## Что не изменилось
 
 Поведение модулей, DI-токены (кроме источника импорта), именованные

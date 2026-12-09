@@ -32,7 +32,8 @@ node dist-examples/examples/01-crud/main.js
 `grpc://localhost:2136/local` с anonymous-аутентификацией. Переопределите
 `YDB_ENDPOINT` и `auth` в `shared/options.ts` для облачной базы.
 
-`03-encryption` требует `YDB_ORM_ENC_KEY` и `YDB_ORM_BI_KEY` (base64, 32 байта).
+`03-encryption` и `06-envelope-encryption` требуют `YDB_ORM_ENC_KEY` и
+`YDB_ORM_BI_KEY` (base64, 32 байта).
 
 ## Health-check (05-health)
 
@@ -49,6 +50,27 @@ node packages/ydb-orm-nestjs/dist-examples/examples/05-health/main.js
 
 Пример использует application context (без HTTP-сервера), но настоящий
 `HealthCheckService` и настоящий контроллер.
+
+## Envelope-шифрование (06-envelope-encryption)
+
+[`06-envelope-encryption`](06-envelope-encryption) показывает:
+
+- `encryption` в `YdbCoreModule.forRootAsync` (`per-tenant`);
+- tenant-сущность и навигационный `@YdbTenant` binding;
+- `@InjectEncryptionManager()` и read-only `init({ dryRun: true })`,
+  `status()`, `verify()`;
+- прозрачный перенос одной строки в другой tenant;
+- `CustomEncryptionStrategiesModule` — пример DI-проводки собственной
+  реализации `YdbEncryptionRotationStrategies` через
+  `YDB_ENCRYPTION_STRATEGIES`; штатные стратегии релиза используются по
+  умолчанию и этот модуль в примере не подключён.
+
+```bash
+node packages/ydb-orm-nestjs/dist-examples/examples/06-envelope-encryption/main.js
+```
+
+Тип `YdbEncryptionManager` и tenant-декораторы импортируются из
+`@ycforge/ydb-orm`; из Nest-пакета — только `InjectEncryptionManager` и токены.
 
 ## Serverless
 

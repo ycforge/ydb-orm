@@ -4,6 +4,7 @@ import {
   YDB_SECURITY_AAD_KEY,
 } from '../metadata/entity-metadata.js';
 import type { EncryptedFieldMeta } from '../metadata/entity-metadata.js';
+import { YdbEncryptionError } from '../encryption/errors.js';
 
 /**
  * Suffix of the synthetic blind-index column (see @YdbEncrypted({ blindIndex })).
@@ -60,6 +61,20 @@ export interface YdbEncryptedOptions {
  */
 export function YdbEncrypted(options?: YdbEncryptedOptions): PropertyDecorator {
   return (target, propertyKey) => {
+    // Field-level mode/provider overrides are invalid (spec §7.3, contract
+    // A.3): silently ignoring an unknown key would let a caller believe a
+    // single field is encrypted differently from its entity.
+    for (const key of Object.keys(options ?? {})) {
+      if (key !== 'blindIndex' && key !== 'aadOverride' && key !== 'lazy') {
+        throw new YdbEncryptionError(
+          'ENCRYPTION_MODE_INVALID',
+          `@YdbEncrypted on "${String(propertyKey)}": field-level option "${key}" is not ` +
+            `supported; encryption mode and providers are configured per entity ` +
+            `(@YdbEncryption) or per connection`,
+          { field: String(propertyKey), option: key },
+        );
+      }
+    }
     const constructor = target.constructor;
     const inherited: EncryptedFieldMeta[] =
       Reflect.getMetadata(YDB_ENCRYPTED_KEY, constructor) || [];

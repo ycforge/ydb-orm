@@ -23,6 +23,7 @@
 import fs from 'node:fs';
 import { buildMetadataDump } from './metadata-dump.js';
 import { compareStrings } from './sort.js';
+import type { YdbEncryptionSchemaOptions } from '../encryption/schema/encryption-schema.js';
 import type {
   DumpedColumn,
   DumpedEntity,
@@ -40,8 +41,11 @@ type EntityCtor = new (...args: any[]) => any;
  * synchronous function: it never touches the DB and does not swallow
  * configuration errors (all of them surface from buildMetadataDump).
  */
-export function buildEntityDiagram(entities: EntityCtor[]): string {
-  const dump = buildMetadataDump(entities);
+export function buildEntityDiagram(
+  entities: EntityCtor[],
+  options?: { encryption?: YdbEncryptionSchemaOptions },
+): string {
+  const dump = buildMetadataDump(entities, options);
   return renderDiagram(dump);
 }
 

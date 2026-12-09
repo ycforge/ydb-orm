@@ -207,6 +207,282 @@ export {
   DEFAULT_AAD_FORMAT,
 } from './encryption/aad.js';
 export type { AadFormat } from './encryption/aad.js';
+
+// Envelope encryption (MEK → TEK → EEK): configuration, provider contracts,
+// tenant metadata and the error taxonomy. Production crypto providers live in
+// @ycforge/orm-security-providers; the core only defines the contracts.
+export {
+  DEFAULT_ENCRYPTION_AUDIT_TABLE,
+  DEFAULT_ENCRYPTION_JOB_TABLE,
+} from './encryption/config/ydb-encryption-options.js';
+export type {
+  YdbEekLifetime,
+  YdbEncryptionMode,
+  YdbEncryptionOptions,
+  YdbEntityEncryptionOptions,
+} from './encryption/config/ydb-encryption-options.js';
+export type {
+  YdbEntityKeyReference,
+  YdbMasterKeyReference,
+  YdbTenantKeyReference,
+} from './encryption/envelope/references.js';
+export type {
+  YdbMasterGenerateWrappedKeyRequest,
+  YdbMasterGenerateWrappedKeyResult,
+  YdbMasterKeyProvider,
+  YdbMasterUnwrapKeyRequest,
+  YdbMasterWrapEntity,
+  YdbMasterWrapKeyRequest,
+  YdbMasterWrapKeyResult,
+  YdbMasterWrapTenant,
+  YdbMasterWrappedChild,
+} from './encryption/providers/master-key-provider.interface.js';
+export type {
+  YdbDataCryptoProvider,
+  YdbDataDecryptRequest,
+  YdbDataEncryptRequest,
+  YdbDataEncryptResult,
+  YdbDataKeyRef,
+  YdbDataUnwrapKeyRequest,
+  YdbDataWrapKeyRequest,
+  YdbDataWrapKeyResult,
+} from './encryption/providers/data-crypto-provider.interface.js';
+export type { YdbEnvelopeBlindIndexProvider } from './encryption/providers/blind-index-provider.interface.js';
+export { YdbEncryptionProviderError } from './encryption/providers/provider-errors.js';
+export type { YdbCryptoProviderErrorCode } from './encryption/providers/provider-errors.js';
+export { buildEncryptionProviderRegistry } from './encryption/providers/provider-registry.js';
+export type {
+  YdbEncryptionProviderRegistry,
+  YdbEncryptionProviderRole,
+} from './encryption/providers/provider-registry.js';
+export {
+  ENCRYPTION_ERROR_CODES,
+  YdbEncryptionError,
+} from './encryption/errors.js';
+export type { YdbEncryptionErrorCode } from './encryption/errors.js';
+export { resolveEffectiveEncryptionConfig } from './encryption/config/effective-config.js';
+export type {
+  ResolvedEntityEncryptionConfig,
+  ResolvedTenantBinding,
+  ResolvedTenantBindingColumnsItem,
+} from './encryption/config/effective-config.js';
+export {
+  YdbEncryption,
+  getEntityEncryptionOptions,
+} from './encryption/decorators/entity-encryption.decorator.js';
+export {
+  YdbExtendedTenant,
+  YdbExtendedTenantPK,
+  YdbTenant,
+  YdbTenantEntity,
+  YdbTenantKey,
+} from './encryption/metadata/tenant-decorators.js';
+export type {
+  YdbExtendedTenantOptions,
+  YdbExtendedTenantPkEntry,
+  YdbTenantBindingEntry,
+  YdbTenantBindingEntryNavigation,
+  YdbTenantBindingEntryScalar,
+  YdbTenantEntityOptions,
+  YdbTenantOptions,
+} from './encryption/metadata/tenant-decorators.js';
+export {
+  getReferencedTenantDescriptors,
+  getTenantDescriptor,
+} from './encryption/metadata/tenant-metadata.js';
+export type {
+  YdbTenantDescriptor,
+  YdbTenantDescriptorClass,
+  YdbTenantDescriptorPrimaryKey,
+} from './encryption/metadata/tenant-metadata.js';
+export { resolveTenantBinding } from './encryption/metadata/tenant-binding.js';
+export { ENVELOPE_FORMAT } from './encryption/envelope/types.js';
+export type {
+  YdbEnvelopeEek,
+  YdbEnvelopeEekWrapping,
+  YdbEnvelopeFieldEntry,
+  YdbEnvelopeFieldKey,
+  YdbEnvelopeFieldKeyEek,
+  YdbEnvelopeFieldKeyTek,
+  YdbEnvelopeFormat,
+  YdbEnvelopeTenant,
+  YdbEnvelopeV1,
+} from './encryption/envelope/types.js';
+export {
+  ENCRYPTION_COLUMN_PREFIX,
+  ENVELOPE_COLUMN,
+  ENVELOPE_SCHEME_COLUMN,
+  isEncryptionSyntheticColumn,
+  isReservedEncryptionColumn,
+} from './encryption/envelope/columns.js';
+export {
+  MAX_ENVELOPE_BYTES,
+  canonicalJson,
+  parseCanonicalJson,
+} from './encryption/envelope/canonical-json.js';
+export type { CanonicalJsonValue } from './encryption/envelope/canonical-json.js';
+export {
+  decodeBase64,
+  decodeEnvelope,
+  encodeBase64,
+  encodeEnvelope,
+} from './encryption/envelope/codec.js';
+export type { YdbEnvelopeDecodeOptions } from './encryption/envelope/codec.js';
+export {
+  ENCRYPTION_BINDING_VERSION,
+  encodeBindingComponents,
+  encodeEekParentReference,
+  encodeEekWrapBinding,
+  encodeFieldBinding,
+  encodeTekWrapBinding,
+} from './encryption/envelope/binding.js';
+export type {
+  YdbEekWrapBindingInput,
+  YdbEekWrapParent,
+  YdbFieldBindingInput,
+  YdbFieldBindingKey,
+  YdbTekWrapBindingInput,
+} from './encryption/envelope/binding.js';
+export {
+  YdbTekKeyCache,
+  buildTekCacheKey,
+} from './encryption/keys/key-cache.js';
+export type {
+  YdbTekCacheKey,
+  YdbTekCachePurgeReference,
+  YdbTekKeyCacheOptions,
+} from './encryption/keys/key-cache.js';
+export { YdbTekStore } from './encryption/keys/tek-store.js';
+export type {
+  TekCachePurger,
+  TekStateRow,
+  TekVersionRow,
+  YdbTekStoreDeps,
+} from './encryption/keys/tek-store.js';
+export { YdbKeyService } from './encryption/keys/key-service.js';
+export type { YdbKeyServiceDeps } from './encryption/keys/key-service.js';
+export {
+  TEK_STATE_VERSION,
+  TEK_VERSION_COLUMN,
+  buildTekExpectedTableSchema,
+} from './encryption/keys/tek-schema.js';
+export { buildJobExpectedTableSchema } from './encryption/keys/job-schema.js';
+export { buildAuditExpectedTableSchema } from './encryption/keys/audit-schema.js';
+export {
+  buildEncryptionExpectedSchemas,
+  buildEntityEnvelopeColumns,
+  isEntityEnrolledForSchema,
+} from './encryption/schema/encryption-schema.js';
+export type { YdbEncryptionSchemaOptions } from './encryption/schema/encryption-schema.js';
+export {
+  getStoredEnvelopeState,
+  setStoredEnvelopeState,
+  clearStoredEnvelopeState,
+} from './encryption/read/envelope-state.js';
+export type { StoredEnvelopeState } from './encryption/read/envelope-state.js';
+export { RETIRED_EEK_FORMAT } from './encryption/escrow/retired-eek.js';
+export type {
+  YdbRetiredEekRecord,
+  YdbRetiredEekSink,
+} from './encryption/escrow/retired-eek.js';
+export {
+  RETIRED_EEK_EXPORT_ID_PREFIX,
+  RETIRED_EEK_FILE_MODE,
+  YdbArchivalEscrowSink,
+  YdbJsonlRetiredEekSink,
+  assertRetiredEekRecord,
+  buildRetiredEekRecord,
+  nodeRetiredEekFilePort,
+  parseRetiredEekExportId,
+  parseRetiredEekRecordLine,
+  retiredEekExportId,
+  retiredEekExportIdForParent,
+  retiredEekParentReferenceJson,
+  retiredEekRecordLine,
+  rewrapRetiredEekForArchival,
+} from './encryption/escrow/jsonl-sink.js';
+export type {
+  YdbArchivalEscrowSinkOptions,
+  YdbArchivalRewrapOptions,
+  YdbJsonlRetiredEekSinkOptions,
+  YdbRetiredEekExportIdInput,
+  YdbRetiredEekFileHandle,
+  YdbRetiredEekFilePort,
+  YdbRetiredEekRecordInput,
+} from './encryption/escrow/jsonl-sink.js';
+export {
+  parseExportedEekRecords,
+  recoverWithExportedEek,
+} from './encryption/escrow/recovery.js';
+export type {
+  YdbExportedEekRecoveryDeps,
+  YdbExportedEekRecoveryInput,
+  YdbExportedEekRecoveryResult,
+  YdbExportedEekRecoveryRow,
+} from './encryption/escrow/recovery.js';
+export type {
+  YdbEscrowReadKeyAccess,
+  YdbEscrowUnwrapDeps,
+} from './encryption/escrow/unwrap.js';
+export type {
+  YdbCreateMissingTekInput,
+  YdbDestroyTekInput,
+  YdbDestroyTekResult,
+  YdbEncryptionInitOptions,
+  YdbEncryptionInitResult,
+  YdbEncryptionJobHandle,
+  YdbEncryptionJobKind,
+  YdbEncryptionJobRunResult,
+  YdbEncryptionJobState,
+  YdbEncryptionJobStatus,
+  YdbEncryptionVerification,
+  YdbEscrowOptions,
+  YdbMoveTenantInput,
+  YdbResetJobLeasesInput,
+  YdbResetJobLeasesResult,
+  YdbRewrapMekInput,
+  YdbRotateEekInput,
+  YdbRotateTekInput,
+  YdbTekReferenceInput,
+  YdbTekRotationStrategy,
+  YdbTenantIdentity,
+  YdbTenantIdentityInput,
+  YdbTenantKeyspaceRef,
+} from './encryption/jobs/job-types.js';
+export {
+  YdbEncryptionManager,
+  attachEncryptionManager,
+  createEncryptionManager,
+  getEncryptionManager,
+  assertStreamIdentityBudget,
+  DEFAULT_STREAM_IDENTITY_BUDGET,
+} from './encryption/runtime/ydb-encryption-manager.js';
+export {
+  BUILT_IN_ROTATION_JOB_KINDS,
+  createEncryptionRotationStrategies,
+} from './encryption/rotate/rotation-strategies.js';
+export type {
+  YdbEncryptionEntityStatus,
+  YdbEncryptionKeyVersionStatus,
+  YdbEncryptionKeyspaceStatus,
+  YdbEncryptionManagerDeps,
+  YdbEncryptionManagerFactoryOptions,
+  YdbEncryptionManagerOptions,
+  YdbEncryptionMigrationCount,
+  YdbEncryptionRotationStrategies,
+  YdbEncryptionSchemaInspector,
+  YdbEncryptionStatus,
+  YdbEncryptionStatusQuery,
+  YdbEncryptionStrategy,
+  YdbEncryptionStrategyContext,
+  YdbEncryptionStrategyExecutionRequest,
+  YdbEncryptionStrategyJobPreparation,
+  YdbEncryptionStrategyPlan,
+  YdbEncryptionStrategyRequest,
+  YdbEncryptionVerifyQuery,
+  YdbEncryptionVerifyReport,
+} from './encryption/runtime/ydb-encryption-manager.js';
+
 // Test encryption stub moved to a separate package
 // @ycforge/js-dev-tools (see README). Ready-to-use KMS/HMAC providers —
 // in @ycforge/orm-security-providers.
@@ -255,6 +531,7 @@ export {
   YdbSchemaSyncer,
   buildExpectedTableSchema,
   buildExpectedSchemas,
+  ensureTable,
   generateCreateTableYql,
   generateTtlWithClause,
   generateAddColumnsYql,
@@ -367,6 +644,57 @@ export type {
   EntityCreateWizardOptions,
 } from './cli/entity-wizard.js';
 export { PromptCancelledError } from './cli/prompt.js';
+// Encryption CLI dispatch without the binary (programmatic callers/tests).
+export {
+  runEncryptionCommand,
+  readTenantIdentitiesFile,
+  readTenantMovePairsFile,
+  tenantsFileSourceId,
+  entityDiscoverySourceId,
+  openEscrowFile,
+  discoverEntityTenants,
+  CLI_DEFAULT_JOB_TABLE,
+} from './cli/encryption-commands.js';
+export type {
+  CliEncryptionManager,
+  EncryptionCommandDeps,
+  EscrowFileOptions,
+  EscrowSinkOpener,
+  TenantDiscovery,
+} from './cli/encryption-commands.js';
+export {
+  jobRunExitCode,
+  mergeVerificationReports,
+  filterStatusByJob,
+  formatEncryptionError,
+  toCliJobRunReport,
+  toCliJobStatus,
+  toCliStatusReport,
+} from './cli/encryption-output.js';
+export type {
+  CliJobIssue,
+  CliJobRunReport,
+  CliJobStatusReport,
+  EncryptionIo,
+  EncryptionJsonReport,
+} from './cli/encryption-output.js';
+export { cliFailure } from './cli/failure.js';
+export type { CliFailureReport } from './cli/failure.js';
+export {
+  createDestroyPreflight,
+  createKeyspaceFamilyLoader,
+  DESTROY_COVERAGE_LIMITATIONS,
+} from './cli/encryption-preflight.js';
+export type {
+  DestroyPreflight,
+  DestroyPreflightInput,
+  DestroyPreflightResult,
+  EncryptionPreflightEnv,
+  KeyspaceFamily,
+  KeyspaceFamilyInput,
+  KeyspaceFamilyLoader,
+  KeyspaceFamilyVersion,
+} from './cli/encryption-preflight.js';
 // Metadata dump (#37): programmatic entry for external tools (#36 etc.).
 export {
   buildMetadataDump,
@@ -382,6 +710,8 @@ export type {
   DumpedTtl,
   DumpedEnum,
   DumpedEncryptedField,
+  DumpedEntityEncryption,
+  DumpedTenantDescriptor,
   DumpedRelation,
   DumpedRelationTarget,
   DumpedJoinTable,

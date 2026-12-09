@@ -56,12 +56,25 @@ import {
   resolveRelationJoin,
   type YdbRelationJoinColumn,
 } from '../relations/relation-join-columns.js';
+import {
+  isEntityEnrolledForSchema,
+  type YdbEncryptionSchemaOptions,
+} from '../encryption/schema/encryption-schema.js';
+import { getEntityEncryptionOptions } from '../encryption/decorators/entity-encryption.decorator.js';
+import { getReferencedTenantDescriptors } from '../encryption/metadata/tenant-metadata.js';
+import type { YdbTenantDescriptor } from '../encryption/metadata/tenant-metadata.js';
+import { resolveTenantBinding } from '../encryption/metadata/tenant-binding.js';
+import {
+  ENVELOPE_COLUMN,
+  ENVELOPE_SCHEME_COLUMN,
+} from '../encryption/envelope/columns.js';
+import { isEntityEnvelopeEnrolled } from '../persistence/physical-columns.js';
 
 /** Dump format identifier (top-level `format` field). */
 export const METADATA_DUMP_FORMAT = 'ydb-orm/metadata-dump';
 
 /** Dump format version: incremented on incompatible JSON schema changes. */
-export const METADATA_DUMP_VERSION = 2;
+export const METADATA_DUMP_VERSION = 3;
 
 export interface DumpedColumn {
   name: string;
@@ -76,6 +89,10 @@ export interface DumpedColumn {
   relation?: string;
   /** Referenced target primary key property. */
   referencedProperty?: string;
+  /** ORM-managed column (`_ydb_*`) without a declared entity property. */
+  synthetic?: true;
+  /** Envelope scheme/envelope role for synthetic columns. */
+  encryptionRole?: 'scheme' | 'envelope';
 }
 
 /** One component of a relation foreign key. */
@@ -125,6 +142,36 @@ export interface DumpedEncryptedField {
   lazy: boolean;
   /** Explicit AAD context for the field; null — uses the default AAD. */
   aadOverride: string | null;
+  /** Blind-index domain implied by the effective encryption mode. */
+  domain: 'legacy' | 'tenant-v1' | 'entity-v1';
+}
+
+/** Tenant descriptor without secrets or provider instances (dump v3). */
+export interface DumpedTenantDescriptor {
+  name: string;
+  source: 'local' | 'extended';
+  keysTable: string;
+  primaryKey: { property: string; type: YdbPrimitive }[];
+  localEntity?: string;
+  localTableName?: string;
+}
+
+/** Per-entity envelope configuration, provider IDs only (dump v3). */
+export interface DumpedEntityEncryption {
+  mode: 'legacy' | 'full' | 'per-tenant' | 'per-entity';
+  eekLifetime: 'persistent' | 'per-write';
+  providers: {
+    master?: string[];
+    data?: string[];
+    blindIndex?: string[];
+  };
+  legacy: { readFallback: boolean };
+  tenantBinding: {
+    kind: 'navigation' | 'scalar' | 'self';
+    keyspace: string;
+    columns: string[];
+  } | null;
+  envelopeColumns: string[];
 }
 
 export interface DumpedRelationTarget {
@@ -196,6 +243,8 @@ export interface DumpedEntity {
   /** Default read-through cache policy (@YdbCache); null when absent. */
   cache: DumpedCachePolicy | null;
   relations: DumpedRelation[];
+  /** Effective envelope configuration; null for a plain Legacy entity. */
+  encryption: DumpedEntityEncryption | null;
 }
 
 /** Physical many-to-many join table (top-level list). */
@@ -212,6 +261,7 @@ export interface DumpedJoinTable {
 export interface MetadataDump {
   format: string;
   version: number;
+  tenantDescriptors: DumpedTenantDescriptor[];
   entities: DumpedEntity[];
   joinTables: DumpedJoinTable[];
 }
@@ -226,7 +276,10 @@ type EntityCtor = new (...args: any[]) => any;
  * sorted by table name. Pure synchronous function: does not touch the DB
  * and does not swallow configuration errors.
  */
-export function buildMetadataDump(entities: EntityCtor[]): MetadataDump {
+export function buildMetadataDump(
+  entities: EntityCtor[],
+  options?: { encryption?: YdbEncryptionSchemaOptions },
+): MetadataDump {
   // requireEntityMeta fails immediately for a class without its own @YdbEntity —
   // otherwise other canonical functions would silently pass such a class.
   for (const entity of entities) {
@@ -246,10 +299,10 @@ export function buildMetadataDump(entities: EntityCtor[]): MetadataDump {
   // Canonical model validation: class deduplication, table name conflicts
   // (#92), required PK, TTL validity against schema. All errors —
   // before any output; expected schemas further serve as the canonical
-  // source of physical columns (including synthetic `{field}_bi`),
-  // indexes with resolved names, and TTL.
+  // source of physical columns (including synthetic `{field}_bi` and
+  // envelope columns), indexes with resolved names, and TTL.
   const expectedByTable = new Map(
-    buildExpectedSchemas(uniqueEntities).map((schema) => [
+    buildExpectedSchemas(uniqueEntities, options).map((schema) => [
       schema.tableName,
       schema,
     ]),
@@ -259,13 +312,20 @@ export function buildMetadataDump(entities: EntityCtor[]): MetadataDump {
   // detection of conflicting declarations (#139) — conflicts fail the dump.
   const joinTableDefs = getManyToManyJoinTables(uniqueEntities);
 
+  const tenantDescriptors =
+    options?.encryption?.tenantDescriptors ??
+    getReferencedTenantDescriptors(uniqueEntities);
+
   const dumpedEntities = uniqueEntities
-    .map((entity) => dumpEntity(entity, expectedByTable, joinTableDefs))
+    .map((entity) =>
+      dumpEntity(entity, expectedByTable, joinTableDefs, options),
+    )
     .sort((a, b) => compareStrings(a.table, b.table));
 
   return {
     format: METADATA_DUMP_FORMAT,
     version: METADATA_DUMP_VERSION,
+    tenantDescriptors: tenantDescriptors.map(dumpTenantDescriptor),
     entities: dumpedEntities,
     joinTables: joinTableDefs
       .map(dumpJoinTable)
@@ -273,15 +333,36 @@ export function buildMetadataDump(entities: EntityCtor[]): MetadataDump {
   };
 }
 
+function dumpTenantDescriptor(
+  descriptor: YdbTenantDescriptor,
+): DumpedTenantDescriptor {
+  return {
+    name: descriptor.name,
+    source: descriptor.source,
+    keysTable: descriptor.keysTable,
+    primaryKey: descriptor.primaryKey.map((component) => ({
+      property: component.property,
+      type: component.type,
+    })),
+    ...(descriptor.localEntity !== undefined
+      ? { localEntity: descriptor.localEntity.name }
+      : {}),
+    ...(descriptor.localTableName !== undefined
+      ? { localTableName: descriptor.localTableName }
+      : {}),
+  };
+}
+
 function dumpEntity(
   Entity: EntityCtor,
   expectedByTable: Map<string, ReturnType<typeof buildExpectedTableSchema>>,
   joinTableDefs: ManyToManyJoinTable[],
+  options?: { encryption?: YdbEncryptionSchemaOptions },
 ): DumpedEntity {
   const meta = getYdbEntityMetadata(Entity)!;
   // Expected schema built canonically above (buildExpectedSchemas):
-  // physical columns (including synthetic `{field}_bi`), indexes
-  // with resolved names, and TTL.
+  // physical columns (including synthetic `{field}_bi` and envelope columns),
+  // indexes with resolved names, and TTL.
   const expected = expectedByTable.get(meta.tableName)!;
   const joinModel = getStrictEntityJoinModel(Entity as typeof YdbBaseEntity);
   const shadowInfo = new Map<
@@ -301,6 +382,13 @@ function dumpEntity(
     }
   }
 
+  const decorator = getEntityEncryptionOptions(Entity);
+  const connectionMode = options?.encryption?.mode;
+  const mode = decorator?.mode ?? connectionMode ?? 'legacy';
+  const enrolled = options?.encryption
+    ? isEntityEnrolledForSchema(Entity, options.encryption.mode)
+    : isEntityEnvelopeEnrolled(meta);
+
   const columns: DumpedColumn[] = Object.entries(expected.columns)
     .map(([name, type]) => {
       const info = shadowInfo.get(name);
@@ -314,6 +402,11 @@ function dumpEntity(
         column.origin = info.origin;
         column.relation = info.relation;
         column.referencedProperty = info.referencedProperty;
+      }
+      if (name === ENVELOPE_SCHEME_COLUMN || name === ENVELOPE_COLUMN) {
+        column.synthetic = true;
+        column.encryptionRole =
+          name === ENVELOPE_SCHEME_COLUMN ? 'scheme' : 'envelope';
       }
       return column;
     })
@@ -347,6 +440,7 @@ function dumpEntity(
           ef.blindIndex === true ? blindIndexColumnName(ef.propertyKey) : null,
         lazy: ef.lazy === true,
         aadOverride: ef.aadOverride ?? null,
+        domain: blindIndexDomain(mode),
       }))
       .sort((a, b) => compareStrings(a.property, b.property)),
     aadFields: [...meta.aadFields],
@@ -354,6 +448,71 @@ function dumpEntity(
     eagerLoad: [...getEagerRelations(Entity)],
     cache: dumpCachePolicy(Entity),
     relations,
+    encryption: dumpEntityEncryption(
+      meta.target as typeof YdbBaseEntity,
+      decorator,
+      mode,
+      enrolled,
+    ),
+  };
+}
+
+function blindIndexDomain(
+  mode: 'legacy' | 'full' | 'per-tenant' | 'per-entity',
+): 'legacy' | 'tenant-v1' | 'entity-v1' {
+  if (mode === 'full' || mode === 'per-tenant') return 'tenant-v1';
+  if (mode === 'per-entity') return 'entity-v1';
+  return 'legacy';
+}
+
+function providerIdList(
+  role: { read?: readonly string[]; write?: string } | undefined,
+): string[] | undefined {
+  if (!role) return undefined;
+  const ids = [...(role.read ?? [])];
+  if (role.write !== undefined && !ids.includes(role.write)) {
+    ids.push(role.write);
+  }
+  return ids.length ? ids : undefined;
+}
+
+function dumpEntityEncryption(
+  Entity: typeof YdbBaseEntity,
+  decorator: ReturnType<typeof getEntityEncryptionOptions>,
+  mode: 'legacy' | 'full' | 'per-tenant' | 'per-entity',
+  enrolled: boolean,
+): DumpedEntityEncryption | null {
+  if (!decorator && mode === 'legacy') return null;
+
+  let tenantBinding: DumpedEntityEncryption['tenantBinding'] = null;
+  try {
+    const binding = resolveTenantBinding(Entity);
+    if (binding) {
+      tenantBinding = {
+        kind: binding.kind,
+        keyspace: binding.descriptor.name,
+        columns: binding.columns.map((column) => column.column),
+      };
+    }
+  } catch {
+    tenantBinding = null;
+  }
+
+  const providers: DumpedEntityEncryption['providers'] = {};
+  const master = providerIdList(decorator?.providers?.master);
+  const data = providerIdList(decorator?.providers?.data);
+  const blindIndex = providerIdList(decorator?.providers?.blindIndex);
+  if (master) providers.master = master;
+  if (data) providers.data = data;
+  if (blindIndex) providers.blindIndex = blindIndex;
+
+  return {
+    mode,
+    eekLifetime: decorator?.eekLifetime ?? 'persistent',
+    providers,
+    legacy: { readFallback: decorator?.legacy?.readFallback ?? false },
+    tenantBinding,
+    envelopeColumns: enrolled ? [ENVELOPE_SCHEME_COLUMN, ENVELOPE_COLUMN] : [],
   };
 }
 

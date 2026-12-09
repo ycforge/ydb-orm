@@ -31,10 +31,14 @@ jobs:
       - run: corepack enable
       - run: corepack install
       - run: yarn install --immutable
+      # Examples import public package types; build dist before lint so
+      # `@ycforge/ydb-orm`/Nest type-only imports resolve without stale types.
+      - run: yarn build
       - run: yarn check:versions
       - run: yarn check:boundaries
       - run: yarn tsc -p packages/ydb-orm/tsconfig.test.json --noEmit
       - run: yarn tsc -p packages/ydb-orm-nestjs/tsconfig.test.json --noEmit
+      - run: yarn tsc -p packages/orm-security-providers/tsconfig.test.json --noEmit
       - run: yarn lint
       - run: git diff --exit-code
 
@@ -75,6 +79,7 @@ jobs:
           name: dist-${{ matrix.node-version }}
           path: |
             packages/ydb-orm/dist
+            packages/orm-security-providers/dist
             packages/ydb-orm-nestjs/dist
           if-no-files-found: error
           retention-days: 7

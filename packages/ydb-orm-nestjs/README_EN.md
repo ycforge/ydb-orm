@@ -119,6 +119,195 @@ Named configurations get their own DI tokens:
 `getScopedToken(base, name)`. One entity can belong to only one active
 configuration.
 
+## Envelope encryption
+
+The Nest package contains no cryptography: it registers the scoped
+`YdbEncryptionManager`, DI tokens and lifecycle. Provider contracts, modes and
+key storage are described in the
+[core guide](../ydb-orm/README_EN.md#envelope-encryption-mek--tek--eek); local
+providers live in
+[`@ycforge/orm-security-providers`](../orm-security-providers/README_EN.md).
+
+```ts
+import { Module } from '@nestjs/common';
+import { createLocalEnvelopeStack } from '@ycforge/orm-security-providers';
+import type { YdbEncryptionOptions } from '@ycforge/ydb-orm';
+import { YdbCoreModule, YdbOrmModule } from '@ycforge/ydb-orm-nestjs';
+
+// 32 bytes each; in a real application load them from a secret store.
+const stack = createLocalEnvelopeStack({
+  masterKey,
+  hmacKey,
+  providerPrefix: 'acme.local',
+});
+
+const encryption: YdbEncryptionOptions = {
+  mode: 'per-tenant',
+  master: { readProviders: [stack.master], writeProvider: stack.master },
+  data: { readProviders: [stack.data], writeProvider: stack.data },
+  blindIndex: {
+    readProviders: [stack.blindIndex],
+    writeProvider: stack.blindIndex,
+  },
+};
+
+@Module({
+  imports: [
+    YdbCoreModule.forRootAsync({
+      useFactory: () => ({
+        endpoint: process.env.YDB_ENDPOINT!,
+        auth,
+        sync: true, // dev only
+        encryption,
+      }),
+    }),
+    YdbOrmModule.forFeature([Organization, Order]),
+  ],
+})
+export class AppModule {}
+```
+
+Validation happens in two phases:
+
+- **Before the driver is created** the connection options are validated: `mode`
+  presence, Legacy-provider coexistence (`encryptionProvider` vs
+  `encryption.legacy`), `readFallback` without a provider, and registry
+  construction (stable IDs, `keyFormatId`, write ∈ read).
+- **During `YdbOrmModule.forFeature([...])`** each entity's effective
+  configuration is resolved: mode, exactly one tenant binding and the
+  provider-ID subset. This runs after the driver exists but before the
+  repository becomes usable; a failure rolls back the entity binding and
+  triggers cleanup (runtime → driver).
+- **Physical name collisions within one configuration** are checked by the
+  expected-schema builder — during `sync`, `encryption:init`,
+  `migration:generate` and `schema:verify`. A `keysTable` collision between two
+  keyspaces fails with `ENCRYPTION_MODE_INVALID` naming both owners, while a
+  job/audit table matching an entity table names only the table. The check is
+  **not cross-configuration**: two named configurations sharing the default
+  `ydb_encryption_jobs`/`ydb_encryption_audit` are not rejected by the builder,
+  and `ensureTable` silently accepts the existing table — so configure distinct
+  names (see “Multiple configurations”).
+
+### Injecting the manager
+
+The manager type comes from the core; the decorator comes from the Nest package:
+
+```ts
+import { Injectable } from '@nestjs/common';
+import type { YdbEncryptionManager } from '@ycforge/ydb-orm';
+import { InjectEncryptionManager } from '@ycforge/ydb-orm-nestjs';
+
+@Injectable()
+export class EncryptionAdminService {
+  constructor(
+    @InjectEncryptionManager()
+    private readonly manager: YdbEncryptionManager | undefined,
+  ) {}
+
+  async report() {
+    if (!this.manager) return { mode: 'legacy' as const };
+    await this.manager.init({ dryRun: true });
+    return this.manager.status();
+  }
+}
+```
+
+- A Legacy configuration (no `encryption` or `mode: 'legacy'`) resolves the
+  token to `undefined`: there is no key hierarchy, and bootstrap does not fail.
+- The manager is also available through `getEncryptionManagerToken(name)`; the
+  core additionally exposes `getEncryptionManager(scope)`.
+- `init()`, `status()` and `verify()` are idempotent; `status`/`verify` only
+  read the database.
+
+### Rotation and strategies
+
+`rotateTek`, `rewrapMek`, `rotateEek` and `moveTenant` only register a job and
+return a `YdbEncryptionJobHandle`; execution starts with `handle.run()`. Row
+rewriting is performed by the stock `YdbEncryptionRotationStrategies` shipped
+with the release and used by the manager (and CLI) by default.
+
+`YDB_ENCRYPTION_STRATEGIES` (or `getEncryptionStrategiesToken(name)`) is the
+replacement point for a custom implementation, for example a wrapper over a
+corporate job runner:
+
+```ts
+import { Module } from '@nestjs/common';
+import type { YdbEncryptionRotationStrategies } from '@ycforge/ydb-orm';
+import { getEncryptionStrategiesToken } from '@ycforge/ydb-orm-nestjs';
+
+@Module({
+  providers: [
+    {
+      provide: getEncryptionStrategiesToken(),
+      useValue: strategies satisfies YdbEncryptionRotationStrategies,
+    },
+  ],
+  exports: [getEncryptionStrategiesToken()],
+})
+export class EncryptionStrategiesModule {}
+```
+
+Import the module in `YdbCoreModule.forRootAsync({ imports: [...] })` only when
+you actually need a custom implementation. `YDB_ENCRYPTION_STRATEGIES` is a thin
+DI slot; it does not re-export the core cryptographic API.
+
+### Multiple configurations
+
+Named configurations isolate **runtime state**: their own provider instances,
+registry, key cache, ORM scope and manager. Physical table names are **shared by
+default** — `ydb_encryption_jobs`, `ydb_encryption_audit` and
+`${tenantName}_tenant_keys` — so two configurations in one database must set
+different `jobs.tableName`, `audit.tableName` and `keysTable` (or use different
+tenant names). Otherwise they read and lock the same key/job rows even though
+their registries and caches are independent.
+
+```ts
+YdbCoreModule.forRootAsync({ useFactory: () => defaultOptions });
+YdbCoreModule.forRootAsync({
+  name: 'reporting',
+  useFactory: () => reportingOptions,
+});
+
+@Injectable()
+class ReportingAdmin {
+  constructor(
+    @InjectEncryptionManager('reporting')
+    readonly manager: YdbEncryptionManager,
+  ) {}
+}
+```
+
+```ts
+YdbCoreModule.forRootAsync({
+  name: 'reporting',
+  useFactory: () => ({
+    ...reportingOptions,
+    encryption: {
+      ...reportingEncryption,
+      jobs: { tableName: 'reporting_encryption_jobs' },
+      audit: { tableName: 'reporting_encryption_audit' },
+    },
+  }),
+});
+```
+
+Keyspace tables are declared on the tenant descriptor
+(`@YdbTenantEntity({ keysTable })` or
+`@YdbExtendedTenant(name, { keysTable })`).
+
+An entity belongs to exactly one active configuration; registering it in a
+second one fails bootstrap. The manager is bound to its `YdbOrmScope`: after the
+scope is reconfigured, an old instance becomes stale and fails instead of using
+a foreign executor.
+
+### Lifecycle
+
+On shutdown (and on a bootstrap failure after the driver was created) cleanup
+runs in this order: `encryptionRuntime.dispose()` (key-cache zeroization,
+registry/config cache clearing) → topics close → owned driver close → ORM scope
+release → configuration name claim release. No job scheduler is started: a job
+runs only through an explicit `run()`.
+
 ## Health checks (Terminus)
 
 `YdbHealthIndicator` executes `SELECT 1;` through the configuration's
@@ -179,7 +368,10 @@ non-positive `timeout`, empty `connection`).
   `YDB_SCHEMA_SYNC`, `YDB_CORE_SCOPE`, `YDB_CORE_LIFECYCLE`, `YDB_ORM_SCOPE`,
   `YDB_CONNECTION_NAME`, `DEFAULT_CONNECTION_NAME`
 - Token helpers: `getScopedToken`, `getTransactionManagerToken`,
-  `getTopicsToken`, `getCoreCleanupToken`, `getHealthIndicatorToken`
+  `getTopicsToken`, `getCoreCleanupToken`, `getHealthIndicatorToken`,
+  `getEncryptionManagerToken`, `getEncryptionStrategiesToken`
+- Envelope encryption: `YDB_ENCRYPTION_MANAGER`, `YDB_ENCRYPTION_STRATEGIES`,
+  `InjectEncryptionManager`
 - Health checks: `YdbHealthIndicator`, `DEFAULT_YDB_HEALTH_TIMEOUT_MS`
 - Types: `YdbOptionsFactory`, `YdbModuleAsyncOptions`, `YdbPingCheckSettings`,
   `YdbHealthIndicatorOptions`, `YdbHealthIndicatorResult`,
@@ -206,6 +398,7 @@ Synchronous `require()` of the ESM package is not supported.
 - [`examples/03-encryption`](examples/03-encryption)
 - [`examples/04-schema-sync`](examples/04-schema-sync)
 - [`examples/05-health`](examples/05-health)
+- [`examples/06-envelope-encryption`](examples/06-envelope-encryption)
 - [`examples/serverless-nest`](examples/serverless-nest)
 
 ## Migrating from 1.x

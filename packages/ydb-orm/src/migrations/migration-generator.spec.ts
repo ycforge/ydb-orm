@@ -678,3 +678,31 @@ describe('renderMigrationFile', () => {
     }
   });
 });
+
+describe('encryption schema migration generation (contract M.2)', () => {
+  const expected: ExpectedTableSchema = {
+    tableName: 'entity_with_envelope',
+    columns: { id: 'Uuid', _ydb_enc_scheme: 'Utf8', _ydb_envelope: 'Bytes' },
+    primaryKey: ['id'],
+    indexes: [],
+    optionalColumns: ['_ydb_enc_scheme', '_ydb_envelope'],
+  };
+
+  it('adds envelope columns as optional and keeps reserved names out of rename hints', () => {
+    const plan = planMigration(
+      [expected],
+      [
+        {
+          columns: new Map([['id', Type_PrimitiveTypeId.UUID]]),
+          primaryKey: ['id'],
+          indexes: [],
+        },
+      ],
+    );
+    const up = plan.up.join('\n');
+    expect(up).toContain('ADD COLUMN `_ydb_enc_scheme` Utf8?');
+    expect(up).toContain('ADD COLUMN `_ydb_envelope` Bytes?');
+    expect(plan.suggestions ?? []).toEqual([]);
+    expect(plan.warnings.some((w) => w.includes('renamed'))).toBe(false);
+  });
+});

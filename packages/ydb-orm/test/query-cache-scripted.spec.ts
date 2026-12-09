@@ -37,6 +37,15 @@ class CacheSecret extends YdbBaseEntity {
   declare secret: string;
 }
 
+@YdbEntity('cache_plain_secrets')
+class CachePlainSecret extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  declare uuid: Uuid;
+
+  @YdbEncrypted({ blindIndex: false })
+  declare secret: string;
+}
+
 /** Counts set() calls: proves a disabled policy never writes to the provider. */
 class CountingQueryCache extends InMemoryQueryCache {
   sets = 0;
@@ -130,6 +139,42 @@ describe('simple query cache (scripted)', () => {
     });
     db.assertComplete();
     expect(cache.stats().hits).toBe(0);
+  });
+
+  it('non-lazy fields: miss stores ciphertext, hit decrypts without a query', async () => {
+    const db = createScriptedExecutor();
+    const cache = new InMemoryQueryCache();
+    configureEntities([CachePlainSecret], {
+      executor: db.executor,
+      encryptionProvider: memoryProvider,
+      cache: { provider: cache },
+    });
+    const id = '45454545-4545-4545-4545-454545454545';
+    const ciphertext = new TextEncoder().encode('enc:plain-miss');
+    db.expect('SELECT').returnsRows({ uuid: id, secret: ciphertext });
+    const first = await CachePlainSecret.find(
+      { uuid: id },
+      { cache: { ttlMs: 60_000 } },
+    );
+    expect(first?.secret).toBe('plain-miss');
+    const entries = (
+      cache as unknown as { entries: Map<string, { value: unknown }> }
+    ).entries;
+    let cachedRaw: Record<string, unknown> | undefined;
+    for (const { value } of entries.values()) {
+      cachedRaw = (value as Record<string, unknown>[])[0];
+    }
+    expect(cachedRaw?.secret).toBeInstanceOf(Uint8Array);
+    expect(Object.values(cachedRaw ?? {})).not.toContain('plain-miss');
+
+    // Hit: the decrypt provider receives the cached bytes; zero SQL steps left.
+    const second = await CachePlainSecret.find(
+      { uuid: id },
+      { cache: { ttlMs: 60_000 } },
+    );
+    expect(second?.secret).toBe('plain-miss');
+    db.assertComplete();
+    expect(cache.stats().hits).toBe(1);
   });
 
   it('caches ciphertext, never plaintext', async () => {

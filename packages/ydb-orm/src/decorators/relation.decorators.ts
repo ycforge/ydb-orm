@@ -28,6 +28,11 @@ export interface RelationMetadata {
   primary?: boolean;
   /** One-to-many: selector of the child many-to-one (single and composite). */
   inverse?: (target: any) => any;
+  /**
+   * Internal marker: the relation was declared by `@YdbTenant` and owns the
+   * cryptographic tenant binding. At most one such relation per entity.
+   */
+  tenantBinding?: true;
 }
 
 /** Options of the implicit (relation-owned shadow FK) many-to-one form. */
@@ -236,14 +241,36 @@ function invalidSelectorMessage(what: string, where: string): string {
  * inherited array and its metadata objects are never mutated. Re-declaring a
  * relation on the same property in a subclass replaces the inherited entry in
  * place (last declaration wins), so an override never produces two FK sets.
+ *
+ * A second declaration on the same property is rejected when either the
+ * existing or the incoming relation carries the `@YdbTenant` binding marker
+ * (both decorator orders — ENTITY_TENANT_BINDING_CONFLICT): two relation rule
+ * sets on one property could silently produce two tenant bindings.
+ *
+ * Exported for the `@YdbTenant` decorator (`src/encryption/metadata`): tenant
+ * binding semantics are owned by the relation layer, not duplicated there.
  */
-function defineRelation(prototype: object, metadata: RelationMetadata): void {
+export function defineRelation(
+  prototype: object,
+  metadata: RelationMetadata,
+): void {
   const constructor = (prototype as any).constructor;
   const inherited: RelationMetadata[] =
     Reflect.getMetadata(YDB_RELATIONS_KEY, constructor) || [];
   const index = inherited.findIndex(
     (r) => r.propertyKey === metadata.propertyKey,
   );
+  if (index >= 0) {
+    const existing = inherited[index];
+    if (existing.tenantBinding === true || metadata.tenantBinding === true) {
+      throw new YdbRelationError(
+        'RELATION_TENANT_BINDING_CONFLICT',
+        `relation "${metadata.propertyKey}" on ${constructor.name} is declared more than once, ` +
+          `and one of the declarations is a @YdbTenant binding; ` +
+          `a tenant binding owns the property relation exclusively`,
+      );
+    }
+  }
   const relations =
     index >= 0
       ? inherited.map((r, i) => (i === index ? metadata : r))

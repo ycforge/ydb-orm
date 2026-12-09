@@ -19,8 +19,11 @@ examples/
 ├── 11-advanced/       продвинутые декораторы: enum, json, TTL, индексы, таймстампы, хуки
 ├── 12-topics/         топики YDB: writer/reader, общие транзакции таблиц и сообщений
 ├── 13-cache/          кеширование запросов: InMemoryQueryCache, MISS→HIT, инвалидация
-└── 14-relation-shadow-fk/ связи без скалярного FK: shadow-колонки, составной PK,
-                          частичные объекты, связанные фильтры
+├── 14-relation-shadow-fk/ связи без скалярного FK: shadow-колонки, составной PK,
+│                          частичные объекты, связанные фильтры
+└── 15-envelope-encryption/ envelope-шифрование MEK → TEK → EEK: режимы full /
+                          per-tenant / per-entity / legacy, tenant-binding,
+                          blind index, lazy, перенос tenant-а и CLI-заметки
 ```
 
 Общие сущности и провайдеры лежат в `shared/`, каждый пример импортирует
@@ -63,7 +66,8 @@ node dist-examples/examples/01-users/main.js
 
 - `YDB_ENDPOINT` — endpoint YDB (`grpc://localhost:2136/local` по умолчанию).
 - `YDB_ORM_ENC_KEY` / `YDB_ORM_BI_KEY` — ключи шифрования (base64, по 32 байта),
-  обязательны только для примера `06-encryption`.
+  обязательны для примеров `06-encryption` и `15-envelope-encryption`
+  (в 15 они используются и как MEK/HMAC локального стека, и как Legacy-ключи).
 
 ## Топики
 

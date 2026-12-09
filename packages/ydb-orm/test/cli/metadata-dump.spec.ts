@@ -372,6 +372,7 @@ describe('metadata:dump (#37)', () => {
       eagerLoad: [],
       cache: null,
       relations: [],
+      encryption: null,
     });
   });
 
@@ -482,6 +483,7 @@ describe('metadata:dump (#37)', () => {
           blindIndexColumn: 'card_number_bi',
           lazy: false,
           aadOverride: null,
+          domain: 'legacy',
         },
         {
           property: 'note',
@@ -489,6 +491,7 @@ describe('metadata:dump (#37)', () => {
           blindIndexColumn: null,
           lazy: true,
           aadOverride: null,
+          domain: 'legacy',
         },
         {
           property: 'pan',
@@ -496,6 +499,7 @@ describe('metadata:dump (#37)', () => {
           blindIndexColumn: 'pan_bi',
           lazy: true,
           aadOverride: 'billing:card_v2',
+          domain: 'legacy',
         },
       ]);
       expect(dumped.aadFields).toEqual(['uuid']);
@@ -522,6 +526,7 @@ describe('metadata:dump (#37)', () => {
           'aadOverride',
           'blindIndex',
           'blindIndexColumn',
+          'domain',
           'lazy',
           'property',
         ]);
@@ -839,6 +844,7 @@ describe('metadata:dump (#37)', () => {
     expect(Object.keys(buildMetadataDump(entities))).toEqual([
       'format',
       'version',
+      'tenantDescriptors',
       'entities',
       'joinTables',
     ]);
