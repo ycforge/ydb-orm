@@ -59,7 +59,7 @@ jobs:
       # npm trusted publishing (OIDC): no NPM_TOKEN. npm >= 11.5.1 exchanges
       # the GitHub `id-token` for a short-lived registry token during publish.
       - name: Install OIDC-capable npm
-        run: npm install -g npm@latest
+        run: npm install -g npm@11
 
       - name: Prepare publish manifests
         run: node scripts/prepare-npm-publish.mjs
