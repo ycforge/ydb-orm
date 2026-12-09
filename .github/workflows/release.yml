@@ -56,16 +56,13 @@ jobs:
       - run: yarn check:versions
       - run: yarn verify:packs
 
-      - name: Verify npm credentials
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          if [ -z "$NODE_AUTH_TOKEN" ]; then
-            echo "::error::NPM_TOKEN is not available to this repository. Grant the organization secret to ycforge/ydb-orm (or add a repository/'release' environment secret) before releasing."
-            exit 1
-          fi
-          npm config set //registry.npmjs.org/:_authToken "$NODE_AUTH_TOKEN"
-          npm whoami
+      # npm trusted publishing (OIDC): no NPM_TOKEN. npm >= 11.5.1 exchanges
+      # the GitHub `id-token` for a short-lived registry token during publish.
+      - name: Install OIDC-capable npm
+        run: npm install -g npm@latest
+
+      - name: Prepare publish manifests
+        run: node scripts/prepare-npm-publish.mjs
 
       - name: Determine npm tag
         id: npm-tag
@@ -84,21 +81,33 @@ jobs:
 
       - name: Publish core
         working-directory: packages/ydb-orm
-        run: yarn npm publish --tag "${{ steps.npm-tag.outputs.tag }}" --access public --provenance --tolerate-republish
-        env:
-          YARN_NPM_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          if npm view "@ycforge/ydb-orm@$version" version >/dev/null 2>&1; then
+            echo "@ycforge/ydb-orm@$version is already published; skipping."
+            exit 0
+          fi
+          npm publish --tag "${{ steps.npm-tag.outputs.tag }}" --access public --provenance
 
       - name: Publish security providers
         working-directory: packages/orm-security-providers
-        run: yarn npm publish --tag "${{ steps.npm-tag.outputs.tag }}" --access public --provenance --tolerate-republish
-        env:
-          YARN_NPM_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          if npm view "@ycforge/orm-security-providers@$version" version >/dev/null 2>&1; then
+            echo "@ycforge/orm-security-providers@$version is already published; skipping."
+            exit 0
+          fi
+          npm publish --tag "${{ steps.npm-tag.outputs.tag }}" --access public --provenance
 
       - name: Publish Nest integration
         working-directory: packages/ydb-orm-nestjs
-        run: yarn npm publish --tag "${{ steps.npm-tag.outputs.tag }}" --access public --provenance --tolerate-republish
-        env:
-          YARN_NPM_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          if npm view "@ycforge/ydb-orm-nestjs@$version" version >/dev/null 2>&1; then
+            echo "@ycforge/ydb-orm-nestjs@$version is already published; skipping."
+            exit 0
+          fi
+          npm publish --tag "${{ steps.npm-tag.outputs.tag }}" --access public --provenance
 
       - name: Create GitHub Release (idempotent on rerun)
         run: |
