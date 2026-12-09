@@ -21,9 +21,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Semver prerelease, e.g. 2.0.0-rc.1'
+        description: 'Semver prerelease, e.g. 2.0.0-rc.2'
         required: true
-        default: '2.0.0-rc.1'
+        default: '2.0.0-rc.2'
       ref:
         description: 'Git ref to release'
         required: true
@@ -75,7 +75,16 @@ jobs:
             if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
               version="${{ inputs.version }}"
             else
-              version="2.0.0-rc.1"
+              # The label trigger has no inputs: derive the next candidate from
+              # the existing v<base>-rc.N tags so the label can be reused.
+              base="$(node -p "require('./packages/ydb-orm/package.json').version")"
+              if [[ ! "$base" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                echo "::error::Base version $base is not a stable semver; use workflow_dispatch with an explicit version"
+                exit 1
+              fi
+              last="$(git tag -l "v${base}-rc.*" | sed -E 's/.*-rc\.([0-9]+)$/\1/' | sort -n | tail -1)"
+              version="${base}-rc.$(( ${last:-0} + 1 ))"
+              echo "Derived release candidate version: $version"
             fi
             tag="v$version"
             mode="candidate"
