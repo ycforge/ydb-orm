@@ -755,7 +755,7 @@ describe('configureEntities: envelope encryption wiring', () => {
         scope,
         encryption: { master: undefined, data: undefined } as never,
       }),
-    ).toThrow(/ENCRYPTION_MODE_INVALID[\s\S]*"mode" is required/);
+    ).toThrow(/ENCRYPTION_MODE_INVALID[\s\S]*"encryption.mode" is required/);
     expect(getEntityOrmScope(SwPlain)).toBeUndefined();
     expect(getAttachedEncryptionRuntime(scope)).toBeUndefined();
   });

@@ -348,7 +348,7 @@ describe('resolveEffectiveEncryptionConfig — mode matrix', () => {
 
   it('rejects an unknown effective mode', () => {
     expect(() => resolve(ConfigBadMode, fullConnection())).toThrow(
-      /ENCRYPTION_MODE_INVALID[\s\S]*unknown encryption mode/,
+      /ENCRYPTION_MODE_INVALID[\s\S]*@YdbEncryption\(\{ mode \}\) on GeneratedOrder must be one of: legacy, full, per-tenant, per-entity/,
     );
   });
 });

@@ -15,11 +15,7 @@ import {
   runMigrationVerification,
   requireEntityMeta,
 } from './migration-verify.js';
-import {
-  exitCodeOf,
-  DEFAULT_EXIT_CODE,
-  EXIT_COMMAND_ERROR,
-} from './exit-codes.js';
+import { formatError, parseArgs, CliArgs } from './args.js';
 import { connectCli, loadCliConfig } from './config.js';
 import { createMigrationFile } from './generators.js';
 import { runEntityCreateCommand } from './entity-wizard.js';
@@ -27,7 +23,20 @@ import { renderCompletionScript } from './completion.js';
 import { renderSchemaDiff } from './diff.js';
 import { buildMetadataDump } from './metadata-dump.js';
 import { buildEntityDiagram, writeDiagramFile } from './entity-diagram.js';
-import { CliArgsError, formatError, parseArgs, CliArgs } from './args.js';
+import type { YdbBaseEntity } from '../entity/base-entity.js';
+import {
+  isEncryptionCommand,
+  renderEncryptionCommandHelp,
+  renderEncryptionHelp,
+} from './command-catalog.js';
+import { runEncryptionCommand } from './encryption-commands.js';
+import { consoleEncryptionIo } from './encryption-output.js';
+import { cliFailure } from './failure.js';
+import { configureEntities } from '../core/standalone.js';
+import { getDefaultOrmScope } from '../core/orm-scope.js';
+import { getEncryptionManager } from '../encryption/runtime/ydb-encryption-manager.js';
+import { getAttachedEncryptionRuntime } from '../encryption/runtime/encryption-runtime.js';
+import { DEFAULT_ENCRYPTION_JOB_TABLE } from '../encryption/config/ydb-encryption-options.js';
 
 /** Encryption schema options from a CLI config, when `encryption` is present. */
 function encryptionSchemaOptions(
@@ -96,14 +105,9 @@ Exit-коды migration:check / migration:status / migration:show (#152):
 
 Остальные команды: 0 — успех/help, 1 — ошибка.
 Неизвестные флаги и пустые значения опций считаются ошибкой (#103).
-`;
 
-/** Readiness-check commands: any of their failures is exit 5 (#152). */
-const MIGRATION_VERIFY_COMMANDS = new Set([
-  'migration:check',
-  'migration:show',
-  'migration:status',
-]);
+${renderEncryptionHelp()}
+`;
 
 async function main(): Promise<void> {
   let args: CliArgs = {};
@@ -111,39 +115,29 @@ async function main(): Promise<void> {
     args = parseArgs(process.argv.slice(2));
     await runCommand(args);
   } catch (error) {
-    // The exit code may carry a source marker (#152): for the verification
-    // commands any execution failure (config, connection, unexpected crash)
-    // is the dedicated code 5; the other commands keep the old 1.
-    const code = exitCodeOf(error);
-    process.exitCode =
-      code === DEFAULT_EXIT_CODE &&
-      args.command !== undefined &&
-      MIGRATION_VERIFY_COMMANDS.has(args.command)
-        ? EXIT_COMMAND_ERROR
-        : code;
-    const verbose = args.verbose === true;
-    console.error(
-      formatError(error, {
-        verbose,
-        // Useful environment diagnostics when verbose (#103).
-        context: [
-          `cwd: ${process.cwd()}`,
-          `argv: ${JSON.stringify(process.argv.slice(2))}`,
-          `node: ${process.version}`,
-        ],
-      }),
-    );
-    if (!verbose && !(error instanceof CliArgsError)) {
-      console.error('\nRun with --verbose for the full stack trace.');
-    }
+    const failure = cliFailure(args, error);
+    process.exitCode = failure.exitCode;
+    console.error(failure.diagnostic);
+    if (failure.hint !== undefined) console.error(failure.hint);
   }
 }
 
 async function runCommand(args: CliArgs): Promise<void> {
   const command = args.command;
 
-  if (!command || args.help) {
+  if (!command) {
     console.log(HELP);
+    return;
+  }
+
+  if (args.help) {
+    // Per-command encryption help comes from the same catalog as completion
+    // (contract L.6); legacy commands keep the global help.
+    console.log(
+      isEncryptionCommand(command)
+        ? renderEncryptionCommandHelp(command)
+        : HELP,
+    );
     return;
   }
 
@@ -182,6 +176,11 @@ async function runCommand(args: CliArgs): Promise<void> {
     const dir = args.dir ?? './migrations';
     const created = createMigrationFile(dir, args.positional as string);
     console.log(`Migration created: ${created.filePath}`);
+    return;
+  }
+
+  if (isEncryptionCommand(command)) {
+    await runEncryptionCli(args, command);
     return;
   }
 
@@ -397,6 +396,54 @@ async function runCommand(args: CliArgs): Promise<void> {
 function requireName(command: string, name?: string): void {
   if (!name) {
     throw new Error(`${command} requires a name argument`);
+  }
+}
+
+/**
+ * Encryption command dispatch (spec §20, contract L.1): the config supplies the
+ * entity set and the envelope configuration; the manager is the scope-owned
+ * instance created by `configureEntities`. Read-only commands never issue
+ * DML/DDL — that guarantee lives in the manager methods the handlers call.
+ */
+async function runEncryptionCli(args: CliArgs, command: string): Promise<void> {
+  const config = await loadCliConfig(args.config);
+  const encryption = config.encryption;
+  if (encryption === undefined || encryption.mode === undefined) {
+    throw new Error(
+      `${command} requires an "encryption" configuration with an envelope mode ` +
+        '(full, per-tenant or per-entity) in ydb-orm.config.ts.',
+    );
+  }
+  if (encryption.mode === 'legacy') {
+    throw new Error(
+      `${command} requires an envelope mode (full, per-tenant or per-entity); ` +
+        'the configured mode is "legacy" and has no key hierarchy to manage.',
+    );
+  }
+
+  const entities = (config.entities ??
+    []) as unknown as (typeof YdbBaseEntity)[];
+  const { driver, executor, close } = await connectCli(config);
+  try {
+    const syncer = new YdbSchemaSyncer(driver, executor);
+    configureEntities(entities, {
+      executor,
+      encryption,
+      encryptionSchemaInspector: syncer,
+    });
+    const manager = getEncryptionManager();
+    const runtime = getAttachedEncryptionRuntime(getDefaultOrmScope());
+    process.exitCode = await runEncryptionCommand(args, {
+      manager,
+      io: consoleEncryptionIo,
+      runtime,
+      executor,
+      entities,
+      jobTableName:
+        config.encryption?.jobs?.tableName ?? DEFAULT_ENCRYPTION_JOB_TABLE,
+    });
+  } finally {
+    close();
   }
 }
 

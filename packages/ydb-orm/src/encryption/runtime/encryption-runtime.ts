@@ -79,16 +79,6 @@ const VALID_MODES: readonly YdbEncryptionMode[] = [
   'per-entity',
 ];
 
-function describeValue(value: unknown): string {
-  if (typeof value === 'string') return value;
-  if (value === undefined) return 'undefined';
-  try {
-    return JSON.stringify(value) ?? typeof value;
-  } catch {
-    return typeof value;
-  }
-}
-
 function modeInvalid(detail: string, context?: Record<string, string>): never {
   throw new YdbEncryptionError('ENCRYPTION_MODE_INVALID', detail, context);
 }
@@ -97,13 +87,15 @@ function assertMode(options: YdbEncryptionOptions): YdbEncryptionMode {
   const mode = (options as { mode?: unknown }).mode;
   if (mode === undefined || mode === null) {
     return modeInvalid(
-      '"mode" is required when the connection "encryption" object is configured',
+      '"encryption.mode" is required when the connection "encryption" object ' +
+        'is configured',
     );
   }
   if (!VALID_MODES.includes(mode as YdbEncryptionMode)) {
+    // Never echo the supplied value: a malformed mode can be secret-shaped and
+    // bootstrap errors reach logs. Allowed modes are fixed public metadata.
     return modeInvalid(
-      `unknown encryption mode ${JSON.stringify(mode)} (expected legacy, full, per-tenant or per-entity)`,
-      { mode: describeValue(mode) },
+      `"encryption.mode" must be one of: ${VALID_MODES.join(', ')}`,
     );
   }
   return mode as YdbEncryptionMode;
@@ -318,15 +310,19 @@ export function attachEncryptionRuntime(
   }
 }
 
-/** Detaches the runtime from the scope when it is still the attached one. */
+/**
+ * Detaches the runtime from the scope when it is still the attached one and
+ * disposes it. Returns the disposal promise so shutdown hooks can await cache
+ * zeroization before closing topics/driver (NestJS does).
+ */
 export function detachEncryptionRuntime(
   scope: YdbOrmScope,
   runtime: YdbEncryptionRuntime,
-): void {
+): Promise<void> {
   if (attachedRuntimes.get(scope) === runtime) {
     attachedRuntimes.delete(scope);
   }
-  void runtime.dispose().catch(() => undefined);
+  return runtime.dispose().catch(() => undefined);
 }
 
 /**

@@ -8,19 +8,28 @@ import {
   configureTransactionContext,
   YdbSchemaSyncer,
   getRegisteredYdbEntities,
+  getReferencedTenantDescriptors,
   createOrmScope,
   getDefaultOrmScope,
   releaseOrmScope,
 } from '@ycforge/ydb-orm';
 import type {
   CredentialsProvider,
+  YdbBaseEntity,
   YdbBlindIndexProvider,
   YdbEncryptionProvider,
+  YdbEncryptionSchemaOptions,
   YdbExecutor,
   YdbModuleOptions,
   YdbValidationProvider,
 } from '@ycforge/ydb-orm';
-import { createEntityScope } from '@ycforge/ydb-orm/internal';
+import {
+  createEntityScope,
+  detachEncryptionManager,
+  detachEncryptionRuntime,
+  getAttachedEncryptionRuntime,
+  type YdbEncryptionRuntime,
+} from '@ycforge/ydb-orm/internal';
 import {
   DynamicModule,
   Global,
@@ -61,6 +70,15 @@ import {
   releaseCoreModuleInit,
   CoreModuleState,
 } from './core-module-registry.js';
+import { clearEncryptionEntityList } from './encryption/encryption-entities.js';
+import {
+  createEncryptionManagerProvider,
+  createEncryptionRuntimeProvider,
+} from './encryption/encryption-manager.provider.js';
+import {
+  getEncryptionManagerToken,
+  getEncryptionRuntimeToken,
+} from './encryption/encryption.tokens.js';
 
 /**
  * Closes the driver created by a module instance at most once (#232). The
@@ -95,27 +113,105 @@ async function closeOwnedDriver(
 }
 
 /**
- * Releases everything a module instance owns: the connection-name claim, the
- * ORM entity scope, topic resources and the owned driver. Every step is
- * idempotent, so both the shutdown hook and post-driver provider failure
- * paths can call it safely (#232).
+ * Releases everything a module instance owns in a deliberate order
+ * (contract K.2): the scoped manager and runtime registrations are detached
+ * first (so `getEncryptionManager(scope)` rejects and a re-bootstrap cannot
+ * reuse a disposed runtime), then the key-cache/config caches are zeroized,
+ * then topics close, then the owned driver, and only after that the entity
+ * scope and the connection-name claim.
+ *
+ * Every step is idempotent and independent: one failing step never skips the
+ * next one — the first failure is rethrown after the cleanup. Options that
+ * were passed from outside (driver overrides, externally created topics) are
+ * not closed. Both the shutdown hook and the provider-failure paths call it,
+ * so a failed bootstrap leaves nothing behind (#232).
  */
-async function disposeCoreModule(
+async function runDisposeCoreModule(
   state: CoreModuleState,
-  topics: YdbTopics | undefined,
+  resources: {
+    topics?: YdbTopics;
+    encryptionRuntime?: YdbEncryptionRuntime;
+  },
   opts: { ignoreCloseErrors?: boolean } = {},
 ): Promise<void> {
-  releaseCoreModuleInit(state);
-  // The configuration's entities are released: after shutdown they can be
-  // claimed by another configuration (#199).
-  releaseOrmScope(state.ormScope);
+  let failure: Error | undefined;
+  const record = (error: unknown): void => {
+    if (failure === undefined && !opts.ignoreCloseErrors) {
+      failure = error instanceof Error ? error : new Error(String(error));
+    }
+  };
+
+  // 1. Detach and dispose only the registrations owned by THIS state: when the
+  //    scope already carries a replacement runtime (default-scope restart), a
+  //    late cleanup must neither detach its manager nor dispose its runtime.
+  const ownedRuntime = resources.encryptionRuntime ?? state.encryptionRuntime;
+  const attachedRuntime = getAttachedEncryptionRuntime(state.ormScope);
+  if (ownedRuntime) {
+    state.encryptionRuntime = undefined;
+    try {
+      if (attachedRuntime === ownedRuntime) {
+        detachEncryptionManager(state.ormScope);
+        await detachEncryptionRuntime(state.ormScope, ownedRuntime);
+      } else {
+        await ownedRuntime.dispose();
+      }
+    } catch (error) {
+      record(error);
+    }
+  }
+  clearEncryptionEntityList(state.ormScope);
+
+  // 2. Topic resources (writers/readers) before the driver they use.
+  const topics = resources.topics ?? state.topics;
   try {
     await topics?.close();
   } catch (error) {
-    if (!opts.ignoreCloseErrors) throw error;
-  } finally {
-    await closeOwnedDriver(state, opts);
+    record(error);
   }
+
+  // 3. Owned driver (never one supplied from outside).
+  try {
+    await closeOwnedDriver(state, opts);
+  } catch (error) {
+    record(error);
+  }
+
+  // 4. Release the configuration's entities; a later bootstrap in this
+  //    process may claim them again (#199).
+  releaseOrmScope(state.ormScope);
+
+  // 5. Free the connection name last: the configuration is fully torn down.
+  releaseCoreModuleInit(state);
+
+  if (failure !== undefined) throw failure;
+}
+
+/**
+ * Idempotent, memoized cleanup of one module instance (contract K.2): the
+ * scoped manager and runtime registrations are detached first (so
+ * `getEncryptionManager(scope)` rejects and a re-bootstrap cannot reuse a
+ * disposed runtime), then the key-cache/config caches are zeroized, then
+ * topics close, then the owned driver, and only after that the entity scope and
+ * the connection-name claim.
+ *
+ * Every entry point — the shutdown hook, provider failure paths and the
+ * exported cleanup callback — joins the SAME promise. A retained callback from
+ * an old bootstrap therefore cannot detach a replacement configuration's
+ * manager or clear its entity registrations, and concurrent failures never run
+ * the teardown twice.
+ */
+function disposeCoreModule(
+  state: CoreModuleState,
+  resources: {
+    topics?: YdbTopics;
+    encryptionRuntime?: YdbEncryptionRuntime;
+  },
+  opts: { ignoreCloseErrors?: boolean } = {},
+): Promise<void> {
+  if (state.disposePromise === undefined) {
+    state.disposePromise = runDisposeCoreModule(state, resources, opts);
+  }
+  return state.disposePromise;
 }
 
 /**
@@ -133,18 +229,17 @@ async function disposeCoreModule(
  * - onApplicationShutdown: unregisters the instance (see
  *   core-module-registry) and closes the driver created by the module
  *   itself. A driver passed from outside (overrideProvider/useValue) is
- *   not closed — the caller owns it. Repeated shutdown is safe
- *   (idempotent).
+ *   not closed — the caller owns it. Repeated/concurrent shutdown is safe
+ *   and every caller awaits the same memoized teardown.
  */
 class YdbCoreModuleLifecycle
   implements OnApplicationBootstrap, OnApplicationShutdown
 {
-  private disposed = false;
-
   constructor(
     private readonly state: CoreModuleState,
     private readonly schemaSyncer: YdbSchemaSyncer,
     private readonly topics: YdbTopics,
+    private readonly encryptionRuntime?: YdbEncryptionRuntime,
   ) {}
 
   async onApplicationBootstrap(): Promise<void> {
@@ -152,15 +247,17 @@ class YdbCoreModuleLifecycle
     try {
       // Sync only sees the entities of THIS application (#142): those bound
       // by this container's forFeature providers through YDB_CORE_SCOPE.
+      const entities = getRegisteredYdbEntities(this.state.entityScope);
       await this.schemaSyncer.sync(
-        getRegisteredYdbEntities(this.state.entityScope),
+        entities,
+        this.encryptionSchemaOptions(entities),
       );
     } catch (error) {
       // After a failed bootstrap the application never started: unregister the
-      // instance and close the driver right away — NestJS only calls the
-      // shutdown hooks on a successful init(), otherwise the initialization
-      // slot would stay occupied forever. The original schema error
-      // propagates up.
+      // instance, release the encryption runtime and close the driver right
+      // away — NestJS only calls the shutdown hooks on a successful init(),
+      // otherwise the initialization slot would stay occupied forever. The
+      // original schema error propagates up.
       await this.dispose({ ignoreCloseErrors: true });
       throw error;
     }
@@ -170,14 +267,41 @@ class YdbCoreModuleLifecycle
     await this.dispose();
   }
 
-  /** Idempotent: unregister + release the entity scope (#199)
-   * + close topics and the module-created driver. */
+  /**
+   * Schema options of the internal encryption tables (contract E.4). Absent
+   * for a configuration without an `encryption` object: plain legacy setups
+   * keep their previous schema-sync behavior (no internal tables).
+   */
+  private encryptionSchemaOptions(entities: unknown[]): {
+    encryption?: YdbEncryptionSchemaOptions;
+  } {
+    const runtime = this.encryptionRuntime ?? this.state.encryptionRuntime;
+    if (runtime?.options === undefined) return {};
+    return {
+      encryption: {
+        mode: runtime.options.mode,
+        tenantDescriptors: getReferencedTenantDescriptors(
+          entities as (typeof YdbBaseEntity)[],
+        ),
+        jobTableName: runtime.jobTableName,
+        auditTableName: runtime.auditTableName,
+      },
+    };
+  }
+
+  /**
+   * Idempotent: runtime dispose → topics → driver → scope → name claim.
+   * Every invocation (including a concurrent second shutdown) awaits the
+   * state's memoized cleanup promise instead of returning early.
+   */
   private async dispose(
     opts: { ignoreCloseErrors?: boolean } = {},
   ): Promise<void> {
-    if (this.disposed) return;
-    this.disposed = true;
-    await disposeCoreModule(this.state, this.topics, opts);
+    await disposeCoreModule(
+      this.state,
+      { topics: this.topics, encryptionRuntime: this.encryptionRuntime },
+      opts,
+    );
   }
 }
 
@@ -226,6 +350,8 @@ export class YdbCoreModule {
       transactionManager: getTransactionManagerToken(name),
       topics: getTopicsToken(name),
       healthIndicator: getHealthIndicatorToken(name),
+      encryptionManager: getEncryptionManagerToken(name),
+      encryptionRuntime: getEncryptionRuntimeToken(name),
       cleanup: getCoreCleanupToken(name),
     };
     const state: CoreModuleState = {
@@ -253,19 +379,31 @@ export class YdbCoreModule {
       providers: [
         {
           provide: tokens.topics,
-          useFactory: (driver: ConstructorParameters<typeof YdbTopics>[0]) =>
-            new YdbTopics(driver, { connectionName: name }),
+          useFactory: (driver: ConstructorParameters<typeof YdbTopics>[0]) => {
+            const topics = new YdbTopics(driver, { connectionName: name });
+            state.topics = topics;
+            return topics;
+          },
           inject: [tokens.driver],
         },
         {
           // Idempotent cleanup for post-driver provider failures (#232), e.g.
           // invalid entity metadata thrown by a forFeature repository factory
-          // after the driver already exists. The original error is preserved:
-          // close errors are ignored here.
+          // after the driver already exists. Disposal follows the shutdown
+          // order: encryption runtime → topics → driver → scope → name claim.
+          // The original error is preserved: close errors are ignored here.
           provide: tokens.cleanup,
-          useFactory: (topics?: YdbTopics) => () =>
-            disposeCoreModule(state, topics, { ignoreCloseErrors: true }),
-          inject: [{ token: tokens.topics, optional: true }],
+          useFactory:
+            (topics?: YdbTopics, runtime?: YdbEncryptionRuntime) => () =>
+              disposeCoreModule(
+                state,
+                { topics, encryptionRuntime: runtime },
+                { ignoreCloseErrors: true },
+              ),
+          inject: [
+            { token: tokens.topics, optional: true },
+            { token: tokens.encryptionRuntime, optional: true },
+          ],
         },
         ...asyncProviders,
 
@@ -288,22 +426,44 @@ export class YdbCoreModule {
           useValue: state.ormScope,
         },
 
+        // Scoped encryption runtime, then the manager built on top of it.
+        // State tracking covers failure paths that run before the runtime
+        // provider's value is consumed; a validation error releases the
+        // connection-name claim.
+        createEncryptionRuntimeProvider(name, {
+          onCreated: (runtime) => {
+            state.encryptionRuntime = runtime;
+          },
+          onError: () => {
+            releaseCoreModuleInit(state);
+          },
+        }),
+
         {
           // Credentials provider (#96): an explicit opts.credentialsProvider
           // is used as-is; otherwise auth (AuthManager from @ycforge/auth);
           // otherwise driverOptions.credentialsProvider.
+          //
+          // It depends on the validated encryption runtime so the runtime is
+          // already attached when credentials resolution runs: a credentials
+          // failure can then dispose it before releasing the name, and no
+          // sibling provider can attach a runtime afterwards.
           provide: tokens.credentials,
-          useFactory: (opts: YdbModuleOptions) => {
+          useFactory: async (
+            opts: YdbModuleOptions,
+            _encryptionRuntime: YdbEncryptionRuntime,
+          ) => {
             try {
               return resolveCredentialsProvider(opts);
             } catch (error) {
-              // Compilation failed after the claim — release the slot so a
-              // later bootstrap in this process is possible.
-              releaseCoreModuleInit(state);
+              // Compilation failed after the claim — run the ordered cleanup
+              // (runtime/topics/driver/scope/name) so a later bootstrap in
+              // this process is possible.
+              await disposeCoreModule(state, {}, { ignoreCloseErrors: true });
               throw error;
             }
           },
-          inject: [tokens.options],
+          inject: [tokens.options, tokens.encryptionRuntime],
         },
 
         {
@@ -311,6 +471,9 @@ export class YdbCoreModule {
           useFactory: async (
             opts: YdbModuleOptions,
             credentialsProvider: CredentialsProvider,
+            // Required so the encryption runtime validates the options before
+            // any driver work; the value itself is not needed here.
+            _encryptionRuntime: YdbEncryptionRuntime,
           ) => {
             try {
               // driverFactory is a custom creation path (tests / non-standard
@@ -323,11 +486,15 @@ export class YdbCoreModule {
               state.ownedDriver = driver;
               return driver;
             } catch (error) {
-              releaseCoreModuleInit(state);
+              await disposeCoreModule(state, {}, { ignoreCloseErrors: true });
               throw error;
             }
           },
-          inject: [tokens.options, tokens.credentials],
+          inject: [
+            tokens.options,
+            tokens.credentials,
+            tokens.encryptionRuntime,
+          ],
         },
 
         {
@@ -335,21 +502,24 @@ export class YdbCoreModule {
           useFactory: async (
             driver: ConstructorParameters<typeof YdbTopics>[0],
             opts: YdbModuleOptions,
+            topics: YdbTopics,
           ): Promise<YdbExecutor> => {
             try {
               return createExecutor(driver, opts);
             } catch (error) {
-              // Executor creation failed after the owned driver was created
-              // (#232): close that driver exactly once and release the
-              // connection-name claim, otherwise the driver stays open and a
-              // repeated bootstrap in the same process fails as a false
-              // duplicate. The original configuration error is surfaced.
-              releaseCoreModuleInit(state);
-              await closeOwnedDriver(state, { ignoreCloseErrors: true });
+              // Executor creation failed after the owned driver and topics
+              // were created (#232). Route through the ordered cleanup so the
+              // runtime is detached/disposed, topics close before the driver,
+              // and the connection name is released last.
+              await disposeCoreModule(
+                state,
+                { topics },
+                { ignoreCloseErrors: true },
+              );
               throw error;
             }
           },
-          inject: [tokens.driver, tokens.options],
+          inject: [tokens.driver, tokens.options, tokens.topics],
         },
 
         {
@@ -408,11 +578,23 @@ export class YdbCoreModule {
           inject: [tokens.driver, tokens.query],
         },
 
+        // Scoped manager (contract K.2). Created after options/executor and
+        // the schema syncer it uses as `schemaInspector`; the token is
+        // exported and therefore injectable in the application.
+        createEncryptionManagerProvider(name),
+
         {
           provide: tokens.lifecycle,
-          useFactory: (syncer: YdbSchemaSyncer, topics: YdbTopics) =>
-            new YdbCoreModuleLifecycle(state, syncer, topics),
-          inject: [tokens.schemaSync, tokens.topics],
+          useFactory: (
+            syncer: YdbSchemaSyncer,
+            topics: YdbTopics,
+            runtime?: YdbEncryptionRuntime,
+          ) => new YdbCoreModuleLifecycle(state, syncer, topics, runtime),
+          inject: [
+            tokens.schemaSync,
+            tokens.topics,
+            { token: tokens.encryptionRuntime, optional: true },
+          ],
         },
 
         {
@@ -440,6 +622,8 @@ export class YdbCoreModule {
         tokens.schemaSync,
         tokens.coreScope,
         tokens.ormScope,
+        tokens.encryptionRuntime,
+        tokens.encryptionManager,
       ],
     };
   }
@@ -465,18 +649,30 @@ export class YdbCoreModule {
       };
     };
 
+    // Validates and applies one resolved configuration. Encryption options
+    // are validated by the scoped runtime provider (contract C.1 step 2–4 /
+    // K.2) — the driver provider depends on that token, so a missing/unknown
+    // `mode`, conflicting legacy provider sources or `readFallback` without a
+    // legacy provider fail before any driver work.
+    const applyOptions = (opts: YdbModuleOptions): YdbModuleOptions => {
+      validateYdbModuleOptions(opts);
+      claimCoreModuleInit(state);
+      try {
+        state.options = opts;
+        applyTransactions(opts);
+      } catch (error) {
+        releaseCoreModuleInit(state);
+        throw error;
+      }
+      return opts;
+    };
+
     if (options.useFactory) {
       return [
         {
           provide: optionsToken,
-          useFactory: async (...args: unknown[]) => {
-            const opts = await options.useFactory!(...args);
-            validateYdbModuleOptions(opts);
-            claimCoreModuleInit(state);
-            state.options = opts;
-            applyTransactions(opts);
-            return opts;
-          },
+          useFactory: async (...args: unknown[]) =>
+            applyOptions(await options.useFactory!(...args)),
           inject: options.inject || [],
         },
       ];
@@ -495,14 +691,8 @@ export class YdbCoreModule {
     return [
       {
         provide: optionsToken,
-        useFactory: async (optionsFactory: YdbOptionsFactory) => {
-          const opts = await optionsFactory.createYdbOptions();
-          validateYdbModuleOptions(opts);
-          claimCoreModuleInit(state);
-          state.options = opts;
-          applyTransactions(opts);
-          return opts;
-        },
+        useFactory: async (optionsFactory: YdbOptionsFactory) =>
+          applyOptions(await optionsFactory.createYdbOptions()),
         inject,
       },
       ...(options.useClass

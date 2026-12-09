@@ -354,6 +354,30 @@ export interface YdbEncryptionManagerOptions {
    * automatically. The sink is closed in the run's `finally` path.
    */
   escrow?: YdbEscrowOptions;
+  /**
+   * Maximum identities one streamed `createMissingTek` job keeps for duplicate
+   * detection; exceeding it fails closed. Default
+   * `DEFAULT_STREAM_IDENTITY_BUDGET`.
+   */
+  streamIdentityBudget?: number;
+}
+
+/** Default bounded duplicate-tracking budget of one streamed TEK-create job. */
+export const DEFAULT_STREAM_IDENTITY_BUDGET = 100_000;
+
+/**
+ * Enforces the bounded duplicate-tracking budget of a streamed
+ * `createMissingTek` job. Throws before the identity that would exceed the
+ * budget is added, so a larger stream fails closed instead of growing memory
+ * without limit.
+ */
+export function assertStreamIdentityBudget(size: number, budget: number): void {
+  if (size <= budget) return;
+  throw new YdbEncryptionError(
+    'ENCRYPTION_JOB_STATE_INVALID',
+    `createMissingTek stream exceeded the ${budget}-identity ` +
+      'duplicate-tracking budget; split the tenant set into separate jobs',
+  );
 }
 
 /** Explicit manager wiring (contract K.1). */
@@ -2781,6 +2805,9 @@ export class YdbEncryptionManager {
           source: 'async',
           iterable: tenants as AsyncIterable<YdbTenantIdentityInput>,
           ...(input?.signal !== undefined ? { signal: input.signal } : {}),
+          ...(this.options.streamIdentityBudget !== undefined
+            ? { identityBudget: this.options.streamIdentityBudget }
+            : {}),
         }),
       };
     }
@@ -2983,6 +3010,8 @@ interface CreateMissingTekHandlerDeps {
   identities?: readonly YdbTenantIdentity[];
   iterable?: AsyncIterable<YdbTenantIdentityInput>;
   signal?: AbortSignal;
+  /** Bounded duplicate-tracking budget (default 100 000 identities). */
+  identityBudget?: number;
 }
 
 /**
@@ -3001,13 +3030,17 @@ class CreateMissingTekHandler implements YdbJobRunHandler {
   private readonly identities?: readonly YdbTenantIdentity[];
   private readonly iterable?: AsyncIterable<YdbTenantIdentityInput>;
   private readonly signal?: AbortSignal;
+  /** Bounded duplicate-tracking budget (streamed sources only). */
+  private readonly identityBudget: number;
   private iterator?: AsyncIterator<YdbTenantIdentityInput>;
   private iteratorDone = false;
   private iteratorCursorSatisfied = false;
   /**
    * Identities already committed (or observed before the persisted checkpoint
    * while replaying a streamed source). Duplicates can never be committed, so
-   * reattachment can always resume unambiguously.
+   * reattachment can always resume unambiguously. Bounded by
+   * `identityBudget`: a larger stream fails closed instead of growing memory
+   * without limit.
    */
   private readonly seen = new Set<string>();
   /**
@@ -3030,6 +3063,17 @@ class CreateMissingTekHandler implements YdbJobRunHandler {
     this.identities = deps.identities;
     this.iterable = deps.iterable;
     this.signal = deps.signal;
+    this.identityBudget = deps.identityBudget ?? DEFAULT_STREAM_IDENTITY_BUDGET;
+  }
+
+  /**
+   * Records one streamed identity for duplicate detection, failing closed when
+   * the bounded budget is exhausted.
+   */
+  private trackIdentity(identity: string): void {
+    if (this.seen.has(identity)) return;
+    assertStreamIdentityBudget(this.seen.size + 1, this.identityBudget);
+    this.seen.add(identity);
   }
 
   async runBatch(input: {
@@ -3071,6 +3115,15 @@ class CreateMissingTekHandler implements YdbJobRunHandler {
         );
       }
       batchIdentities.add(identity.primaryKeyValue);
+    }
+    if (this.source === 'async') {
+      // Check the whole batch BEFORE any fallible write: a post-commit check
+      // would allow an over-budget batch to commit or a final batch to finish
+      // unvalidated.
+      assertStreamIdentityBudget(
+        this.seen.size + batchIdentities.size,
+        this.identityBudget,
+      );
     }
     for (const identity of batch.identities) {
       signal?.throwIfAborted();
@@ -3152,7 +3205,7 @@ class CreateMissingTekHandler implements YdbJobRunHandler {
       }
       if (this.source === 'async') {
         for (const identity of this.pending.identities) {
-          this.seen.add(identity.primaryKeyValue);
+          this.trackIdentity(identity.primaryKeyValue);
         }
       }
       this.pending = undefined;
@@ -3277,7 +3330,7 @@ class CreateMissingTekHandler implements YdbJobRunHandler {
             );
             throw this.fatalSourceError;
           }
-          this.seen.add(identity.primaryKeyValue);
+          this.trackIdentity(identity.primaryKeyValue);
           if (identity.primaryKeyValue !== checkpoint) {
             continue;
           }
@@ -3402,7 +3455,12 @@ export interface YdbEncryptionManagerFactoryOptions {
   /** Required unless `runtime` is supplied. */
   encryption?: YdbEncryptionOptions;
   legacy?: LegacyEncryptionProviders;
-  strategies?: YdbEncryptionRotationStrategies;
+  /**
+   * Rotation/move strategies. Omitted: the built-in strategies are installed.
+   * `null` explicitly disables them so rotation methods fail closed (the NestJS
+   * integration uses this when no `YDB_ENCRYPTION_STRATEGIES` is provided).
+   */
+  strategies?: YdbEncryptionRotationStrategies | null;
   schemaInspector?: YdbEncryptionSchemaInspector;
   options?: YdbEncryptionManagerOptions;
 }
@@ -3524,6 +3582,10 @@ export function createEncryptionManager(
     });
     const jobRunner = new YdbJobRunnerImpl({ store: jobStore });
     const verifier = new YdbEnvelopeVerifier({ executor: factory.executor });
+    const strategies =
+      factory.strategies === null
+        ? undefined
+        : (factory.strategies ?? createEncryptionRotationStrategies());
     const manager = new YdbEncryptionManager({
       executor: factory.executor,
       runtime,
@@ -3535,7 +3597,7 @@ export function createEncryptionManager(
       jobRunner,
       verifier,
       audit,
-      strategies: factory.strategies ?? createEncryptionRotationStrategies(),
+      ...(strategies !== undefined ? { strategies } : {}),
       ...(factory.schemaInspector !== undefined
         ? { schemaInspector: factory.schemaInspector }
         : {}),

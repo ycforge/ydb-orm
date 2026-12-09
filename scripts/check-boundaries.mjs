@@ -195,6 +195,13 @@ if (
 ) {
   fail('Nest src/index.ts must not re-export core symbols');
 }
+if (
+  /export\s+.*\b(YdbEncryptionManager|YdbEncryptionRuntime|YdbEncryptionError|YdbEncryptionOptions|YdbTekStore|YdbKeyService|YdbMasterKeyProvider|YdbDataCryptoProvider|YdbEnvelopeBlindIndexProvider)\b/.test(
+    nestIndexSource,
+  )
+) {
+  fail('Nest src/index.ts must not re-export core encryption symbols');
+}
 
 const PROVIDER_ALLOWED_SPECIFIERS = new Set(['@ycforge/ydb-orm']);
 

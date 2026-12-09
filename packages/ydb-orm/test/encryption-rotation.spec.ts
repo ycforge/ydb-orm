@@ -848,4 +848,35 @@ describe('rotation strategy wiring', () => {
     const entityScope = getEntityOrmScope(ManagerLocalOrg);
     if (entityScope) releaseEntitiesFromScope(entityScope, [ManagerLocalOrg]);
   });
+
+  it('lets a caller disable the built-in strategies explicitly', async () => {
+    const db = createScriptedExecutor();
+    const stack = stubEncryptionStack('wiring-null');
+    const scope = createOrmScope('rotation-wiring-null');
+    const { manager } = createEncryptionManager({
+      executor: db.executor,
+      scope,
+      entities: [ManagerLocalOrg],
+      strategies: null,
+      encryption: {
+        mode: 'full',
+        master: { readProviders: [stack.master], writeProvider: stack.master },
+        data: { readProviders: [stack.data], writeProvider: stack.data },
+        blindIndex: {
+          readProviders: [stack.blindIndex],
+          writeProvider: stack.blindIndex,
+        },
+      },
+    });
+    await expect(
+      manager.rotateTek({
+        keyspace: 'unknown-keyspace',
+        tenant: { id: ORG_ID },
+        strategy: 'reencrypt-data',
+      }),
+    ).rejects.toThrow(/requires an injected YdbEncryptionRotationStrategies/);
+    expect(db.calls).toHaveLength(0);
+    const entityScope = getEntityOrmScope(ManagerLocalOrg);
+    if (entityScope) releaseEntitiesFromScope(entityScope, [ManagerLocalOrg]);
+  });
 });
