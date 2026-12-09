@@ -37,6 +37,18 @@ import { createMockExecutor } from './helpers/mock-executor.js';
 import { FakeTopics, asTopics } from './helpers/fake-topics.js';
 
 const topic = defineTopic<{ id: string }>({ path: '/local/events' });
+const secondTopic = defineTopic<{ id: string }>({
+  path: '/local/events-audit',
+});
+
+@YdbTopicConsumer([topic, secondTopic], { consumer: 'multi-restart' })
+class MultiTopicRestartConsumer {
+  @OnTopicMessage(topic)
+  onMessage(): void {}
+
+  @OnTopicMessage(secondTopic)
+  onAudit(): void {}
+}
 
 @YdbTopicConsumer(topic, { consumer: 'plain-restart' })
 class PlainRestartConsumer {
@@ -203,12 +215,12 @@ const flush = async (): Promise<void> => {
   await Promise.resolve();
 };
 
-function failure(consumer: string): YdbConsumerFailure {
+function failure(consumer: string, topicPath = topic.path): YdbConsumerFailure {
   return {
     phase: 'handler',
     error: new Error(`${consumer} failed`),
     connectionName: 'default',
-    topicPath: topic.path,
+    topicPath,
     consumer,
     attempt: 1,
     commitCertainty: 'not-applied',
@@ -220,6 +232,49 @@ function snapshot(manager: YdbTopicsConsumerManager) {
 }
 
 describe('topic consumer restart policy', () => {
+  it('schedules a per-topic timer from the shared attempt counter', async () => {
+    const { fake, manager } = await activeModule([MultiTopicRestartConsumer]);
+    const byTopic = new Map(
+      fake.plain.map((entry) => [entry.topic.path, entry]),
+    );
+    expect([...byTopic.keys()]).toEqual([topic.path, secondTopic.path]);
+
+    // Topic A fails first: shared attempt 1 → 500 / 2 = 250 ms.
+    byTopic.get(topic.path)!.handle.fail(failure('multi-restart', topic.path));
+    await flush();
+    expect(snapshot(manager)).toMatchObject({
+      state: 'restarting',
+      attempts: 1,
+    });
+
+    await jest.advanceTimersByTimeAsync(100);
+    // Topic B fails: shared attempt 2 → 1000 / 2 = 500 ms. A's earlier timer
+    // is intentionally not re-armed (documented shared-attempt semantics).
+    byTopic
+      .get(secondTopic.path)!
+      .handle.fail(failure('multi-restart', secondTopic.path));
+    await flush();
+    expect(snapshot(manager).attempts).toBe(2);
+
+    // A restarts 150 ms later (250 ms after its failure), B 500 ms after its.
+    await jest.advanceTimersByTimeAsync(150);
+    expect(fake.plain.map((entry) => entry.topic.path)).toEqual([
+      topic.path,
+      secondTopic.path,
+      topic.path,
+    ]);
+    expect(snapshot(manager).state).toBe('restarting');
+
+    await jest.advanceTimersByTimeAsync(350);
+    expect(fake.plain.map((entry) => entry.topic.path)).toEqual([
+      topic.path,
+      secondTopic.path,
+      topic.path,
+      secondTopic.path,
+    ]);
+    expect(snapshot(manager).state).toBe('running');
+  });
+
   it('a manualRegistration consumer gets the policy after an explicit start', async () => {
     @YdbTopicConsumer(topic, {
       consumer: 'manual-restart',
@@ -329,10 +384,17 @@ describe('topic consumer restart policy', () => {
     const { fake, manager } = await activeModule([NoRestartConsumer]);
     fake.plain[0].handle.fail(failure('no-restart'));
     await flush();
+    // Restarts are disabled: no restart attempts are counted.
     expect(snapshot(manager)).toMatchObject({
       state: 'failed',
-      attempts: 1,
+      attempts: 0,
     });
+    expect(errorSpy).toHaveBeenCalledWith(
+      expect.stringContaining(
+        'consumer "no-restart" failed; restart is disabled',
+      ),
+      expect.anything(),
+    );
     expect(manager.healthSummary()).toMatchObject({ failed: 1 });
     expect(manager.handles().size).toBe(0);
 
@@ -347,11 +409,14 @@ describe('topic consumer restart policy', () => {
     });
   });
 
-  it('maxAttempts 0 fails immediately', async () => {
+  it('maxAttempts 0 fails immediately with no restart attempts', async () => {
     const { fake, manager } = await activeModule([ZeroRestartConsumer]);
     fake.plain[0].handle.fail(failure('zero-restart'));
     await flush();
-    expect(snapshot(manager).state).toBe('failed');
+    expect(snapshot(manager)).toMatchObject({
+      state: 'failed',
+      attempts: 0,
+    });
     await jest.advanceTimersByTimeAsync(60_000);
     expect(fake.plain).toHaveLength(1);
   });

@@ -71,7 +71,6 @@ interface TopicRuntime {
   state: YdbConsumerManagedState;
   restartTimer?: ReturnType<typeof setTimeout>;
   nextRetryAt?: Date;
-  startedAt?: Date;
   generation: number;
 }
 
@@ -595,7 +594,6 @@ export class YdbTopicsConsumerManager
     runtime.handle = handle;
     runtime.generation++;
     runtime.state = 'running';
-    runtime.startedAt = new Date();
     runtime.nextRetryAt = undefined;
     this.recomputeRetryAt(record);
     void handle.done.then(
@@ -958,15 +956,21 @@ export class YdbTopicsConsumerManager
     const policy = record.plan.restart;
     const blocked = record.shuttingDown || record.manuallyStopped;
 
-    if (!blocked) {
+    if (policy.enabled && !blocked) {
       record.attempts++;
       this.clearStableTimer(record);
-      if (policy.enabled && record.attempts <= policy.maxAttempts) {
+      if (record.attempts <= policy.maxAttempts) {
         const delay = backoffDelay(record.attempts, policy, this.restartJitter);
         const nextRetryAt = new Date(Date.now() + delay);
         runtime.state = 'restarting';
         runtime.nextRetryAt = nextRetryAt;
         this.recomputeRetryAt(record);
+        // `attempts` is the shared consecutive-failure counter of the logical
+        // consumer (spec #303), so each failing topic gets its own timer with
+        // the delay of the shared attempt level at the moment it failed. An
+        // already-armed timer of another topic is intentionally left alone:
+        // the next failure moves subsequent delays to the next exponential
+        // step without re-arming the earlier topic.
         const timer = setTimeout(() => {
           runtime.restartTimer = undefined;
           runtime.nextRetryAt = undefined;
@@ -1002,11 +1006,21 @@ export class YdbTopicsConsumerManager
     record.state = 'failed';
     record.nextRetryAt = undefined;
     this.recomputeRetryAt(record);
-    this.logger.error(
-      `consumer "${record.plan.consumerName}" failed after ` +
-        `${record.attempts} restart attempt(s); waiting for manager.start().`,
-      error instanceof Error ? error.stack : undefined,
-    );
+    if (policy.enabled) {
+      this.logger.error(
+        `consumer "${record.plan.consumerName}" failed after ` +
+          `${record.attempts} restart attempt(s); waiting for manager.start().`,
+        error instanceof Error ? error.stack : undefined,
+      );
+    } else {
+      // Restarts are disabled (`restart: false` / `maxAttempts: 0`): the
+      // counter stays 0 and this is a plain terminal failure.
+      this.logger.error(
+        `consumer "${record.plan.consumerName}" failed; restart is disabled, ` +
+          'waiting for manager.start().',
+        error instanceof Error ? error.stack : undefined,
+      );
+    }
     const reason =
       failure.error instanceof Error
         ? failure.error

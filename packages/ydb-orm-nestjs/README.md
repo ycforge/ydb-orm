@@ -436,6 +436,12 @@ export class BillingConsumer {
 лежат в `group.handles` (topic path → `YdbConsumerHandle`). Для одного топика
 поведение и форма прежние.
 
+`stats()` возвращает по одной записи на **логического** consumer'а, включая
+ещё не запущенных (в том числе `manualRegistration`), у которых
+`state: 'idle'`. Каждая запись содержит `topicPaths`, `topics[]` (per-topic
+state и счётчики), `state`, `critical`, `attempts`, `nextRetryAt`,
+`lastFailure` и агрегированные счётчики в `stats`.
+
 ### Политика перезапуска (#303)
 
 По умолчанию consumer перезапускается после терминального сбоя с

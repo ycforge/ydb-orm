@@ -442,6 +442,12 @@ old `YdbConsumerHandle` (`started`/`done`/`stop`/`stats`) — and the per-topic
 handles are exposed in `group.handles` (topic path → `YdbConsumerHandle`).
 Single-topic consumers keep the previous shape and behaviour.
 
+`stats()` returns one entry per **logical** consumer, including consumers that
+have not started yet (among them `manualRegistration` ones), which report
+`state: 'idle'`. Each entry carries `topicPaths`, `topics[]` (per-topic state and
+counters), `state`, `critical`, `attempts`, `nextRetryAt`, `lastFailure` and the
+aggregated counters in `stats`.
+
 ### Restart policy (#303)
 
 By default a consumer is restarted after a terminal failure with exponential
