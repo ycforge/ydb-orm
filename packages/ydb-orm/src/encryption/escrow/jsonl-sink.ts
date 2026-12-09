@@ -48,8 +48,12 @@ export const RETIRED_EEK_OWNER_FORMAT =
 /** Ownership sidecar suffix of a job-owned export file. */
 export const RETIRED_EEK_OWNER_SUFFIX = '.owner';
 
-/** Recovery lock suffix that serializes empty-marker repair. */
+/** Recovery lock suffix that serializes export acquisition. */
 export const RETIRED_EEK_OWNER_RECOVERY_SUFFIX = '.recovery';
+
+/** Content format of the per-export acquisition lock. */
+export const RETIRED_EEK_OWNER_LOCK_FORMAT =
+  'ycforge.ydb-orm.retired-eek-export-lock/v1';
 
 type RetiredEekErrorCode =
   'ENCRYPTION_ESCROW_WRITE_FAILED' | 'ENCRYPTION_RECOVERY_INCOMPATIBLE';
@@ -1304,39 +1308,146 @@ async function publishOwnerFile(
       );
 }
 
+interface OwnerLockRecord {
+  format: typeof RETIRED_EEK_OWNER_LOCK_FORMAT;
+  jobId: string;
+}
+
+type OwnerLockState =
+  | { kind: 'missing' }
+  | { kind: 'same' }
+  | { kind: 'other'; jobId: string }
+  | { kind: 'malformed' };
+
+function parseLockFile(content: string): OwnerLockRecord | undefined {
+  let parsed: CanonicalJsonValue;
+  try {
+    parsed = parseCanonicalJson(content.trim());
+  } catch {
+    return undefined;
+  }
+  if (
+    !isRecord(parsed) ||
+    parsed.format !== RETIRED_EEK_OWNER_LOCK_FORMAT ||
+    typeof parsed.jobId !== 'string' ||
+    parsed.jobId.length === 0
+  ) {
+    return undefined;
+  }
+  return { format: RETIRED_EEK_OWNER_LOCK_FORMAT, jobId: parsed.jobId };
+}
+
+async function readLockState(
+  lockPath: string,
+  jobId: string,
+): Promise<OwnerLockState> {
+  let content: string;
+  try {
+    content = await readFile(lockPath, 'utf8');
+  } catch (error) {
+    if ((error as { code?: unknown } | undefined)?.code === 'ENOENT') {
+      return { kind: 'missing' };
+    }
+    return { kind: 'malformed' };
+  }
+  const record = parseLockFile(content);
+  if (record === undefined) return { kind: 'malformed' };
+  return record.jobId === jobId
+    ? { kind: 'same' }
+    : { kind: 'other', jobId: record.jobId };
+}
+
+function lockConflict(path: string, lockPath: string, holder: string): never {
+  return fail(
+    'ENCRYPTION_ESCROW_WRITE_FAILED',
+    `escrow export ownership lock "${lockPath}" is held by ${holder}; ` +
+      'if no worker is running for that job, delete the lock file manually ' +
+      '(operator recovery, like migration:repair) and retry',
+    { path, lock: lockPath },
+  );
+}
+
+async function createLockFile(
+  lockPath: string,
+  jobId: string,
+): Promise<FileHandle> {
+  const content = `${canonicalJson({
+    format: RETIRED_EEK_OWNER_LOCK_FORMAT,
+    jobId,
+    pid: process.pid,
+    startedAt: new Date().toISOString(),
+  })}\n`;
+  const handle = await open(lockPath, 'wx', RETIRED_EEK_FILE_MODE);
+  try {
+    try {
+      await handle.chmod(RETIRED_EEK_FILE_MODE);
+    } catch {
+      // Best effort: not every platform/filesystem supports chmod.
+    }
+    await handle.writeFile(content, 'utf8');
+    await handle.sync();
+  } catch (error) {
+    await handle.close().catch(() => undefined);
+    await unlinkIfPresent(lockPath);
+    return fail(
+      'ENCRYPTION_ESCROW_WRITE_FAILED',
+      `escrow export ownership lock could not be recorded: ${describeError(error)}`,
+      { lock: lockPath },
+    );
+  }
+  return handle;
+}
+
 /**
  * Serializes every mutating ownership operation (exclusive creation,
  * zero-length recovery, marker publication and failure cleanup) for one export
- * path. A held lock fails closed instead of racing a concurrent attempt.
+ * path.
+ *
+ * The lock names its owning job. A crash may leave it behind (SIGKILL, OOM,
+ * termination grace expiry): the DB lease guarantees one live worker per job,
+ * so the same job reclaims its own stale lock. A lock owned by another job, or
+ * a malformed one, fails closed with the lock path and the manual recovery
+ * step (mirroring migration:repair) instead of hanging forever.
  */
 async function withOwnerLock<T>(
   path: string,
+  jobId: string,
   fn: () => Promise<T>,
 ): Promise<T> {
   const lockPath = recoveryFilePath(path);
-  let lock: FileHandle;
-  try {
-    lock = await open(lockPath, 'wx', RETIRED_EEK_FILE_MODE);
-  } catch (error) {
-    if ((error as { code?: unknown } | undefined)?.code === 'EEXIST') {
-      return fail(
-        'ENCRYPTION_ESCROW_WRITE_FAILED',
-        'escrow export ownership operation is already in progress',
-        { path },
-      );
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    let lock: FileHandle;
+    try {
+      lock = await createLockFile(lockPath, jobId);
+    } catch (error) {
+      if ((error as { code?: unknown } | undefined)?.code !== 'EEXIST') {
+        throw error;
+      }
+      const state = await readLockState(lockPath, jobId);
+      if (state.kind === 'missing') continue;
+      if (state.kind === 'same') {
+        // Stale lock of our own job (the lease proves no live holder).
+        await unlinkIfPresent(lockPath);
+        continue;
+      }
+      if (state.kind === 'other') {
+        return lockConflict(path, lockPath, `job "${state.jobId}"`);
+      }
+      return lockConflict(path, lockPath, 'a malformed or unknown owner');
     }
-    return fail(
-      'ENCRYPTION_ESCROW_WRITE_FAILED',
-      `escrow export ownership operation could not start: ${describeError(error)}`,
-      { path },
-    );
+    try {
+      return await fn();
+    } finally {
+      await lock.close().catch(() => undefined);
+      await unlinkIfPresent(lockPath);
+    }
   }
-  try {
-    return await fn();
-  } finally {
-    await lock.close().catch(() => undefined);
-    await unlinkIfPresent(lockPath);
-  }
+  return fail(
+    'ENCRYPTION_ESCROW_WRITE_FAILED',
+    `escrow export ownership lock "${lockPath}" could not be acquired; ` +
+      'if no worker is running, delete the lock file manually and retry',
+    { path, lock: lockPath },
+  );
 }
 
 /** Removes a legacy empty marker; the caller holds the per-path lock. */
@@ -1412,8 +1523,9 @@ async function publishOwnerLocked(path: string, jobId: string): Promise<void> {
 async function publishCreatedExport(
   path: string,
   jobId: string,
+  sink: YdbJsonlRetiredEekSink,
 ): Promise<void> {
-  await withOwnerLock(path, async () => {
+  await withOwnerLock(path, jobId, async () => {
     const owner = await readOwnerState(path);
     if (owner.kind === 'owned') {
       if (owner.record.jobId !== jobId) {
@@ -1440,15 +1552,15 @@ async function publishCreatedExport(
         { path },
       );
     }
-    if (owner.kind === 'empty') {
-      await clearEmptyOwnerMarkerLocked(path, jobId);
-    }
     if (size > 0) {
       return fail(
         'ENCRYPTION_ESCROW_WRITE_FAILED',
         'escrow export gained records without ownership; refusing to adopt it',
         { path },
       );
+    }
+    if (owner.kind === 'empty') {
+      await clearEmptyOwnerMarkerLocked(path, jobId);
     }
     try {
       await publishOwnerLocked(path, jobId);
@@ -1460,6 +1572,8 @@ async function publishCreatedExport(
         after.kind === 'none' &&
         (afterSize === undefined || afterSize === 0)
       ) {
+        // Close before unlink: an open handle cannot be removed on Windows.
+        await sink.close().catch(() => undefined);
         await unlinkIfPresent(ownerFilePath(path));
         await unlinkIfPresent(path);
       }
@@ -1524,7 +1638,7 @@ export async function openOwnedRetiredEekSink(options: {
     );
   }
 
-  const outcome = await withOwnerLock(options.path, async () => {
+  const outcome = await withOwnerLock(options.path, options.jobId, async () => {
     const lockedOwner = await readOwnerState(options.path);
     const lockedSize = await exportSize(options.path);
     if (lockedOwner.kind === 'owned') {
@@ -1605,7 +1719,7 @@ export async function openOwnedRetiredEekSink(options: {
     // The creation step above may pause; ownership is published afterwards
     // with a fresh locked claim check.
     await options.hooks?.afterCreate?.();
-    await publishCreatedExport(options.path, options.jobId);
+    await publishCreatedExport(options.path, options.jobId, outcome.sink);
     return outcome.sink;
   } catch (error) {
     await outcome.sink.close().catch(() => undefined);
