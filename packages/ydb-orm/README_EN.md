@@ -4,7 +4,7 @@
 [![NPM](https://img.shields.io/npm/l/@ycforge/ydb-orm)](./LICENSE)
 [![GitHub issues](https://img.shields.io/github/issues/ycforge/ydb-orm)](https://github.com/ycforge/ydb-orm/issues)
 
-A TypeORM-like ORM for [YDB (Yandex Database)](https://ydb.tech/) in TypeScript: Active Record, relations, field encryption with blind index, schema sync, transactions, and migrations. **The package core is framework-agnostic** — it works without NestJS; the NestJS integration is extracted into the separate [`@ycforge/ydb-orm-nestjs`](https://www.npmjs.com/package/@ycforge/ydb-orm-nestjs) package.
+A TypeORM-like ORM for [YDB (Yandex Database)](https://ydb.tech/) in TypeScript: Active Record, relations, field encryption with blind index, schema sync, transactions, YDB topics, and migrations. **The package core is framework-agnostic** — it works without NestJS; the NestJS integration is extracted into the separate [`@ycforge/ydb-orm-nestjs`](https://www.npmjs.com/package/@ycforge/ydb-orm-nestjs) package.
 
 Principles: convenience, minimalism (in memory and CPU usage), and functionality.
 
@@ -2031,6 +2031,598 @@ const result = await runWithRetry(
 ```
 
 Do not nest `runWithRetry()` inside an already policy-covered executor/`runInTransaction()` — this is exactly the layer multiplication that the built-in integrations rule out. The extension point for non-standard error wrappers is `shouldRetry(error)`; the utilities `classifyYdbError()` / `isTransientYdbError()` are available separately.
+
+## YDB Topics
+
+`YdbTopics` works with **existing** topics and consumers: creating, configuring
+and dropping them is not part of the API. Provision them beforehand, for
+example with the ydb CLI:
+
+```bash
+ydb -e grpc://localhost:2136/local topic create /local/news \
+  --consumers name=search-indexer
+```
+
+The `@ydbjs/*` SDK versions are pinned in
+[`packages/ydb-orm/package.json`](package.json); Node.js ≥ 22.18.
+Transactional scenarios require a YDB server that supports topic transactions
+through Query Service and `UpdateOffsetsInTransaction`. Without that support
+the server error is propagated: the shared transaction is never silently
+replaced with independent operations.
+
+There are several API levels:
+
+| Level | What it gives you | Transactions |
+| --- | --- | --- |
+| `defineTopic`, `publish`, `publishMany` | typed payloads (codec + schema), producer ownership; with `{ trx }` or in an ambient transaction — a **staged** publish: commit delivers the message, rollback discards it | **yes** — `{ trx }` or ambient |
+| `writer`, `consume` | a long-lived writer with buffering/flush and a plain consumer: read loop, offset commits, graceful shutdown | **no** — the plain resource owns its lifecycle |
+| `consumeTransactional` | transactional consumer: the batch is read by a transaction reader, the handler and the offset commit live in one transaction | **yes** — one transaction per delivery |
+| `topics.raw.*` | the SDK surface: `createWriter`/`createReader`, `commit`, transactional writers/readers via `{ trx }` | **yes** |
+| `getNativeTransaction(trx)` | the native `@ydbjs/query` transaction for `createTxWriter`/`createTxReader` from `@ydbjs/topic` | **yes** |
+
+The rule: **outside a transaction** use the high-level typed API; **inside a
+transaction** use `publish`/`publishMany` with `{ trx }` (staged),
+`consumeTransactional` for message processing, and `topics.raw` (or the native
+SDK) when you need the SDK resources directly. Only `writer()` and `consume()`
+keep the transaction ban: a long-lived writer cannot be attached to somebody
+else's commit, and a plain consumer owns its offsets.
+
+### Defining a topic
+
+```ts
+import { defineTopic } from '@ycforge/ydb-orm';
+
+interface NewsEvent {
+  id: string;
+  title: string;
+}
+
+const newsTopic = defineTopic<NewsEvent>({
+  // The path is absolute: from the database root, not the current directory.
+  path: `${dbPath}/news`,
+  // The default codec is jsonCodec; textCodec() and bytesCodec() are available.
+  // Any synchronous Standard Schema (zod, valibot, arktype, ...):
+  // schema: NewsEventSchema,
+});
+```
+
+- `path` must start with `/`, otherwise `defineTopic` throws.
+- `codec` maps `Uint8Array` to a value and back and sets the `content-type`
+  metadata (`application/json`, `text/plain; charset=utf-8`,
+  `application/octet-stream`).
+- `schema` validates the value **before** encoding and **before** any SDK
+  resource is created. Asynchronous validation is not supported
+  (`AsynchronousSchemaError`); a validation failure is a
+  `SchemaValidationError` carrying `issues`.
+
+### Publishing
+
+A single publish owns a one-shot writer that flushes and closes itself:
+
+```ts
+import { YdbTopics } from '@ycforge/ydb-orm';
+
+const topics = new YdbTopics(driver);
+
+const ack = await topics.publish(newsTopic, {
+  id: 'a1',
+  title: 'The ORM supports topics',
+});
+// { status: 'aggregate', acknowledged: 1, skipped: 0, indeterminate: 0 }
+```
+
+- `acknowledged` — messages confirmed by the server (`written` or `staged`);
+  `skipped` — deduplicated by YDB on `producer` + `seqNo`; `indeterminate` — no
+  acknowledgement was received. The literal `status: 'aggregate'` distinguishes
+  an aggregate from a staged result.
+- If anything is `indeterminate`, `publish()` throws
+  `PublishAcknowledgementError`: the message **may** have been written.
+  Retrying an auto-sequenced publish can duplicate it; use `producer` +
+  `seqNo` for replay-safe flows.
+- The `producer` passed to the `YdbTopics` constructor is the default for
+  publishes and writers; `options.producer` overrides it. One producer per
+  connection belongs to one active writer (see "Writer: buffering, flushing
+  and closing").
+- Inside a transaction `publish` becomes a staged publish: see "Transactions:
+  a table and a topic in one commit".
+- Extra metadata and creation time:
+
+```ts
+await topics.publish(newsTopic, payload, {
+  metadata: { 'trace-id': requestId },
+  createdAt: new Date(),
+});
+```
+
+`content-type` is taken from the codec unless set explicitly.
+
+Batching:
+
+```ts
+const batchAck = await topics.publishMany(
+  newsTopic,
+  events.map((value) => ({ value })),
+);
+```
+
+`publishMany` accepts either **all** entries with `seqNo` and
+`{ sequencing: 'manual' }`, or **all** entries without `seqNo` (automatic
+sequencing). Mixing them is a `MixedSequencingError`.
+
+**Outside a transaction a batch is not atomic.** Entries are handed to the SDK
+one by one and the writer flushes on close: when a later entry fails, earlier
+accepted entries may still be published. A rejected batch does not mean nothing
+was written, and retrying an auto-sequenced batch can duplicate messages.
+
+#### producer and seqNo
+
+YDB deduplicates messages by the `producer` + `seqNo` pair, and the same pair
+makes a repeated publish replay-safe.
+
+Auto-sequencing works correctly: the SDK assigns the real `seqNo` at send time,
+and the ORM matches acknowledgements in write order. A series of one-shot
+`publish`/`publishMany` calls with the same `producer` therefore no longer
+produces a false `indeterminate`, and the result carries the real `seqNo`. The
+old behavior (a preliminary `seqNo` and a false `indeterminate`) was a defect,
+fixed in #301 (closes #296).
+
+For **replay-safe / exactly-once** delivery still use explicit
+`producer` + `seqNo`:
+
+- `publish(topic, value, { producer, seqNo })`;
+- `publishMany(topic, entries, { sequencing: 'manual' })` with a `seqNo` on
+  every entry;
+- in a transaction `publishMany(..., { trx, sequencing: 'manual' })` returns
+  staged results with an explicit `seqNo`; a single `publish` with `{ trx }` is
+  always auto-sequenced, so its staged result has no `seqNo`.
+
+YDB deduplicates the `producer` + `seqNo` pair within the retention window: a
+repeat with the same `seqNo` returns `skipped`, while an auto-sequenced repeat
+may duplicate the message.
+
+For a stream of messages one long-lived `writer()` with that producer is still
+the better fit: it keeps the buffer, flushes on an interval and does not create
+an SDK writer per message.
+
+### Writer: buffering, flushing and closing
+
+Keep one writer for a stream of messages:
+
+```ts
+await using writer = topics.writer(newsTopic, {
+  producer: 'news-batcher',
+  maxBufferBytes: 1_048_576n,
+  flushIntervalMs: 1_000,
+});
+
+const { seqNo } = writer.write({ id: 'a2', title: 'Second event' });
+const flushAck = await writer.flush(); // aggregate; throws on indeterminate
+```
+
+- `write()` validates and encodes synchronously and returns a ticket with
+  `seqNo`. An encoding/validation failure creates no SDK writer.
+- `flush()` waits for the SDK and returns the result, clearing the buffer; it
+  is an array in manual mode and an aggregate in auto mode.
+- `writer.outstanding` is the number of results not yet collected by `flush()`.
+- `maxBufferBytes` and `flushIntervalMs` are forwarded to the SDK.
+- `close()` flushes and closes the writer; `[Symbol.asyncDispose]` calls
+  `close()`, so `await using` works.
+- `drain()` flushes **without collecting** results, so a concurrent `flush()`
+  of the publication still sees its own entries. Shutdown therefore never
+  steals the result of an in-flight operation.
+- `abort()` destroys the writer without flushing and releases the producer
+  immediately.
+- A `producer` may be owned by only one active writer per connection: the
+  second one gets `ProducerOwnershipError`. Use distinct producer IDs for
+  parallel streams.
+
+### Consumer
+
+```ts
+const handle = topics.consume(
+  newsTopic,
+  {
+    consumer: 'search-indexer',
+    batchSize: 100,
+    waitMs: 1_000,
+    onInvalidMessage: 'skip',
+    onError: (failure) => logger.error({ failure }, 'topic consumer failed'),
+    readerOptions: { from: new Date(Date.now() - 60_000) },
+  },
+  async (batch, ctx) => {
+    for (const message of batch) {
+      await indexMessage(message.value, message.messageId);
+    }
+  },
+);
+
+await handle.started;
+// ...
+await handle.stop({ mode: 'drain' });
+```
+
+A `YdbConsumedMessage` carries `value` (the codec + schema result),
+`topicPath`, `partitionId`, `offset`, `producer`, `seqNo`, `createdAt`,
+`metadata` and a stable `messageId` of the form
+`${topicPath}:${partitionId}:${offset}`.
+
+- **The commit happens after the handler.** The handler runs for the whole
+  batch, then `reader.commit(batch)` is called. This is at-least-once: a crash
+  between the handler and the commit redelivers the batch.
+- **Deduplication is per batch only**, by `partitionId:offset`. There is none
+  across batches or restarts; make processing idempotent via
+  `messageId`/`producer`+`seqNo` in your own table.
+- `batchSize` (default `1`, integer ≥ 1) and `waitMs` (default `1000`, range
+  `0`..`300_000`) bound a single read; invalid values throw `RangeError`
+  before the reader is created.
+- `onInvalidMessage: 'throw'` (default) fails the consumer on a poison
+  message; `'skip'` skips it, but its offset is still committed with the batch.
+- `readerOptions.from` sets the initial position; if the consumer already has
+  a committed offset, reading continues from it. `maxLag` and `partitionIds`
+  are forwarded to the SDK.
+- `onError` receives a `YdbConsumerFailure` with `phase` (`read`, `decode`,
+  `validate`, `handler`, `offset-staging`, `commit`, `cleanup`), `attempt`,
+  and for commit failures `commitCertainty`/`offsets`. Without `onError` a
+  failure is visible only in `handle.stats.lastFailure`, and `handle.done`
+  rejects.
+- `handle.stats` exposes `state`, `batches`, `messages`, `deduplicated`,
+  `skipped`, `failures`, `lastSuccessAt`, `lastFailure`.
+- `stop({ mode })`: `'drain'` (default) waits for the current batch, `'abort'`
+  cancels the read with a signal when no handler is busy. `timeoutMs` defaults
+  to `30_000`; on timeout `stop()` rejects and a later call can finish the
+  stop. **Do not call or await `stop()` inside the handler** — the handler must
+  return so the loop can reach the commit, otherwise you deadlock.
+- **Backpressure.** One handle runs one handler at a time: the next batch is
+  not read until the current one is handled and committed. A slow handler
+  means slow reads; raise `batchSize`, scale across partitions/processes, but
+  do not run several handlers on one reader.
+
+#### Offsets and watermarks
+
+- An offset commit is a **per-partition watermark**: committing offset N
+  confirms every offset ≤ N of that partition. There is no per-message ack, so
+  "commit only this message" in the middle of a partition is not possible.
+- Partitions are independent: a commit of one does not move the offsets of
+  another.
+- `partialFailure: 'per-partition'` (batch handlers only) is the only honest
+  partial form: a commit failure of one partition is not terminal for the
+  others, and the failed partition is redelivered (at-least-once). Inside one
+  partition there is no partial confirmation.
+- `onIdle` fires once per empty read window. It is an observer, not a commit
+  trigger.
+
+### Transactional consumer (`consumeTransactional`)
+
+`topics.consumeTransactional(topic, options, handler)` processes every delivery
+in its own transaction: the batch is read by a transaction reader, the handler
+runs in the same transaction, and the transaction commit advances the offsets.
+A handler or commit failure rolls back both the table rows and the offset
+progress.
+
+```ts
+const handle = topics.consumeTransactional(
+  newsTopic,
+  {
+    consumer: 'search-indexer',
+    transactions, // YdbTransactionManager of the same connection
+    batchSize: 10,
+    timeout: 5_000,
+  },
+  async (messages, ctx) => {
+    for (const message of messages) {
+      await SearchIndexEntity.save(
+        { id: message.messageId, title: message.value.title },
+        { trx: ctx.trx },
+      );
+    }
+  },
+);
+
+await handle.stop({ mode: 'drain' });
+```
+
+- `transactions` is required: the transaction manager of the **same**
+  connection.
+- `batchSize` defaults to `1`, maximum `100`: YDB bounds transaction size and
+  time, so this is not a throughput mode (for throughput use a plain consumer
+  or several consumers on different partitions).
+- `waitMs` must be `0`: reading inside a transaction holds the session. The
+  pause after an empty window is `transactionalIdleBackoffMs` (default `250`
+  ms).
+- `timeout` is the per-attempt deadline, default `5000` ms.
+- `retry` is the ORM retry policy (default `{ maxAttempts: 3 }`),
+  `idempotent` defaults to `true` (the SDK may replay the transaction body). A
+  retry **re-reads the batch** and calls the handler again, so the handler must
+  be idempotent.
+- `onError`/`onIdle`, `onInvalidMessage` and `readerOptions` work as in the
+  plain consumer. `partialFailure` is not supported: a transaction has a single
+  commit unit.
+- `stop({ mode, timeoutMs })` — the same contract as the plain consumer
+  (default `'drain'`, `timeoutMs` `30_000`).
+- Start the consumer **outside** a transaction: it opens its own transaction
+  per delivery, and starting it inside an active transaction is an error.
+- `ctx` carries `trx`: pass it to every repository operation
+  (`{ trx: ctx.trx }`), otherwise the write escapes the transaction.
+
+### Declarative consumers in NestJS
+
+In a NestJS application consumers are declared declaratively — that is a
+separate package,
+[`@ycforge/ydb-orm-nestjs`](https://www.npmjs.com/package/@ycforge/ydb-orm-nestjs):
+
+```ts
+@Injectable()
+@YdbTopicConsumer(newsTopic, { consumer: 'search-indexer' })
+export class NewsConsumer {
+  @OnTopicMessage(newsTopic)
+  async onMessage(message: YdbConsumedMessage<NewsEvent>): Promise<void> {
+    await indexMessage(message.value, message.messageId);
+  }
+}
+
+@Module({
+  imports: [YdbTopicsModule.forFeature([NewsConsumer])],
+  providers: [NewsConsumer],
+})
+export class TopicsModule {}
+```
+
+- `YdbTopicsModule.forFeature([...])` registers consumers: they start on
+  bootstrap and drain on shutdown before `YdbTopics`/`Driver` close. The class
+  must be a provider of its module.
+- `@OnTopicMessage(topic)` is a single delivery (`batchSize: 1`),
+  `@OnTopicBatch(topic, { batchSize, waitMs })` is a batch. `@InjectTopics()`
+  provides the configuration's `YdbTopics`; `YdbTopicConsumerHost` is the
+  `WorkerHost` analogue.
+- `transactional: true` on `@YdbTopicConsumer` enables the transactional
+  consumer: the handler receives `ctx.trx`, and the commit persists the offset
+  too. The same limits as `consumeTransactional` apply: `batchSize ≤ 100`,
+  `waitMs: 0`, no `partialFailure`.
+- **Beware of "one message, one transaction":** `@OnTopicMessage` always reads
+  a single message, so each delivery is a separate transaction (more overhead,
+  smaller rollback unit). For a batch in one transaction use `@OnTopicBatch`
+  with `batchSize ≤ 100`.
+- The full reference (events, dead letter, manual escape hatch, error
+  semantics) is in the
+  [NestJS package README](../ydb-orm-nestjs/README_EN.md#topics-consumers).
+
+### Transactions: a table and a topic in one commit
+
+The high-level `publish`/`publishMany` accepts `{ trx }` and performs a
+**staged** publish: the message is handed to a transactional SDK writer and is
+committed with the transaction. Commit delivers the message, rollback discards
+it.
+
+```ts
+await txManager.runInTransaction(
+  async (trx) => {
+    const row = new NewsEntity();
+    row.title = 'A row and an event, atomically';
+    await NewsEntity.save(row, { trx });
+
+    const staged = await topics.publish(
+      newsTopic,
+      { id: row.uuid, title: row.title },
+      { trx },
+    );
+    // { status: 'staged' } — the transaction commit delivers the message.
+    console.log(staged);
+  },
+  { idempotent: false },
+);
+```
+
+Without explicit options the result is a union: `publish` may join an ambient
+transaction and return `YdbPublishAggregate | YdbStagedPublishResult` (narrow
+by the literal `status`: `'aggregate'` or `'staged'`). For `publishMany` it is
+`YdbPublishAggregate | readonly YdbStagedPublishResult[]`; discriminate with
+`Array.isArray`. An explicit `{ trx }` returns `YdbStagedPublishResult`
+(`publishMany` — an array of staged results).
+
+A staged batch supports manual sequencing:
+
+```ts
+await topics.publishMany(
+  newsTopic,
+  events.map((event) => ({ value: event, seqNo: event.version })),
+  { trx, sequencing: 'manual' },
+);
+```
+
+A staged batch goes into one transaction: commit delivers all of its messages,
+rollback discards all of them — there is no partial batch publication.
+
+If the callback throws, **both the table row and the message** roll back; the
+input offsets of a transactional reader do not advance either. After a commit
+failure the outcome may be unknown — do not blindly replay external effects.
+
+Binding rules:
+
+- `trx` must come from a `YdbTransactionManager` over a `createExecutor()` of
+  the **same** `Driver`. A foreign driver, a finished transaction or an
+  unsupported one is rejected before any resource is created.
+- Only `serializableReadWrite` is supported. Other isolation levels are an
+  error.
+- Inside an active non-ambient transaction a resource **without** `{ trx }`
+  throws: otherwise a writer would publish even when the table changes roll
+  back. An explicit `{ trx }` is allowed; mixing it with another active
+  transaction of the same driver is rejected.
+- With `transactions.ambient` (or `{ ambient: true }` per call) `{ trx }` may
+  be omitted — the resource joins the active transaction:
+
+```ts
+await txManager.runInTransaction(
+  async () => {
+    await NewsEntity.save(row); // ambient: no { trx }
+    // publish joins the ambient transaction: the result is staged.
+    await topics.publish(newsTopic, { id: row.uuid, title: row.title });
+  },
+  { ambient: true, idempotent: false },
+);
+```
+
+- Create transactional readers/writers **inside every attempt** of the
+  callback: a retry is a new transaction, and the resources of the previous
+  attempt are already finished. Never cache them across calls.
+- A transactional writer has no `close()` and a transactional reader has no
+  `commit()`: the SDK owns their lifecycle. Closing the reader early would
+  discard offsets accumulated before the commit.
+- A transactional reader accounts for **every message in each yielded batch**.
+  Process the whole batch or throw to roll back; "process half a batch and
+  commit successfully" is not possible.
+- Nested transactions are disabled by default. `{ reuse: true }` returns the
+  same transaction; topic resources must use exactly that one.
+
+When you need the SDK resource itself (for example, a custom read loop), use
+`topics.raw` with an explicit `{ trx }`:
+
+```ts
+await txManager.runInTransaction(
+  async (trx) => {
+    const writer = topics.raw.createWriter(
+      { topic: newsTopic.path, producer: 'news-writer' },
+      { trx },
+    );
+    writer.write(newsTopic.codec.encode({ id: 'a1', title: 'Event' }));
+    // No writer.close()/commit() is needed: the SDK flushes before commit and
+    // the ORM/SDK owns the transaction lifecycle.
+  },
+  { idempotent: false },
+);
+```
+
+Transactional reading: input offset + table + output topic in one transaction:
+
+```ts
+await txManager.runInTransaction(
+  async (trx, signal) => {
+    const reader = topics.raw.createReader(
+      { topic: newsTopic.path, consumer: 'processor' },
+      { trx },
+    );
+    const writer = topics.raw.createWriter(
+      { topic: processedTopic.path, producer: 'processor' },
+      { trx },
+    );
+
+    for await (const batch of reader.read({
+      limit: 10,
+      waitMs: 1_000,
+      signal,
+    })) {
+      for (const message of batch) {
+        await ProcessedEntity.save(
+          { id: message.messageId, payload: message.value },
+          { trx },
+        );
+        writer.write(processedTopic.codec.encode(message.value));
+      }
+    }
+  },
+  { idempotent: false, signal: AbortSignal.timeout(30_000) },
+);
+```
+
+Here the shared commit persists the table rows, the output messages and the
+input offsets. A rollback persists nothing.
+
+### Native SDK transaction
+
+If the application already uses `@ydbjs/topic` directly, take the native
+transaction via `getNativeTransaction(trx)` and pass it to
+`createTxWriter`/`createTxReader`:
+
+```ts
+import { topic as createTopicClient } from '@ydbjs/topic';
+import { getNativeTransaction } from '@ycforge/ydb-orm';
+
+const topicClient = createTopicClient(driver);
+
+await txManager.runInTransaction(async (trx) => {
+  await OrderEntity.save(order, { trx });
+
+  const writer = topicClient.createTxWriter(getNativeTransaction(trx), {
+    topic: `${dbPath}/orders`,
+    producer: 'order-service',
+  });
+  writer.write(new TextEncoder().encode(JSON.stringify(orderEvent)));
+});
+```
+
+`getNativeTransaction()` outside a transaction or after it finished throws a
+clear error. Executor wrappers and `reuse: true` see the same native
+transaction. YQL `INSERT INTO topic` is **not** a replacement for a
+transactional writer.
+
+Without touching the SDK directly: `topics.publish(..., { trx })` performs a
+staged publish, `topics.consumeTransactional(...)` reads and processes in one
+transaction, and `topics.raw` exposes transactional readers/writers via
+`{ trx }`. `getNativeTransaction` is for applications that already use
+`@ydbjs/topic` directly.
+
+### Outbox or a shared transaction?
+
+When the table and the topic live in the same YDB, a shared transaction
+replaces the outbox: no outbox table, no poller, no deduplication while
+delivering to the topic. This is atomicity of **YDB changes**, not
+"exactly once" for the outside world: an HTTP call, an email or an external
+search-index update is not part of the transaction and is not undone by a
+rollback. For external systems keep an outbox + worker or your own
+idempotency.
+
+### Retries, errors and idempotency
+
+- `retry`/`idempotent` on `runInTransaction()` replay **the whole callback**;
+  lifecycle hooks and the topic write run again. The callback must be
+  replay-safe.
+- For replay-safe publishing use a stable `producer` and a manual `seqNo`:
+  YDB deduplicates messages by that pair within the retention window. An
+  automatic sequence may duplicate on replay.
+- `PublishAcknowledgementError` means "the fate of the message is unknown".
+  Inspect `aggregate`/`results` and retry only idempotently.
+- A plain consumer is at-least-once. A handler or commit failure redelivers
+  the batch; in-memory deduplication only helps within one batch.
+- `consumeTransactional` is also at-least-once: a transaction retry re-reads
+  the batch and calls the handler again, and a commit failure may redeliver the
+  batch. The handler must be idempotent (key on `messageId`).
+
+### Shutdown, retention and security
+
+- Shutdown order: finish active transactions → stop consumers → drain/close
+  writers → close `YdbTopics` → close the `Driver`. `topics.close()` does this
+  itself: consumers are stopped with a separate bound (at most 5 s),
+  user-held writers are drained first, and when `shutdownTimeoutMs` (default
+  `30_000`, maximum `2^31 - 1`) expires they are aborted with a warning and the
+  number of uncollected results. Writers of one-shot `publish`/`publishMany`
+  are aborted so they do not steal the result of an in-flight publication.
+- `close()` is idempotent and collects close failures into an
+  `AggregateError`. `YdbTopics` does **not** close the supplied `Driver` — its
+  owner does.
+- `messageId`, `producer`, `seqNo` and `metadata` are not secrets, and are no
+  place for passwords: topic content is stored in YDB and visible to anyone
+  with read access. ORM field encryption does not cover topics; encrypt the
+  payload in the application if needed.
+- Retention and quotas are configured on the topic; consumer offsets are
+  stored by YDB for a specific consumer. Recreating the consumer resets its
+  position. Ordering is guaranteed within a partition, not across partitions.
+- Topics and consumers are provisioned outside the ORM (CLI/API/IaC) and
+  require YDB permissions. A single-node local YDB may need
+  `YDB_DISABLE_DISCOVERY=1` (see the examples).
+
+A complete runnable scenario lives in
+[`examples/12-topics`](examples/12-topics/main.ts): typed publish/consume, a
+staged table + topic write in one transaction and a rollback check.
+
+Integration tests against a prepared YDB:
+
+```bash
+YDB_ENDPOINT=grpc://localhost:2136/local YDB_AUTH_TYPE=anonymous \
+  YDB_DISABLE_DISCOVERY=1 \
+  yarn test:e2e --runInBand --runTestsByPath test/e2e/topics.e2e.spec.ts
+```
+
+The tests create temporary topics, consumers and a table and drop them
+afterwards; use a test database and an account with the required permissions.
 
 ## Query logging
 

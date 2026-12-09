@@ -17,7 +17,8 @@ examples/
 ├── 09-migrations/     миграции: runner, loader, пример конфига для CLI
 ├── 10-repository/     YdbRepository / YdbEntityManager без DI
 ├── 11-advanced/       продвинутые декораторы: enum, json, TTL, индексы, таймстампы, хуки
-├── 12-topics/         топики YDB: writer/reader, общие транзакции таблиц и сообщений
+├── 12-topics/         топики YDB: типизированные publish/consume,
+│                      staged-публикация таблица+топик, commit/rollback
 ├── 13-cache/          кеширование запросов: InMemoryQueryCache, MISS→HIT, инвалидация
 ├── 14-relation-shadow-fk/ связи без скалярного FK: shadow-колонки, составной PK,
 │                          частичные объекты, связанные фильтры
@@ -65,18 +66,33 @@ node dist-examples/examples/01-users/main.js
 ### Переменные окружения
 
 - `YDB_ENDPOINT` — endpoint YDB (`grpc://localhost:2136/local` по умолчанию).
+- `YDB_DISABLE_DISCOVERY=1` — отключает discovery: нужно для некоторых
+  одноузловых локальных YDB, которые объявляют недоступный извне hostname.
 - `YDB_ORM_ENC_KEY` / `YDB_ORM_BI_KEY` — ключи шифрования (base64, по 32 байта),
   обязательны для примеров `06-encryption` и `15-envelope-encryption`
   (в 15 они используются и как MEK/HMAC локального стека, и как Legacy-ключи).
 
 ## Топики
 
-Пример `12-topics` работает с готовыми топиками и consumers — создаёт их
-заранее, например через ydb CLI (см. комментарий в `main.ts`):
+Пример `12-topics` сам создаёт временный топик с consumer'ом через Topic
+service и временную таблицу (schema sync), а в конце удаляет и то, и другое.
+Отдельная подготовка не нужна: нужны лишь права на создание/drop таблиц и
+топиков. Он показывает:
+
+- `defineTopic` и типизированные `publish`/`publishMany`;
+- `consume`: handler, commit offset'а после handler'а, `stop`;
+- staged-публикация: `topics.publish(..., { trx })` пишет строку таблицы и
+  сообщение в одной транзакции (результат `{ status: 'staged' }`);
+- commit и намеренный rollback: строка таблицы и сообщение откатываются
+  вместе.
+
+`publish`/`publishMany` вне транзакции публикуют сразу, а со `{ trx }` (или в
+ambient-транзакции) откладывают сообщение до commit; `writer()`/`consume()`
+работают только вне транзакции (подробности — в разделе
+[«Топики YDB»](../README.md#топики-ydb) ядра).
 
 ```bash
-ydb -e grpc://localhost:2136/local topic create /local/news --consumers name=processor
-ydb -e grpc://localhost:2136/local topic create /local/processed --consumers name=processor
+node packages/ydb-orm/dist-examples/examples/12-topics/main.js
 ```
 
 ## Миграции и CLI
