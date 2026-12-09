@@ -13,6 +13,9 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  COREPACK_ENABLE_DOWNLOAD_PROMPT: '0'
+
 jobs:
   lint:
     name: Lint
@@ -25,9 +28,19 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: ${{ matrix.node-version }}
-          cache: yarn
-      - run: yarn install --frozen-lockfile
+      - run: corepack enable
+      - run: corepack install
+      - run: yarn install --immutable
+      # Examples import public package types; build dist before lint so
+      # `@ycforge/ydb-orm`/Nest type-only imports resolve without stale types.
+      - run: yarn build
+      - run: yarn check:versions
+      - run: yarn check:boundaries
+      - run: yarn tsc -p packages/ydb-orm/tsconfig.test.json --noEmit
+      - run: yarn tsc -p packages/ydb-orm-nestjs/tsconfig.test.json --noEmit
+      - run: yarn tsc -p packages/orm-security-providers/tsconfig.test.json --noEmit
       - run: yarn lint
+      - run: git diff --exit-code
 
   test:
     name: Test
@@ -40,8 +53,9 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: ${{ matrix.node-version }}
-          cache: yarn
-      - run: yarn install --frozen-lockfile
+      - run: corepack enable
+      - run: corepack install
+      - run: yarn install --immutable
       - run: yarn test:cov
 
   build:
@@ -55,18 +69,47 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: ${{ matrix.node-version }}
-          cache: yarn
-      - run: yarn install --frozen-lockfile
-      - run: yarn build
-      - run: node scripts/package-smoke.mjs
+      - run: corepack enable
+      - run: corepack install
+      - run: yarn install --immutable
+      - run: yarn test:package
+      - run: yarn examples:build
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: dist-${{ matrix.node-version }}
-          path: dist/
+          path: |
+            packages/ydb-orm/dist
+            packages/orm-security-providers/dist
+            packages/ydb-orm-nestjs/dist
+          if-no-files-found: error
           retention-days: 7
+
+  e2e-gate:
+    name: E2E gate
+    runs-on: ubuntu-latest
+    outputs:
+      enabled: ${{ steps.gate.outputs.enabled }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          # PR events must inspect the actual head commit, not the merge commit.
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 1
+      - id: gate
+        shell: bash
+        run: |
+          message="$(git log -1 --pretty=%B)"
+          if [[ "$message" == *"[skip e2e]"* ]]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "E2E skipped: [skip e2e] in the head commit message."
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
 
   e2e:
     name: E2E (YDB in-memory)
+    needs: e2e-gate
+    if: needs.e2e-gate.outputs.enabled == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -74,8 +117,9 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '22.18.0'
-          cache: yarn
-      - run: yarn install --frozen-lockfile
+      - run: corepack enable
+      - run: corepack install
+      - run: yarn install --immutable
       - run: yarn build
       - name: Start local YDB (2GB tmpfs)
         run: |
@@ -99,7 +143,7 @@ jobs:
           YDB_ENDPOINT: grpc://localhost:2136/local
           YDB_AUTH_TYPE: anonymous
           YDB_DISABLE_DISCOVERY: '1'
-        run: yarn test:e2e --runInBand
+        run: yarn test:e2e
       - name: YDB logs
         if: failure()
         run: docker logs ydb-e2e

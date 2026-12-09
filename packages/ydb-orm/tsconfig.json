@@ -1,0 +1,10 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "outDir": "./dist",
+    "baseUrl": "./",
+    "rootDir": ".",
+    "incremental": true
+  },
+  "exclude": ["node_modules", "dist", "dist-examples", ".tmp"]
+}

@@ -1,67 +1,208 @@
 name: Release
 
+# One workflow publishes both stable and prerelease packages so that each npm
+# package can keep a single trusted-publisher configuration (`--file release.yml`).
+#
+# Modes:
+#  - push tag `vX.Y.Z` (stable) or `vX.Y.Z-beta.N`/`-rc.N` (prerelease);
+#  - add the `release-candidate` label to a PR targeting `release/2.0.0`;
+#  - workflow_dispatch with `version`/`ref` inputs.
+#
+# Publishing uses npm trusted publishing (OIDC): `id-token: write` and
+# `npm publish` without NPM_TOKEN. npm >= 11.5.1 is required.
+
 on:
   push:
     tags:
-      - "v*"
+      - 'v*'
+  pull_request:
+    types: [labeled]
+    branches: [release/2.0.0]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Semver prerelease, e.g. 2.0.0-rc.2'
+        required: true
+        default: '2.0.0-rc.2'
+      ref:
+        description: 'Git ref to release'
+        required: true
+        default: 'dev'
 
 permissions:
-  contents: read
+  contents: write
+  id-token: write
+  pull-requests: read
+
+env:
+  COREPACK_ENABLE_DOWNLOAD_PROMPT: '0'
 
 jobs:
-  ci:
-    name: CI gate
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
-        with:
-          node-version: 22
-          cache: yarn
-      - run: yarn install --frozen-lockfile
-      - run: yarn lint
-      - run: yarn test
-      - run: yarn build
-
   publish:
-    name: Publish to npm
-    needs: ci
+    name: Publish
+    if: >-
+      github.event_name == 'push' ||
+      (github.event_name == 'pull_request' && github.event.label.name == 'release-candidate') ||
+      github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    # Публикация изолирована в отдельный job (#167): write-права (GitHub
-    # Release) и id-token (npm provenance) действуют только здесь, а не на
-    # CI-gate. Секреты публикации привязываются к окружению 'release'
-    # (автоматически создаётся при первом запуске).
     environment: release
-    permissions:
-      contents: write
-      id-token: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event_name == 'push' && github.ref || github.event_name == 'pull_request' && github.event.pull_request.head.sha || inputs.ref }}
+          fetch-depth: 0
+
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
-          node-version: 22
-          cache: yarn
-          registry-url: https://registry.npmjs.org
-      - run: yarn install --frozen-lockfile
-      - run: yarn build
+          node-version: 22.18.0
 
-      - name: Determine npm tag
-        id: npm-tag
+      - run: corepack enable
+      - run: corepack install
+      - run: yarn install --immutable
+
+      - name: Resolve release identity
+        id: release
         run: |
-          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
-            echo "tag=beta" >> "$GITHUB_OUTPUT"
-            echo "prerelease=--prerelease" >> "$GITHUB_OUTPUT"
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            version="$(node -p "require('./packages/ydb-orm/package.json').version")"
+            tag="${{ github.ref_name }}"
+            mode="stable"
+            if [[ "$tag" != "v$version" ]]; then
+              echo "::error::Tag $tag does not match package version $version"
+              exit 1
+            fi
           else
-            echo "tag=latest" >> "$GITHUB_OUTPUT"
-            echo "prerelease=" >> "$GITHUB_OUTPUT"
+            if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+              version="${{ inputs.version }}"
+            else
+              # The label trigger has no inputs: derive the next candidate from
+              # the existing v<base>-rc.N tags so the label can be reused.
+              base="$(node -p "require('./packages/ydb-orm/package.json').version")"
+              if [[ ! "$base" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                echo "::error::Base version $base is not a stable semver; use workflow_dispatch with an explicit version"
+                exit 1
+              fi
+              last="$(git tag -l "v${base}-rc.*" | sed -E 's/.*-rc\.([0-9]+)$/\1/' | sort -n | tail -1)"
+              version="${base}-rc.$(( ${last:-0} + 1 ))"
+              echo "Derived release candidate version: $version"
+            fi
+            tag="v$version"
+            mode="candidate"
           fi
 
-      - name: Publish to npm
-        run: npm publish --tag ${{ steps.npm-tag.outputs.tag }} --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          if [[ "$tag" == *-rc.* ]]; then
+            npm_tag="next"
+            prerelease="--prerelease"
+          elif [[ "$tag" == *-* ]]; then
+            npm_tag="beta"
+            prerelease="--prerelease"
+          else
+            npm_tag="latest"
+            prerelease=""
+          fi
 
-      - name: Create GitHub Release
-        run: gh release create "$GITHUB_REF_NAME" --generate-notes ${{ steps.npm-tag.outputs.prerelease }}
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "npm_tag=$npm_tag" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+
+      - name: Refuse to overwrite an existing release
+        if: steps.release.outputs.mode == 'candidate'
+        run: |
+          tag="${{ steps.release.outputs.tag }}"
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            echo "::error::Tag $tag already exists locally."
+            exit 1
+          fi
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1; then
+            echo "::error::Tag $tag already exists on origin."
+            exit 1
+          fi
+
+      - name: Set package versions
+        if: steps.release.outputs.mode == 'candidate'
+        run: node scripts/set-release-version.mjs "${{ steps.release.outputs.version }}"
+
+      - run: yarn check:versions
+      - run: yarn test
+      - run: yarn test:package
+      - run: yarn examples:build
+      - run: yarn verify:packs
+
+      # npm trusted publishing (OIDC): no NPM_TOKEN. npm 11 exchanges the
+      # GitHub `id-token` for a short-lived registry token during publish.
+      - name: Install OIDC-capable npm
+        run: npm install -g npm@11
+
+      - name: Prepare publish manifests
+        run: node scripts/prepare-npm-publish.mjs "${{ steps.release.outputs.version }}"
+
+      - name: Commit the release version and tag locally
+        if: steps.release.outputs.mode == 'candidate'
+        run: |
+          version="${{ steps.release.outputs.version }}"
+          tag="${{ steps.release.outputs.tag }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -C "release/$version"
+          git add packages/ydb-orm/package.json \
+            packages/orm-security-providers/package.json \
+            packages/ydb-orm-nestjs/package.json
+          git commit -m "chore(release): $version"
+          git tag -a "$tag" -m "$version"
+
+      - name: Publish core
+        working-directory: packages/ydb-orm
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          if npm view "@ycforge/ydb-orm@$version" version >/dev/null 2>&1; then
+            echo "@ycforge/ydb-orm@$version is already published; skipping."
+            exit 0
+          fi
+          npm publish --tag "${{ steps.release.outputs.npm_tag }}" --access public --provenance
+
+      - name: Publish security providers
+        working-directory: packages/orm-security-providers
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          if npm view "@ycforge/orm-security-providers@$version" version >/dev/null 2>&1; then
+            echo "@ycforge/orm-security-providers@$version is already published; skipping."
+            exit 0
+          fi
+          npm publish --tag "${{ steps.release.outputs.npm_tag }}" --access public --provenance
+
+      - name: Publish Nest integration
+        working-directory: packages/ydb-orm-nestjs
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          if npm view "@ycforge/ydb-orm-nestjs@$version" version >/dev/null 2>&1; then
+            echo "@ycforge/ydb-orm-nestjs@$version is already published; skipping."
+            exit 0
+          fi
+          npm publish --tag "${{ steps.release.outputs.npm_tag }}" --access public --provenance
+
+      - name: Push the release branch and tag
+        if: steps.release.outputs.mode == 'candidate'
+        run: |
+          version="${{ steps.release.outputs.version }}"
+          tag="${{ steps.release.outputs.tag }}"
+          git push origin "HEAD:release/$version" "$tag"
+
+      - name: Create GitHub prerelease
+        if: steps.release.outputs.mode == 'candidate'
+        run: |
+          tag="${{ steps.release.outputs.tag }}"
+          gh release view "$tag" >/dev/null 2>&1 ||
+            gh release create "$tag" --prerelease --generate-notes --verify-tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create GitHub Release (stable/prerelease tag)
+        if: steps.release.outputs.mode == 'stable'
+        run: |
+          tag="${{ steps.release.outputs.tag }}"
+          gh release view "$tag" >/dev/null 2>&1 ||
+            gh release create "$tag" --generate-notes ${{ steps.release.outputs.prerelease }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
