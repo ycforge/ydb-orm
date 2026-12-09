@@ -138,6 +138,10 @@ suite('YDB Topics: high-level publish and plain consume', () => {
     const topic = defineTopic<{ id: string }>({ path });
 
     const published = await topics.publish(topic, { id: '1' });
+    if (published.status !== 'aggregate')
+      throw new Error(
+        'Expected a plain publish aggregate outside a transaction.',
+      );
     expect(published.acknowledged).toBe(1);
 
     const delivered = deferred<readonly YdbConsumedMessage<{ id: string }>[]>();

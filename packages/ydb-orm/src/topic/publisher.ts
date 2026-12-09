@@ -28,6 +28,8 @@ export interface YdbStagedPublishResult {
   readonly status: 'staged';
 }
 export interface YdbPublishAggregate {
+  /** Discriminates an aggregate from a staged result. */
+  readonly status: 'aggregate';
   readonly acknowledged: number;
   readonly skipped: number;
   readonly indeterminate: number;
@@ -392,6 +394,7 @@ export class PlainTopicWriter<T> implements AsyncDisposable {
       status: entry.status ?? 'indeterminate',
     }));
     const aggregate: YdbPublishAggregate = {
+      status: 'aggregate',
       acknowledged: results.filter(
         (r) => r.status === 'written' || r.status === 'staged',
       ).length,
@@ -549,7 +552,7 @@ export async function publishManyTopic<T>(
   if (entries.length === 0) {
     return mode === 'manual'
       ? []
-      : { acknowledged: 0, skipped: 0, indeterminate: 0 };
+      : { status: 'aggregate', acknowledged: 0, skipped: 0, indeterminate: 0 };
   }
   const allManual = entries.every((e) => e.seqNo !== undefined);
   const allAuto = entries.every((e) => e.seqNo === undefined);

@@ -28,11 +28,19 @@ export class NotificationsService {
   ) {}
 
   /** High-level публикация: типизированное значение, один одноразовый writer. */
-  publish(text: string): Promise<YdbPublishAggregate> {
-    return this.topics.publish(notificationTopic, {
+  async publish(text: string): Promise<YdbPublishAggregate> {
+    const result = await this.topics.publish(notificationTopic, {
       id: randomUUID(),
       text,
     });
+    // Вне транзакции publish возвращает агрегат; staged-результат возможен
+    // только при активной ambient-транзакции.
+    if (result.status !== 'aggregate') {
+      throw new Error(
+        'Expected a plain publish aggregate outside a transaction.',
+      );
+    }
+    return result;
   }
 
   /**

@@ -765,8 +765,6 @@ export type {
   YdbWriterOptionsBase,
   YdbWriterOptionsPlain,
   YdbStagedPublishResult,
-  SdkTxWriterFactory,
-  SdkTxWriterLike,
 } from './topic/publisher.js';
 
 // Topic errors.

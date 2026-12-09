@@ -205,6 +205,84 @@ describe('topic consumer decorators and metadata', () => {
     );
   });
 
+  it('keeps handler metadata copy-on-write across inheritance', () => {
+    @YdbTopicConsumer(notifications)
+    class HandlerBase {
+      @OnTopicMessage(notifications)
+      onMessage(): void {}
+    }
+
+    @YdbTopicConsumer(notifications)
+    class HandlerChild extends HandlerBase {
+      @OnTopicBatch(notifications, { batchSize: 7 })
+      onBatch(): void {}
+    }
+
+    expect(getHandlerMetas(HandlerBase.prototype)).toEqual([
+      {
+        kind: 'message',
+        methodName: 'onMessage',
+        topicPath: '/local/notifications',
+      },
+    ]);
+    expect(getHandlerMetas(HandlerChild.prototype)).toEqual([
+      {
+        kind: 'message',
+        methodName: 'onMessage',
+        topicPath: '/local/notifications',
+      },
+      {
+        kind: 'batch',
+        methodName: 'onBatch',
+        topicPath: '/local/notifications',
+        batchOptions: { batchSize: 7 },
+      },
+    ]);
+  });
+
+  it('rejects an unknown event name', () => {
+    @YdbTopicConsumer(notifications)
+    class UnknownEvent {
+      @OnTopicMessage(notifications)
+      onMessage(): void {}
+
+      @OnTopicEvent('nope' as never)
+      onNope(): void {}
+    }
+    expect(() => resolve([UnknownEvent])).toThrow(
+      'Unknown topic event "nope" on "UnknownEvent"',
+    );
+  });
+
+  it('rejects an event metadata entry that is not a method', () => {
+    @YdbTopicConsumer(notifications)
+    class MissingMethod {
+      @OnTopicMessage(notifications)
+      onMessage(): void {}
+    }
+    OnTopicEvent('idle')(
+      MissingMethod.prototype,
+      'notAMethod',
+      undefined as never,
+    );
+    expect(() => resolve([MissingMethod])).toThrow(
+      'Topic event handler "notAMethod" of "MissingMethod" is not a method',
+    );
+  });
+
+  it('rejects a host process() combined with a decorated handler', () => {
+    @YdbTopicConsumer(notifications)
+    class HostWithHandler extends YdbTopicConsumerHost {
+      process(): void {}
+
+      @OnTopicMessage(notifications)
+      onMessage(): void {}
+    }
+    expect(() => resolve([HostWithHandler])).toThrow(
+      'must declare exactly one handler',
+    );
+  });
+
   it('rejects a listener that declares a message handler', () => {
     @YdbTopicEventsListener()
     class BadListener {
@@ -248,6 +326,19 @@ describe('topic consumer decorators and metadata', () => {
     }
     expect(() => resolve([], { providers: [PlainProvider] })).toThrow(
       '@OnTopicMessage()/@OnTopicBatch()/@OnTopicEvent() on "PlainProvider"',
+    );
+  });
+
+  it('names the listener kind in the unlisted error', () => {
+    @YdbTopicEventsListener()
+    class UnlistedListener {
+      @OnTopicEvent('consumer-started')
+      onStarted(): void {}
+    }
+    expect(() =>
+      resolve([], { providers: [UnlistedListener], listed: [] }),
+    ).toThrow(
+      'YdbTopicEventsListener "UnlistedListener" is registered as a provider',
     );
   });
 

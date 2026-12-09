@@ -10,12 +10,14 @@ import type {
 } from './consumer.js';
 import {
   MAX_TRANSACTIONAL_BATCH_SIZE,
+  TRANSACTIONAL_READ_WINDOW_MS,
   startTransactionalConsumer,
   validateTransactionalConsumeOptions,
   type TransactionalConsumerDeps,
   type YdbTransactionalConsumeOptions,
 } from './transactional-consumer.js';
 import { YdbTransactionManager } from '../transaction/transaction.manager.js';
+import type { YdbExecutor } from '../core/interfaces.js';
 import { createScriptedExecutor } from '../../test/helpers/ydb-mock.js';
 import { abortedTransactionError } from '../../test/helpers/ydb-responses.js';
 
@@ -35,15 +37,40 @@ function message(offset: bigint, value: string = 'x'): SdkMessageLike {
   };
 }
 
-function hang(signal?: AbortSignal): Promise<never> {
-  const reason = () =>
-    signal?.reason instanceof Error ? signal.reason : new Error('aborted');
-  return new Promise<never>((_, reject) => {
+/** The SDK maps waitMs: 0 to a 60-second window (readLegacy). */
+const SDK_ZERO_WINDOW_MS = 60_000;
+
+/**
+ * Waits for one reader window. Mirrors the SDK: waitMs 0 means a 60 s window,
+ * an absent waitMs falls back to the transactional window, and the wait is
+ * cancellable by the attempt/consumer signal.
+ */
+function windowDelay(
+  signal: AbortSignal | undefined,
+  requested: number | undefined,
+): Promise<void> {
+  const effective =
+    requested === 0
+      ? SDK_ZERO_WINDOW_MS
+      : (requested ?? TRANSACTIONAL_READ_WINDOW_MS);
+  return new Promise<void>((resolve, reject) => {
+    const reason = () =>
+      signal?.reason instanceof Error ? signal.reason : new Error('aborted');
     if (signal?.aborted) {
       reject(reason());
       return;
     }
-    signal?.addEventListener('abort', () => reject(reason()), { once: true });
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      reject(reason());
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, effective);
+    timer.unref?.();
+    signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
 
@@ -56,15 +83,16 @@ function scriptedReads(actions: ReadAction[]) {
   ) => {
     reads.push({ options, trx: operation.trx });
     const reader: SdkTxReaderLike = {
-      // Mirrors the real @ydbjs/topic reader: an endless iterator. It yields
-      // scripted windows one by one and never completes on its own; when the
-      // script is exhausted it blocks until the signal aborts.
+      // Mirrors the real @ydbjs/topic reader: an endless iterator. Scripted
+      // windows are yielded first; afterwards every read blocks for the window
+      // and yields an empty batch (an idle window), never completing on its own.
       async *read(readOptions) {
         for (;;) {
           const action = queue.shift();
           if (action === undefined) {
-            await hang(readOptions.signal);
-            return;
+            await windowDelay(readOptions.signal, readOptions.waitMs);
+            yield [];
+            continue;
           }
           if ('error' in action) throw action.error;
           yield action.batch;
@@ -273,7 +301,7 @@ describe('transactional consumer', () => {
     await stopCleanly(handle);
   });
 
-  it('bounds a delivery by the per-attempt timeout', async () => {
+  it('bounds a delivery by the per-attempt timeout and reports a read failure', async () => {
     const { handle } = setup([], {
       timeout: 10,
       retry: false,
@@ -282,9 +310,86 @@ describe('transactional consumer', () => {
     await expect(handle.done).rejects.toThrow();
     expect(handle.stats.failures).toBe(1);
     expect(handle.stats.lastFailure).toMatchObject({
-      phase: 'commit',
+      phase: 'read',
       commitCertainty: 'not-applied',
     });
+  });
+
+  it('reports a transaction failure as a commit-phase failure', async () => {
+    const transactions = {
+      runInTransaction: () =>
+        Promise.reject(
+          new Error('Transaction failed.', {
+            cause: new Error('commit outcome unknown'),
+          }),
+        ),
+    } as unknown as YdbTransactionManager;
+    const handler = jest.fn(() => Promise.resolve());
+    const handle = startTransactionalConsumer(
+      {
+        connectionName: 'default',
+        createReader: () => ({
+          // Never reached: the manager rejects before reading.
+          async *read() {
+            await Promise.resolve();
+            yield [];
+          },
+        }),
+      },
+      topic,
+      { consumer: 'tx-consumer', transactions, retry: false },
+      handler,
+    );
+    await expect(handle.done).rejects.toThrow('Transaction failed.');
+    expect(handle.stats.lastFailure).toMatchObject({
+      phase: 'commit',
+      commitCertainty: 'unknown',
+    });
+    expect(handler).not.toHaveBeenCalled();
+  });
+
+  it('does not consume the attempt timeout while idling', async () => {
+    // No scripted windows: every read waits TRANSACTIONAL_READ_WINDOW_MS and
+    // yields an empty batch. With a 1000 ms attempt timeout, several windows
+    // must still complete and commit empty transactions.
+    const { db, handle } = setup([], {
+      timeout: 1000,
+      retry: false,
+      transactionalIdleBackoffMs: 10,
+    });
+    await new Promise<void>((resolve) => setTimeout(resolve, 350));
+    // The pending window is rolled back by stop(), so capture the completed
+    // history before stopping.
+    const commits = db.transactionEvents.filter((e) => e.type === 'commit');
+    expect(commits.length).toBeGreaterThanOrEqual(2);
+    expect(handle.stats.failures).toBe(0);
+    await stopCleanly(handle);
+  });
+
+  it('never invokes the handler with an already-aborted signal', async () => {
+    const handler = jest.fn(() => Promise.resolve());
+    const transactions = {
+      runInTransaction: (
+        fn: (trx: YdbExecutor, signal?: AbortSignal) => Promise<unknown>,
+      ) => fn((() => undefined) as unknown as YdbExecutor, AbortSignal.abort()),
+    } as unknown as YdbTransactionManager;
+    const handle = startTransactionalConsumer(
+      {
+        connectionName: 'default',
+        createReader: () => ({
+          async *read() {
+            await Promise.resolve();
+            yield [message(1n)];
+          },
+        }),
+      },
+      topic,
+      { consumer: 'tx-consumer', transactions, retry: false },
+      handler,
+    );
+    await expect(handle.done).rejects.toThrow();
+    expect(handler).not.toHaveBeenCalled();
+    expect(handle.stats.lastFailure?.phase).toBe('read');
   });
 
   it('skips invalid messages and commits the rest', async () => {

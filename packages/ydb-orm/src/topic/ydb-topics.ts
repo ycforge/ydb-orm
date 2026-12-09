@@ -145,13 +145,15 @@ export class YdbTopics implements AsyncDisposable {
   publish<T>(
     topic: YdbTopicDefinition<T>,
     value: T,
-    options: YdbPublishOptionsBase & { seqNo: bigint },
+    options: YdbPublishOptionsBase & { seqNo: bigint; trx?: never },
   ): Promise<YdbPublishResult>;
+  // Without explicit options the call may join an ambient transaction and
+  // resolve a staged result; discriminate on `status`.
   publish<T>(
     topic: YdbTopicDefinition<T>,
     value: T,
     options?: YdbPublishOptionsBase & { seqNo?: never },
-  ): Promise<YdbPublishAggregate>;
+  ): Promise<YdbPublishAggregate | YdbStagedPublishResult>;
   publish<T>(
     topic: YdbTopicDefinition<T>,
     value: T,
@@ -192,13 +194,15 @@ export class YdbTopics implements AsyncDisposable {
   publishMany<T>(
     topic: YdbTopicDefinition<T>,
     entries: readonly YdbManualEntry<T>[],
-    options: YdbPublishOptionsBase & { sequencing: 'manual' },
+    options: YdbPublishOptionsBase & { sequencing: 'manual'; trx?: never },
   ): Promise<readonly YdbPublishResult[]>;
+  // Without explicit options the call may join an ambient transaction and
+  // resolve staged results; discriminate on the first element's `status`.
   publishMany<T>(
     topic: YdbTopicDefinition<T>,
     entries: readonly YdbAutoEntry<T>[],
     options?: YdbPublishOptionsBase & { sequencing?: 'auto' },
-  ): Promise<YdbPublishAggregate>;
+  ): Promise<YdbPublishAggregate | readonly YdbStagedPublishResult[]>;
   publishMany<T>(
     topic: YdbTopicDefinition<T>,
     entries: readonly (YdbAutoEntry<T> | YdbManualEntry<T>)[],

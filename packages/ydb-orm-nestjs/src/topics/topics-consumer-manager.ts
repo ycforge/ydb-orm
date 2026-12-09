@@ -62,6 +62,8 @@ export class YdbTopicsConsumerManager
   private readonly activeHandles = new Map<string, YdbConsumerHandle>();
   private readonly releaseRegistration: () => void;
   private plans?: readonly TopicPlan[];
+  /** Exceptions thrown by user event/onError callbacks (never fatal). */
+  private observerErrors = 0;
 
   constructor(
     private readonly moduleRef: ModuleRef,
@@ -154,7 +156,7 @@ export class YdbTopicsConsumerManager
         consumer: record.plan.consumerName,
         topicPath: record.plan.topicPath,
         connectionName: record.plan.connectionName,
-        stats: record.stats,
+        stats: { ...record.stats },
       });
     }
     return result;
@@ -199,7 +201,12 @@ export class YdbTopicsConsumerManager
     // configuration is a configuration error and must fail bootstrap, not look
     // like a start failure of one consumer.
     for (const plan of plans) {
-      if (plan.kind !== 'consumer') continue;
+      if (plan.kind === 'listener') {
+        // A listener-only feature module must fail on a typo instead of
+        // silently never receiving events.
+        this.resolveTopics(plan.connectionName);
+        continue;
+      }
       plan.topics = this.resolveTopics(plan.connectionName);
       if (plan.options.transactional === true)
         plan.transactions = this.resolveTransactions(plan.connectionName);
@@ -233,21 +240,26 @@ export class YdbTopicsConsumerManager
     throw new Error(`Unknown topic consumer "${target.name}".`);
   }
 
-  private startPlan(record: ConsumerRecord): Promise<YdbConsumerHandle> {
+  private async startPlan(record: ConsumerRecord): Promise<YdbConsumerHandle> {
     if (record.plan.kind !== 'consumer')
       throw cannotStartListenerError(record.plan.cls.name);
     const plan = record.plan;
+    // A stop is still draining the previous handle: wait for it before
+    // installing a new one, so a record never owns two live handles.
+    if (record.state === 'stopping' && record.handle !== undefined) {
+      await record.handle.done.catch(() => undefined);
+    }
     const handle = this.createHandle(plan, record);
     record.handle = handle;
     record.stats = handle.stats;
     record.state = 'running';
     this.activeHandles.set(plan.consumerName, handle);
     void handle.done.then(
-      () => this.finish(plan, record, undefined),
-      (error: unknown) => this.finish(plan, record, error),
+      () => this.finish(plan, record, handle, undefined),
+      (error: unknown) => this.finish(plan, record, handle, error),
     );
     this.emitConsumerStarted(plan, handle);
-    return Promise.resolve(handle);
+    return handle;
   }
 
   private createHandle(
@@ -386,7 +398,7 @@ export class YdbTopicsConsumerManager
       topicPath: plan.topicPath,
       consumer: plan.consumerName,
     });
-    this.handleFailure(plan, record, failure);
+    this.handleFailure(plan, record, failure, true);
     this.emitListenerEvent(
       'consumer-failed',
       plan,
@@ -399,11 +411,14 @@ export class YdbTopicsConsumerManager
   private finish(
     plan: ConsumerPlan,
     record: ConsumerRecord,
+    handle: YdbConsumerHandle,
     error: unknown,
   ): void {
-    const handle = record.handle;
-    if (handle !== undefined) this.activeHandles.delete(plan.consumerName);
+    // A late completion of an already-replaced handle must not clear the new
+    // one or overwrite its state.
+    if (record.handle !== handle) return;
     record.handle = undefined;
+    this.activeHandles.delete(plan.consumerName);
     if (error === undefined) {
       record.state = 'stopped';
       const stats = record.stats;
@@ -426,6 +441,9 @@ export class YdbTopicsConsumerManager
         topicPath: plan.topicPath,
         consumer: plan.consumerName,
       });
+    // `stop` fires once when `done` settles, including a terminal failure.
+    this.emitConsumerEvent(plan, 'stop', record.stats);
+    this.emitHost(plan, 'stop', record.stats);
     this.emitListenerEvent(
       'consumer-failed',
       plan,
@@ -444,6 +462,10 @@ export class YdbTopicsConsumerManager
     plan: ConsumerPlan,
     record: ConsumerRecord,
     failure: YdbConsumerFailure,
+    // The bootstrap start-failure path has no core loop to catch a throwing
+    // callback, so it must be absorbed here; the core loop counts runtime
+    // callback exceptions itself (observerErrors).
+    absorbPolicyError = false,
   ): void {
     this.emitConsumerEvent(plan, 'error', failure);
     this.emitHost(plan, 'error', failure);
@@ -474,8 +496,20 @@ export class YdbTopicsConsumerManager
       }
       return;
     }
-    // User callback: exceptions are counted by the core observer counter.
-    policy(failure);
+    if (!absorbPolicyError) {
+      policy(failure);
+      return;
+    }
+    // A throwing user callback must never escape bootstrap.
+    try {
+      policy(failure);
+    } catch (error) {
+      this.observerErrors++;
+      this.logger.error(
+        `consumer "${plan.consumerName}" onError callback failed: ` +
+          `${topicError(error).message}`,
+      );
+    }
   }
 
   private emitDeadLetter(

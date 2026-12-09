@@ -114,6 +114,7 @@ describe('plain typed writer', () => {
       id: '1',
     });
     expect(await writer.flush()).toEqual({
+      status: 'aggregate',
       acknowledged: 1,
       skipped: 0,
       indeterminate: 0,
@@ -156,6 +157,7 @@ describe('plain typed writer', () => {
     const writer = createPlainWriter(topic, 'default', db.factory, {});
     writer.write({ id: '1' });
     expect(await writer.flush()).toEqual({
+      status: 'aggregate',
       acknowledged: 0,
       skipped: 1,
       indeterminate: 0,
@@ -499,6 +501,7 @@ describe('plain typed writer', () => {
     expect(writer.write({ id: 'ok' })).toEqual({ seqNo: 1n });
     expect(innerError).toBeInstanceOf(SchemaValidationError);
     expect(await writer.flush()).toEqual({
+      status: 'aggregate',
       acknowledged: 1,
       skipped: 0,
       indeterminate: 0,
@@ -558,6 +561,7 @@ describe('publish and publishMany', () => {
     expect(
       await publishTopic(topic, 'default', db.factory, { id: '1' }),
     ).toEqual({
+      status: 'aggregate',
       acknowledged: 1,
       skipped: 0,
       indeterminate: 0,
@@ -590,6 +594,7 @@ describe('publish and publishMany', () => {
       }),
     ).toEqual([]);
     expect(await publishManyTopic(topic, 'default', factory, [], {})).toEqual({
+      status: 'aggregate',
       acknowledged: 0,
       skipped: 0,
       indeterminate: 0,
@@ -760,7 +765,12 @@ describe('publish and publishMany', () => {
         { id: '2' },
         { producer: 'p1' },
       ),
-    ).resolves.toEqual({ acknowledged: 1, skipped: 0, indeterminate: 0 });
+    ).resolves.toEqual({
+      status: 'aggregate',
+      acknowledged: 1,
+      skipped: 0,
+      indeterminate: 0,
+    });
   });
 
   it('publishes a non-empty auto batch in order as an aggregate', async () => {
@@ -772,7 +782,12 @@ describe('publish and publishMany', () => {
       [{ value: { id: '1' } }, { value: { id: '2' } }],
       {},
     );
-    expect(result).toEqual({ acknowledged: 2, skipped: 0, indeterminate: 0 });
+    expect(result).toEqual({
+      status: 'aggregate',
+      acknowledged: 2,
+      skipped: 0,
+      indeterminate: 0,
+    });
     expect(db.writes.map((write) => write.seqNo)).toEqual([1n, 2n]);
     expect(
       db.writes.map((write) =>

@@ -37,6 +37,17 @@ class ManualConsumer {
   onMessage(): void {}
 }
 
+@YdbTopicConsumer(topic, {
+  consumer: 'throwing-policy',
+  onError: () => {
+    throw new Error('observer boom');
+  },
+})
+class ThrowingPolicyConsumer {
+  @OnTopicMessage(topic)
+  onMessage(): void {}
+}
+
 function coreOptions() {
   return {
     useFactory: () => ({
@@ -137,6 +148,86 @@ describe('topic consumer lifecycle', () => {
       ),
       expect.anything(),
     );
+  });
+
+  it('does not let a throwing onError crash bootstrap', async () => {
+    errorSpy = jest
+      .spyOn(Logger.prototype, 'error')
+      .mockImplementation(() => undefined);
+    const fake = new FakeTopics();
+    fake.failStart = new Error('topic does not exist');
+    const module = await Test.createTestingModule({
+      imports: [
+        YdbCoreModule.forRootAsync(coreOptions()),
+        YdbTopicsModule.forFeature([ThrowingPolicyConsumer]),
+      ],
+      providers: [ThrowingPolicyConsumer],
+    })
+      .overrideProvider(YDB_QUERY)
+      .useValue(createMockExecutor().executor)
+      .overrideProvider(YdbTopics)
+      .useValue(asTopics(fake))
+      .compile();
+    openModules.push(module);
+    await expect(module.init()).resolves.toBeDefined();
+    const manager = module.get<YdbTopicsConsumerManager>(
+      getTopicsConsumerManagerToken(),
+    );
+    expect(manager.healthSummary()).toMatchObject({ failed: 1, running: 0 });
+  });
+
+  it('waits for a stopping consumer before installing a new handle', async () => {
+    const { module, fake } = await buildModule();
+    await module.init();
+    const manager = module.get<YdbTopicsConsumerManager>(
+      getTopicsConsumerManagerToken(),
+    );
+    const handle = fake.plain.find(
+      (entry) => entry.options.consumer === 'first',
+    )!.handle;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const originalStop = handle.stop.bind(handle);
+    handle.stop = async (options = {}) => {
+      await gate;
+      await originalStop(options);
+    };
+
+    const stopping = manager.stop(FirstConsumer, { mode: 'drain' });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    let started = false;
+    const starting = manager.start(FirstConsumer).then((newHandle) => {
+      started = true;
+      return newHandle;
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    // start() must not install a second handle while the old one is stopping.
+    expect(started).toBe(false);
+
+    release();
+    await stopping;
+    const restarted = await starting;
+    expect(started).toBe(true);
+    expect(restarted).not.toBe(handle);
+    expect(
+      fake.plain.filter((entry) => entry.options.consumer === 'first'),
+    ).toHaveLength(2);
+    expect(manager.handles().get('first')).toBe(restarted);
+  });
+
+  it('returns a snapshot from stats()', async () => {
+    const { module } = await buildModule();
+    await module.init();
+    const manager = module.get<YdbTopicsConsumerManager>(
+      getTopicsConsumerManagerToken(),
+    );
+    const stats = manager.stats();
+    expect(stats.length).toBeGreaterThan(0);
+    const snapshot = stats[0].stats;
+    (snapshot as { state: string }).state = 'failed';
+    expect(manager.stats()[0].stats.state).toBe('running');
   });
 
   it('does not start manualRegistration consumers until manager.start()', async () => {

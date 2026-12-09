@@ -1,6 +1,7 @@
 import { Scope, type Type } from '@nestjs/common';
 import type { DiscoveryService, ModuleRef } from '@nestjs/core';
 import {
+  MAX_TRANSACTIONAL_BATCH_SIZE,
   bytesCodec,
   defineTopic,
   type YdbTopicDefinition,
@@ -41,9 +42,6 @@ import {
   unknownTopicEventError,
   unlistedConsumerError,
 } from './topics.validation.js';
-
-/** Upper bound of a transactional delivery. */
-export const MAX_TRANSACTIONAL_BATCH_SIZE = 100;
 
 export interface ConsumerPlan {
   readonly kind: 'consumer';
@@ -301,11 +299,14 @@ export function resolveTopicPlans(deps: ResolveTopicPlansDeps): TopicPlan[] {
     const metatype = wrapper.metatype;
     if (!metatype || seen.has(metatype)) continue;
     seen.add(metatype);
-    const decorated =
-      getConsumerMeta(metatype) !== undefined ||
-      isTopicEventsListener(metatype);
+    const consumer = getConsumerMeta(metatype) !== undefined;
+    const listener = isTopicEventsListener(metatype);
+    const decorated = consumer || listener;
     if (decorated && !isClassListed(metatype))
-      throw unlistedConsumerError(metatype.name);
+      throw unlistedConsumerError(
+        metatype.name,
+        consumer ? 'YdbTopicConsumer' : 'YdbTopicEventsListener',
+      );
     if (
       !decorated &&
       (getHandlerMetas(metatype.prototype).length > 0 ||
@@ -316,7 +317,10 @@ export function resolveTopicPlans(deps: ResolveTopicPlansDeps): TopicPlan[] {
   }
 
   const plans: TopicPlan[] = [];
-  const consumerNames = new Map<string, string>();
+  const consumerNames = new Map<
+    string,
+    { className: string; connectionName: string }
+  >();
   for (const cls of deps.specs) {
     const meta = getConsumerMeta(cls);
     const listener = isTopicEventsListener(cls);
@@ -341,15 +345,19 @@ export function resolveTopicPlans(deps: ResolveTopicPlansDeps): TopicPlan[] {
     }
 
     const plan = buildConsumerPlan(deps, cls, instance, meta!, scopes);
-    const duplicate = consumerNames.get(plan.consumerName);
+    // Consumer names are unique per connection, not globally: two
+    // configurations may legitimately use the same name.
+    const key = `${plan.connectionName}\u0000${plan.consumerName}`;
+    const duplicate = consumerNames.get(key);
     if (duplicate !== undefined)
-      throw duplicateConsumerNameError(
-        plan.consumerName,
-        plan.connectionName,
-        duplicate,
-        cls.name,
-      );
-    consumerNames.set(plan.consumerName, cls.name);
+      throw duplicateConsumerNameError(plan.consumerName, duplicate, {
+        className: cls.name,
+        connectionName: plan.connectionName,
+      });
+    consumerNames.set(key, {
+      className: cls.name,
+      connectionName: plan.connectionName,
+    });
     plans.push(plan);
   }
   return plans;

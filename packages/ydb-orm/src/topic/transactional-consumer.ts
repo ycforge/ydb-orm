@@ -24,6 +24,16 @@ export const MAX_TRANSACTIONAL_BATCH_SIZE = 100;
 export const DEFAULT_TRANSACTIONAL_TIMEOUT_MS = 5000;
 /** Default pause after an empty transactional window, milliseconds. */
 export const DEFAULT_TRANSACTIONAL_IDLE_BACKOFF_MS = 250;
+/**
+ * Internal read window of one transactional delivery, milliseconds.
+ *
+ * The public `waitMs` option must be 0 (the read holds the session), but the
+ * SDK maps `waitMs: 0` to a 60-second window (`readLegacy`: `waitMs === 0 ? 60_000
+ * : ...`). Passing 0 to the reader would make the attempt timeout the only bound
+ * and turn every idle delivery into a full `timeout` wait, so the loop uses a
+ * short explicit window and applies its own non-transactional idle backoff.
+ */
+export const TRANSACTIONAL_READ_WINDOW_MS = 100;
 
 export interface YdbTransactionalConsumeOptions {
   consumer: string;
@@ -155,7 +165,9 @@ export function validateTransactionalConsumeOptions(
  * One yielded batch is the window: an empty batch is a valid idle window, a
  * non-empty one carries at most `limit` messages. The loop always breaks after
  * the first batch (and therefore also when the limit is reached); `for await`
- * closes the iterator on break, releasing the SDK flow-control credit.
+ * closes the iterator on break. Closing the transaction reader releases the
+ * flow-control credit for messages pulled but not delivered; the next reader
+ * re-reads that tail.
  */
 async function readWindow(
   reader: SdkTxReaderLike,
@@ -164,7 +176,9 @@ async function readWindow(
   const messages: SdkMessageLike[] = [];
   for await (const batch of reader.read({
     limit: options.limit,
-    waitMs: 0,
+    // Not 0: the SDK interprets waitMs: 0 as a 60-second window, which would
+    // let the attempt timeout (not this window) finish every idle delivery.
+    waitMs: TRANSACTIONAL_READ_WINDOW_MS,
     signal: options.signal,
   })) {
     messages.push(...batch);
@@ -309,11 +323,15 @@ export function startTransactionalConsumer<T>(
         commitCertainty: 'not-applied',
       };
     }
+    // A genuine transaction/commit failure is reported as `commit` (the commit
+    // outcome may be unknown); everything else surfaced from the transaction
+    // body (a read timeout, a reader error) is a `read` failure.
+    const transactionFailure = isTransactionFailure(error);
     return {
       ...base,
-      phase: 'commit',
+      phase: transactionFailure ? 'commit' : 'read',
       error,
-      commitCertainty: isTransactionFailure(error) ? 'unknown' : 'not-applied',
+      commitCertainty: transactionFailure ? 'unknown' : 'not-applied',
     };
   };
 
@@ -343,6 +361,13 @@ export function startTransactionalConsumer<T>(
                 limit: batchSize,
                 signal,
               });
+              // Never hand the handler an already-aborted signal: the attempt
+              // or the consumer was cancelled between the read and dispatch.
+              if (signal.aborted) {
+                throw signal.reason instanceof Error
+                  ? signal.reason
+                  : new Error('Consumer aborted.');
+              }
               const decoded = decodeBatch(
                 sdkMessages,
                 topic,

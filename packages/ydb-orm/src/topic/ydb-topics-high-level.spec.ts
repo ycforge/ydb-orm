@@ -156,6 +156,7 @@ describe('YdbTopics: высокоуровневый фасад', () => {
     });
 
     await expect(topics.publish(topic, { id: '1' })).resolves.toEqual({
+      status: 'aggregate',
       acknowledged: 1,
       skipped: 0,
       indeterminate: 0,
@@ -338,6 +339,13 @@ describe('YdbTopics: высокоуровневый фасад', () => {
 
     expect(client.createWriter).not.toHaveBeenCalled();
     expect(client.createTxWriter).toHaveBeenCalledTimes(1);
+  });
+
+  it('forbids combining an explicit trx with a manual seqNo', () => {
+    const call = (topics: InstanceType<typeof YdbTopics>, trx: YdbExecutor) =>
+      // @ts-expect-error manual seqNo is not allowed together with { trx }
+      topics.publish(topic, { id: '1' }, { trx, seqNo: 1n });
+    expect(typeof call).toBe('function');
   });
 
   it('запрещает запуск транзакционного consumer внутри активной транзакции', async () => {
@@ -577,6 +585,7 @@ describe('YdbTopics: высокоуровневый фасад', () => {
     releaseFirstFlush();
     // The publish still owns its result: the shutdown abort did not drain it.
     await expect(publishing).resolves.toEqual({
+      status: 'aggregate',
       acknowledged: 1,
       skipped: 0,
       indeterminate: 0,

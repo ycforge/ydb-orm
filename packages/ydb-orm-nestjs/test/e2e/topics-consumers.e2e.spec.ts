@@ -46,6 +46,7 @@ const describeE2e = endpoint ? describe : describe.skip;
 const RUN_ID = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 const CONSUMER = 'e2e-consumer';
 const TX_CONSUMER = `${CONSUMER}-tx`;
+const BATCH_CONSUMER = `${CONSUMER}-batch`;
 
 function databasePath(url: string): string {
   const parsed = new URL(url);
@@ -98,7 +99,7 @@ class NotificationsConsumer {
 
 @Injectable()
 @YdbTopicConsumer(batchTopic, {
-  consumer: CONSUMER,
+  consumer: BATCH_CONSUMER,
   partialFailure: 'per-partition',
 })
 class BatchConsumer {
@@ -183,7 +184,7 @@ async function provisionTopics(): Promise<void> {
       create(CreateTopicRequestSchema, {
         path: batchPath,
         partitioningSettings: { minActivePartitions: 1n },
-        consumers: [{ name: CONSUMER }],
+        consumers: [{ name: BATCH_CONSUMER }],
       }),
     );
   });

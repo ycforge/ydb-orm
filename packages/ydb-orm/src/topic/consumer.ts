@@ -188,7 +188,11 @@ class SessionCommitError extends TopicConsumerError {
 
 interface SessionCommitResult {
   readonly outcomes: readonly CommitOutcome[];
-  /** Present when some partition failed and partialFailure kept the loop alive. */
+  /**
+   * Present when some partition failed and partialFailure kept the loop alive.
+   * `cause.outcomes` carries every partition outcome (confirmed and unknown),
+   * so all failed partitions are listed, not only the last one.
+   */
   readonly failure?: SessionCommitError;
 }
 
@@ -217,7 +221,7 @@ async function commitBySession(
   }
 
   const outcomes: CommitOutcome[] = [];
-  let failure: SessionCommitError | undefined;
+  const failures: unknown[] = [];
   for (const [session, byOffset] of groups) {
     const group = [...byOffset.values()].sort((a, b) =>
       Number(a.offset! - b.offset!),
@@ -232,14 +236,19 @@ async function commitBySession(
       outcomes.push({ ...coordinates, outcome: 'confirmed' });
     } catch (error) {
       outcomes.push({ ...coordinates, outcome: 'unknown' });
-      const commitError = new SessionCommitError(error, outcomes);
-      if (!partialFailure) throw commitError;
+      if (!partialFailure) throw new SessionCommitError(error, outcomes);
       // Independent partitions: the other partitions of this batch can still
       // be committed; the unknown one may be redelivered (at-least-once).
-      failure = commitError;
+      failures.push(error);
     }
   }
-  return failure === undefined ? { outcomes } : { outcomes, failure };
+  if (failures.length === 0) return { outcomes };
+  // Keep every underlying commit error, while the outcome list stays complete.
+  const primary =
+    failures.length === 1
+      ? failures[0]
+      : new AggregateError(failures, 'Failed to commit topic offsets.');
+  return { outcomes, failure: new SessionCommitError(primary, outcomes) };
 }
 
 /**
@@ -254,9 +263,26 @@ export function decodeBatch<T>(
   messages: YdbConsumedMessage<T>[];
   skipped: number;
   deduplicated: number;
+  /** Counts per partition, used to score a partial commit accurately. */
+  perPartition: Map<
+    bigint,
+    { messages: number; skipped: number; deduplicated: number }
+  >;
 } {
   const decoded: YdbConsumedMessage<T>[] = [];
   const seen = new Set<string>();
+  const perPartition = new Map<
+    bigint,
+    { messages: number; skipped: number; deduplicated: number }
+  >();
+  const tally = (partitionId: bigint) => {
+    let entry = perPartition.get(partitionId);
+    if (entry === undefined) {
+      entry = { messages: 0, skipped: 0, deduplicated: 0 };
+      perPartition.set(partitionId, entry);
+    }
+    return entry;
+  };
   let skipped = 0;
   let deduplicated = 0;
   for (const raw of batch) {
@@ -278,6 +304,7 @@ export function decodeBatch<T>(
     } catch (error) {
       if (policy === 'skip') {
         skipped++;
+        tally(session.partitionId).skipped++;
         continue;
       }
       throw new TopicConsumerError(
@@ -289,9 +316,11 @@ export function decodeBatch<T>(
     const key = `${session.partitionId}:${raw.offset}`;
     if (seen.has(key)) {
       deduplicated++;
+      tally(session.partitionId).deduplicated++;
       continue;
     }
     seen.add(key);
+    tally(session.partitionId).messages++;
     decoded.push({
       value,
       // The SDK session path is DB-relative; the definition path is absolute.
@@ -305,7 +334,7 @@ export function decodeBatch<T>(
       messageId: `${topic.path}:${key}`,
     });
   }
-  return { messages: decoded, skipped, deduplicated };
+  return { messages: decoded, skipped, deduplicated, perPartition };
 }
 
 function abortReason(signal: AbortSignal): Error {
@@ -398,6 +427,16 @@ export function startPlainConsumer<T>(
     }
   };
 
+  const reportIdle = (): void => {
+    if (!options.onIdle) return;
+    try {
+      options.onIdle();
+    } catch {
+      // An observer callback must never break the read loop.
+      stats.observerErrors++;
+    }
+  };
+
   const main = async (): Promise<void> => {
     let iterator: AsyncIterator<SdkMessageLike[]> | undefined;
     let failed = false;
@@ -417,6 +456,7 @@ export function startPlainConsumer<T>(
           })
           [Symbol.asyncIterator]();
         let yieldedData = false;
+        let idleReported = false;
         for (;;) {
           let step: IteratorResult<SdkMessageLike[]>;
           try {
@@ -433,13 +473,9 @@ export function startPlainConsumer<T>(
             // macrotask queue first so an immediate empty completion cannot
             // starve the timers that run stop() and its timeout.
             if (!yieldedData) {
-              if (options.onIdle) {
-                try {
-                  options.onIdle();
-                } catch {
-                  // An observer callback must never break the read loop.
-                  stats.observerErrors++;
-                }
+              if (!idleReported) {
+                reportIdle();
+                idleReported = true;
               }
               await new Promise<void>((resolve) => setImmediate(resolve));
             }
@@ -447,13 +483,25 @@ export function startPlainConsumer<T>(
           }
           if (stopRequested || mergedSignal.aborted) break outer;
           const sdkBatch = step.value;
-          if (sdkBatch.length === 0) continue;
+          if (sdkBatch.length === 0) {
+            // The real SDK reports an idle window as an empty batch and keeps
+            // the iterator open; report it once per read window. Yield to the
+            // macrotask queue so an endlessly immediate empty batch cannot
+            // starve stop() and its deadline.
+            // Each empty batch is its own idle window; a following `done` for
+            // the same window is suppressed by `idleReported`.
+            reportIdle();
+            idleReported = true;
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            continue;
+          }
           yieldedData = true;
           stats.batches++;
           const {
             messages: batch,
             skipped,
             deduplicated,
+            perPartition,
           } = decodeBatch(sdkBatch, topic, options.onInvalidMessage);
           busy = true;
           try {
@@ -475,8 +523,35 @@ export function startPlainConsumer<T>(
             );
             if (commit.failure !== undefined) {
               // A failed partition is reported but the consumer keeps running:
-              // confirmed partitions stay committed, the unknown one may be
+              // confirmed partitions stay committed, the unknown ones may be
               // redelivered when the reader restarts.
+              const confirmed = new Set(
+                commit.outcomes
+                  .filter((entry) => entry.outcome === 'confirmed')
+                  .map((entry) => entry.partitionId),
+              );
+              let committedMessages = 0;
+              let committedSkipped = 0;
+              let committedDeduplicated = 0;
+              for (const [partitionId, counts] of perPartition) {
+                if (!confirmed.has(partitionId)) continue;
+                committedMessages += counts.messages;
+                committedSkipped += counts.skipped;
+                committedDeduplicated += counts.deduplicated;
+              }
+              stats.messages += committedMessages;
+              stats.skipped += committedSkipped;
+              stats.deduplicated += committedDeduplicated;
+              if (
+                committedMessages > 0 ||
+                committedSkipped > 0 ||
+                committedDeduplicated > 0
+              ) {
+                stats.lastSuccessAt = new Date();
+              }
+              const failed = commit.outcomes.filter(
+                (entry) => entry.outcome === 'unknown',
+              );
               notify({
                 phase: 'commit',
                 error: commit.failure,
@@ -485,14 +560,12 @@ export function startPlainConsumer<T>(
                 consumer: ctx.consumer,
                 attempt: ctx.attempt,
                 commitCertainty: 'unknown',
-                offsets: commit.outcomes
-                  .filter((entry) => entry.outcome === 'unknown')
-                  .map(({ partitionId, first, last }) => ({
-                    topicPath: ctx.topicPath,
-                    partitionId,
-                    first,
-                    last,
-                  })),
+                offsets: failed.map(({ partitionId, first, last }) => ({
+                  topicPath: ctx.topicPath,
+                  partitionId,
+                  first,
+                  last,
+                })),
               });
             } else {
               // Counters describe committed work: a skipped, deduplicated or

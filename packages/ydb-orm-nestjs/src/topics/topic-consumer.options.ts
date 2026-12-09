@@ -7,7 +7,6 @@ import type {
   YdbConsumerStats,
   YdbExecutor,
   YdbRetryPolicyInput,
-  YdbTopicDefinition,
 } from '@ycforge/ydb-orm';
 
 /** Event name on a consumer class (@OnTopicEvent). */
@@ -101,11 +100,4 @@ export interface YdbTopicConsumerEvent {
   /** Only for consumer-failed. */
   readonly failure?: YdbConsumerFailure;
   readonly stats?: Readonly<YdbConsumerStats>;
-}
-
-/** Consumer definition plus its typed topic, as stored by the decorator. */
-export interface YdbTopicConsumerDefinition {
-  readonly topicPath: string;
-  readonly raw: boolean;
-  readonly definition: YdbTopicDefinition<unknown>;
 }

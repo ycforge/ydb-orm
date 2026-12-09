@@ -456,6 +456,11 @@ await this.tx.runInTransaction(async (trx) => {
 });
 ```
 
+Без явных опций `publish` может присоединиться к ambient-транзакции и вернуть
+staged-результат. Сужайте union по литеральному `status`:
+`result.status === 'staged'` для staged-публикации и `'aggregate'` для обычного
+агрегата (`publishMany` возвращает массив staged-результатов).
+
 Ручной API (`topics.consume`, `topics.writer`, `topics.raw.*`) остаётся
 доступным как escape hatch — см.
 [`examples/07-topics/manual-consumer.service.ts`](examples/07-topics/manual-consumer.service.ts).

@@ -4,6 +4,7 @@ import { Test, type TestingModule } from '@nestjs/testing';
 import { createAuth } from '@ycforge/auth';
 import {
   defineTopic,
+  type YdbConsumedMessage,
   type YdbConsumerFailure,
   type YdbConsumerHandle,
   type YdbConsumerStats,
@@ -13,6 +14,7 @@ import {
   YdbCoreModule,
   YdbTopicsModule,
   YdbTopicConsumer,
+  YdbTopicConsumerHost,
   YdbTopicEventsListener,
   OnTopicEvent,
   OnTopicMessage,
@@ -58,6 +60,31 @@ class EventsConsumer {
   @OnTopicEvent('stop')
   onStop(stats: Readonly<YdbConsumerStats>): void {
     consumerEvents.push(`stop:${stats.state}`);
+  }
+}
+
+const hostHooks: string[] = [];
+
+@YdbTopicConsumer(topic, { consumer: 'host-events-worker' })
+class HostEventsConsumer extends YdbTopicConsumerHost<{ id: string }> {
+  process(message: YdbConsumedMessage<{ id: string }>): void {
+    hostHooks.push(`process:${message.value.id}`);
+  }
+
+  onStarted(handle: YdbConsumerHandle): void {
+    hostHooks.push(`started:${handle.stats.state}`);
+  }
+
+  onIdle(): void {
+    hostHooks.push('idle');
+  }
+
+  onError(failure: YdbConsumerFailure): void {
+    hostHooks.push(`error:${failure.phase}`);
+  }
+
+  onStop(stats: Readonly<YdbConsumerStats>): void {
+    hostHooks.push(`stop:${stats.state}`);
   }
 }
 
@@ -189,7 +216,62 @@ describe('topic consumer events', () => {
     fake.plain[0].handle.fail(failure());
     await new Promise<void>((resolve) => setImmediate(resolve));
     expect(listenerEvents).toContain('failed:default:events-worker:handler');
-    expect(consumerEvents).not.toContain('stop:failed');
+    // `stop` fires once when done settles, including a terminal failure.
+    expect(consumerEvents).toContain('stop:failed');
+  });
+
+  it('calls YdbTopicConsumerHost hooks', async () => {
+    const fake = new FakeTopics();
+    const module = await Test.createTestingModule({
+      imports: [
+        YdbCoreModule.forRootAsync(coreOptions()),
+        YdbTopicsModule.forFeature([HostEventsConsumer]),
+      ],
+      providers: [HostEventsConsumer],
+    })
+      .overrideProvider(YDB_QUERY)
+      .useValue(createMockExecutor().executor)
+      .overrideProvider(YdbTopics)
+      .useValue(asTopics(fake))
+      .compile();
+    openModules.push(module);
+    await module.init();
+    const manager = module.get<YdbTopicsConsumerManager>(
+      getTopicsConsumerManagerToken(),
+    );
+    const entry = fake.plain[0];
+
+    expect(hostHooks).toContain('started:running');
+    await entry.handler(
+      [
+        {
+          value: { id: 'host-1' },
+          topicPath: topic.path,
+          partitionId: 1n,
+          offset: 1n,
+          producer: 'p',
+          seqNo: 1n,
+          metadata: {},
+          messageId: `${topic.path}:1:1`,
+        },
+      ],
+      {
+        connectionName: 'default',
+        topicPath: topic.path,
+        consumer: 'host-events-worker',
+        attempt: 1,
+        signal: new AbortController().signal,
+      },
+    );
+    expect(hostHooks).toContain('process:host-1');
+
+    entry.options.onIdle();
+    expect(hostHooks).toContain('idle');
+    entry.options.onError(failure());
+    expect(hostHooks).toContain('error:handler');
+
+    await manager.stop('host-events-worker', { mode: 'drain' });
+    expect(hostHooks).toContain('stop:stopped');
   });
 
   it('isolates listeners between configurations', async () => {

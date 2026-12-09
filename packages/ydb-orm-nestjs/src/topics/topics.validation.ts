@@ -20,24 +20,27 @@ export function requestScopedError(className: string): Error {
   );
 }
 
-export function unlistedConsumerError(className: string): Error {
+export function unlistedConsumerError(
+  className: string,
+  kind: 'YdbTopicConsumer' | 'YdbTopicEventsListener',
+): Error {
   return new Error(
-    `YdbTopicConsumer "${className}" is registered as a provider but not ` +
-      'listed in any YdbTopicsModule.forFeature([...]); declare it in the list ' +
-      'of the connection it should consume on.',
+    `${kind} "${className}" is registered as a provider but not listed in any ` +
+      'YdbTopicsModule.forFeature([...]); declare it in the list of the ' +
+      'connection it should consume on.',
   );
 }
 
 export function duplicateConsumerNameError(
   name: string,
-  connectionName: string,
-  first: string,
-  second: string,
+  first: { className: string; connectionName: string },
+  second: { className: string; connectionName: string },
 ): Error {
   return new Error(
     `Duplicate topic consumer name "${name}" for connection ` +
-      `"${connectionName}": ${first} and ${second}. Rename one of them via ` +
-      '{ consumer }.',
+      `"${first.connectionName}": "${first.className}" (connection ` +
+      `"${first.connectionName}") and "${second.className}" (connection ` +
+      `"${second.connectionName}"). Rename one of them via { consumer }.`,
   );
 }
 

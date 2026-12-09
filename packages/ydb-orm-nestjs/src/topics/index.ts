@@ -8,7 +8,6 @@ export {
 export { YdbTopicConsumerHost } from './topic-consumer-host.js';
 export { InjectTopics, InjectTopicsConsumerManager } from './inject-topics.js';
 export { YdbTopicsConsumerManager } from './topics-consumer-manager.js';
-export { MAX_TRANSACTIONAL_BATCH_SIZE } from './topic-consumer.registry.js';
 export type {
   YdbTopicBatchHandler,
   YdbTopicConsumerEvent,

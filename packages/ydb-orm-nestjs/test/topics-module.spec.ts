@@ -8,6 +8,8 @@ import {
   YdbCoreModule,
   YdbTopicsModule,
   YdbTopicConsumer,
+  YdbTopicEventsListener,
+  OnTopicEvent,
   OnTopicMessage,
   getTopicsConsumerManagerToken,
   getTopicsToken,
@@ -69,6 +71,27 @@ class RequestScopedWorker {
 @YdbTopicConsumer(topic, { consumer: 'unprovided' })
 class NotAProvider {
   @OnTopicMessage(topic)
+  onMessage(): void {}
+}
+
+@YdbTopicEventsListener()
+class OnlyListener {
+  @OnTopicEvent('consumer-started')
+  onStarted(): void {}
+}
+
+const sharedTopicA = defineTopic<{ id: string }>({ path: '/local/a' });
+const sharedTopicB = defineTopic<{ id: string }>({ path: '/local/b' });
+
+@YdbTopicConsumer(sharedTopicA, { consumer: 'shared-name' })
+class SameNameOnA {
+  @OnTopicMessage(sharedTopicA)
+  onMessage(): void {}
+}
+
+@YdbTopicConsumer(sharedTopicB, { consumer: 'shared-name' })
+class SameNameOnB {
+  @OnTopicMessage(sharedTopicB)
   onMessage(): void {}
 }
 
@@ -162,7 +185,8 @@ describe('YdbTopicsModule.forFeature', () => {
     openModules.push(module);
     await expect(module.init()).rejects.toThrow(
       'Duplicate topic consumer name "duplicate-name" for connection ' +
-        '"duplicate-conn": DuplicateA and DuplicateB',
+        '"duplicate-conn": "DuplicateA" (connection "duplicate-conn") and ' +
+        '"DuplicateB" (connection "duplicate-conn")',
     );
   });
 
@@ -206,6 +230,48 @@ describe('YdbTopicsModule.forFeature', () => {
     await expect(module.init()).rejects.toThrow(
       'is request-scoped; topic consumers are long-lived offset readers',
     );
+  });
+
+  it('validates the connection of a listener-only feature module', async () => {
+    const module = await Test.createTestingModule({
+      imports: [YdbTopicsModule.forFeature([OnlyListener], 'missing-listener')],
+      providers: [OnlyListener],
+    }).compile();
+    openModules.push(module);
+    await expect(module.init()).rejects.toThrow(
+      'No YDB configuration named "missing-listener" is registered',
+    );
+  });
+
+  it('allows the same consumer name on different connections', async () => {
+    const fakeA = new FakeTopics();
+    const fakeB = new FakeTopics();
+    const module = await Test.createTestingModule({
+      imports: [
+        YdbCoreModule.forRootAsync(coreOptions('conn-a')),
+        YdbCoreModule.forRootAsync(coreOptions('conn-b')),
+        YdbTopicsModule.forFeature([SameNameOnA], 'conn-a'),
+        YdbTopicsModule.forFeature([SameNameOnB], 'conn-b'),
+      ],
+      providers: [SameNameOnA, SameNameOnB],
+    })
+      .overrideProvider(getScopedToken(YDB_QUERY, 'conn-a'))
+      .useValue(createMockExecutor().executor)
+      .overrideProvider(getScopedToken(YDB_QUERY, 'conn-b'))
+      .useValue(createMockExecutor().executor)
+      .overrideProvider(getTopicsToken('conn-a'))
+      .useValue(asTopics(fakeA))
+      .overrideProvider(getTopicsToken('conn-b'))
+      .useValue(asTopics(fakeB))
+      .compile();
+    openModules.push(module);
+    await module.init();
+    expect(fakeA.plain.map((entry) => entry.options.consumer)).toEqual([
+      'shared-name',
+    ]);
+    expect(fakeB.plain.map((entry) => entry.options.consumer)).toEqual([
+      'shared-name',
+    ]);
   });
 
   it('reports an unknown configuration on bootstrap', async () => {
