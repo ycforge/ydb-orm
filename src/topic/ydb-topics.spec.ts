@@ -99,7 +99,7 @@ describe('YdbTopics: границы транзакций и ресурсы', () 
         ambient: true,
       }),
       async () => {
-        expect(() => topics.createWriter({ topic: 'news' })).toThrow(
+        expect(() => topics.raw.createWriter({ topic: 'news' })).toThrow(
           'different YDB driver',
         );
         await Promise.resolve();
@@ -110,12 +110,12 @@ describe('YdbTopics: границы транзакций и ресурсы', () 
   it('запрещает обход через options.tx и создание ресурсов после close', async () => {
     const { topics } = fixture();
     expect(() =>
-      topics.createWriter({ topic: 'news', tx: {} } as never),
+      topics.raw.createWriter({ topic: 'news', tx: {} } as never),
     ).toThrow('via { trx }');
     await topics.close();
     await topics.close();
     expect(() =>
-      topics.createReader({ topic: 'news', consumer: 'search' }),
+      topics.raw.createReader({ topic: 'news', consumer: 'search' }),
     ).toThrow('closed');
   });
 });

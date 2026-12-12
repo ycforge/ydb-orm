@@ -1,4 +1,5 @@
 import { bindTopicTransaction } from '../topic/transaction-binding.js';
+import { bindNativeTransaction } from './native-transaction.js';
 import { Driver } from '@ydbjs/core';
 import { query } from '@ydbjs/query';
 import { CredentialsProvider } from '@ydbjs/auth';
@@ -53,8 +54,35 @@ export function validateYdbModuleOptions(
   // retry policy must fail BEFORE the connection-name claim and the driver are
   // allocated, otherwise the failure would surface later from createExecutor()
   // and leak both resources.
+  validatePoolOptions(opts.poolOptions);
   resolveYdbRetryPolicy(opts.retry);
   return normalizeEndpoint(opts.endpoint);
+}
+
+/** Reject ignored/invalid pool options before allocating the driver. */
+export function validatePoolOptions(
+  options: YdbModuleOptions['poolOptions'],
+): void {
+  if (options === undefined) return;
+  if (!options || typeof options !== 'object')
+    throw new Error('poolOptions must be an object.');
+  const allowed = new Set(['minSize', 'maxSize', 'waitQueueFactor']);
+  for (const [key, value] of Object.entries(options)) {
+    if (!allowed.has(key))
+      throw new Error(
+        `Unsupported poolOptions.${key}. Use the options supported by @ydbjs/query.`,
+      );
+    if (
+      value !== undefined &&
+      (!Number.isSafeInteger(value) || value < (key === 'minSize' ? 0 : 1))
+    ) {
+      throw new Error(
+        `Invalid poolOptions.${key}: expected a ${key === 'minSize' ? 'non-negative' : 'positive'} integer.`,
+      );
+    }
+  }
+  if ((options.minSize ?? 0) > (options.maxSize ?? 50))
+    throw new Error('poolOptions.minSize must not exceed maxSize.');
 }
 
 /**
@@ -251,6 +279,13 @@ export function createExecutor(
   driver: Driver,
   opts: YdbModuleOptions,
 ): YdbExecutor {
+  validatePoolOptions(opts.poolOptions);
+  // @ydbjs/query builds its SessionPool lazily and no longer touches the
+  // driver during query(driver, ...). Read the stable driver identity eagerly
+  // so a broken driver still fails executor creation synchronously: the Nest
+  // YDB_QUERY factory (#232) relies on this to close the owned driver and
+  // release the connection-name claim instead of leaking both.
+  void driver.identity;
   const client = query(driver, {
     poolOptions: opts.poolOptions
       ? Object.fromEntries(
@@ -285,6 +320,9 @@ export function createExecutor(
             ...args: unknown[]
           ) => tx(strings, ...args)) as unknown as YdbExecutor;
           bindTopicTransaction(transactionExecutor, tx, driver, isolation, sgn);
+          // Native transaction accessor (Topics): the callback can resolve
+          // the raw SDK transaction of THIS attempt via getNativeTransaction().
+          bindNativeTransaction(transactionExecutor, tx, sgn);
           return fn(transactionExecutor, sgn);
         },
       );
