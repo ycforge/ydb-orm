@@ -86,10 +86,6 @@ function isStepDefinitionLike(
 }
 
 /**
- * Adapts a declarative step definition into a `YdbMigration`: validates the
- * declared steps and synthesizes `up`/`down` running the step engine.
- */
-/**
  * A legacy migration may have an unrelated property/method named `steps`
  * (the loader falls back to legacy classification when it is not a valid
  * branded step array). Shadow it so the runner's `steps !== undefined`
@@ -107,6 +103,10 @@ function normalizeLegacyMigration(migration: YdbMigration): YdbMigration {
   return migration;
 }
 
+/**
+ * Adapts a declarative step definition into a `YdbMigration`: validates the
+ * declared steps and synthesizes `up`/`down` running the step engine.
+ */
 function adaptStepDefinition(
   definition: YdbStepMigrationDefinition,
 ): YdbMigration {
