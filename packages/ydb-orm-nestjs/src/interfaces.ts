@@ -20,6 +20,9 @@ export interface YdbModuleAsyncOptions extends Pick<ModuleMetadata, 'imports'> {
    * 'default' — the previous single-configuration behavior. Named
    * configurations get their own DI tokens, their entities are attached
    * via YdbOrmModule.forFeature(entities, name).
+   *
+   * `prefix` is NOT part of this wrapper: it is returned inside the
+   * `YdbModuleOptions` object by useFactory/useClass/useExisting (#315).
    */
   name?: string;
   useFactory?: (...args: any[]) => Promise<YdbModuleOptions> | YdbModuleOptions;

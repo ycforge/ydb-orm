@@ -14,6 +14,7 @@ import type {
 import { YdbEncryptionError } from '../errors.js';
 import { getEntityEncryptionOptions } from '../decorators/entity-encryption.decorator.js';
 import type { YdbTenantDescriptor } from '../metadata/tenant-metadata.js';
+import { resolveTenantDescriptorTables } from '../resolved-table-names.js';
 import {
   hasDeclaredTenantBinding,
   resolveTenantBinding,
@@ -188,6 +189,7 @@ export function resolveEffectiveEncryptionConfig(
   entity: typeof YdbBaseEntity,
   connection: YdbEncryptionOptions,
   registry: YdbEncryptionProviderRegistry,
+  prefix?: string,
 ): ResolvedEntityEncryptionConfig {
   const rawMode = (connection as { mode?: unknown }).mode;
   if (rawMode === undefined || rawMode === null) {
@@ -302,10 +304,19 @@ export function resolveEffectiveEncryptionConfig(
     }
   }
 
-  const tenantBinding =
+  const rawTenantBinding =
     mode === 'legacy' && !hasDeclaredTenantBinding(entity)
       ? undefined
       : resolveTenantBinding(entity);
+  const tenantBinding = rawTenantBinding
+    ? {
+        ...rawTenantBinding,
+        descriptor: resolveTenantDescriptorTables(
+          rawTenantBinding.descriptor,
+          prefix,
+        ),
+      }
+    : undefined;
 
   if ((mode === 'full' || mode === 'per-tenant') && !tenantBinding) {
     const descriptorHint =

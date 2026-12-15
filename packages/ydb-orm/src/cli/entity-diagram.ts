@@ -43,7 +43,7 @@ type EntityCtor = new (...args: any[]) => any;
  */
 export function buildEntityDiagram(
   entities: EntityCtor[],
-  options?: { encryption?: YdbEncryptionSchemaOptions },
+  options?: { encryption?: YdbEncryptionSchemaOptions; prefix?: string },
 ): string {
   const dump = buildMetadataDump(entities, options);
   return renderDiagram(dump);

@@ -61,11 +61,17 @@ export function getOrCreateRepository<T extends YdbBaseEntity>(
     uuidGenerator: runtime.uuidGenerator,
     aadFormat: runtime.aadFormat,
     aadReadFallback: runtime.aadReadFallback,
+    ...(runtime.scope?.prefix !== undefined
+      ? { prefix: runtime.scope.prefix }
+      : {}),
   });
 
   const relations = new YdbEntityRelations(entityClass, runtime.executor, {
     encryptionProvider: runtime.encryptionProvider,
     blindIndexProvider: runtime.blindIndexProvider,
+    ...(runtime.scope?.prefix !== undefined
+      ? { prefix: runtime.scope.prefix }
+      : {}),
   });
 
   const repository = new YdbRepository(entityClass, persistence, relations);

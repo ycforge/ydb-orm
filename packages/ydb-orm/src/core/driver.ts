@@ -14,6 +14,8 @@ import {
 import { ConsoleQueryLogger, wrapExecutorWithLogging } from './query-logger.js';
 import { withRetryPolicy } from './retry-executor.js';
 import { resolveYdbRetryPolicy } from './retry.js';
+import { validateTablePrefix } from './table-names.js';
+import { resolveMigrationTableNames } from '../migrations/migration-table-names.js';
 
 /**
  * Endpoint normalization (#244): surrounding whitespace is stripped in one
@@ -46,6 +48,8 @@ export function validateYdbModuleOptions(
         'Return it from useFactory/useClass in YdbCoreModule.forRootAsync().',
     );
   }
+  validateTablePrefix(opts.prefix);
+  resolveMigrationTableNames(opts.prefix);
   assertNoCredentialsProviderConflict(opts);
   assertAuthPresent(opts, injected);
   assertAadFormat(opts);
@@ -215,6 +219,8 @@ export function resolveCredentialsProvider(
   opts: YdbModuleOptions,
   injected?: CredentialsProvider,
 ): CredentialsProvider {
+  validateTablePrefix(opts.prefix);
+  resolveMigrationTableNames(opts.prefix);
   assertNoCredentialsProviderConflict(opts);
   const provider =
     opts.credentialsProvider ??

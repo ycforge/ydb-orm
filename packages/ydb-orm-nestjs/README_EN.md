@@ -119,6 +119,20 @@ Named configurations get their own DI tokens:
 `getScopedToken(base, name)`. One entity can belong to only one active
 configuration.
 
+## Table prefix
+
+Set `prefix` in the `YdbModuleOptions` object returned by
+`useFactory`/`useClass`/`useExisting` (it is not a field of
+`YdbModuleAsyncOptions`): every entity table (unless it declares
+`@YdbEntity(..., { ignoreGlobalPrefix: true })`), M:N join tables, migration
+bookkeeping and envelope internal tables are addressed as `prefix + logicalName`.
+Allowed characters are ASCII letters, digits and underscores; `undefined`
+disables prefixing and an explicit empty string fails bootstrap with
+`INVALID_TABLE_PREFIX`. Entity/table namespace collisions are validated at
+bootstrap even with `sync: false`, and two active configurations with different
+names sharing the same non-empty prefix log a warning. Named and prefixed
+default configurations get isolated ORM scopes released on shutdown.
+
 ## Envelope encryption
 
 The Nest package contains no cryptography: it registers the scoped

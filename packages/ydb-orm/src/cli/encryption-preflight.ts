@@ -18,6 +18,7 @@ import type { YdbExecutor, YdbQuery } from '../core/interfaces.js';
 import { mapToYdb } from '../core/mapper.js';
 import { quoteIdentifier } from '../core/sql-utils.js';
 import { getYdbEntityMetadata } from '../metadata/entity-metadata.js';
+import { resolveEntityTableMetadata } from '../core/table-names.js';
 import { getPhysicalDbSchema } from '../persistence/physical-columns.js';
 import { getPhysicalPrimaryKeys } from '../relations/relation-join-columns.js';
 import type { YdbPrimitive } from '../core/types.js';
@@ -323,8 +324,9 @@ function dependentTables(env: EncryptionPreflightEnv): DependentTable[] {
   if (!runtime) return [];
   const tables: DependentTable[] = [];
   for (const entity of env.entities ?? []) {
-    const meta = getYdbEntityMetadata(entity);
-    if (!meta) continue;
+    const logicalMeta = getYdbEntityMetadata(entity);
+    if (!logicalMeta) continue;
+    const meta = resolveEntityTableMetadata(logicalMeta, runtime.prefix);
     const config = runtime.getEntityConfig(entity);
     if (config.mode === 'legacy') continue;
     const binding = config.tenantBinding;

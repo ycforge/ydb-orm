@@ -22,10 +22,14 @@ import {
   type YdbTableDescription,
 } from '../schema/schema-sync.js';
 import {
-  MIGRATIONS_TABLE,
   appliedRecordFromRow,
   type AppliedMigration,
 } from './migration-runner.js';
+import {
+  resolveMigrationTableNames,
+  type MigrationTableNames,
+} from './migration-table-names.js';
+import { validateTablePrefix } from '../core/table-names.js';
 
 /** Snapshot of the migration bookkeeping table without any schema change. */
 export interface MigrationBookkeepingSnapshot {
@@ -44,6 +48,8 @@ export interface MigrationBookkeepingSnapshot {
 export interface MigrationBookkeepingDeps {
   driver: Driver;
   executor: YdbExecutor;
+  /** Table prefix of the configuration (#315); undefined — unprefixed. */
+  prefix?: string;
 }
 
 /**
@@ -58,12 +64,18 @@ export async function readBookkeepingSnapshot(
     describeTable?: (tableName: string) => Promise<YdbTableDescription | null>;
   },
 ): Promise<MigrationBookkeepingSnapshot> {
+  const prefix = validateTablePrefix(deps.prefix);
+  const tableNames: MigrationTableNames = resolveMigrationTableNames(prefix);
   const describeTable =
     options?.describeTable ??
     ((tableName: string) =>
-      new YdbSchemaSyncer(deps.driver, deps.executor).describeTable(tableName));
+      new YdbSchemaSyncer(
+        deps.driver,
+        deps.executor,
+        prefix !== undefined ? { prefix } : undefined,
+      ).describeTable(tableName));
 
-  const description = await describeTable(MIGRATIONS_TABLE);
+  const description = await describeTable(tableNames.migrationsTable);
   if (!description) {
     return { exists: false, legacy: false, records: [] };
   }
@@ -75,7 +87,7 @@ export async function readBookkeepingSnapshot(
     : '`id`, `timestamp`, `name`, `hash`, `state`';
 
   const sets = (await deps.executor([
-    `SELECT ${columns} FROM ${quoteIdentifier(MIGRATIONS_TABLE)}`,
+    `SELECT ${columns} FROM ${quoteIdentifier(tableNames.migrationsTable)}`,
   ] as unknown as TemplateStringsArray)) as Record<string, any>[][];
 
   return {

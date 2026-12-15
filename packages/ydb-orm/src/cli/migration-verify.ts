@@ -40,7 +40,12 @@ import {
   type MigrationCheckState,
   type MigrationCheckVerdict,
 } from '../migrations/migration-check.js';
-import { YdbSchemaSyncer, type YdbSchemaIssue } from '../schema/schema-sync.js';
+import {
+  YdbSchemaSyncer,
+  buildExpectedSchemas,
+  type YdbSchemaIssue,
+} from '../schema/schema-sync.js';
+import type { YdbEncryptionSchemaOptions } from '../encryption/schema/encryption-schema.js';
 import { getYdbEntityMetadata } from '../metadata/entity-metadata.js';
 import { renderSchemaDiff, shouldUseColor } from './diff.js';
 import { EXIT_COMMAND_ERROR, tagExitCode } from './exit-codes.js';
@@ -76,6 +81,13 @@ export interface RunMigrationVerificationOptions {
   entities?: (new (...args: any[]) => any)[] | undefined;
   /** Machine-readable output: everything in stdout, no color. */
   json?: boolean | undefined;
+  /** Table prefix of the configuration (#315). */
+  prefix?: string | undefined;
+  /**
+   * Encryption schema options used for the schema check when a prefix is
+   * configured (same composition as schema:verify, #315).
+   */
+  encryption?: YdbEncryptionSchemaOptions | undefined;
   io: MigrationVerifyIo;
   streams?: MigrationVerifyStreams | undefined;
   connect: () => Promise<{
@@ -93,6 +105,7 @@ export interface RunMigrationVerificationOptions {
     | ((deps: {
         driver: Driver;
         executor: YdbExecutor;
+        prefix?: string;
       }) => Promise<MigrationBookkeepingSnapshot>)
     | undefined;
   /** Test seam (default — YdbSchemaSyncer.verify). */
@@ -101,6 +114,10 @@ export interface RunMigrationVerificationOptions {
         driver: Driver,
         executor: YdbExecutor,
         entities: (new (...args: any[]) => any)[],
+        options?: {
+          prefix?: string;
+          encryption?: YdbEncryptionSchemaOptions;
+        },
       ) => Promise<YdbSchemaIssue[]>)
     | undefined;
 }
@@ -121,12 +138,23 @@ async function defaultVerifySchema(
   driver: Driver,
   executor: YdbExecutor,
   entities: (new (...args: any[]) => any)[],
+  options?: {
+    prefix?: string;
+    encryption?: YdbEncryptionSchemaOptions;
+  },
 ): Promise<YdbSchemaIssue[]> {
   for (const entity of entities) {
     requireEntityMeta(entity);
   }
-  const syncer = new YdbSchemaSyncer(driver, executor);
-  return syncer.verify(entities);
+  const syncer = new YdbSchemaSyncer(
+    driver,
+    executor,
+    options?.prefix !== undefined ? { prefix: options.prefix } : undefined,
+  );
+  return syncer.verify(
+    entities,
+    options?.encryption ? { encryption: options.encryption } : undefined,
+  );
 }
 
 function isoOrNull(date?: Date): string | null {
@@ -185,6 +213,8 @@ export async function runMigrationVerification(
     migrationsDir,
     entities,
     json = false,
+    prefix,
+    encryption,
     io,
     streams,
     connect,
@@ -194,6 +224,15 @@ export async function runMigrationVerification(
   } = options;
 
   try {
+    if (prefix !== undefined && entities?.length) {
+      for (const entity of entities) {
+        requireEntityMeta(entity);
+      }
+      buildExpectedSchemas(entities, {
+        ...(encryption !== undefined ? { encryption } : {}),
+        prefix,
+      });
+    }
     const { driver, executor, close } = await connect();
     let statuses: YdbMigrationStatus[];
     let snapshot: MigrationBookkeepingSnapshot;
@@ -201,7 +240,11 @@ export async function runMigrationVerification(
 
     try {
       const migrations = await loadMigrations(migrationsDir);
-      snapshot = await inspectBookkeeping({ driver, executor });
+      snapshot = await inspectBookkeeping({
+        driver,
+        executor,
+        ...(prefix !== undefined ? { prefix } : {}),
+      });
       statuses = snapshot.exists
         ? computeMigrationStatuses(migrations, snapshot.records)
         : // Bookkeeping table doesn't exist yet: nothing was applied — all
@@ -211,7 +254,22 @@ export async function runMigrationVerification(
             applied: false,
           }));
       if (entities?.length) {
-        schemaIssues = await verifySchema(driver, executor, entities);
+        const verificationOptions =
+          prefix !== undefined || encryption !== undefined
+            ? {
+                ...(prefix !== undefined ? { prefix } : {}),
+                ...(encryption !== undefined ? { encryption } : {}),
+              }
+            : undefined;
+        schemaIssues =
+          verificationOptions !== undefined
+            ? await verifySchema(
+                driver,
+                executor,
+                entities,
+                verificationOptions,
+              )
+            : await verifySchema(driver, executor, entities);
       }
     } finally {
       close();

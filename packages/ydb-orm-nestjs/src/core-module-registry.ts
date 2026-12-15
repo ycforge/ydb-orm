@@ -26,9 +26,11 @@ export interface CoreModuleState {
   readonly entityScope: YdbEntityAppScope;
   /** Configuration name (#199): 'default' or a custom one. */
   readonly name: string;
+  /** Validated table prefix of this configuration (#315). */
+  prefix?: string;
   /** ORM configuration scope (#199): entity ownership and per-scope
    * transaction settings. Released on application shutdown. */
-  readonly ormScope: YdbOrmScope;
+  ormScope?: YdbOrmScope;
   /**
    * Encryption runtime of this configuration (created during options
    * resolution, so invalid encryption options fail before driver work). It is
@@ -78,6 +80,7 @@ const activeCoreModules = new Set<CoreModuleState>();
  * instead of silently creating a second driver.
  */
 export function claimCoreModuleInit(state: CoreModuleState): void {
+  if (activeCoreModules.has(state)) return;
   for (const existing of activeCoreModules) {
     if (existing !== state && existing.name === state.name) {
       throw new Error(
@@ -90,6 +93,23 @@ export function claimCoreModuleInit(state: CoreModuleState): void {
           'distinct "name" (#199), or shut down the previous ' +
           'application (app.close()) before initializing a new one.',
       );
+    }
+  }
+  // Different names sharing the same non-empty table prefix may overlap (#315):
+  // warn once per pair at registration of the second configuration.
+  if (state.prefix !== undefined) {
+    for (const existing of activeCoreModules) {
+      if (
+        existing !== state &&
+        existing.prefix !== undefined &&
+        existing.prefix === state.prefix
+      ) {
+        const names = [existing.name, state.name].sort();
+        console.warn(
+          `YDB table prefix "${state.prefix}" is shared by active connections ` +
+            `"${names[0]}" and "${names[1]}"; their table names may overlap.`,
+        );
+      }
     }
   }
   activeCoreModules.add(state);

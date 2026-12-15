@@ -5,6 +5,7 @@ import {
   getManyToManyJoinTables,
 } from '../decorators/relation.decorators.js';
 import type { YdbPrimitive } from '../core/types.js';
+import { resolveEffectiveTableName } from '../core/table-names.js';
 
 /**
  * Many-to-many join-table metadata, oriented relative to the requesting
@@ -39,6 +40,7 @@ export interface ResolvedJoinTable {
 export function resolveManyToManyJoinTable(
   owner: typeof YdbBaseEntity,
   relation: { propertyKey: string; target: () => typeof YdbBaseEntity },
+  prefix?: string,
 ): ResolvedJoinTable | undefined {
   const ownerMeta = getYdbEntityMetadata(owner);
   const inverseEntity = relation.target();
@@ -56,7 +58,7 @@ export function resolveManyToManyJoinTable(
   if (own) {
     assertNoForeignJoinTableConflicts(own);
     return {
-      tableName: own.tableName,
+      tableName: resolveEffectiveTableName(own.tableName, prefix, false),
       ownerColumn: own.joinColumn,
       inverseColumn: own.inverseJoinColumn,
       // The name, type and entities come from the same definition used to
@@ -77,7 +79,11 @@ export function resolveManyToManyJoinTable(
   if (inverseOwned) {
     assertNoForeignJoinTableConflicts(inverseOwned);
     return {
-      tableName: inverseOwned.tableName,
+      tableName: resolveEffectiveTableName(
+        inverseOwned.tableName,
+        prefix,
+        false,
+      ),
       ownerColumn: inverseOwned.inverseJoinColumn,
       inverseColumn: inverseOwned.joinColumn,
       // Owner-column type = owner PK type = its column type in the declaration.

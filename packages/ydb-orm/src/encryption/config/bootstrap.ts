@@ -2,13 +2,20 @@ import type { YdbBaseEntity } from '../../entity/base-entity.js';
 import { getYdbEntityMetadata } from '../../metadata/entity-metadata.js';
 import { YdbEncryptionError } from '../errors.js';
 import {
-  DEFAULT_ENCRYPTION_AUDIT_TABLE,
-  DEFAULT_ENCRYPTION_JOB_TABLE,
   DEFAULT_ENCRYPTION_JOB_HEARTBEAT_MS,
   DEFAULT_ENCRYPTION_JOB_LEASE_MS,
   type YdbEncryptionOptions,
 } from './ydb-encryption-options.js';
 import { getReferencedTenantDescriptors } from '../metadata/tenant-metadata.js';
+import {
+  resolveEntityTableMetadata,
+  validateTablePrefix,
+} from '../../core/table-names.js';
+import {
+  resolveEncryptionTableNames,
+  resolveTenantDescriptorTables,
+} from '../resolved-table-names.js';
+import { resolveMigrationTableNames } from '../../migrations/migration-table-names.js';
 
 /** CLI --batch-size and encryption.jobs.batchSize share this bound. */
 export const MAX_ENCRYPTION_JOB_BATCH_SIZE = 10_000;
@@ -124,18 +131,51 @@ function validateOptionShapes(options: YdbEncryptionOptions): void {
 export function validateEncryptionNamespaces(
   entities: readonly (typeof YdbBaseEntity)[],
   options?: YdbEncryptionOptions,
+  prefix?: string,
 ): void {
-  if (options === undefined) return;
+  const validatedPrefix = validateTablePrefix(prefix);
+  if (options === undefined) {
+    if (validatedPrefix !== undefined) {
+      resolveMigrationTableNames(validatedPrefix);
+    }
+    return;
+  }
   validateOptionShapes(options);
 
   const entityTables = new Map<string, string>();
   for (const entity of entities) {
     const meta = getYdbEntityMetadata(entity);
-    if (meta) entityTables.set(meta.tableName, entity.name);
+    if (meta) {
+      const physical = resolveEntityTableMetadata(meta, validatedPrefix);
+      entityTables.set(physical.tableName, entity.name);
+    }
+  }
+
+  const migrationNames =
+    validatedPrefix !== undefined
+      ? resolveMigrationTableNames(validatedPrefix)
+      : undefined;
+  if (migrationNames !== undefined) {
+    for (const [table, owner] of [
+      [migrationNames.migrationsTable, 'the migration bookkeeping table'],
+      [migrationNames.stepsTable, 'the migration step bookkeeping table'],
+    ] as const) {
+      const entityOwner = entityTables.get(table);
+      if (entityOwner !== undefined) {
+        invalid(
+          `reserved ${owner} "${table}" collides with the entity table of ${entityOwner}`,
+          { table },
+        );
+      }
+    }
   }
 
   const keysTables = new Map<string, string>();
-  for (const descriptor of getReferencedTenantDescriptors(entities)) {
+  for (const rawDescriptor of getReferencedTenantDescriptors(entities)) {
+    const descriptor = resolveTenantDescriptorTables(
+      rawDescriptor,
+      validatedPrefix,
+    );
     const owner = `tenant keyspace "${descriptor.name}"`;
     const collision = keysTables.get(descriptor.keysTable);
     if (collision !== undefined) {
@@ -145,6 +185,16 @@ export function validateEncryptionNamespaces(
       );
     }
     keysTables.set(descriptor.keysTable, owner);
+    if (
+      migrationNames !== undefined &&
+      (descriptor.keysTable === migrationNames.migrationsTable ||
+        descriptor.keysTable === migrationNames.stepsTable)
+    ) {
+      invalid(
+        `tenant keys table "${descriptor.keysTable}" of ${owner} collides with a reserved migration table`,
+        { table: descriptor.keysTable },
+      );
+    }
     const entityOwner = entityTables.get(descriptor.keysTable);
     if (entityOwner !== undefined) {
       invalid(
@@ -155,8 +205,9 @@ export function validateEncryptionNamespaces(
     }
   }
 
-  const jobTable = options.jobs?.tableName ?? DEFAULT_ENCRYPTION_JOB_TABLE;
-  const auditTable = options.audit?.tableName ?? DEFAULT_ENCRYPTION_AUDIT_TABLE;
+  const resolvedNames = resolveEncryptionTableNames(options, validatedPrefix);
+  const jobTable = resolvedNames.jobTableName;
+  const auditTable = resolvedNames.auditTableName;
   if (jobTable === auditTable) {
     invalid(
       `encryption job table and audit table must differ (both "${jobTable}")`,
@@ -179,6 +230,16 @@ export function validateEncryptionNamespaces(
       invalid(`internal ${owner} "${table}" collides with ${keysOwner}`, {
         table,
       });
+    }
+    if (
+      migrationNames !== undefined &&
+      (table === migrationNames.migrationsTable ||
+        table === migrationNames.stepsTable)
+    ) {
+      invalid(
+        `internal ${owner} "${table}" collides with a reserved migration table`,
+        { table },
+      );
     }
   }
 }

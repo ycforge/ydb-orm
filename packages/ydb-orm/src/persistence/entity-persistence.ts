@@ -16,6 +16,7 @@ import { mapToYdb } from '../core/mapper.js';
 import { v7 as uuidv7 } from 'uuid';
 import type { QueryOptions } from '../core/query-options.js';
 import { quoteIdentifier } from '../core/sql-utils.js';
+import { resolveEntityTableMetadata } from '../core/table-names.js';
 import { getEagerRelations } from '../decorators/eager.decorator.js';
 import { getYdbCacheOptions } from '../decorators/cache.decorator.js';
 import {
@@ -85,6 +86,7 @@ import {
   type RelationMetadata,
 } from '../decorators/relation.decorators.js';
 import { resolveManyToManyJoinTable } from '../relations/resolve-join-table.js';
+import { assertRelationTargetScopeCompatible } from '../relations/relation-scope.js';
 import {
   getPhysicalPrimaryKeys,
   getShadowJoinColumns,
@@ -205,6 +207,12 @@ export interface PersistenceDeps {
    * first exception.
    */
   aadReadFallback?: boolean;
+  /**
+   * @internal Prefix of the executor's ORM configuration (#315). Explicitly
+   * forwarded to temporary target persistence instances so relations use the
+   * caller's namespace even when the target class is not bound yet.
+   */
+  prefix?: string;
   /**
    * @internal Shared hydration context of one read operation.
    * Forwarded to the persistence of related entities when loading relations.
@@ -386,6 +394,11 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     this.executor = executor;
   }
 
+  private getPrefix(): string | undefined {
+    if (this.options.prefix !== undefined) return this.options.prefix;
+    return getEntityRuntime(this.entityClass).scope?.prefix;
+  }
+
   private getMeta(): YdbEntityMetadata {
     const meta = getYdbEntityMetadata(this.entityClass);
     if (!meta) {
@@ -395,7 +408,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
           `via @YdbColumn/@YdbPrimaryColumn.`,
       );
     }
-    return meta;
+    return resolveEntityTableMetadata(meta, this.getPrefix());
   }
 
   private getExecutor(trx?: YdbExecutor): YdbExecutor {
@@ -2094,14 +2107,19 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     }
 
     const Target = relation.target();
-    const targetMeta = getYdbEntityMetadata(Target);
-    if (!targetMeta) {
+    const rawTargetMeta = getYdbEntityMetadata(Target);
+    if (!rawTargetMeta) {
       throw new Error(
         `Cannot filter by relation "${relationPropertyKey}" of ${this.entityClass.name}: ` +
           `target entity ${Target.name} is not decorated with @YdbEntity.`,
       );
     }
+    const targetMeta = resolveEntityTableMetadata(
+      rawTargetMeta,
+      this.getPrefix(),
+    );
 
+    assertRelationTargetScopeCompatible(this.entityClass, Target);
     const rootMeta = this.getMeta();
     const relationDesc = `"${relationPropertyKey}" (${relation.type}) of ${this.entityClass.name} -> ${Target.name}`;
 
@@ -2110,7 +2128,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     const targetPersistence = new YdbEntityPersistence(
       Target,
       this.getExecutor(options?.trx),
-      {},
+      { prefix: this.getPrefix() },
     );
     let innerWhere: string | undefined;
     let innerBuilt = false;
@@ -2140,7 +2158,11 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
             `expected an object with conditions on the related entity columns, got null.`,
         );
       }
-      const joinTable = resolveManyToManyJoinTable(this.entityClass, relation);
+      const joinTable = resolveManyToManyJoinTable(
+        this.entityClass,
+        relation,
+        this.getPrefix(),
+      );
       if (!joinTable) {
         throw new Error(
           `Cannot filter by many-to-many relation "${relationPropertyKey}" of ${this.entityClass.name}: ` +
@@ -2578,17 +2600,22 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     options?: QueryOptions,
   ): Promise<string> {
     const Target = join.target;
-    const targetMeta = getYdbEntityMetadata(Target);
-    if (!targetMeta) {
+    const rawTargetMeta = getYdbEntityMetadata(Target);
+    if (!rawTargetMeta) {
       throw new Error(
         `Cannot filter by relation "${join.relation.propertyKey}" of ${this.entityClass.name}: ` +
           `target entity ${Target.name} is not decorated with @YdbEntity.`,
       );
     }
+    const targetMeta = resolveEntityTableMetadata(
+      rawTargetMeta,
+      this.getPrefix(),
+    );
+    assertRelationTargetScopeCompatible(this.entityClass, Target);
     const targetPersistence = new YdbEntityPersistence(
       Target,
       this.getExecutor(options?.trx),
-      {},
+      { prefix: this.getPrefix() },
     );
     const innerCtx: WhereBuildContext = {
       values: {},
@@ -2750,7 +2777,13 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
   }
 
   private getCacheScope(): string | undefined {
-    return getEntityRuntime(this.entityClass).scope?.name;
+    const scope = getEntityRuntime(this.entityClass).scope;
+    if (!scope) return undefined;
+    if (scope.prefix === undefined) return scope.name;
+    // Unambiguous encoding of the (scope.name, prefix) pair (#315): the cache
+    // namespace of a prefixed configuration never collides with an unprefixed
+    // one, even for a shared ignored root table.
+    return JSON.stringify([scope.name, scope.prefix]);
   }
 
   /**

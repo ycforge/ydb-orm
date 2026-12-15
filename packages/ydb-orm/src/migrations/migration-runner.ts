@@ -8,9 +8,13 @@ import {
   type YdbTableDescription,
 } from '../schema/schema-sync.js';
 import { YdbMigration, executeSql } from './migration.interface.js';
+import {
+  resolveMigrationTableNames,
+  type MigrationTableNames,
+} from './migration-table-names.js';
+import { validateTablePrefix } from '../core/table-names.js';
 
-/** Bookkeeping table recording applied migrations. */
-export const MIGRATIONS_TABLE = 'ydb_migrations';
+export { MIGRATIONS_TABLE } from './migration-table-names.js';
 
 /** State of a migration's bookkeeping record (#101). */
 export type MigrationRecordState = 'applied' | 'started';
@@ -292,6 +296,9 @@ const RECOVERY_HINT =
 export class YdbMigrationRunner {
   /** Ensure cache: one round-trip per instance instead of per read (#101). */
   private ensurePromise?: Promise<void>;
+  /** Effective bookkeeping table names fixed by this runner's prefix. */
+  private readonly tableNames: MigrationTableNames;
+  private readonly prefix?: string;
 
   constructor(
     private readonly executor: YdbExecutor,
@@ -309,7 +316,11 @@ export class YdbMigrationRunner {
     private readonly describeTable?: (
       tableName: string,
     ) => Promise<YdbTableDescription | null>,
-  ) {}
+    options?: { prefix?: string },
+  ) {
+    this.prefix = validateTablePrefix(options?.prefix);
+    this.tableNames = resolveMigrationTableNames(this.prefix);
+  }
 
   /** Creates the migration bookkeeping table if it is missing (once per instance). */
   async ensureMigrationsTable(): Promise<void> {
@@ -323,7 +334,7 @@ export class YdbMigrationRunner {
   private async doEnsureMigrationsTable(): Promise<void> {
     await executeSql(
       this.executor,
-      `CREATE TABLE IF NOT EXISTS ${quoteIdentifier(MIGRATIONS_TABLE)} (` +
+      `CREATE TABLE IF NOT EXISTS ${quoteIdentifier(this.tableNames.migrationsTable)} (` +
         '`id` Int64, `timestamp` Int64, `name` Utf8, `hash` Utf8, `state` Utf8, ' +
         'PRIMARY KEY (`id`)' +
         ')',
@@ -360,11 +371,11 @@ export class YdbMigrationRunner {
     try {
       await executeSql(
         this.executor,
-        `SELECT \`hash\`, \`state\` FROM ${quoteIdentifier(MIGRATIONS_TABLE)} LIMIT 1`,
+        `SELECT \`hash\`, \`state\` FROM ${quoteIdentifier(this.tableNames.migrationsTable)} LIMIT 1`,
       );
     } catch (error) {
       throw new Error(
-        `Legacy bookkeeping upgrade of ${quoteIdentifier(MIGRATIONS_TABLE)} ` +
+        `Legacy bookkeeping upgrade of ${quoteIdentifier(this.tableNames.migrationsTable)} ` +
           `cannot run without a driver: SELECT probe failed ` +
           `(${(error as Error)?.message ?? error}), so the absence of the ` +
           `hash/state columns is not reliably confirmed. No ALTER was ` +
@@ -387,7 +398,7 @@ export class YdbMigrationRunner {
     try {
       await executeSql(
         this.executor,
-        `ALTER TABLE ${quoteIdentifier(MIGRATIONS_TABLE)} ` +
+        `ALTER TABLE ${quoteIdentifier(this.tableNames.migrationsTable)} ` +
           `ADD COLUMN \`${column}\` Utf8`,
       );
     } catch (error) {
@@ -406,12 +417,14 @@ export class YdbMigrationRunner {
    */
   private async describeMigrationsTable(): Promise<YdbTableDescription | null> {
     if (this.describeTable) {
-      return this.describeTable(MIGRATIONS_TABLE);
+      return this.describeTable(this.tableNames.migrationsTable);
     }
     if (this.driver) {
-      return new YdbSchemaSyncer(this.driver, this.executor).describeTable(
-        MIGRATIONS_TABLE,
-      );
+      return new YdbSchemaSyncer(
+        this.driver,
+        this.executor,
+        this.prefix !== undefined ? { prefix: this.prefix } : undefined,
+      ).describeTable(this.tableNames.migrationsTable);
     }
     return null;
   }
@@ -420,7 +433,7 @@ export class YdbMigrationRunner {
   async getAppliedMigrations(): Promise<AppliedMigration[]> {
     await this.ensureMigrationsTable();
     const sets = (await this.executor([
-      `SELECT \`id\`, \`timestamp\`, \`name\`, \`hash\`, \`state\` FROM ${quoteIdentifier(MIGRATIONS_TABLE)}`,
+      `SELECT \`id\`, \`timestamp\`, \`name\`, \`hash\`, \`state\` FROM ${quoteIdentifier(this.tableNames.migrationsTable)}`,
     ] as unknown as TemplateStringsArray)) as Record<string, any>[][];
 
     return (sets[0] ?? []).map(appliedFromRow).sort(byChronology);
@@ -587,7 +600,7 @@ export class YdbMigrationRunner {
     state: MigrationRecordState,
   ): Promise<void> {
     const query = this.executor([
-      `INSERT INTO ${quoteIdentifier(MIGRATIONS_TABLE)} ` +
+      `INSERT INTO ${quoteIdentifier(this.tableNames.migrationsTable)} ` +
         '(`id`, `timestamp`, `name`, `hash`, `state`) ' +
         'VALUES ($id, $timestamp, $name, $hash, $state)',
     ] as unknown as TemplateStringsArray);
@@ -612,7 +625,7 @@ export class YdbMigrationRunner {
     state: MigrationRecordState,
   ): Promise<void> {
     const query = this.executor([
-      `UPDATE ${quoteIdentifier(MIGRATIONS_TABLE)} SET \`state\` = $state, \`timestamp\` = $timestamp WHERE \`id\` = $id`,
+      `UPDATE ${quoteIdentifier(this.tableNames.migrationsTable)} SET \`state\` = $state, \`timestamp\` = $timestamp WHERE \`id\` = $id`,
     ] as unknown as TemplateStringsArray);
     query.parameter('state', mapToYdb('Utf8', state, 'state'));
     query.parameter('timestamp', mapToYdb('Int64', Date.now(), 'timestamp'));
@@ -622,7 +635,7 @@ export class YdbMigrationRunner {
 
   private async deleteRecord(id: number): Promise<void> {
     const query = this.executor([
-      `DELETE FROM ${quoteIdentifier(MIGRATIONS_TABLE)} WHERE \`id\` = $id`,
+      `DELETE FROM ${quoteIdentifier(this.tableNames.migrationsTable)} WHERE \`id\` = $id`,
     ] as unknown as TemplateStringsArray);
     query.parameter('id', mapToYdb('Int64', id, 'id'));
     await query;
@@ -646,7 +659,7 @@ export class YdbMigrationRunner {
       (name ? applied.find((r) => r.name === name) : undefined);
     if (!found) {
       throw new Error(
-        `No migration record found in ${MIGRATIONS_TABLE} for ` +
+        `No migration record found in ${this.tableNames.migrationsTable} for ` +
           `${typeof target === 'string' ? `"${target}"` : `"${name}"`}.`,
       );
     }

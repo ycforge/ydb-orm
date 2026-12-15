@@ -372,7 +372,7 @@ For the `'default'` configuration, tokens and names match the historical ones:
 | `getRepositoryToken(Entity, connectionName?)`        | The repository DI token. For `'default'` — the historical format; for named ones, the token is suffixed with `@<name>`.                                         |
 | `@InjectRepository(Entity, connectionName?)`         | A decorator for injecting a repository.                                                                                                                         |
 | `getTransactionManagerToken(name)`                   | The `YdbTransactionManager` DI token. For `'default'` — a class token; for named ones — a symbol.                                                               |
-| `createOrmScope(name, { transactions })`             | Standalone: creates a configuration scope. Passed to `configureEntities(..., { scope })`.                                                                       |
+| `createOrmScope(name, { transactions, prefix })`     | Standalone: creates a configuration scope (including an optional table prefix, #315). Passed to `configureEntities(..., { scope })`.                            |
 | `releaseOrmScope(scope)`                             | Releases all entities of the scope (called automatically by `app.close()` in NestJS).                                                                           |
 
 ### Isolation of transaction settings
@@ -390,6 +390,17 @@ To add a second configuration:
 3. For repository and transaction manager injections of the second configuration, use the name: `@InjectRepository(Entity, 'name')`, `getTransactionManagerToken('name')`.
 
 Entities cannot be shared between configurations: if `UserEntity` is needed both in `'default'` and in `'reporting'`, declare a separate entity class for each configuration.
+
+### Table prefix (`prefix`, #315)
+
+`YdbModuleOptions.prefix` (NestJS `forRoot`/`forRootAsync` options, standalone scope via `createOrmScope(name, { prefix })`, CLI `ydb-orm.config.*`) prefixes physical table names with a literal concatenation `prefix + logicalName`:
+
+- allowed `prefix`: ASCII letters, digits and underscores only (`[A-Za-z0-9_]+`); `undefined` disables prefixing, an explicit `''` or any other value fails with `TypeError` and `code: 'INVALID_TABLE_PREFIX'`. The effective name must be a valid SQL identifier of at most 255 characters;
+- `@YdbEntity('countries', { ignoreGlobalPrefix: true })` keeps the logical table name `countries`; the flag is own metadata and is not inherited. Many-to-many `@JoinTable` tables are always prefixed regardless of the flag on either side;
+- migration bookkeeping (`ydb_migrations` and reserved `ydb_migration_steps`), envelope keys/jobs/audit tables and their effective physical names follow the same prefix; tenant keyspace names and tenant PK values stay logical; blind-index/AAD table-bound contexts and job payloads use the physical name;
+- `schema:verify`, `metadata:dump` and `entity:diagram` show effective physical names; generated migration SQL embeds physical names, hand-written migration SQL is executed verbatim. Read-only commands never fall back to unprefixed bookkeeping;
+- within one configuration physical collisions (including `ignoreGlobalPrefix`, join tables, migration bookkeeping and internal envelope tables) fail configuration; two active NestJS configurations with the same non-empty prefix (different `name`) log one warning per pair;
+- generated client cache keys/tags include the `(scope.name, prefix)` pair; without a prefix SQL, DDL, dumps and cache formats are byte-identical to previous versions.
 
 ---
 
@@ -637,7 +648,7 @@ schemas and error messages stay as before.
 - `@YdbEntity('table')` — the table name; the class goes into the global entity registry (used by schema sync).
 - `@YdbColumn('Uuid' | 'Utf8' | 'Bytes' | 'Int32' | 'Int64' | 'Bool' | 'Double' | 'Float' | 'Date' | 'Datetime' | 'Timestamp' | 'Json' | 'JsonDocument')` — a column. Date types accept `Date`, a number (ms since the epoch), or an ISO string; **`Timestamp` precision is limited to milliseconds**: a JS `Date` stores only ms, so sub-millisecond values (micro-/nanoseconds) are not persisted — on read, the low-order YDB microseconds are lost.
 - `@YdbPrimaryColumn(type)` — a primary key column (composite PK is supported: several such columns). **A PK is required**: an entity without `@YdbPrimaryColumn` cannot be initialized — `validateEntityMetadata` (at module startup), schema sync, and runtime operations throw the error `must declare at least one primary key via @YdbPrimaryColumn or a primary relation ({ primary: true })`. There is no «default `uuid` PK». If a column named `uuid` of type `Uuid` is declared among the PK columns, its value is generated automatically on insert (UUID v7 by default, configurable via the `uuidVersion` option).
-- `@YdbEntity('table', { primaryKeyOrder?: readonly string[] })` — explicit physical PK column order. YDB stores rows sorted by PK, and the leading column determines data locality and sharding, so `[tenant_id, id]` and `[id, tenant_id]` are physically different tables. `primaryKeyOrder` lists **physical (database) column names**, not property names: when a column's database name differs from its property name, the order must use the database name. When set, the order MUST list **every** physical PK column exactly once: declared `@YdbPrimaryColumn` properties and relation-owned shadow components (`@ManyToOne(..., { primary: true })`, `@YdbTenant(..., { primary: true })`). A missing, extra or unknown name raises `PRIMARY_KEY_ORDER_MISMATCH` while metadata is resolved (`forFeature`/`configureEntities`, before the first DB query); a duplicate or an invalid shape raises `PRIMARY_KEY_ORDER_INVALID` at decoration time. Without the option the order is unchanged: declared PKs, then shadow components in relation declaration order. `primaryKeyOrder` is not inherited by a subclass (like `tableName`); a subclass with its own `@YdbEntity` may reorder inherited PKs by listing all columns, including added ones. The order is fixed before the first write: YDB cannot alter a primary key in place — an existing table needs a rebuild, and per-tenant encrypted data also needs re-encryption (`pk:v1`/AAD are bound to the order).
+- `@YdbEntity('table', { primaryKeyOrder?: readonly string[], ignoreGlobalPrefix?: boolean })` — explicit physical PK column order and optional exclusion from a configured table prefix (#315). YDB stores rows sorted by PK, and the leading column determines data locality and sharding, so `[tenant_id, id]` and `[id, tenant_id]` are physically different tables. `primaryKeyOrder` lists **physical (database) column names**, not property names: when a column's database name differs from its property name, the order must use the database name. When set, the order MUST list **every** physical PK column exactly once: declared `@YdbPrimaryColumn` properties and relation-owned shadow components (`@ManyToOne(..., { primary: true })`, `@YdbTenant(..., { primary: true })`). A missing, extra or unknown name raises `PRIMARY_KEY_ORDER_MISMATCH` while metadata is resolved (`forFeature`/`configureEntities`, before the first DB query); a duplicate or an invalid shape raises `PRIMARY_KEY_ORDER_INVALID` at decoration time. Without the option the order is unchanged: declared PKs, then shadow components in relation declaration order. `primaryKeyOrder` is not inherited by a subclass (like `tableName`); a subclass with its own `@YdbEntity` may reorder inherited PKs by listing all columns, including added ones. The order is fixed before the first write: YDB cannot alter a primary key in place — an existing table needs a rebuild, and per-tenant encrypted data also needs re-encryption (`pk:v1`/AAD are bound to the order).
 
 ```ts
 import {
@@ -3044,7 +3055,7 @@ export default {
 };
 ```
 
-Without a config, the CLI reads `YDB_ENDPOINT` (or `YDB_CONNECTION_STRING`), but setting `auth` still requires a `ydb-orm.config.ts`.
+Without a config, the CLI reads `YDB_ENDPOINT` (or `YDB_CONNECTION_STRING`), but setting `auth` still requires a `ydb-orm.config.ts`. An optional top-level `prefix` (same contract as `YdbModuleOptions.prefix`, #315) is validated while the config is loaded, including offline commands (`metadata:dump`, `entity:diagram`).
 
 `migration:generate` builds a diff across all `entities` from the config: no table → `CREATE TABLE` (+ `DROP TABLE` in `down`), missing columns → `ADD COLUMN` (+ `DROP COLUMN` in `down`). Type/PK mismatches and extra columns are not changed automatically — they get into the migration as `WARNING` comments.
 

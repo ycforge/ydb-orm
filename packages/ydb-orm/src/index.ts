@@ -20,6 +20,14 @@ export type {
 export { mapToYdb } from './core/mapper.js';
 export { quoteIdentifier, validateIdentifier } from './core/sql-utils.js';
 export {
+  INVALID_TABLE_PREFIX,
+  TablePrefixError,
+  validateTablePrefix,
+  resolveEffectiveTableName,
+  resolveEntityTableMetadata,
+} from './core/table-names.js';
+export type { MigrationTableNames } from './migrations/migration-table-names.js';
+export {
   ConsoleQueryLogger,
   wrapExecutorWithLogging,
   getExecutorLogger,
@@ -588,6 +596,10 @@ export {
   YdbMigrationRunner,
   MIGRATIONS_TABLE,
 } from './migrations/migration-runner.js';
+export {
+  MIGRATION_STEPS_TABLE,
+  resolveMigrationTableNames,
+} from './migrations/migration-table-names.js';
 export type {
   AppliedMigration,
   MigrationRecordState,

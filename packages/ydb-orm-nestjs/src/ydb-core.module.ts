@@ -12,6 +12,8 @@ import {
   createOrmScope,
   getDefaultOrmScope,
   releaseOrmScope,
+  buildExpectedSchemas,
+  type YdbOrmScope,
 } from '@ycforge/ydb-orm';
 import type {
   CredentialsProvider,
@@ -28,6 +30,7 @@ import {
   detachEncryptionManager,
   detachEncryptionRuntime,
   getAttachedEncryptionRuntime,
+  validateEncryptionNamespaces,
   type YdbEncryptionRuntime,
 } from '@ycforge/ydb-orm/internal';
 import {
@@ -145,13 +148,16 @@ async function runDisposeCoreModule(
   //    scope already carries a replacement runtime (default-scope restart), a
   //    late cleanup must neither detach its manager nor dispose its runtime.
   const ownedRuntime = resources.encryptionRuntime ?? state.encryptionRuntime;
-  const attachedRuntime = getAttachedEncryptionRuntime(state.ormScope);
+  const scope = state.ormScope;
+  const attachedRuntime = scope
+    ? getAttachedEncryptionRuntime(scope)
+    : undefined;
   if (ownedRuntime) {
     state.encryptionRuntime = undefined;
     try {
-      if (attachedRuntime === ownedRuntime) {
-        detachEncryptionManager(state.ormScope);
-        await detachEncryptionRuntime(state.ormScope, ownedRuntime);
+      if (scope && attachedRuntime === ownedRuntime) {
+        detachEncryptionManager(scope);
+        await detachEncryptionRuntime(scope, ownedRuntime);
       } else {
         await ownedRuntime.dispose();
       }
@@ -159,7 +165,7 @@ async function runDisposeCoreModule(
       record(error);
     }
   }
-  clearEncryptionEntityList(state.ormScope);
+  if (scope) clearEncryptionEntityList(scope);
 
   // 2. Topic resources (writers/readers) before the driver they use.
   const topics = resources.topics ?? state.topics;
@@ -178,7 +184,8 @@ async function runDisposeCoreModule(
 
   // 4. Release the configuration's entities; a later bootstrap in this
   //    process may claim them again (#199).
-  releaseOrmScope(state.ormScope);
+  if (scope) releaseOrmScope(scope);
+  state.ormScope = undefined;
 
   // 5. Free the connection name last: the configuration is fully torn down.
   releaseCoreModuleInit(state);
@@ -243,11 +250,28 @@ class YdbCoreModuleLifecycle
   ) {}
 
   async onApplicationBootstrap(): Promise<void> {
-    if (!this.state.options?.sync) return;
+    const prefix = this.state.options?.prefix;
+    if (!this.state.options?.sync && prefix === undefined) return;
     try {
       // Sync only sees the entities of THIS application (#142): those bound
       // by this container's forFeature providers through YDB_CORE_SCOPE.
       const entities = getRegisteredYdbEntities(this.state.entityScope);
+      if (prefix !== undefined) {
+        // Validate the declared table namespace even when sync is disabled
+        // (prefixed configurations only, #315): collisions fail bootstrap
+        // before any SQL/DDL through the cleanup path below.
+        const runtime = this.encryptionRuntime ?? this.state.encryptionRuntime;
+        validateEncryptionNamespaces(
+          entities as (typeof YdbBaseEntity)[],
+          runtime?.options,
+          prefix,
+        );
+        buildExpectedSchemas(entities, {
+          ...this.encryptionSchemaOptions(entities),
+          prefix,
+        });
+      }
+      if (!this.state.options?.sync) return;
       await this.schemaSyncer.sync(
         entities,
         this.encryptionSchemaOptions(entities),
@@ -283,8 +307,13 @@ class YdbCoreModuleLifecycle
         tenantDescriptors: getReferencedTenantDescriptors(
           entities as (typeof YdbBaseEntity)[],
         ),
-        jobTableName: runtime.jobTableName,
-        auditTableName: runtime.auditTableName,
+        // Logical option values: builders apply prefix once (#315).
+        ...(runtime.options.jobs?.tableName !== undefined
+          ? { jobTableName: runtime.options.jobs.tableName }
+          : {}),
+        ...(runtime.options.audit?.tableName !== undefined
+          ? { auditTableName: runtime.options.audit.tableName }
+          : {}),
       },
     };
   }
@@ -357,15 +386,10 @@ export class YdbCoreModule {
     const state: CoreModuleState = {
       entityScope: createEntityScope(),
       name,
-      // The default configuration uses a process-singleton scope: a repeated
-      // bootstrap (tests, hot-restart) with the same entities is an
-      // idempotent claim, as before. Two live instances named 'default'
-      // cannot exist at once (claimCoreModuleInit), so sharing the scope is
-      // safe. Named configurations are isolated.
-      ormScope:
-        name === DEFAULT_CONNECTION_NAME
-          ? getDefaultOrmScope()
-          : createOrmScope(name),
+      // The ORM scope is built after options validation in the YDB_ORM_SCOPE
+      // provider (#315): a prefixed default configuration and every named
+      // configuration get their own scope; only the unprefixed default keeps
+      // the process-wide singleton (#199).
     };
     const asyncProviders = this.createAsyncProviders(
       options,
@@ -422,8 +446,30 @@ export class YdbCoreModule {
         },
 
         {
+          // Built after options validation (prefix/transactions) and shared
+          // by all consumers of this configuration (#315).
           provide: tokens.ormScope,
-          useValue: state.ormScope,
+          useFactory: (opts: YdbModuleOptions): YdbOrmScope => {
+            const transactions = {
+              ambient: opts.transactions?.ambient ?? false,
+              warnOutsideTransaction:
+                opts.transactions?.warnOutsideTransaction ?? false,
+            };
+            const scope =
+              state.name === DEFAULT_CONNECTION_NAME &&
+              opts.prefix === undefined
+                ? getDefaultOrmScope()
+                : createOrmScope(state.name, {
+                    ...(opts.prefix !== undefined
+                      ? { prefix: opts.prefix }
+                      : {}),
+                    transactions,
+                  });
+            scope.transactions = transactions;
+            state.ormScope = scope;
+            return scope;
+          },
+          inject: [tokens.options],
         },
 
         // Scoped encryption runtime, then the manager built on top of it.
@@ -574,8 +620,14 @@ export class YdbCoreModule {
           useFactory: (
             driver: ConstructorParameters<typeof YdbTopics>[0],
             executor: YdbExecutor,
-          ): YdbSchemaSyncer => new YdbSchemaSyncer(driver, executor),
-          inject: [tokens.driver, tokens.query],
+            opts: YdbModuleOptions,
+          ): YdbSchemaSyncer =>
+            new YdbSchemaSyncer(
+              driver,
+              executor,
+              opts.prefix !== undefined ? { prefix: opts.prefix } : undefined,
+            ),
+          inject: [tokens.driver, tokens.query, tokens.options],
         },
 
         // Scoped manager (contract K.2). Created after options/executor and
@@ -601,9 +653,9 @@ export class YdbCoreModule {
           // The configuration's transaction manager (#199): its settings come
           // from its scope, not from process-global ones.
           provide: tokens.transactionManager,
-          useFactory: (db: YdbExecutor) =>
-            new YdbTransactionManager(db, state.ormScope.transactions),
-          inject: [tokens.query],
+          useFactory: (db: YdbExecutor, scope: YdbOrmScope) =>
+            new YdbTransactionManager(db, scope.transactions),
+          inject: [tokens.query, tokens.ormScope],
         },
       ],
       exports: [
@@ -642,11 +694,6 @@ export class YdbCoreModule {
       if (state.name === DEFAULT_CONNECTION_NAME) {
         configureTransactionContext(opts.transactions);
       }
-      state.ormScope.transactions = {
-        ambient: opts.transactions?.ambient ?? false,
-        warnOutsideTransaction:
-          opts.transactions?.warnOutsideTransaction ?? false,
-      };
     };
 
     // Validates and applies one resolved configuration. Encryption options
@@ -656,11 +703,13 @@ export class YdbCoreModule {
     // legacy provider fail before any driver work.
     const applyOptions = (opts: YdbModuleOptions): YdbModuleOptions => {
       validateYdbModuleOptions(opts);
+      state.prefix = opts.prefix;
       claimCoreModuleInit(state);
       try {
         state.options = opts;
         applyTransactions(opts);
       } catch (error) {
+        state.prefix = undefined;
         releaseCoreModuleInit(state);
         throw error;
       }

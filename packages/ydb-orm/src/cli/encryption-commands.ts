@@ -19,6 +19,7 @@ import type { YdbBaseEntity } from '../entity/base-entity.js';
 import type { YdbExecutor } from '../core/interfaces.js';
 import { quoteIdentifier } from '../core/sql-utils.js';
 import { getYdbEntityMetadata } from '../metadata/entity-metadata.js';
+import { resolveEntityTableMetadata } from '../core/table-names.js';
 import { YdbEncryptionError } from '../encryption/errors.js';
 import { parseCanonicalJson } from '../encryption/envelope/canonical-json.js';
 import type { YdbEncryptionRuntime } from '../encryption/runtime/encryption-runtime.js';
@@ -403,21 +404,21 @@ export function discoverEntityTenants(
       );
     }
     const found = entities.find((entity) => {
-      const meta = getYdbEntityMetadata(entity);
-      return (
-        meta !== undefined &&
-        (entity.name === input.entity || meta.tableName === input.entity)
-      );
+      const rawMeta = getYdbEntityMetadata(entity);
+      if (!rawMeta) return false;
+      const meta = resolveEntityTableMetadata(rawMeta, runtime.prefix);
+      return entity.name === input.entity || meta.tableName === input.entity;
     });
     if (!found) {
       usageError(
         `--from-entity "${input.entity}" is not part of the configured entities.`,
       );
     }
-    const meta = getYdbEntityMetadata(found);
-    if (!meta) {
+    const rawMeta = getYdbEntityMetadata(found);
+    if (!rawMeta) {
       usageError(`--from-entity "${input.entity}" is not a decorated entity.`);
     }
+    const meta = resolveEntityTableMetadata(rawMeta, runtime.prefix);
     const config = runtime.getEntityConfig(found);
     const binding = config.tenantBinding;
     if (!binding) {
