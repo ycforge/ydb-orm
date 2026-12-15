@@ -13,11 +13,8 @@ import {
 } from './ddl-scanner.js';
 import { YdbMigrationError } from './migration-errors.js';
 
-// Global symbol registry keys keep brands compatible across duplicated
-// package instances (e.g. a linked workspace + a published copy); the brand
-// is still a Symbol and is never exported as part of the public API.
-const STEP_BRAND: symbol = Symbol.for('ydb-orm.migration.step');
-const ACTION_BRAND: symbol = Symbol.for('ydb-orm.migration.stepAction');
+const STEP_BRAND: symbol = Symbol('ydb-orm.migration.step');
+const ACTION_BRAND: symbol = Symbol('ydb-orm.migration.stepAction');
 
 /** Options of the free-form `ddl(sql)` action. */
 export interface YdbMigrationDdlOptions {

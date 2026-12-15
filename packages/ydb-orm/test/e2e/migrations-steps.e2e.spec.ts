@@ -553,4 +553,75 @@ export default {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('repairs a step migration by its old bookkeeping name after the file was renamed', async () => {
+    if (!ctx) return;
+    const tmpDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'ydb-orm-e2e-rename-'),
+    );
+    const migrationsDir = path.join(tmpDir, 'migrations');
+    fs.mkdirSync(migrationsDir, { recursive: true });
+    writeCliConfig(tmpDir, endpoint);
+    const table = `e2e313_renamed_${Date.now()}`;
+    cleanupTables.add(table);
+    await dropTable(table);
+    const oldName = '9223130000001-OldStepName';
+    const oldFile = path.join(migrationsDir, `${oldName}.mjs`);
+    const body = `import { ddl, step } from '@ycforge/ydb-orm';
+
+export default {
+  steps: [
+    step('create', {
+      up: ddl('CREATE TABLE \\\`${table}\\\` (\\\`id\\\` Int64, PRIMARY KEY (\\\`id\\\`))'),
+      down: ddl('DROP TABLE \\\`${table}\\\`'),
+    }),
+  ],
+};
+`;
+    fs.writeFileSync(oldFile, body, 'utf-8');
+    const hash = createHash('sha256').update(body).digest('hex');
+    const runner = new YdbMigrationRunner(ctx.executor, ctx.driver);
+    try {
+      await execAsync(
+        `node ${JSON.stringify(cliBin)} migration:run --dir ${JSON.stringify(
+          migrationsDir,
+        )}`,
+        { cwd: tmpDir, env: cliEnv(), timeout: 30000 },
+      );
+      await expect(stepStates(runner, hash)).resolves.toEqual([
+        [1, 'up', 'applied'],
+      ]);
+      const record = (await runner.getAppliedMigrations()).find(
+        (row) => row.hash === hash,
+      );
+      expect(record?.name).toBe(oldName);
+
+      // Rename the file: content hash stays the same, loader name changes.
+      const newName = '9223130000999-RenamedStepName';
+      fs.renameSync(oldFile, path.join(migrationsDir, `${newName}.mjs`));
+      expect(fs.existsSync(path.join(migrationsDir, `${newName}.mjs`))).toBe(
+        true,
+      );
+
+      // Repair by the old bookkeeping name from migration:check/status.
+      const repaired = await execAsync(
+        `node ${JSON.stringify(cliBin)} migration:repair ${oldName} --as-reverted --dir ${JSON.stringify(
+          migrationsDir,
+        )}`,
+        { cwd: tmpDir, env: cliEnv(), timeout: 30000 },
+      );
+      expect(repaired.stdout).toContain(
+        `Removed bookkeeping record: ${oldName}`,
+      );
+      expect(
+        (await runner.getAppliedMigrations()).find((row) => row.hash === hash),
+      ).toBeUndefined();
+      expect(await stepStates(runner, hash)).toEqual([[1, 'down', 'applied']]);
+    } finally {
+      await cleanupBookkeeping(oldName, hash);
+      await cleanupBookkeeping('9223130000999-RenamedStepName', hash);
+      await dropTable(table);
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -53,6 +53,8 @@ export interface StepBookkeepingMockOptions {
     }
   >;
   stepRows?: MockStepRow[];
+  /** When set, a read of `ydb_migration_steps` rejects with this error. */
+  stepsSelectError?: Error;
   failOn?: (
     sql: string,
     params: Record<string, unknown>,
@@ -146,6 +148,7 @@ export function createStepBookkeepingMock(
       return [Array.from(mainRows.values()).map((row) => ({ ...row }))];
     }
     if (sql.startsWith('SELECT `migration_id`')) {
+      if (options.stepsSelectError) throw options.stepsSelectError;
       const migrationId = scalarString(params.migration_id);
       return [
         Array.from(stepRows.values())

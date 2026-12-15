@@ -1357,6 +1357,162 @@ describe('YdbMigrationRunner micro-steps (#313)', () => {
       expect(mock.stepRows.size).toBe(1);
     });
 
+    it('string repair without driver/seam fails closed when step rows exist (read-only probe, no writes)', async () => {
+      const hash = sha256('506-nodriver');
+      const mock = createStepBookkeepingMock({
+        rows: [
+          {
+            id: 1,
+            timestamp: 1000,
+            name: '506-nodriver',
+            hash,
+            state: 'failed',
+          },
+        ],
+        stepRows: [
+          {
+            migration_id: hash,
+            step_index: 1,
+            direction: 'up',
+            state: 'applied',
+            updated_at: new Date(1000),
+          },
+        ],
+      });
+      const runner = new YdbMigrationRunner(mock.executor);
+
+      await expect(runner.markMigrationApplied(hash)).rejects.toThrow(
+        /requires the migration file with declared steps/,
+      );
+      expect([...mock.mainRows.values()][0].state).toBe('failed');
+      expect(mock.stepRows.size).toBe(1);
+      expect(mock.stepRows.get(`${hash}:1`)?.state).toBe('applied');
+      expect(
+        mock.calls.some(
+          (call) =>
+            call.sql.startsWith('UPDATE `ydb_migrations`') ||
+            call.sql.startsWith('DELETE FROM `ydb_migrations`') ||
+            call.sql.startsWith('UPSERT INTO `ydb_migration_steps`') ||
+            call.sql.startsWith(
+              'CREATE TABLE IF NOT EXISTS `ydb_migration_steps`',
+            ),
+        ),
+      ).toBe(false);
+      expect(mock.stepsTableCreateCount).toBe(0);
+
+      await expect(
+        runner.removeMigrationRecord('506-nodriver'),
+      ).rejects.toThrow(/requires the migration file with declared steps/);
+      expect(mock.mainRows.size).toBe(1);
+      expect(mock.stepRows.size).toBe(1);
+      expect(
+        mock.calls.some(
+          (call) =>
+            call.sql.startsWith('UPDATE `ydb_migrations`') ||
+            call.sql.startsWith('DELETE FROM `ydb_migrations`') ||
+            call.sql.startsWith('UPSERT INTO `ydb_migration_steps`') ||
+            call.sql.startsWith(
+              'CREATE TABLE IF NOT EXISTS `ydb_migration_steps`',
+            ),
+        ),
+      ).toBe(false);
+    });
+
+    it('string repair without driver/seam works when the probe proves steps table absent (no DDL)', async () => {
+      const hash = sha256('507-absent');
+      const mock = createStepBookkeepingMock({
+        rows: [
+          {
+            id: 1,
+            timestamp: 1000,
+            name: '507-absent',
+            hash,
+            state: 'started',
+          },
+        ],
+        stepsSelectError: ydbStatusError(
+          StatusIds_StatusCode.SCHEME_ERROR,
+          "path '/local/ydb_migration_steps' does not exist",
+        ),
+      });
+      const runner = new YdbMigrationRunner(mock.executor);
+
+      await runner.markMigrationApplied('507-absent');
+      expect([...mock.mainRows.values()][0].state).toBe('applied');
+
+      mock.mainRows.set('1', {
+        id: '1',
+        timestamp: 1000,
+        name: '507-absent',
+        hash,
+        state: 'failed',
+      });
+      await runner.removeMigrationRecord(hash);
+      expect(mock.mainRows.size).toBe(0);
+      expect(mock.stepRows.size).toBe(0);
+      expect(mock.stepsTableCreateCount).toBe(0);
+      expect(
+        mock.calls.some(
+          (call) =>
+            call.sql.startsWith(
+              'CREATE TABLE IF NOT EXISTS `ydb_migration_steps`',
+            ) || call.sql.startsWith('UPSERT INTO `ydb_migration_steps`'),
+        ),
+      ).toBe(false);
+      // The probe was read-only SELECT(s) against the steps table.
+      expect(
+        mock.calls.some((call) => call.sql.startsWith('SELECT `migration_id`')),
+      ).toBe(true);
+    });
+
+    it('string repair without driver/seam rethrows non-missing-table probe errors and writes nothing', async () => {
+      const hash = sha256('508-probe-error');
+      const probeError = unavailableError();
+      for (const direction of ['as-applied', 'as-reverted'] as const) {
+        const mock = createStepBookkeepingMock({
+          rows: [
+            {
+              id: 1,
+              timestamp: 1000,
+              name: '508-probe-error',
+              hash,
+              state: 'failed',
+            },
+          ],
+          stepsSelectError: probeError,
+        });
+        const runner = new YdbMigrationRunner(mock.executor);
+
+        const promise =
+          direction === 'as-applied'
+            ? runner.markMigrationApplied('508-probe-error')
+            : runner.removeMigrationRecord('508-probe-error');
+        const error = await promise.then(
+          () => null,
+          (caught: Error) => caught,
+        );
+        expect(error?.message).toMatch(
+          /Cannot inspect ydb_migration_steps[\s\S]*read-only probe failed[\s\S]*No bookkeeping was modified/,
+        );
+        expect(error?.cause).toBe(probeError);
+        expect([...mock.mainRows.values()][0].state).toBe('failed');
+        expect(mock.mainRows.size).toBe(1);
+        expect(mock.stepRows.size).toBe(0);
+        expect(mock.stepsTableCreateCount).toBe(0);
+        expect(
+          mock.calls.some(
+            (call) =>
+              call.sql.startsWith('UPDATE `ydb_migrations`') ||
+              call.sql.startsWith('DELETE FROM `ydb_migrations`') ||
+              call.sql.startsWith('UPSERT INTO `ydb_migration_steps`') ||
+              call.sql.startsWith(
+                'CREATE TABLE IF NOT EXISTS `ydb_migration_steps`',
+              ),
+          ),
+        ).toBe(false);
+      }
+    });
+
     it('step repair rejects a mismatched content hash before writes', async () => {
       const hash = sha256('503-old');
       const mock = createStepBookkeepingMock({
@@ -1431,7 +1587,12 @@ describe('YdbMigrationRunner micro-steps (#313)', () => {
       expect(mock.stepsTableCreateCount).toBe(0);
       expect(mock.stepRows.size).toBe(0);
       expect(
-        mock.calls.some((c) => c.sql.includes('`ydb_migration_steps`')),
+        mock.calls.some(
+          (c) =>
+            c.sql.startsWith(
+              'CREATE TABLE IF NOT EXISTS `ydb_migration_steps`',
+            ) || c.sql.startsWith('UPSERT INTO `ydb_migration_steps`'),
+        ),
       ).toBe(false);
     });
   });

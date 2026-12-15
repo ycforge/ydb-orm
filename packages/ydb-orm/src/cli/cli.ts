@@ -1,8 +1,7 @@
 #!/usr/bin/env node
-import fs from 'node:fs';
 import { YdbMigrationRunner } from '../migrations/migration-runner.js';
 import { loadMigrationsFromDir } from '../migrations/migration-loader.js';
-import type { YdbMigration } from '../migrations/migration.interface.js';
+import { resolveRepairTarget } from './migration-repair.js';
 import { planMigration } from '../migrations/migration-generator.js';
 import {
   YdbSchemaSyncer,
@@ -338,21 +337,18 @@ async function runCommand(args: CliArgs): Promise<void> {
       );
     }
     const targetName = args.positional as string;
-    let target: YdbMigration | string = targetName;
-    // A step migration (#313) requires its file to be present and valid so
-    // declared steps can be written to ydb_migration_steps. Load before any
-    // DB connection/write; legacy repair keeps working without a directory.
-    if (fs.existsSync(migrationsDir)) {
-      const migrations = await loadMigrationsFromDir(migrationsDir);
-      const matched = migrations.find(
-        (migration) =>
-          migration.name === targetName || migration.hash === targetName,
-      );
-      if (matched) target = matched;
-    }
     const { driver, executor, close } = await connectCli(config);
     try {
       const runner = new YdbMigrationRunner(executor, driver);
+      // Resolve the record first; the migrations directory is loaded only
+      // when the record actually has durable step rows and therefore needs
+      // its declared steps (#313). A step file renamed after apply (#101) is
+      // still found by the record's full content hash.
+      const target = await resolveRepairTarget(
+        runner,
+        migrationsDir,
+        targetName,
+      );
       if (args.asApplied) {
         await runner.markMigrationApplied(target);
         console.log(`Marked as applied: ${targetName}`);

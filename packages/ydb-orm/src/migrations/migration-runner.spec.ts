@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import { jest } from '@jest/globals';
+import { StatusIds_StatusCode } from '@ydbjs/api/operation';
 import type { YdbExecutor } from '../../src/index.js';
+import { ydbStatusError } from '../../test/helpers/ydb-responses.js';
 import { YdbMigration, executeSql } from './migration.interface.js';
 import {
   AppliedMigration,
@@ -125,6 +127,12 @@ function createStatefulExecutor(
         if (schema) schema[name] = true;
       }
       return [];
+    }
+    if (sql.startsWith('SELECT `migration_id`')) {
+      throw ydbStatusError(
+        StatusIds_StatusCode.SCHEME_ERROR,
+        "path '/local/ydb_migration_steps' does not exist",
+      );
     }
     if (sql.startsWith('SELECT')) return [[...rows.values()]];
     if (sql.startsWith('INSERT INTO')) {

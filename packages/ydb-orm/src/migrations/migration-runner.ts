@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { Driver } from '@ydbjs/core';
+import { StatusIds_StatusCode } from '@ydbjs/api/operation';
+import { YDBError } from '@ydbjs/error';
 import { YdbExecutor } from '../core/interfaces.js';
 import { mapToYdb } from '../core/mapper.js';
 import { quoteIdentifier } from '../core/sql-utils.js';
@@ -133,6 +135,28 @@ function byChronology(a: AppliedMigration, b: AppliedMigration): number {
 }
 
 const CONTENT_HASH_RE = /^[0-9a-f]{64}$/;
+
+/**
+ * The query service reports a missing table as SCHEME_ERROR (on local YDB
+ * with a generic "Type annotation" issue, elsewhere as not found/does not
+ * exist). Only these structural statuses/messages prove that the step table
+ * is absent; all other probe errors must fail closed.
+ */
+function isProvenMissingStepTableError(error: unknown): boolean {
+  if (!(error instanceof YDBError)) return false;
+  if (error.code === StatusIds_StatusCode.NOT_FOUND) return true;
+  if (error.code !== StatusIds_StatusCode.SCHEME_ERROR) return false;
+  const issues = Array.isArray(error.issues) ? error.issues : [];
+  const issueText = issues
+    .map((issue) => {
+      if (typeof issue === 'string') return issue;
+      const message = (issue as { message?: unknown })?.message;
+      return typeof message === 'string' ? message : '';
+    })
+    .join(' ');
+  const text = `${error.message} ${issueText}`;
+  return /does not exist|not found|type annotation/i.test(text);
+}
 
 function parseRecordState(row: Record<string, any>): MigrationRecordState {
   const raw = row.state;
@@ -1190,14 +1214,45 @@ export class YdbMigrationRunner {
   }
 
   /**
+   * Read-only check (used by repair/migration:repair): whether durable step
+   * rows exist for this full content hash. Never creates tables or writes.
+   */
+  async hasMigrationStepRecords(migrationHash: string): Promise<boolean> {
+    return this.hasStepRowsFor(migrationHash);
+  }
+
+  /**
    * Checks whether durable step rows exist for a full hash; uses read-only
    * DescribeTable when a driver/seam is available (no table creation).
+   *
+   * Without a metadata source the steps table cannot be described, so a
+   * read-only SELECT probe is used instead: only a proven missing-table
+   * error means "no step rows"; any other probe failure is rethrown
+   * (fail-closed) so repair never writes without knowing whether step rows
+   * must be updated.
    */
   private async hasStepRowsFor(migrationHash: string): Promise<boolean> {
-    const description = await this.describeTableByName(MIGRATION_STEPS_TABLE);
-    if (!description) return false;
-    const records = await this.getStepRecords(migrationHash);
-    return records.length > 0;
+    if (this.driver || this.describeTable) {
+      const description = await this.describeTableByName(MIGRATION_STEPS_TABLE);
+      if (!description) return false;
+      const records = await this.getStepRecords(migrationHash);
+      return records.length > 0;
+    }
+    try {
+      const records = await this.getStepRecords(migrationHash);
+      return records.length > 0;
+    } catch (error) {
+      if (isProvenMissingStepTableError(error)) return false;
+      throw new Error(
+        `Cannot inspect ${MIGRATION_STEPS_TABLE} for migration ` +
+          `"${migrationHash}": the read-only probe failed ` +
+          `(${(error as Error)?.message ?? error}), so the presence of step ` +
+          `rows is not reliably confirmed. No bookkeeping was modified. Pass ` +
+          `the loaded migration object explicitly or use a driver-backed ` +
+          `runner (CLI or NestJS) that checks the table via DescribeTable.`,
+        { cause: error },
+      );
+    }
   }
 
   private stepFileRequiredError(record: AppliedMigration): Error {

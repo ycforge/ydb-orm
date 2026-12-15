@@ -52,7 +52,20 @@ function isMigrationLike(candidate: unknown): boolean {
   return false;
 }
 
-/** Checks whether a value looks like a declarative step migration definition. */
+function isBrandedStepArray(value: unknown): boolean {
+  return (
+    Array.isArray(value) &&
+    value.length > 0 &&
+    value.every((item) => isMigrationStep(item))
+  );
+}
+
+/**
+ * Checks whether a value looks like a declarative step migration definition.
+ * A `steps` property that is not an array (or a legacy shape with up/down
+ * functions whose `steps` value is not a valid branded step array) falls
+ * back to the legacy migration classification.
+ */
 function isStepDefinitionLike(
   candidate: unknown,
 ): candidate is YdbStepMigrationDefinition {
@@ -64,13 +77,36 @@ function isStepDefinitionLike(
   ) {
     return false;
   }
-  return 'steps' in (candidate as Record<string, unknown>);
+  const steps = (candidate as Record<string, unknown>).steps;
+  if (!Array.isArray(steps)) return false;
+  if (isMigrationLike(candidate)) {
+    return isBrandedStepArray(steps);
+  }
+  return true;
 }
 
 /**
  * Adapts a declarative step definition into a `YdbMigration`: validates the
  * declared steps and synthesizes `up`/`down` running the step engine.
  */
+/**
+ * A legacy migration may have an unrelated property/method named `steps`
+ * (the loader falls back to legacy classification when it is not a valid
+ * branded step array). Shadow it so the runner's `steps !== undefined`
+ * check does not misclassify the legacy migration as a step migration.
+ */
+function normalizeLegacyMigration(migration: YdbMigration): YdbMigration {
+  if (migration.steps !== undefined && !isBrandedStepArray(migration.steps)) {
+    Object.defineProperty(migration, 'steps', {
+      value: undefined,
+      writable: true,
+      configurable: true,
+      enumerable: false,
+    });
+  }
+  return migration;
+}
+
 function adaptStepDefinition(
   definition: YdbStepMigrationDefinition,
 ): YdbMigration {
@@ -211,6 +247,9 @@ export async function loadMigrationsFromDir(
     }
 
     const migration = candidates[0].create();
+    if (migration.steps === undefined || !isBrandedStepArray(migration.steps)) {
+      normalizeLegacyMigration(migration);
+    }
     migration.name ??= file.replace(MIGRATION_FILE_RE, '');
     // Stable identity (#101): the hash always comes from the file content. A
     // hash declared in the migration code can neither override it (it is never

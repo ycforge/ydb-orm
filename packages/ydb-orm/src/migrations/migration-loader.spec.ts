@@ -2,10 +2,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { fileURLToPath } from 'node:url';
-import ts from 'typescript';
 import { createScriptedExecutor } from '../../test/helpers/ydb-mock.js';
 import { loadMigrationsFromDir } from './migration-loader.js';
+import { ddl, step, tx } from './migration-steps.js';
 
 let dir: string;
 
@@ -336,44 +335,24 @@ describe('loadMigrationsFromDir', () => {
   });
 
   describe('#313 declarative step migrations', () => {
-    /**
-     * Materializes a JS copy of the step DSL (migration-steps + scanner +
-     * errors) inside the temporary migration directory so generated .mjs
-     * migration files exercise the real module-private Symbol brands.
-     */
-    const materializeDsl = () => {
-      const dslDir = path.join(dir, '__dsl');
-      fs.mkdirSync(dslDir, { recursive: true });
-      const sourceDir = fileURLToPath(new URL('.', import.meta.url));
-      for (const file of [
-        'migration-errors.ts',
-        'ddl-scanner.ts',
-        'migration-steps.ts',
-      ]) {
-        const source = fs.readFileSync(path.join(sourceDir, file), 'utf-8');
-        const output = ts.transpileModule(source, {
-          compilerOptions: {
-            module: ts.ModuleKind.ESNext,
-            target: ts.ScriptTarget.ES2022,
-          },
-        }).outputText;
-        fs.writeFileSync(
-          path.join(dslDir, file.replace(/\.ts$/, '.js')),
-          output,
-          'utf-8',
-        );
-      }
-      return './__dsl/migration-steps.js';
+    // Migration files are executed in this same JS realm, so exposing the
+    // actual module instance (private Symbol brands included) on globalThis
+    // lets temp .mjs files create real step/action descriptors.
+    const dslGlobal = globalThis as unknown as {
+      __ydbStepDsl?: { step: typeof step; ddl: typeof ddl; tx: typeof tx };
     };
+    const stepModule = (body: string) =>
+      `const { step, ddl, tx } = globalThis.__ydbStepDsl;\n${body}`;
 
-    const stepModule = (dslImport: string, body: string) =>
-      `import { step, ddl, tx } from ${JSON.stringify(dslImport)};\n${body}`;
+    beforeAll(() => {
+      dslGlobal.__ydbStepDsl = { step, ddl, tx };
+    });
+    afterAll(() => {
+      delete dslGlobal.__ydbStepDsl;
+    });
 
     it('loads a declarative steps export, keeps content hash and synthesizes up/down', async () => {
-      const dsl = materializeDsl();
-      const body = stepModule(
-        dsl,
-        `
+      const body = stepModule(`
 export const sharedStep = step('shared', {
   up: ddl('CREATE TABLE \`shared\` (\`id\` Int32)'),
   down: ddl('DROP TABLE \`shared\`'),
@@ -391,8 +370,7 @@ export default {
       down: tx(async () => {}),
     }),
   ],
-};`,
-      );
+};`);
       writeMigration('1000-Steps.mjs', body);
 
       const migrations = await loadMigrationsFromDir(dir);
@@ -429,22 +407,18 @@ export default {
     });
 
     it('accepts legacy and step forms in one directory, hash depends on content only', async () => {
-      const dsl = materializeDsl();
       writeMigration(
         '1000-Legacy.mjs',
         `export default class Legacy { async up() {} async down() {} }`,
       );
-      const stepBody = stepModule(
-        dsl,
-        `export default {
+      const stepBody = stepModule(`export default {
   steps: [
     step('s1', {
       up: ddl('CREATE TABLE \`t\` (\`id\` Int32)'),
       down: ddl('DROP TABLE \`t\`'),
     }),
   ],
-};`,
-      );
+};`);
       writeMigration('2000-Steps.mjs', stepBody);
 
       const migrations = await loadMigrationsFromDir(dir);
@@ -470,17 +444,13 @@ export default {
     });
 
     it('excludes branded step exports from migration candidates', async () => {
-      const dsl = materializeDsl();
       // A module exporting only a reusable step has no migration.
       writeMigration(
         '3000-Helper.mjs',
-        stepModule(
-          dsl,
-          `export const reusable = step('x', {
+        stepModule(`export const reusable = step('x', {
   up: ddl('DROP TABLE \`x\`'),
   down: ddl('DROP TABLE \`x\`'),
-});`,
-        ),
+});`),
       );
       await expect(loadMigrationsFromDir(dir)).rejects.toThrow(
         /3000-Helper\.mjs does not export a migration class/,
@@ -490,29 +460,24 @@ export default {
       // With a real migration next to the shared step, only one candidate.
       writeMigration(
         '3000-Real.mjs',
-        stepModule(
-          dsl,
-          `export const reusable = step('x', {
+        stepModule(`export const reusable = step('x', {
   up: ddl('DROP TABLE \`x\`'),
   down: ddl('DROP TABLE \`x\`'),
 });
 export default {
   steps: [reusable],
-};`,
-        ),
+};`),
       );
       const migrations = await loadMigrationsFromDir(dir);
       expect(migrations.map((m) => m.name)).toEqual(['3000-Real']);
     });
 
     it('rejects invalid step definitions (empty/duplicate/non-branded)', async () => {
-      const dsl = materializeDsl();
       const cases: Array<[string, string]> = [
-        ['4000-Empty.mjs', stepModule(dsl, `export default { steps: [] };`)],
+        ['4000-Empty.mjs', stepModule(`export default { steps: [] };`)],
         [
           '4100-Dup.mjs',
           stepModule(
-            dsl,
             `const s = step('dup', { up: ddl('DROP TABLE \`a\`'), down: ddl('DROP TABLE \`a\`') });
 export default { steps: [s, s] };`,
           ),
@@ -525,8 +490,6 @@ export default { steps: [s, s] };`,
       for (const [file, body] of cases) {
         const isolated = fs.mkdtempSync(path.join(os.tmpdir(), 'ydb-step-'));
         try {
-          const dslDir = path.join(isolated, '__dsl');
-          fs.cpSync(path.join(dir, '__dsl'), dslDir, { recursive: true });
           fs.writeFileSync(path.join(isolated, file), body, 'utf-8');
           await expect(loadMigrationsFromDir(isolated)).rejects.toMatchObject({
             code: expect.stringMatching(/^MIGRATION_INVALID_STEP/),
@@ -538,12 +501,9 @@ export default { steps: [s, s] };`,
     });
 
     it('rejects a declared hash on a step definition (same #169 rule)', async () => {
-      const dsl = materializeDsl();
       writeMigration(
         '5000-Forged.mjs',
-        stepModule(
-          dsl,
-          `export default {
+        stepModule(`export default {
   hash: 'forged-hash',
   steps: [
     step('s1', {
@@ -551,12 +511,50 @@ export default { steps: [s, s] };`,
       down: ddl('DROP TABLE \`t\`'),
     }),
   ],
-};`,
-        ),
+};`),
       );
       await expect(loadMigrationsFromDir(dir)).rejects.toThrow(
         /5000-Forged\.mjs declares its own migration hash \("forged-hash"\)/,
       );
+    });
+
+    it('keeps legacy migrations with a non-array or non-branded steps property', async () => {
+      writeMigration(
+        '6000-LegacySteps.mjs',
+        `export default class LegacySteps {
+  steps = ['not', 'step', 'descriptors'];
+  async up() {}
+  async down() {}
+}`,
+      );
+      writeMigration(
+        '6100-LegacyStepsMethod.mjs',
+        `export default {
+  steps() { return []; },
+  async up() {},
+  async down() {},
+};`,
+      );
+      writeMigration(
+        '6200-LegacyNonBrandedSteps.mjs',
+        `export default {
+  steps: [{ name: 'fake', up: () => {}, down: () => {} }],
+  async up() {},
+  async down() {},
+};`,
+      );
+
+      const migrations = await loadMigrationsFromDir(dir);
+      expect(migrations.map((m) => m.name)).toEqual([
+        '6000-LegacySteps',
+        '6100-LegacyStepsMethod',
+        '6200-LegacyNonBrandedSteps',
+      ]);
+      for (const migration of migrations) {
+        expect(migration.steps).toBeUndefined();
+        expect(typeof migration.up).toBe('function');
+        expect(typeof migration.down).toBe('function');
+      }
     });
   });
 
