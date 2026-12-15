@@ -133,7 +133,7 @@ function notFoundDescribeResponse(): unknown {
 }
 
 interface FakeDriverOptions {
-  describeTable: () => Promise<unknown>;
+  describeTable: (tableName: string) => Promise<unknown>;
 }
 
 function makeFakeDriver({ describeTable }: FakeDriverOptions): Driver {
@@ -145,7 +145,9 @@ function makeFakeDriver({ describeTable }: FakeDriverOptions): Driver {
     createSession: jest.fn(() =>
       Promise.resolve({ operation: { result: sessionResult } }),
     ),
-    describeTable,
+    describeTable: jest.fn((request: { path?: string }) =>
+      describeTable(request.path?.split('/').pop() ?? ''),
+    ),
     deleteSession: jest.fn(() => Promise.resolve({})),
   };
   return {
@@ -260,15 +262,17 @@ describe('runMigrationVerification: real path emits no DDL/DML (#152)', () => {
         it(`${command}${json ? ' --json' : ''}: only a bare SELECT runs`, async () => {
           const mock = makeStrictExecutor(rows);
           const driver = makeFakeDriver({
-            describeTable: () =>
+            describeTable: (tableName) =>
               Promise.resolve(
-                bookkeepingDescribeResponse([
-                  'id',
-                  'timestamp',
-                  'name',
-                  'hash',
-                  'state',
-                ]),
+                tableName === 'ydb_migrations'
+                  ? bookkeepingDescribeResponse([
+                      'id',
+                      'timestamp',
+                      'name',
+                      'hash',
+                      'state',
+                    ])
+                  : notFoundDescribeResponse(),
               ),
           });
 
@@ -338,9 +342,11 @@ describe('runMigrationVerification: real path emits no DDL/DML (#152)', () => {
       it(`migration:check${json ? ' --json' : ''}: legacy semantics preserved, no ALTER`, async () => {
         const mock = makeStrictExecutor(rows);
         const driver = makeFakeDriver({
-          describeTable: () =>
+          describeTable: (tableName) =>
             Promise.resolve(
-              bookkeepingDescribeResponse(['id', 'timestamp', 'name']),
+              tableName === 'ydb_migrations'
+                ? bookkeepingDescribeResponse(['id', 'timestamp', 'name'])
+                : notFoundDescribeResponse(),
             ),
         });
 

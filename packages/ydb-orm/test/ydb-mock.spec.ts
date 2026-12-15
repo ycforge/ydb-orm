@@ -9,6 +9,8 @@ import {
   abortedTransactionError,
   schemeError,
   commitError,
+  grpcClientError,
+  transactionCompletionError,
 } from './helpers/ydb-responses.js';
 import { isTransientYdbError } from '../src/core/retry.js';
 
@@ -266,6 +268,71 @@ describe('createScriptedExecutor (#109)', () => {
         .filter((e) => e.type === 'begin')
         .map((e) => e.label);
       expect(new Set(labels).size).toBe(2);
+    });
+  });
+
+  describe('сбой commit и сырой транспорт (#313)', () => {
+    it('failNextCommit: тело исполняется, commit-события нет, rollback и ошибка пробрасываются', async () => {
+      const db = createScriptedExecutor();
+      db.expect('WRITE').inTransaction().returns([]);
+      const failure = commitError(unavailableError());
+      db.failNextCommit(failure);
+
+      await expect(
+        db.transaction().execute(async (trx) => {
+          await trx(['WRITE x'] as unknown as TemplateStringsArray);
+        }),
+      ).rejects.toBe(failure);
+
+      expect(db.calls).toHaveLength(1);
+      expect(db.transactionEvents.map((e) => e.type)).toEqual([
+        'begin',
+        'rollback',
+      ]);
+      const rollback = db.transactionEvents[1];
+      if (rollback.type === 'rollback') {
+        expect(rollback.error).toBe(failure);
+      }
+
+      // The seam is one-shot: the next transaction commits normally.
+      await db.transaction().execute(async () => {});
+      expect(db.transactionEvents.at(-1)?.type).toBe('commit');
+    });
+
+    it('TransactionCompletionError(committed=true) records commit and rethrows', async () => {
+      const db = createScriptedExecutor();
+      const completion = transactionCompletionError(new Error('hook failed'));
+      db.failNextCommit(completion);
+
+      await expect(db.transaction().execute(async () => {})).rejects.toBe(
+        completion,
+      );
+      expect(db.transactionEvents.map((e) => e.type)).toEqual([
+        'begin',
+        'commit',
+      ]);
+    });
+
+    it('raw transport error in transaction body is recorded as rollback error', async () => {
+      const db = createScriptedExecutor();
+      const transport = grpcClientError();
+      db.expect('WRITE').inTransaction().throws(transport);
+
+      await expect(
+        db.transaction().execute(async (trx) => {
+          await trx(['WRITE x'] as unknown as TemplateStringsArray);
+        }),
+      ).rejects.toBe(transport);
+
+      expect(db.transactionEvents.map((e) => e.type)).toEqual([
+        'begin',
+        'rollback',
+      ]);
+      const rollback = db.transactionEvents[1];
+      if (rollback.type === 'rollback') {
+        expect(rollback.error).toBe(transport);
+      }
+      expect(db.calls[0].scope).toBe(db.transactionEvents[0].label);
     });
   });
 

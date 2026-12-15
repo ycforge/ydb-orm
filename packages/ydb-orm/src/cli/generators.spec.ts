@@ -580,6 +580,31 @@ describe('createMigrationFile', () => {
     expect(content).toContain('WARNING: Table "photos": extra column "legacy"');
   });
 
+  it('creates a declarative step migration when the plan has operations (#313)', () => {
+    const created = createMigrationFile(dir, 'add display name', {
+      up: ['ALTER TABLE `users` ADD COLUMN `display_name` Utf8'],
+      down: ['ALTER TABLE `users` DROP COLUMN `display_name`'],
+      warnings: [],
+      operations: [
+        {
+          name: 'add-columns-users',
+          up: 'ALTER TABLE `users` ADD COLUMN `display_name` Utf8',
+          down: 'ALTER TABLE `users` DROP COLUMN `display_name`',
+        },
+      ],
+    });
+
+    const content = fs.readFileSync(created.filePath, 'utf-8');
+    expect(content).toContain("import { ddl, step } from '@ycforge/ydb-orm';");
+    expect(content).toContain("step('add-columns-users', {");
+    expect(content).toContain('export default migration;');
+    expect(content).not.toContain('executeSql');
+    expect(content).not.toContain('force');
+    expect(content).toContain(
+      'up: ddl(`ALTER TABLE \\`users\\` ADD COLUMN \\`display_name\\` Utf8`),',
+    );
+  });
+
   it('does not collide when called repeatedly at the same millisecond (#102)', () => {
     // Pin Date.now() in the future (after any real calls in other tests):
     // all three generations land in the same millisecond.

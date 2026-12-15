@@ -1,4 +1,5 @@
 import { YdbExecutor } from '../core/interfaces.js';
+import type { YdbMigrationStep } from './migration-steps.js';
 
 /**
  * A database migration (analogous to TypeORM's MigrationInterface).
@@ -15,6 +16,13 @@ export interface YdbMigration {
    * an applied migration.
    */
   hash?: string;
+
+  /**
+   * Declarative micro-steps (#313). Present after the loader adapts a
+   * step migration definition. Legacy migrations have no steps and keep
+   * their original single-step behavior.
+   */
+  readonly steps?: readonly YdbMigrationStep[];
 
   /** Apply the migration. */
   up(executor: YdbExecutor): Promise<void>;

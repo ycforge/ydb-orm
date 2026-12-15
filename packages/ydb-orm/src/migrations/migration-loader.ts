@@ -3,6 +3,13 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { YdbMigration } from './migration.interface.js';
+import {
+  isMigrationStep,
+  isMigrationStepAction,
+  runStepActionsSequentially,
+  validateMigrationSteps,
+  type YdbStepMigrationDefinition,
+} from './migration-steps.js';
 
 const MIGRATION_FILE_RE = /\.(ts|mts|js|mjs)$/;
 
@@ -22,8 +29,13 @@ function isMigrationFileName(file: string): boolean {
   return true;
 }
 
-/** Checks whether a value looks like a migration: a class or object with up/down. */
+/** Checks whether a value looks like a legacy migration: a class or object with up/down. */
 function isMigrationLike(candidate: unknown): boolean {
+  // Branded step descriptors and action objects carry `up`/`down` data and
+  // must never be mistaken for migrations (e.g. a shared exported step).
+  if (isMigrationStep(candidate) || isMigrationStepAction(candidate)) {
+    return false;
+  }
   if (typeof candidate === 'function') {
     const proto = (candidate as { prototype?: unknown }).prototype as
       Record<string, unknown> | null | undefined;
@@ -40,6 +52,43 @@ function isMigrationLike(candidate: unknown): boolean {
   return false;
 }
 
+/** Checks whether a value looks like a declarative step migration definition. */
+function isStepDefinitionLike(
+  candidate: unknown,
+): candidate is YdbStepMigrationDefinition {
+  if (
+    typeof candidate !== 'object' ||
+    candidate === null ||
+    isMigrationStep(candidate) ||
+    isMigrationStepAction(candidate)
+  ) {
+    return false;
+  }
+  return 'steps' in (candidate as Record<string, unknown>);
+}
+
+/**
+ * Adapts a declarative step definition into a `YdbMigration`: validates the
+ * declared steps and synthesizes `up`/`down` running the step engine.
+ */
+function adaptStepDefinition(
+  definition: YdbStepMigrationDefinition,
+): YdbMigration {
+  const steps = validateMigrationSteps(definition.steps);
+  const migration: YdbMigration = {
+    ...(typeof definition.name === 'string' ? { name: definition.name } : {}),
+    ...(typeof definition.hash === 'string' ? { hash: definition.hash } : {}),
+    steps,
+    async up(executor): Promise<void> {
+      await runStepActionsSequentially(executor, steps, 'up');
+    },
+    async down(executor): Promise<void> {
+      await runStepActionsSequentially(executor, steps, 'down');
+    },
+  };
+  return migration;
+}
+
 interface MigrationCandidate {
   /** Names of the exports pointing at this class/object (for error messages). */
   names: string[];
@@ -54,16 +103,21 @@ interface MigrationCandidate {
 function collectCandidates(mod: Record<string, any>): MigrationCandidate[] {
   const byValue = new Map<unknown, MigrationCandidate>();
   for (const [exportName, value] of Object.entries(mod)) {
-    if (!isMigrationLike(value)) continue;
+    const stepDefinition = isStepDefinitionLike(value);
+    if (!stepDefinition && !isMigrationLike(value)) continue;
 
     let entry = byValue.get(value);
     if (!entry) {
       entry = {
         names: [],
-        create: () =>
-          typeof value === 'function'
+        create: () => {
+          if (stepDefinition) {
+            return adaptStepDefinition(value);
+          }
+          return typeof value === 'function'
             ? new (value as new () => YdbMigration)()
-            : (value as YdbMigration),
+            : (value as YdbMigration);
+        },
       };
       byValue.set(value, entry);
     }
@@ -139,7 +193,8 @@ export async function loadMigrationsFromDir(
     if (candidates.length === 0) {
       throw new Error(
         `File ${file} does not export a migration class ` +
-          `(expected default or named export of a class or object with up()/down() methods)`,
+          `(expected default or named export of a class or object with up()/down() methods, ` +
+          `or a declarative object with a non-empty "steps" array)`,
       );
     }
     // Several migrations in one file are ambiguous (#100): previously the first

@@ -133,17 +133,21 @@ function isoOrNull(date?: Date): string | null {
   return date ? date.toISOString() : null;
 }
 
-/** `migration:status` line for a single migration (markers #101). */
+/** `migration:status` line for a single migration (markers #101, #313). */
 export function renderStatusLine(status: YdbMigrationStatus): string {
   if (status.orphan) {
     // Applied, but migration file no longer exists (#101).
     const flags: string[] = [];
+    if (status.failed) flags.push('failed');
     if (status.interrupted) flags.push('interrupted');
     if (status.contentChanged) flags.push('content changed');
     return (
       `[!] ${status.name} — orphan record (no matching migration file)` +
       (flags.length ? ` [${flags.join(', ')}]` : '')
     );
+  }
+  if (status.failed) {
+    return `[F] ${status.name} — failed, resolve via migration:repair`;
   }
   if (status.interrupted && status.contentChanged) {
     return (
@@ -243,6 +247,7 @@ export async function runMigrationVerification(
 function isBookkeepingApplied(verdict: MigrationCheckVerdict): boolean {
   return (
     verdict.pending.length === 0 &&
+    verdict.failed.length === 0 &&
     verdict.interrupted.length === 0 &&
     verdict.modified.length === 0
   );
@@ -253,37 +258,43 @@ interface JsonMigrationEntry {
   applied: boolean;
   appliedAt: string | null;
   interrupted: boolean;
+  failed?: true;
   orphan: boolean;
   contentChanged: boolean;
 }
 
 /**
- * Machine-readable report (#152): stable schema, deterministic order
+ * Machine-readable report (#152, #313): stable schema, deterministic order
  * of keys and rows, ISO dates, boolean flags always explicit. Parse this,
  * not color/wording of text mode. The `bookkeeping` block distinguishes
  * an "uninitialized" database (bookkeeping table doesn't exist yet) from
- * a fully applied one.
+ * a fully applied one. Additive fields (#313): top-level `failed[]`,
+ * `migrations[].failed` (present when failed), and an optional `steps`
+ * section when `ydb_migration_steps` exists.
  */
 export function buildJsonReport(
   command: MigrationVerifyCommand,
   verdict: MigrationCheckVerdict,
   statuses: YdbMigrationStatus[],
   schemaIssues: YdbSchemaIssue[] | undefined,
-  bookkeeping: Pick<MigrationBookkeepingSnapshot, 'exists' | 'legacy'>,
+  bookkeeping: Pick<MigrationBookkeepingSnapshot, 'exists' | 'legacy'> & {
+    steps?: MigrationBookkeepingSnapshot['steps'];
+  },
 ): Record<string, unknown> {
   const migrations: JsonMigrationEntry[] = statuses.map((s) => ({
     name: s.name,
     // `applied` in report — only cleanly applied (#212): modified
-    // after apply and interrupted migrations are not considered applied
-    // regardless of status field value (producer already gives false).
-    applied: s.applied && !s.interrupted && !s.contentChanged,
+    // after apply, interrupted and failed migrations are not considered
+    // applied regardless of status field value (producer already gives false).
+    applied: s.applied && !s.interrupted && !s.contentChanged && !s.failed,
     appliedAt: isoOrNull(s.appliedAt),
     interrupted: s.interrupted === true,
+    ...(s.failed === true ? { failed: true as const } : {}),
     orphan: s.orphan === true,
     contentChanged: s.contentChanged === true,
   }));
 
-  return {
+  const report: Record<string, unknown> = {
     command,
     ready: verdict.ready,
     state: verdict.state,
@@ -293,6 +304,7 @@ export function buildJsonReport(
     appliedCount: verdict.appliedCount,
     applied: isBookkeepingApplied(verdict),
     pending: [...verdict.pending],
+    failed: [...verdict.failed],
     interrupted: [...verdict.interrupted],
     modified: [...verdict.modified],
     orphaned: [...verdict.orphaned],
@@ -314,6 +326,18 @@ export function buildJsonReport(
             })),
           },
   };
+  if (bookkeeping.steps !== undefined) {
+    report.steps = {
+      records: bookkeeping.steps.records.map((record) => ({
+        migrationId: record.migrationId,
+        stepIndex: record.stepIndex,
+        direction: record.direction,
+        state: record.state,
+        updatedAt: record.updatedAt.toISOString(),
+      })),
+    };
+  }
+  return report;
 }
 
 function renderJson(
@@ -322,7 +346,9 @@ function renderJson(
   verdict: MigrationCheckVerdict,
   statuses: YdbMigrationStatus[],
   schemaIssues: YdbSchemaIssue[] | undefined,
-  bookkeeping: Pick<MigrationBookkeepingSnapshot, 'exists' | 'legacy'>,
+  bookkeeping: Pick<MigrationBookkeepingSnapshot, 'exists' | 'legacy'> & {
+    steps?: MigrationBookkeepingSnapshot['steps'];
+  },
 ): void {
   io.stdout(
     JSON.stringify(
@@ -340,7 +366,9 @@ function renderText(
   verdict: MigrationCheckVerdict,
   statuses: YdbMigrationStatus[],
   schemaIssues: YdbSchemaIssue[] | undefined,
-  bookkeeping: Pick<MigrationBookkeepingSnapshot, 'exists' | 'legacy'>,
+  bookkeeping: Pick<MigrationBookkeepingSnapshot, 'exists' | 'legacy'> & {
+    steps?: MigrationBookkeepingSnapshot['steps'];
+  },
 ): void {
   // Arrow wrappers: do not detach io methods from the object (#103-style lint).
   const out = (line: string) => io.stdout(line);
@@ -376,6 +404,15 @@ function renderText(
     );
     for (const name of verdict.pending) {
       err(`  - ${name}`);
+    }
+  }
+
+  if (verdict.failed.length) {
+    err(
+      `Failed migrations (${verdict.failed.length}) — a step migration failed and requires repair:`,
+    );
+    for (const name of verdict.failed) {
+      err(`  - ${name} (state='failed'; resolve via migration:repair)`);
     }
   }
 
@@ -435,6 +472,7 @@ function renderText(
 
 const STATE_LABELS: Record<Exclude<MigrationCheckState, 'ok'>, string> = {
   pending: 'pending migrations',
+  failed: 'failed migrations',
   interrupted: 'interrupted migrations',
   modified: 'modified migrations',
   'schema-drift': 'schema drift',

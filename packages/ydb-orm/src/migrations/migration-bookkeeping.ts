@@ -1,18 +1,23 @@
 /**
- * Read-only access to the migration bookkeeping table (#152).
+ * Read-only access to the migration bookkeeping tables (#152, #313).
  *
  * The readiness check (migration:check/status/show) must not modify the DB,
  * so the YdbMigrationRunner.status path (ensureMigrationsTable ->
  * CREATE TABLE IF NOT EXISTS + possible ALTER for legacy tables) is off
  * limits. Instead:
- *  1. the existence of `ydb_migrations` is determined via metadata —
- *     DescribeTable through the Table service (`YdbSchemaSyncer.describeTable`,
- *     #91: null only when the table is truly absent; any other error
- *     propagates, nothing is swallowed);
+ *  1. the existence of `ydb_migrations` (and optionally
+ *     `ydb_migration_steps`) is determined via metadata — DescribeTable
+ *     through the Table service (`YdbSchemaSyncer.describeTable`, #91: null
+ *     only when the table is truly absent; any other error propagates,
+ *     nothing is swallowed);
  *  2. records are read via a bare SELECT of only the columns that actually
  *     exist: legacy tables (created before #101) may lack `hash`/`state` —
  *     instead of ALTER, their absence is merely accounted for on read;
  *  3. no DDL or writes happen here at all.
+ *
+ * The step table is optional: absent -> no `steps` section in the snapshot;
+ * present -> deterministic records sorted by full migration id, then
+ * numeric step_index.
  */
 import type { Driver } from '@ydbjs/core';
 import { quoteIdentifier } from '../core/sql-utils.js';
@@ -23,9 +28,18 @@ import {
 } from '../schema/schema-sync.js';
 import {
   MIGRATIONS_TABLE,
+  MIGRATION_STEPS_TABLE,
   appliedRecordFromRow,
+  compareStepRecords,
+  migrationStepRecordFromRow,
   type AppliedMigration,
+  type MigrationStepRecord,
 } from './migration-runner.js';
+
+/** Optional read-only snapshot of the step bookkeeping table (#313). */
+export interface MigrationStepsSnapshot {
+  records: MigrationStepRecord[];
+}
 
 /** Snapshot of the migration bookkeeping table without any schema change. */
 export interface MigrationBookkeepingSnapshot {
@@ -38,6 +52,11 @@ export interface MigrationBookkeepingSnapshot {
   legacy: boolean;
   /** Bookkeeping records in application order. */
   records: AppliedMigration[];
+  /**
+   * Present only when `ydb_migration_steps` exists; omitted when the table
+   * is absent (see #313).
+   */
+  steps?: MigrationStepsSnapshot;
 }
 
 /** Snapshot-read dependencies: driver (metadata) + executor (SELECT). */
@@ -47,7 +66,7 @@ export interface MigrationBookkeepingDeps {
 }
 
 /**
- * Reads the state of the bookkeeping table WITHOUT creating or modifying
+ * Reads the state of the bookkeeping tables WITHOUT creating or modifying
  * anything. A missing table is a normal result ({ exists: false }), not an
  * error: a fresh database has not been initialized with migrations yet.
  */
@@ -64,25 +83,42 @@ export async function readBookkeepingSnapshot(
       new YdbSchemaSyncer(deps.driver, deps.executor).describeTable(tableName));
 
   const description = await describeTable(MIGRATIONS_TABLE);
+  const stepsDescription = await describeTable(MIGRATION_STEPS_TABLE);
+
+  let snapshot: MigrationBookkeepingSnapshot;
   if (!description) {
-    return { exists: false, legacy: false, records: [] };
+    snapshot = { exists: false, legacy: false, records: [] };
+  } else {
+    const legacy =
+      !description.columns.has('hash') || !description.columns.has('state');
+    const columns = legacy
+      ? '`id`, `timestamp`, `name`'
+      : '`id`, `timestamp`, `name`, `hash`, `state`';
+
+    const sets = (await deps.executor([
+      `SELECT ${columns} FROM ${quoteIdentifier(MIGRATIONS_TABLE)}`,
+    ] as unknown as TemplateStringsArray)) as Record<string, any>[][];
+
+    snapshot = {
+      exists: true,
+      legacy,
+      records: (sets[0] ?? [])
+        .map(appliedRecordFromRow)
+        .sort((a, b) => a.timestamp - b.timestamp || a.id - b.id),
+    };
   }
 
-  const legacy =
-    !description.columns.has('hash') || !description.columns.has('state');
-  const columns = legacy
-    ? '`id`, `timestamp`, `name`'
-    : '`id`, `timestamp`, `name`, `hash`, `state`';
+  if (stepsDescription) {
+    const stepsSets = (await deps.executor([
+      `SELECT \`migration_id\`, \`step_index\`, \`direction\`, \`state\`, \`updated_at\` ` +
+        `FROM ${quoteIdentifier(MIGRATION_STEPS_TABLE)}`,
+    ] as unknown as TemplateStringsArray)) as Record<string, any>[][];
+    snapshot.steps = {
+      records: (stepsSets[0] ?? [])
+        .map(migrationStepRecordFromRow)
+        .sort(compareStepRecords),
+    };
+  }
 
-  const sets = (await deps.executor([
-    `SELECT ${columns} FROM ${quoteIdentifier(MIGRATIONS_TABLE)}`,
-  ] as unknown as TemplateStringsArray)) as Record<string, any>[][];
-
-  return {
-    exists: true,
-    legacy,
-    records: (sets[0] ?? [])
-      .map(appliedRecordFromRow)
-      .sort((a, b) => a.timestamp - b.timestamp || a.id - b.id),
-  };
+  return snapshot;
 }

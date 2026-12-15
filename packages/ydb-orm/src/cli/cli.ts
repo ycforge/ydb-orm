@@ -1,6 +1,8 @@
 #!/usr/bin/env node
+import fs from 'node:fs';
 import { YdbMigrationRunner } from '../migrations/migration-runner.js';
 import { loadMigrationsFromDir } from '../migrations/migration-loader.js';
+import type { YdbMigration } from '../migrations/migration.interface.js';
 import { planMigration } from '../migrations/migration-generator.js';
 import {
   YdbSchemaSyncer,
@@ -65,7 +67,8 @@ const HELP = `ydb-orm — CLI для миграций и генерации ко
   ydb-orm migration:show              Показать статус миграций (алиас migration:status)
   ydb-orm migration:status            То же, что migration:show (#152)
   ydb-orm migration:check             Проверка готовности схемы для CI (exit != 0, если не готово)
-  ydb-orm migration:repair <name>     Разрешить прерванную миграцию вручную (--as-applied | --as-reverted)
+  ydb-orm migration:repair <name>     Разрешить прерванную/упавшую миграцию вручную (ровно один из
+                                      --as-applied | --as-reverted; для step-миграций нужен файл)
   ydb-orm schema:verify               Проверить схему БД против метаданных сущностей
   ydb-orm metadata:dump               Экспортировать метаданные сущностей в JSON (stdout;
                                       без БД: детерминированный, версионированный формат)
@@ -92,7 +95,8 @@ Exit-коды migration:check / migration:status / migration:show (#152):
   0  готово: все миграции применены; схема совпадает, если проверялась
      (проверяется, когда в конфиге задан массив entities)
   1  есть неприменённые миграции (pending)
-  2  есть прерванные миграции (state='started', #101)
+  2  есть прерванные (state='started', #101) или упавшие (state='failed', #313)
+     миграции — нужен migration:repair
   3  схема БД расходится с метаданными сущностей
   4  содержимое применённой миграции изменилось (#101)
   5  ошибка выполнения команды (подключение, конфиг, неожиданный сбой)
@@ -317,9 +321,15 @@ async function runCommand(args: CliArgs): Promise<void> {
   }
 
   if (command === 'migration:repair') {
-    // Recovery after an interrupted migration (#101): the ydb_migrations
-    // record is stuck in "started" state and blocks migration:run.
+    // Recovery after an interrupted/failed migration (#101, #313): the
+    // ydb_migrations record is stuck in "started"/"failed" state and blocks
+    // migration:run/revert.
     requireName(command, args.positional);
+    if (args.asApplied && args.asReverted) {
+      throw new Error(
+        'migration:repair accepts exactly one of --as-applied or --as-reverted, not both.',
+      );
+    }
     if (!args.asApplied && !args.asReverted) {
       throw new Error(
         'migration:repair requires --as-applied ' +
@@ -327,16 +337,28 @@ async function runCommand(args: CliArgs): Promise<void> {
           '(schema changes were rolled back manually).',
       );
     }
+    const targetName = args.positional as string;
+    let target: YdbMigration | string = targetName;
+    // A step migration (#313) requires its file to be present and valid so
+    // declared steps can be written to ydb_migration_steps. Load before any
+    // DB connection/write; legacy repair keeps working without a directory.
+    if (fs.existsSync(migrationsDir)) {
+      const migrations = await loadMigrationsFromDir(migrationsDir);
+      const matched = migrations.find(
+        (migration) =>
+          migration.name === targetName || migration.hash === targetName,
+      );
+      if (matched) target = matched;
+    }
     const { driver, executor, close } = await connectCli(config);
     try {
       const runner = new YdbMigrationRunner(executor, driver);
-      const target = args.positional as string;
       if (args.asApplied) {
         await runner.markMigrationApplied(target);
-        console.log(`Marked as applied: ${target}`);
+        console.log(`Marked as applied: ${targetName}`);
       } else {
         await runner.removeMigrationRecord(target);
-        console.log(`Removed bookkeeping record: ${target}`);
+        console.log(`Removed bookkeeping record: ${targetName}`);
       }
     } finally {
       close();

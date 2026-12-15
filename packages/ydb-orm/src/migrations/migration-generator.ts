@@ -18,6 +18,13 @@ import {
   YdbTtlMetadata,
 } from '../decorators/ttl.decorator.js';
 
+/** One paired up/down operation with a deterministic step name (#313). */
+export interface PlannedMigrationOperation {
+  readonly name: string;
+  readonly up: string;
+  readonly down: string;
+}
+
 /** Migration plan: DDL for up/down plus warnings about manual edits. */
 export interface PlannedMigration {
   up: string[];
@@ -30,6 +37,12 @@ export interface PlannedMigration {
    * applying the rename is an explicit decision.
    */
   suggestions?: string[];
+  /**
+   * Operation-level pairs (#313): each planning branch emits exactly one
+   * deterministic pair `{ name, up, down }`. Flat up/down arrays are kept
+   * unchanged for legacy rendering.
+   */
+  operations?: readonly PlannedMigrationOperation[];
 }
 
 /** Reconstructs YdbTtlMetadata from the actual TTL settings in the DB. */
@@ -109,14 +122,22 @@ export function planMigration(
   const down: string[] = [];
   const warnings: string[] = [];
   const suggestions: string[] = [];
+  const operations: PlannedMigrationOperation[] = [];
 
   for (let i = 0; i < expected.length; i++) {
     const schema = expected[i];
     const current = existing[i];
 
     if (!current) {
-      up.push(generateCreateTableYql(schema));
-      down.unshift(`DROP TABLE ${quoteIdentifier(schema.tableName)}`);
+      const upSql = generateCreateTableYql(schema);
+      const downSql = `DROP TABLE ${quoteIdentifier(schema.tableName)}`;
+      up.push(upSql);
+      down.unshift(downSql);
+      operations.push({
+        name: `create-table-${schema.tableName}`,
+        up: upSql,
+        down: downSql,
+      });
       continue;
     }
 
@@ -167,26 +188,41 @@ export function planMigration(
         ([column]) => !renamedTargets.has(column),
       );
       if (autoAdd.length) {
-        up.push(
-          generateAddColumnsYql(
-            schema.tableName,
-            autoAdd,
-            schema.optionalColumns,
-          ),
+        const upSql = generateAddColumnsYql(
+          schema.tableName,
+          autoAdd,
+          schema.optionalColumns,
         );
+        up.push(upSql);
         // down — in reverse order via unshift, so that up/down stay symmetric
         for (const [column] of autoAdd) {
           down.unshift(
             `ALTER TABLE ${quoteIdentifier(schema.tableName)} DROP COLUMN ${quoteIdentifier(column)}`,
           );
         }
+        const dropColumnsReversed = [...autoAdd]
+          .reverse()
+          .map(([column]) => `DROP COLUMN ${quoteIdentifier(column)}`)
+          .join(', ');
+        operations.push({
+          name: `add-columns-${schema.tableName}`,
+          up: upSql,
+          down: `ALTER TABLE ${quoteIdentifier(schema.tableName)} ${dropColumnsReversed}`,
+        });
       }
     }
 
     // Missing indexes: create in up, drop in down (#88).
     for (const idx of check.missingIndexes) {
-      up.push(generateAddIndexYql(schema.tableName, idx));
-      down.unshift(generateDropIndexYql(schema.tableName, idx.name));
+      const upSql = generateAddIndexYql(schema.tableName, idx);
+      const downSql = generateDropIndexYql(schema.tableName, idx.name);
+      up.push(upSql);
+      down.unshift(downSql);
+      operations.push({
+        name: `add-index-${schema.tableName}-${idx.name}`,
+        up: upSql,
+        down: downSql,
+      });
     }
 
     // Existing index diverges from metadata — diagnose only.
@@ -215,21 +251,35 @@ export function planMigration(
     // TTL: a missing one is set, a changed one is replaced; down restores the
     // previous DB state (reset or the old settings).
     if (check.missingTtl.length && check.missingTtl[0].expected) {
-      up.push(
-        generateSetTtlYql(schema.tableName, check.missingTtl[0].expected),
+      const upSql = generateSetTtlYql(
+        schema.tableName,
+        check.missingTtl[0].expected,
       );
-      down.unshift(generateResetTtlYql(schema.tableName));
+      const downSql = generateResetTtlYql(schema.tableName);
+      up.push(upSql);
+      down.unshift(downSql);
+      operations.push({
+        name: `set-ttl-${schema.tableName}`,
+        up: upSql,
+        down: downSql,
+      });
     }
     if (check.ttlMismatches.length && check.ttlMismatches[0].expected) {
-      up.push(
-        generateSetTtlYql(schema.tableName, check.ttlMismatches[0].expected),
+      const upSql = generateSetTtlYql(
+        schema.tableName,
+        check.ttlMismatches[0].expected,
       );
-      down.unshift(
-        generateSetTtlYql(
-          schema.tableName,
-          ttlMetaFromActual(check.ttlMismatches[0].actual),
-        ),
+      const downSql = generateSetTtlYql(
+        schema.tableName,
+        ttlMetaFromActual(check.ttlMismatches[0].actual),
       );
+      up.push(upSql);
+      down.unshift(downSql);
+      operations.push({
+        name: `change-ttl-${schema.tableName}`,
+        up: upSql,
+        down: downSql,
+      });
     }
     // TTL that has no metadata in the entity is not reset automatically.
     for (const extra of check.extraTtl) {
@@ -240,7 +290,7 @@ export function planMigration(
     }
   }
 
-  return { up, down, warnings, suggestions };
+  return { up, down, warnings, suggestions, operations };
 }
 
 /**
@@ -311,5 +361,75 @@ ${body(plan.up, '    ')}
 ${body(plan.down, '    ')}
   }
 }
+`;
+}
+
+/** Escapes SQL for embedding into a TS template literal (#313). */
+export function escapeTemplateLiteral(sql: string): string {
+  return sql
+    .replace(/\\/g, '\\\\')
+    .replace(/`/g, '\\`')
+    .replace(/\$\{/g, '\\${');
+}
+
+function singleQuotedString(value: string): string {
+  return (
+    "'" +
+    value
+      .replace(/\\/g, '\\\\')
+      .replace(/'/g, "\\'")
+      .replace(/\r/g, '\\r')
+      .replace(/\n/g, '\\n') +
+    "'"
+  );
+}
+
+/**
+ * Renders a declarative micro-step migration file (#313): paired
+ * `step('name', { up: ddl(\`…\`), down: ddl(\`…\`) })` entries from the
+ * operation-level plan. Legacy `renderMigrationFile` stays byte-identical.
+ * Generated SQL is escaped for TS template literals and never uses `force`.
+ */
+export function renderStepMigrationFile(
+  className: string,
+  migrationName: string,
+  plan: PlannedMigration,
+): string {
+  void className;
+  const operations = plan.operations ?? [];
+  if (operations.length === 0) {
+    throw new Error(
+      'renderStepMigrationFile requires a non-empty plan.operations array',
+    );
+  }
+  const warnings =
+    plan.warnings.length === 0
+      ? ''
+      : plan.warnings.map((w) => ` * WARNING: ${w}`).join('\n') + '\n';
+  const suggestionBlock = renderSuggestionsBlock(plan.suggestions, '');
+  const steps = operations
+    .map(
+      (operation) =>
+        `    step(${singleQuotedString(operation.name)}, {\n` +
+        `      up: ddl(\`${escapeTemplateLiteral(operation.up)}\`),\n` +
+        `      down: ddl(\`${escapeTemplateLiteral(operation.down)}\`),\n` +
+        `    }),`,
+    )
+    .join('\n');
+
+  return `import { ddl, step } from '@ycforge/ydb-orm';
+import type { YdbStepMigrationDefinition } from '@ycforge/ydb-orm';
+
+/**
+ * Migration: ${migrationName}
+${warnings} */
+${suggestionBlock ? `${suggestionBlock}\n` : ''}const migration: YdbStepMigrationDefinition = {
+  name: ${singleQuotedString(migrationName)},
+  steps: [
+${steps}
+  ],
+};
+
+export default migration;
 `;
 }

@@ -1,0 +1,160 @@
+import { describe, expect, it } from '@jest/globals';
+import { StatusIds_StatusCode } from '@ydbjs/api/operation';
+import {
+  abortedSignalError,
+  commitError,
+  grpcClientError,
+  sessionAbortedError,
+  socketError,
+  streamClosedError,
+  timeoutError,
+  transactionCompletionError,
+  ydbStatusError,
+} from '../../test/helpers/ydb-responses.js';
+import {
+  NOT_APPLIED_YDB_STATUS_CODES,
+  classifyMigrationStepError,
+} from './migration-step-outcome.js';
+
+describe('migration step outcome classifier (#313)', () => {
+  it('whitelists the explicit not-applied YDB status codes', () => {
+    const expected = [
+      StatusIds_StatusCode.ABORTED,
+      StatusIds_StatusCode.OVERLOADED,
+      StatusIds_StatusCode.UNAVAILABLE,
+      StatusIds_StatusCode.BAD_SESSION,
+      StatusIds_StatusCode.SESSION_BUSY,
+      StatusIds_StatusCode.SCHEME_ERROR,
+      StatusIds_StatusCode.BAD_REQUEST,
+      StatusIds_StatusCode.PRECONDITION_FAILED,
+      StatusIds_StatusCode.ALREADY_EXISTS,
+      StatusIds_StatusCode.NOT_FOUND,
+    ];
+    expect(NOT_APPLIED_YDB_STATUS_CODES.size).toBe(expected.length);
+    for (const code of expected) {
+      expect(NOT_APPLIED_YDB_STATUS_CODES.has(code)).toBe(true);
+      expect(classifyMigrationStepError(ydbStatusError(code))).toBe(
+        'not-applied',
+      );
+    }
+  });
+
+  it('treats non-whitelisted YDB statuses (incl. UNDETERMINED) as indeterminate', () => {
+    for (const code of [
+      StatusIds_StatusCode.UNDETERMINED,
+      StatusIds_StatusCode.TIMEOUT,
+      StatusIds_StatusCode.CANCELLED,
+      StatusIds_StatusCode.SESSION_EXPIRED,
+      StatusIds_StatusCode.INTERNAL_ERROR,
+      StatusIds_StatusCode.GENERIC_ERROR,
+      StatusIds_StatusCode.UNSUPPORTED,
+      StatusIds_StatusCode.EXTERNAL_ERROR,
+      StatusIds_StatusCode.SUCCESS,
+    ]) {
+      expect(classifyMigrationStepError(ydbStatusError(code))).toBe(
+        'indeterminate',
+      );
+    }
+  });
+
+  it('CommitError with whitelisted YDBError cause is not-applied, otherwise indeterminate', () => {
+    expect(
+      classifyMigrationStepError(
+        commitError(ydbStatusError(StatusIds_StatusCode.UNAVAILABLE)),
+      ),
+    ).toBe('not-applied');
+    expect(
+      classifyMigrationStepError(
+        commitError(ydbStatusError(StatusIds_StatusCode.PRECONDITION_FAILED)),
+      ),
+    ).toBe('not-applied');
+    expect(
+      classifyMigrationStepError(
+        commitError(ydbStatusError(StatusIds_StatusCode.UNDETERMINED)),
+      ),
+    ).toBe('indeterminate');
+    expect(classifyMigrationStepError(commitError(grpcClientError()))).toBe(
+      'indeterminate',
+    );
+    expect(classifyMigrationStepError(commitError(new Error('plain')))).toBe(
+      'indeterminate',
+    );
+  });
+
+  it('TransactionCompletionError(committed=true) is applied', () => {
+    expect(classifyMigrationStepError(transactionCompletionError())).toBe(
+      'applied',
+    );
+  });
+
+  it('plain user callback error after rollback is not-applied (incl. SDK wrapper)', () => {
+    const boom = new Error('user callback failed');
+    expect(classifyMigrationStepError(boom, { userCallbackError: boom })).toBe(
+      'not-applied',
+    );
+    const wrapped = new Error('Transaction failed.', { cause: boom });
+    expect(
+      classifyMigrationStepError(wrapped, { userCallbackError: boom }),
+    ).toBe('not-applied');
+    // A different error than the callback error is not proven not-applied.
+    expect(classifyMigrationStepError(boom, {})).toBe('indeterminate');
+    expect(classifyMigrationStepError(boom)).toBe('indeterminate');
+  });
+
+  it('SDK wrapper preserves commit/completion classification via cause chain', () => {
+    const completion = transactionCompletionError();
+    expect(
+      classifyMigrationStepError(
+        new Error('Transaction failed.', { cause: completion }),
+      ),
+    ).toBe('applied');
+    expect(
+      classifyMigrationStepError(
+        new Error('Transaction failed.', {
+          cause: commitError(ydbStatusError(StatusIds_StatusCode.UNAVAILABLE)),
+        }),
+      ),
+    ).toBe('not-applied');
+    expect(
+      classifyMigrationStepError(
+        new Error('Transaction failed.', {
+          cause: ydbStatusError(StatusIds_StatusCode.UNDETERMINED),
+        }),
+      ),
+    ).toBe('indeterminate');
+  });
+
+  it('raw transport/socket/stream/session errors stay indeterminate even from a callback', () => {
+    const raw = [
+      grpcClientError(),
+      streamClosedError(new Error('underlying')),
+      socketError('ECONNRESET'),
+      sessionAbortedError('session aborted'),
+      Object.assign(new Error('raw status'), { code: 'UNAVAILABLE' }),
+    ];
+    for (const error of raw) {
+      expect(classifyMigrationStepError(error)).toBe('indeterminate');
+      expect(
+        classifyMigrationStepError(error, { userCallbackError: error }),
+      ).toBe('indeterminate');
+    }
+  });
+
+  it('AbortError / TimeoutError are indeterminate even from a callback', () => {
+    for (const error of [abortedSignalError(), timeoutError()]) {
+      expect(
+        classifyMigrationStepError(error, { userCallbackError: error }),
+      ).toBe('indeterminate');
+    }
+    const wrapped = new Error('wrapped', { cause: abortedSignalError() });
+    expect(classifyMigrationStepError(wrapped)).toBe('indeterminate');
+  });
+
+  it('unknown errors default to indeterminate', () => {
+    expect(classifyMigrationStepError(new Error('unknown'))).toBe(
+      'indeterminate',
+    );
+    expect(classifyMigrationStepError('string failure')).toBe('indeterminate');
+    expect(classifyMigrationStepError(null)).toBe('indeterminate');
+  });
+});

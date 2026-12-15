@@ -137,6 +137,12 @@ export interface ScriptedMockExecutor {
   transactionOptions: Array<YdbTransactionOptions | undefined>;
   /** Добавляет следующий шаг сценария (матч по подстроке или регэкспу). */
   expect(pattern: string | RegExp): StepBuilder;
+  /**
+   * Deterministic commit-failure seam: the next transaction runs its
+   * callback and commit hooks, then rejects the commit with `error`
+   * (rollback hooks/events are recorded, no `commit` event is emitted).
+   */
+  failNextCommit(error: Error): void;
   /** Метка экземпляра. */
   readonly label: string;
   /**
@@ -190,6 +196,7 @@ export function createScriptedExecutor(
   let cursor = 0;
   let openTransactionLabel: string | undefined;
   let txCounter = 0;
+  let nextCommitFailure: Error | undefined;
 
   const calls: RecordedCall[] = [];
   const transactionEvents: TransactionEvent[] = [];
@@ -346,13 +353,27 @@ export function createScriptedExecutor(
         openTransactionLabel = trxLabel;
         const attemptTrx = makeScopedExecutor(trxLabel);
         bindNativeTransaction(attemptTrx, fakeTx);
+        let completionAfterCommit = false;
         try {
           const result = await fn(attemptTrx);
           for (const hook of commitHooks) await hook();
+          if (nextCommitFailure) {
+            const failure = nextCommitFailure;
+            nextCommitFailure = undefined;
+            if (
+              (failure as Error & { committed?: unknown }).committed === true
+            ) {
+              completionAfterCommit = true;
+              transactionEvents.push({ type: 'commit', label: trxLabel });
+              throw failure;
+            }
+            throw failure;
+          }
           for (const hook of closeHooks) await hook(true);
           transactionEvents.push({ type: 'commit', label: trxLabel });
           return result;
         } catch (error) {
+          if (completionAfterCommit) throw error;
           for (const hook of rollbackHooks) await hook(error);
           for (const hook of closeHooks) await hook(false);
           transactionEvents.push({
@@ -409,6 +430,10 @@ export function createScriptedExecutor(
     return builder;
   }
 
+  function failNextCommit(error: Error): void {
+    nextCommitFailure = error;
+  }
+
   function assertComplete(): void {
     if (cursor >= steps.length) return;
     const pending = steps
@@ -430,6 +455,7 @@ export function createScriptedExecutor(
     transactionEvents,
     transactionOptions,
     expect,
+    failNextCommit,
     label,
     assertComplete,
   };

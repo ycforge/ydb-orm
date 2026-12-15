@@ -3,7 +3,12 @@ import {
   ExpectedTableSchema,
   YdbTableDescription,
 } from '../schema/schema-sync.js';
-import { planMigration, renderMigrationFile } from './migration-generator.js';
+import {
+  escapeTemplateLiteral,
+  planMigration,
+  renderMigrationFile,
+  renderStepMigrationFile,
+} from './migration-generator.js';
 
 const expected: ExpectedTableSchema = {
   tableName: 'photos',
@@ -703,5 +708,250 @@ describe('encryption schema migration generation (contract M.2)', () => {
     expect(up).toContain('ADD COLUMN `_ydb_envelope` Bytes?');
     expect(plan.suggestions ?? []).toEqual([]);
     expect(plan.warnings.some((w) => w.includes('renamed'))).toBe(false);
+  });
+});
+
+describe('operation-level plan (#313)', () => {
+  it('emits one deterministic pair per planning branch and keeps flat arrays', () => {
+    const createPlan = planMigration([expected], [null]);
+    expect(createPlan.operations).toEqual([
+      {
+        name: 'create-table-photos',
+        up: createPlan.up[0],
+        down: 'DROP TABLE `photos`',
+      },
+    ]);
+    expect(createPlan.up).toHaveLength(1);
+    expect(createPlan.down).toEqual(['DROP TABLE `photos`']);
+
+    const addColumnsPlan = planMigration(
+      [expected],
+      [description([['uuid', Type_PrimitiveTypeId.UUID]])],
+    );
+    expect(addColumnsPlan.operations).toEqual([
+      {
+        name: 'add-columns-photos',
+        up: 'ALTER TABLE `photos` ADD COLUMN `title` Utf8, ADD COLUMN `width` Int32',
+        // reverse column order, one combined ALTER statement
+        down: 'ALTER TABLE `photos` DROP COLUMN `width`, DROP COLUMN `title`',
+      },
+    ]);
+    // Legacy flat arrays unchanged (separate DROP statements, reverse order).
+    expect(addColumnsPlan.down).toEqual([
+      'ALTER TABLE `photos` DROP COLUMN `width`',
+      'ALTER TABLE `photos` DROP COLUMN `title`',
+    ]);
+
+    const indexPlan = planMigration(
+      [withIndexes],
+      [
+        description([
+          ['uuid', Type_PrimitiveTypeId.UUID],
+          ['title', Type_PrimitiveTypeId.UTF8],
+          ['width', Type_PrimitiveTypeId.INT32],
+        ]),
+      ],
+    );
+    expect(indexPlan.operations).toEqual([
+      {
+        name: 'add-index-photos-photos__title',
+        up: 'ALTER TABLE `photos` ADD INDEX `photos__title` GLOBAL SYNC ON (`title`)',
+        down: 'ALTER TABLE `photos` DROP INDEX `photos__title`',
+      },
+      {
+        name: 'add-index-photos-photos__title_width',
+        up: 'ALTER TABLE `photos` ADD INDEX `photos__title_width` GLOBAL SYNC ON (`title`, `width`)',
+        down: 'ALTER TABLE `photos` DROP INDEX `photos__title_width`',
+      },
+    ]);
+  });
+
+  it('emits set/change TTL pairs', () => {
+    const ttlSchema: ExpectedTableSchema = {
+      ...expected,
+      ttl: { interval: 'PT2H', column: 'title' },
+    };
+    const missing = planMigration(
+      [ttlSchema],
+      [
+        description([
+          ['uuid', Type_PrimitiveTypeId.UUID],
+          ['title', Type_PrimitiveTypeId.UTF8],
+          ['width', Type_PrimitiveTypeId.INT32],
+        ]),
+      ],
+    );
+    expect(missing.operations).toEqual([
+      {
+        name: 'set-ttl-photos',
+        up: 'ALTER TABLE `photos` SET (TTL = Interval("PT2H") ON `title`)',
+        down: 'ALTER TABLE `photos` RESET (TTL)',
+      },
+    ]);
+
+    const changed = planMigration(
+      [{ ...expected, ttl: { interval: 'P1D', column: 'title' } }],
+      [
+        description(
+          [
+            ['uuid', Type_PrimitiveTypeId.UUID],
+            ['title', Type_PrimitiveTypeId.UTF8],
+            ['width', Type_PrimitiveTypeId.INT32],
+          ],
+          ['uuid'],
+          {
+            ttl: {
+              column: 'width_col',
+              expireAfterSeconds: 7200,
+              unit: 'seconds',
+            },
+          },
+        ),
+      ],
+    );
+    expect(changed.operations).toEqual([
+      {
+        name: 'change-ttl-photos',
+        up: 'ALTER TABLE `photos` SET (TTL = Interval("P1D") ON `title`)',
+        down: 'ALTER TABLE `photos` SET (TTL = Interval("PT2H") ON `width_col` AS SECONDS)',
+      },
+    ]);
+  });
+
+  it('is deterministic across repeated plans', () => {
+    const first = planMigration([expected], [null]);
+    const second = planMigration([expected], [null]);
+    expect(first.operations).toEqual(second.operations);
+  });
+});
+
+describe('renderStepMigrationFile (#313)', () => {
+  const planFor = (
+    operations: Array<{ name: string; up: string; down: string }>,
+  ) => ({
+    up: operations.map((o) => o.up),
+    down: operations.map((o) => o.down).reverse(),
+    warnings: [] as string[],
+    operations,
+  });
+
+  it('renders paired step()/ddl() declarations', () => {
+    const content = renderStepMigrationFile(
+      'AddColumns1000',
+      '1000-AddColumns',
+      planFor([
+        {
+          name: 'add-columns-users',
+          up: 'ALTER TABLE `users` ADD COLUMN `display_name` Utf8',
+          down: 'ALTER TABLE `users` DROP COLUMN `display_name`',
+        },
+      ]),
+    );
+
+    expect(content).toContain("import { ddl, step } from '@ycforge/ydb-orm';");
+    expect(content).toContain('import type { YdbStepMigrationDefinition }');
+    expect(content).toContain("name: '1000-AddColumns',");
+    expect(content).toContain("step('add-columns-users', {");
+    expect(content).toContain(
+      'up: ddl(`ALTER TABLE \\`users\\` ADD COLUMN \\`display_name\\` Utf8`),',
+    );
+    expect(content).toContain(
+      'down: ddl(`ALTER TABLE \\`users\\` DROP COLUMN \\`display_name\\``),',
+    );
+    expect(content).toContain('export default migration;');
+    // Generated migrations never use force.
+    expect(content).not.toContain('force');
+  });
+
+  it('escapes backslashes, backticks and ${ in TS template literals', () => {
+    const content = renderStepMigrationFile(
+      'Escaped1000',
+      '1000-Escaped',
+      planFor([
+        {
+          name: 'escaped',
+          up: "CREATE TABLE `t` (`id` Int32); SELECT 'a\\\\b' WHERE x = `${y}`",
+          down: 'DROP TABLE `t`',
+        },
+      ]),
+    );
+
+    expect(content).toContain('\\`t\\`');
+    expect(content).toContain("'a\\\\\\\\b'");
+    expect(content).toContain('\\${y}');
+    expect(escapeTemplateLiteral('a\\b`c${d}')).toBe('a\\\\b\\`c\\${d}');
+  });
+
+  it('renders warnings and rename suggestions as comments only', () => {
+    const plan = {
+      up: ['ALTER TABLE `photos` ADD COLUMN `title` Utf8'],
+      down: ['ALTER TABLE `photos` DROP COLUMN `title`'],
+      warnings: ['Table "photos": something odd'],
+      suggestions: ['ALTER TABLE `photos` RENAME COLUMN `label` TO `title`'],
+      operations: [
+        {
+          name: 'add-columns-photos',
+          up: 'ALTER TABLE `photos` ADD COLUMN `title` Utf8',
+          down: 'ALTER TABLE `photos` DROP COLUMN `title`',
+        },
+      ],
+    };
+    const content = renderStepMigrationFile('Mixed1000', '1000-Mixed', plan);
+
+    expect(content).toContain('WARNING: Table "photos": something odd');
+    expect(content).toContain(
+      '// SUGGESTION (not applied automatically): possible column rename detected.',
+    );
+    expect(content).toContain(
+      '//   ALTER TABLE `photos` RENAME COLUMN `label` TO `title`;',
+    );
+    for (const line of content.split('\n')) {
+      if (line.includes('ddl(`')) {
+        expect(line).not.toContain('RENAME COLUMN');
+      }
+    }
+  });
+
+  it('requires a non-empty operations array', () => {
+    expect(() =>
+      renderStepMigrationFile('Empty1000', '1000-Empty', {
+        up: [],
+        down: [],
+        warnings: [],
+      }),
+    ).toThrow(/non-empty plan.operations/);
+  });
+
+  it('legacy renderMigrationFile stays byte-identical', () => {
+    const legacyPlan = {
+      up: ['CREATE TABLE `photos` (`uuid` Uuid, PRIMARY KEY (`uuid`))'],
+      down: ['DROP TABLE `photos`'],
+      warnings: ['Table "photos": extra column "legacy"'],
+    };
+    const content = renderMigrationFile(
+      'CreatePhotos1000',
+      '1000-CreatePhotos',
+      legacyPlan,
+    );
+    expect(content)
+      .toBe(`import type { YdbMigration, YdbExecutor } from '@ycforge/ydb-orm';
+import { executeSql } from '@ycforge/ydb-orm';
+
+/**
+ * Migration: 1000-CreatePhotos
+ * WARNING: Table "photos": extra column "legacy"
+ */
+export class CreatePhotos1000 implements YdbMigration {
+  readonly name = "1000-CreatePhotos";
+
+  async up(executor: YdbExecutor): Promise<void> {
+    await executeSql(executor, "CREATE TABLE \`photos\` (\`uuid\` Uuid, PRIMARY KEY (\`uuid\`))");
+  }
+
+  async down(executor: YdbExecutor): Promise<void> {
+    await executeSql(executor, "DROP TABLE \`photos\`");
+  }
+}
+`);
   });
 });
