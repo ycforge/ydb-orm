@@ -395,7 +395,7 @@ Entities cannot be shared between configurations: if `UserEntity` is needed both
 
 `YdbModuleOptions.prefix` (NestJS `forRoot`/`forRootAsync` options, standalone scope via `createOrmScope(name, { prefix })`, CLI `ydb-orm.config.*`) prefixes physical table names with a literal concatenation `prefix + logicalName`:
 
-- allowed `prefix`: ASCII letters, digits and underscores only (`[A-Za-z0-9_]+`); `undefined` disables prefixing, an explicit `''` or any other value fails with `TypeError` and `code: 'INVALID_TABLE_PREFIX'`. The effective name must be a valid SQL identifier of at most 255 characters;
+- allowed `prefix`: ASCII letters, digits and underscores only (`[A-Za-z0-9_]+`); `undefined` disables prefixing, an explicit `''` or any other value fails with `TypeError` and `code: 'INVALID_TABLE_PREFIX'`. With a prefix configured, both the source logical name and the effective name must be valid SQL identifiers; the effective name is additionally limited to 255 characters;
 - `@YdbEntity('countries', { ignoreGlobalPrefix: true })` keeps the logical table name `countries`; the flag is own metadata and is not inherited. Many-to-many `@JoinTable` tables are always prefixed regardless of the flag on either side;
 - migration bookkeeping (`ydb_migrations` and reserved `ydb_migration_steps`), envelope keys/jobs/audit tables and their effective physical names follow the same prefix; tenant keyspace names and tenant PK values stay logical; blind-index/AAD table-bound contexts and job payloads use the physical name;
 - `schema:verify`, `metadata:dump` and `entity:diagram` show effective physical names; generated migration SQL embeds physical names, hand-written migration SQL is executed verbatim. Read-only commands never fall back to unprefixed bookkeeping;

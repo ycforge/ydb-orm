@@ -40,6 +40,8 @@ const T1 = '33333333-3333-4333-8333-333333333333';
 const T2 = '44444444-4444-4444-8444-444444444444';
 const SHARED_ID = '55555555-5555-4555-8555-555555555555';
 const SECRET_ID = '66666666-6666-4666-8666-666666666666';
+const SHARED_TABLE = `e2e_pfx_shared_${TS}`;
+const MIGRATION_NAME = `315-noop-${TS}`;
 
 @YdbEntity('e2e_pfx_users')
 @EagerLoad(['tags'])
@@ -85,7 +87,7 @@ class PfxTagB extends YdbBaseEntity {
   declare users?: any[];
 }
 
-@YdbEntity('e2e_pfx_shared', { ignoreGlobalPrefix: true })
+@YdbEntity(SHARED_TABLE, { ignoreGlobalPrefix: true })
 class PfxSharedA extends YdbBaseEntity {
   @YdbPrimaryColumn('Uuid')
   declare uuid: Uuid;
@@ -93,7 +95,7 @@ class PfxSharedA extends YdbBaseEntity {
   declare value: string;
 }
 
-@YdbEntity('e2e_pfx_shared', { ignoreGlobalPrefix: true })
+@YdbEntity(SHARED_TABLE, { ignoreGlobalPrefix: true })
 class PfxSharedB extends YdbBaseEntity {
   @YdbPrimaryColumn('Uuid')
   declare uuid: Uuid;
@@ -194,7 +196,7 @@ describeE2e()('table prefix e2e (#315)', () => {
 
     // Shared ignored table (no prefix).
     await createTableForEntity(ctx.executor, PfxSharedA);
-    cleanupTables.push('e2e_pfx_shared');
+    cleanupTables.push(SHARED_TABLE);
 
     const scopeA = createOrmScope('svc-a', { prefix: PREFIX_A });
     const scopeB = createOrmScope('svc-b', { prefix: PREFIX_B });
@@ -250,8 +252,8 @@ describeE2e()('table prefix e2e (#315)', () => {
   it('isolates migration bookkeeping, check/revert, and leaves unprefixed tables untouched', async () => {
     if (!ctx) return;
     const migration: YdbMigration = {
-      name: '315-noop',
-      hash: 'hash-315-noop',
+      name: MIGRATION_NAME,
+      hash: `hash-${MIGRATION_NAME}`,
       async up() {},
       async down() {},
     };
@@ -289,11 +291,11 @@ describeE2e()('table prefix e2e (#315)', () => {
       prefix: PREFIX_B,
     });
     expect(snapA.exists).toBe(true);
-    expect(snapA.records.map((r) => r.name)).toEqual(['315-noop']);
-    expect(snapB.records.map((r) => r.name)).toEqual(['315-noop']);
+    expect(snapA.records.map((r) => r.name)).toEqual([MIGRATION_NAME]);
+    expect(snapB.records.map((r) => r.name)).toEqual([MIGRATION_NAME]);
 
     // Revert only service A.
-    expect(await runnerA.revert([migration])).toBe('315-noop');
+    expect(await runnerA.revert([migration])).toBe(MIGRATION_NAME);
     const snapA2 = await readBookkeepingSnapshot({
       driver: ctx.driver,
       executor: ctx.executor,
@@ -305,9 +307,22 @@ describeE2e()('table prefix e2e (#315)', () => {
       prefix: PREFIX_B,
     });
     expect(snapA2.records).toEqual([]);
-    expect(snapB2.records.map((r) => r.name)).toEqual(['315-noop']);
+    expect(snapB2.records.map((r) => r.name)).toEqual([MIGRATION_NAME]);
 
-    // No unprefixed bookkeeping table was created by these runs.
+    // These runs created no unprefixed bookkeeping entries. The unprefixed
+    // table may pre-exist from other tests, so check its content read-only
+    // without modifying or dropping it.
+    const unprefixed = await new YdbSchemaSyncer(
+      ctx.driver,
+      ctx.executor,
+    ).describeTable('ydb_migrations');
+    if (unprefixed) {
+      const unprefixedRows = await execRaw(
+        'SELECT `name` FROM `ydb_migrations` WHERE `name` = $name',
+        { name: mapToYdb('Utf8', MIGRATION_NAME) },
+      );
+      expect(unprefixedRows[0] ?? []).toEqual([]);
+    }
     const prefixedCheck = await execRaw(
       `SELECT name FROM \`${PREFIX_B}ydb_migrations\``,
     );

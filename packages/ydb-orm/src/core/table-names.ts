@@ -68,6 +68,17 @@ export function resolveEffectiveTableName(
 ): string {
   const validated = validateTablePrefix(prefix);
   if (validated === undefined) return logicalName;
+  // With a prefix configured the source logical name is validated here, where
+  // previously invalid @JoinTable / keysTable names surfaced only at SQL/DDL
+  // time (spec §3.2). Unprefixed models keep the deferred behavior.
+  if (
+    typeof logicalName !== 'string' ||
+    !EFFECTIVE_IDENTIFIER.test(logicalName)
+  ) {
+    throw new TablePrefixError(
+      `Invalid table prefix: effective table name for "${logicalName}" must be a valid SQL identifier of at most 255 characters`,
+    );
+  }
   if (ignoreGlobalPrefix === true) return logicalName;
   const effective = `${validated}${logicalName}`;
   if (!isEffectivelyValid(effective)) {
@@ -83,17 +94,6 @@ export function resolveEffectiveTableName(
     );
   }
   return effective;
-}
-
-/**
- * Resolves a non-entity (system/join/internal) logical table name with the
- * entity flag never applying. Without a prefix the name is returned as is.
- */
-export function resolveSystemTableName(
-  logicalName: string,
-  prefix: string | undefined,
-): string {
-  return resolveEffectiveTableName(logicalName, prefix, false);
 }
 
 /**

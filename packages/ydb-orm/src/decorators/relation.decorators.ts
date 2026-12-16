@@ -853,17 +853,18 @@ export function assertNoForeignJoinTableConflicts(
       // reject them with the same error. Only a real table-name conflict
       // fails this check.
       let other: ManyToManyJoinTable | undefined;
+      let otherTable: string;
       try {
         other = resolveRelationJoinTableDefinition(Entity, relation);
+        if (!other) continue;
+        otherTable = resolveEffectiveTableName(
+          other.tableName,
+          otherPrefix,
+          false,
+        );
       } catch {
         continue;
       }
-      if (!other) continue;
-      const otherTable = resolveEffectiveTableName(
-        other.tableName,
-        otherPrefix,
-        false,
-      );
       if (otherTable !== canonicalTable) continue;
       // Equivalent (e.g. mirrored) declarations are allowed.
       if (joinTableDefinitionsEquivalent(canonical, other)) continue;

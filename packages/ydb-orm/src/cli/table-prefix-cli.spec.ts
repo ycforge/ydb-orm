@@ -99,4 +99,28 @@ describe('CLI config prefix validation (#315)', () => {
     // No entities → schema verification is not invoked.
     expect(verifySchema).not.toHaveBeenCalled();
   });
+
+  it('renders the prefixed bookkeeping table name when it is missing', async () => {
+    const out: string[] = [];
+    await runMigrationVerification({
+      command: 'migration:check',
+      migrationsDir: dir,
+      prefix: 'billing_',
+      io: { stdout: (line: string) => out.push(line), stderr: () => undefined },
+      connect: () =>
+        Promise.resolve({
+          driver: {} as Driver,
+          executor: {} as YdbExecutor,
+          close: () => undefined,
+        }),
+      loadMigrations: () => Promise.resolve([]),
+      inspectBookkeeping: () =>
+        Promise.resolve({ exists: false, legacy: false, records: [] }),
+      entities: [],
+    } as any);
+    expect(out).toContain(
+      'Bookkeeping table billing_ydb_migrations does not exist yet — ' +
+        'no migrations have been applied (nothing was created).',
+    );
+  });
 });

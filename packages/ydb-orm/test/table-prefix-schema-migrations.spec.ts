@@ -44,6 +44,7 @@ import {
   tableServiceDriver,
 } from './helpers/ydb-responses.js';
 import { createMockExecutor } from './helpers/mock-executor.js';
+import { configureEntities, createOrmScope } from '../src/index.js';
 
 @YdbEntity('tp_schema_users')
 @YdbIndex({ columns: ['name'] })
@@ -158,12 +159,63 @@ describe('prefixed schema generation and migrations (#315)', () => {
     expect(() =>
       buildExpectedSchemas([TpSchemaReserved], { prefix: '9_' }),
     ).toThrow(/effective table name for "ydb_migrations"/);
+    let thrown: unknown;
     try {
       buildExpectedSchemas([], { prefix: '' });
     } catch (error) {
-      expect(error).toBeInstanceOf(TablePrefixError);
-      expect((error as TablePrefixError).code).toBe(INVALID_TABLE_PREFIX);
+      thrown = error;
     }
+    expect(thrown).toBeInstanceOf(TablePrefixError);
+    expect((thrown as TablePrefixError).code).toBe(INVALID_TABLE_PREFIX);
+  });
+
+  it('rejects invalid prefixed @JoinTable and tenant keysTable logical names', async () => {
+    @YdbEntity('tp_bad_join_owner')
+    class TpBadJoinOwner extends YdbBaseEntity {
+      @YdbPrimaryColumn('Uuid')
+      uuid!: string;
+      @ManyToMany(() => TpBadJoinTarget, (target) => target.owners)
+      @JoinTable('')
+      others?: any[];
+    }
+    @YdbEntity('tp_bad_join_target')
+    class TpBadJoinTarget extends YdbBaseEntity {
+      @YdbPrimaryColumn('Uuid')
+      uuid!: string;
+      @ManyToMany(() => TpBadJoinOwner, (owner) => owner.others)
+      owners?: any[];
+    }
+    expect(() =>
+      buildExpectedSchemas([TpBadJoinOwner, TpBadJoinTarget], {
+        prefix: 'billing_',
+      }),
+    ).toThrow(/effective table name for "" must be a valid SQL identifier/);
+    expect(() =>
+      buildExpectedSchemas([TpBadJoinOwner, TpBadJoinTarget]),
+    ).not.toThrow();
+    expect(() =>
+      configureEntities([TpBadJoinOwner, TpBadJoinTarget], {
+        executor: createMockExecutor().executor,
+        scope: createOrmScope('bad-join-prefix', { prefix: 'billing_' }),
+      }),
+    ).toThrow(/effective table name for "" must be a valid SQL identifier/);
+    const { YdbTenantEntity } = await import('../src/index.js');
+    const { getLocalTenantDescriptor } =
+      await import('../src/encryption/metadata/tenant-metadata.js');
+    @YdbTenantEntity({ name: 'tp-bad-keys', keysTable: '9keys' })
+    @YdbEntity('tp_bad_keys_tenant')
+    class TpBadKeysTenant extends YdbBaseEntity {
+      @YdbPrimaryColumn('Uuid')
+      uuid!: string;
+    }
+    const descriptor = getLocalTenantDescriptor(TpBadKeysTenant)!;
+    expect(() => resolveTenantDescriptorTables(descriptor, 'billing_')).toThrow(
+      /effective table name for "9keys" must be a valid SQL identifier/,
+    );
+    // Unprefixed deferred behavior remains: the descriptor keeps its value.
+    expect(resolveTenantDescriptorTables(descriptor, undefined).keysTable).toBe(
+      '9keys',
+    );
   });
 
   it('resolves envelope internal tables and tenant descriptors with prefix', () => {

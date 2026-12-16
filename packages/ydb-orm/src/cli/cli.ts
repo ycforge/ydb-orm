@@ -109,7 +109,8 @@ const HELP = `ydb-orm — CLI для миграций и генерации ко
 
 Опции:
   --config <path>   Путь к конфигу (ищется в CWD и выше:
-                    ydb-orm.config.ts|mts|mjs|js, иначе env: YDB_ENDPOINT)
+                    ydb-orm.config.ts|mts|mjs|js, иначе env: YDB_ENDPOINT);
+                    необязательный prefix в конфиге префиксирует таблицы (#315)
   --dir <path>      Директория миграций (по умолчанию ./migrations)
                     или сущностей для entity:create (по умолчанию ./src)
   --output <file>   Файл вывода для entity:diagram (существующий файл —
@@ -215,6 +216,7 @@ async function runCommand(args: CliArgs): Promise<void> {
   }
 
   const config = await loadCliConfig(args.config);
+  validatePrefixedConfigTables(config);
   const migrationsDir = args.dir ?? config.migrationsDir ?? './migrations';
 
   if (command === 'migration:generate') {
@@ -225,7 +227,6 @@ async function runCommand(args: CliArgs): Promise<void> {
           '(ydb-orm.config.ts).',
       );
     }
-    validatePrefixedConfigTables(config);
     const { driver, executor, close } = await connectCli(config);
     try {
       for (const entity of config.entities) {
@@ -274,7 +275,6 @@ async function runCommand(args: CliArgs): Promise<void> {
         'schema:verify requires "entities" in the CLI config (ydb-orm.config.ts).',
       );
     }
-    validatePrefixedConfigTables(config);
     const { driver, executor, close } = await connectCli(config);
     try {
       // Check decorators up front: syncer.verify silently skips
@@ -461,6 +461,7 @@ function requireName(command: string, name?: string): void {
  */
 async function runEncryptionCli(args: CliArgs, command: string): Promise<void> {
   const config = await loadCliConfig(args.config);
+  validatePrefixedConfigTables(config);
   const encryption = config.encryption;
   if (encryption === undefined || encryption.mode === undefined) {
     throw new Error(
@@ -477,7 +478,6 @@ async function runEncryptionCli(args: CliArgs, command: string): Promise<void> {
 
   const entities = (config.entities ??
     []) as unknown as (typeof YdbBaseEntity)[];
-  validatePrefixedConfigTables(config);
   const { driver, executor, close } = await connectCli(config);
   try {
     const prefixOptions = tableOptions(config);

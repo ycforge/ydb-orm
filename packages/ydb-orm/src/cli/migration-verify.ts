@@ -46,6 +46,7 @@ import {
   type YdbSchemaIssue,
 } from '../schema/schema-sync.js';
 import type { YdbEncryptionSchemaOptions } from '../encryption/schema/encryption-schema.js';
+import { resolveMigrationTableNames } from '../migrations/migration-table-names.js';
 import { getYdbEntityMetadata } from '../metadata/entity-metadata.js';
 import { renderSchemaDiff, shouldUseColor } from './diff.js';
 import { EXIT_COMMAND_ERROR, tagExitCode } from './exit-codes.js';
@@ -223,7 +224,9 @@ export async function runMigrationVerification(
     verifySchema = defaultVerifySchema,
   } = options;
 
+  let migrationsTable = 'ydb_migrations';
   try {
+    migrationsTable = resolveMigrationTableNames(prefix).migrationsTable;
     if (prefix !== undefined && entities?.length) {
       for (const entity of entities) {
         requireEntityMeta(entity);
@@ -288,6 +291,7 @@ export async function runMigrationVerification(
         statuses,
         schemaIssues,
         snapshot,
+        migrationsTable,
       );
     }
 
@@ -399,6 +403,7 @@ function renderText(
   statuses: YdbMigrationStatus[],
   schemaIssues: YdbSchemaIssue[] | undefined,
   bookkeeping: Pick<MigrationBookkeepingSnapshot, 'exists' | 'legacy'>,
+  migrationsTable: string,
 ): void {
   // Arrow wrappers: do not detach io methods from the object (#103-style lint).
   const out = (line: string) => io.stdout(line);
@@ -408,7 +413,7 @@ function renderText(
     // Fresh database: bookkeeping table doesn't exist yet. Information — in
     // stdout; table is NOT created, state is considered "nothing applied".
     out(
-      `Bookkeeping table ydb_migrations does not exist yet — ` +
+      `Bookkeeping table ${migrationsTable} does not exist yet — ` +
         `no migrations have been applied (nothing was created).`,
     );
   }

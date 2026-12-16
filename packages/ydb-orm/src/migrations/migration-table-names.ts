@@ -43,11 +43,3 @@ export function resolveMigrationTableNames(
     ),
   };
 }
-
-/** Reserved effective migration table names for a prefix (for collisions). */
-export function reservedMigrationTableNames(
-  prefix: string | undefined,
-): string[] {
-  const names = resolveMigrationTableNames(prefix);
-  return [names.migrationsTable, names.stepsTable];
-}

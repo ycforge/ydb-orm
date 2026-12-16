@@ -169,46 +169,64 @@ describe('NestJS: table prefix wiring (#315)', () => {
   });
 
   it('validates physical collisions at bootstrap even with sync disabled and cleans up', async () => {
-    const driverFactory = jest.fn(() => ({ close: () => undefined }) as any);
-    const create = async () => {
-      const exec = createMockExecutor();
-      const module = await Test.createTestingModule({
-        imports: [
-          YdbCoreModule.forRootAsync({
-            useFactory: () => ({
-              ...baseOptions(),
-              driverFactory,
-              prefix: 'b_',
-              sync: false,
-            }),
+    let closed = 0;
+    const driverFactory = jest.fn(
+      () =>
+        ({
+          close: () => {
+            closed += 1;
+          },
+        }) as any,
+    );
+    const exec = createMockExecutor();
+    const failed = await Test.createTestingModule({
+      imports: [
+        YdbCoreModule.forRootAsync({
+          useFactory: () => ({
+            ...baseOptions(),
+            driverFactory,
+            prefix: 'b_',
+            sync: false,
           }),
-          YdbOrmModule.forFeature([NestPrefixConflictA, NestPrefixConflictB]),
-        ],
-      })
-        .overrideProvider(YDB_QUERY)
-        .useValue(exec.executor)
-        .compile();
-      return module;
-    };
-    const module = await create();
-    await expect(module.init()).rejects.toThrow(
+        }),
+        YdbOrmModule.forFeature([NestPrefixConflictA, NestPrefixConflictB]),
+      ],
+    })
+      .overrideProvider(YDB_QUERY)
+      .useValue(exec.executor)
+      .compile();
+    await expect(failed.init()).rejects.toThrow(
       /Duplicate table name "b_np_conflict"/,
     );
-    // Cleanup released the connection name: a retry is not blocked by stale claim.
+    // Cleanup closed the owned driver and released the connection name/scope.
+    expect(closed).toBe(1);
+
+    // Retry on the default connection with the SAME entity classes: they must
+    // have been re-claimable (no stale ownership after the failed bootstrap).
+    const retryExec = createMockExecutor();
     const retry = await Test.createTestingModule({
       imports: [
         YdbCoreModule.forRootAsync({
-          name: 'retry',
-          useFactory: () => options('other_'),
+          useFactory: () => ({
+            ...baseOptions(),
+            driverFactory,
+            prefix: 'other_',
+            sync: false,
+          }),
         }),
-        YdbOrmModule.forFeature([NestPrefixReport], 'retry'),
+        YdbOrmModule.forFeature([NestPrefixConflictA, NestPrefixConflictB]),
       ],
     })
-      .overrideProvider(getScopedToken(YDB_QUERY, 'retry'))
-      .useValue(createMockExecutor().executor)
+      .overrideProvider(getScopedToken(YDB_QUERY, 'default'))
+      .useValue(retryExec.executor)
       .compile();
     openModules.push(retry);
     await expect(retry.init()).resolves.toBeDefined();
+    await NestPrefixConflictA.findAll();
+    await NestPrefixConflictB.findAll();
+    expect(retryExec.queries[0].sql).toContain('FROM `other_np_conflict`');
+    expect(retryExec.queries[1].sql).toContain('FROM `b_np_conflict`');
+    expect(driverFactory).toHaveBeenCalledTimes(2);
   });
 
   it('warns once per pair for a duplicate non-empty prefix and sorts names', async () => {

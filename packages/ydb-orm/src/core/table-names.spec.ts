@@ -86,6 +86,31 @@ describe('table prefix validation and resolution (#315)', () => {
     );
   });
 
+  it('validates the logical name when a prefix is configured (including ignored tables)', () => {
+    for (const logical of ['', '9tags', 'bad-name']) {
+      for (const ignore of [undefined, false, true]) {
+        try {
+          resolveEffectiveTableName(logical, 'billing_', ignore);
+          throw new Error('expected TablePrefixError');
+        } catch (error) {
+          expect(error).toBeInstanceOf(TablePrefixError);
+          expect((error as TablePrefixError).code).toBe(INVALID_TABLE_PREFIX);
+          expect((error as Error).message).toBe(
+            `Invalid table prefix: effective table name for "${logical}" must be a valid SQL identifier of at most 255 characters`,
+          );
+        }
+      }
+    }
+    // The 255-char limit applies to the prefixed result, not to an ignored
+    // logical name (spec §3.3); no prefix keeps fully deferred validation.
+    const longLogical = `a${'b'.repeat(299)}`;
+    expect(resolveEffectiveTableName(longLogical, 'billing_', true)).toBe(
+      longLogical,
+    );
+    expect(resolveEffectiveTableName('', undefined)).toBe('');
+    expect(resolveEffectiveTableName('9tags', undefined)).toBe('9tags');
+  });
+
   it('validates the effective name and rejects a leading digit / invalid logical name', () => {
     expect(validateTablePrefix('9_')).toBe('9_');
     expectPrefixError(

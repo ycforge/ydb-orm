@@ -18,7 +18,6 @@ import {
 } from '../src/index.js';
 import { createMockExecutor } from './helpers/mock-executor.js';
 import { getEntityRuntime } from '../src/entity/entity-runtime.js';
-import { resolveEffectiveTableName } from '../src/core/table-names.js';
 
 @YdbEntity('tp_users')
 class TpUser extends YdbBaseEntity {
@@ -114,6 +113,24 @@ class TpChild extends YdbBaseEntity {
   parent_uuid!: string;
 }
 
+@YdbEntity('tp_bound_owner')
+class TpBoundOwner extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  uuid!: string;
+  @YdbColumn('Uuid')
+  target_uuid!: string;
+  @ManyToOne(() => TpUnboundTarget, (owner) => owner.target_uuid)
+  target?: any;
+}
+
+@YdbEntity('tp_unbound_target')
+class TpUnboundTarget extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  uuid!: string;
+  @YdbColumn('Utf8')
+  name!: string;
+}
+
 const ALL_CLASSES = [
   TpUser,
   TpCountry,
@@ -125,6 +142,8 @@ const ALL_CLASSES = [
   TpSharedCacheB,
   TpParent,
   TpChild,
+  TpBoundOwner,
+  TpUnboundTarget,
 ];
 
 function cleanupScopes(): void {
@@ -389,7 +408,17 @@ describe('standalone prefixed runtime (#315)', () => {
     expect(getEntityOrmScope(TpConflict)).toBeUndefined();
   });
 
-  it('resolves relation target through an explicit executor namespace when unbound', () => {
-    expect(resolveEffectiveTableName('users', 'p_')).toBe('p_users');
+  it('resolves relation target through an explicit executor namespace when unbound', async () => {
+    const mock = createMockExecutor();
+    const scope = createOrmScope('unbound-target', { prefix: 'u_' });
+    configureEntities([TpBoundOwner], { executor: mock.executor, scope });
+    expect(getEntityOrmScope(TpUnboundTarget)).toBeUndefined();
+    await TpBoundOwner.findAll({
+      target: { name: 'missing' },
+    });
+    expect(mock.queries).toHaveLength(1);
+    expect(mock.queries[0].sql).toContain('FROM `u_tp_bound_owner`');
+    expect(mock.queries[0].sql).toContain('FROM `u_tp_unbound_target`');
+    expect(mock.queries[0].sql).not.toContain('`tp_unbound_target`');
   });
 });

@@ -312,6 +312,8 @@ export interface ManagerHarness {
 export function createManagerHarness(options: {
   db: ScriptedMockExecutor;
   entities?: readonly (typeof YdbBaseEntity)[];
+  /** Optional table prefix of the harness ORM scope (#315). */
+  prefix?: string;
   strategies?: YdbEncryptionRotationStrategies;
   keyService?: YdbKeyServiceContract;
   schemaInspector?: YdbEncryptionSchemaInspector;
@@ -322,6 +324,7 @@ export function createManagerHarness(options: {
   const entities = options.entities ?? [ManagerDocument, ManagerLocalOrg];
   const scope = createOrmScope(
     `mgr-${Math.random().toString(36).slice(2, 10)}`,
+    options.prefix !== undefined ? { prefix: options.prefix } : undefined,
   );
   const stack = stubEncryptionStack('mgr');
   const runtime = createEncryptionRuntime(scope, {
