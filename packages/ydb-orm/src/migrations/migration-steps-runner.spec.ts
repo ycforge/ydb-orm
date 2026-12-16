@@ -22,6 +22,7 @@ import {
   type MigrationStepRecord,
 } from './migration-runner.js';
 import type { YdbMigration } from './migration.interface.js';
+import { YdbMigrationError } from './migration-errors.js';
 import {
   evaluateMigrationCheck,
   migrationStateExitCode,
@@ -1710,6 +1711,72 @@ describe('YdbMigrationRunner micro-steps (#313)', () => {
         }),
       ]);
       expect(userSqls(mock)).toEqual([]);
+    });
+
+    it('kind=step string repair refuses with a probe-failure note when step-table inspection fails (no writes)', async () => {
+      const hash = sha256('513-probe-fail');
+      for (const direction of ['as-applied', 'as-reverted'] as const) {
+        const probeError = unavailableError();
+        const mock = createStepBookkeepingMock({
+          rows: [
+            {
+              id: 1,
+              timestamp: 1000,
+              name: '513-probe-fail',
+              hash,
+              state: 'failed',
+              kind: 'step',
+            },
+          ],
+          stepsSelectError: probeError,
+        });
+        const runner = new YdbMigrationRunner(mock.executor);
+
+        const repair =
+          direction === 'as-applied'
+            ? runner.markMigrationApplied(hash)
+            : runner.removeMigrationRecord(hash);
+        const error = await repair.then(
+          () => null,
+          (caught: unknown) => caught,
+        );
+
+        expect(error).toBeInstanceOf(YdbMigrationError);
+        expect(error).toMatchObject({ code: 'MIGRATION_INVALID_STEP' });
+        expect((error as Error).message).toMatch(
+          /bookkeeping kind=step; step rows could not be inspected in ydb_migration_steps/,
+        );
+        expect((error as Error).message).toMatch(
+          /requires the migration file with declared steps/,
+        );
+        // The probe actually ran against the steps table and failed (not a
+        // short-circuited missing-table path).
+        expect(
+          mock.calls.some((call) =>
+            call.sql.startsWith('SELECT `migration_id`'),
+          ),
+        ).toBe(true);
+        // No bookkeeping mutation/writes occurred.
+        expect(mock.mainRows.size).toBe(1);
+        expect([...mock.mainRows.values()][0]).toMatchObject({
+          state: 'failed',
+          kind: 'step',
+        });
+        expect(mock.stepRows.size).toBe(0);
+        expect(mock.stepsTableCreateCount).toBe(0);
+        expect(
+          mock.calls.some(
+            (call) =>
+              call.sql.startsWith('UPDATE `ydb_migrations`') ||
+              call.sql.startsWith('DELETE FROM `ydb_migrations`') ||
+              call.sql.startsWith('INSERT INTO `ydb_migrations`') ||
+              call.sql.startsWith('UPSERT INTO `ydb_migration_steps`') ||
+              call.sql.startsWith(
+                'CREATE TABLE IF NOT EXISTS `ydb_migration_steps`',
+              ),
+          ),
+        ).toBe(false);
+      }
     });
 
     it('step repair without the declared migration object fails before any write when step rows exist', async () => {
