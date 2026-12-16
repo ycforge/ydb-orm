@@ -1,4 +1,5 @@
 import type { YdbExecutor, YdbTransactionOptions } from '../../src/index.js';
+import { resolveMigrationTableNames } from '../../src/migrations/migration-table-names.js';
 
 /**
  * In-memory stateful mock for micro-step migration runner tests (#313).
@@ -46,6 +47,8 @@ export interface StepMockFailureContext {
 }
 
 export interface StepBookkeepingMockOptions {
+  /** Table prefix (#315); omitted — unprefixed bookkeeping tables. */
+  prefix?: string;
   rows?: Array<
     Omit<Partial<MockMainRow>, 'id'> & {
       id?: string | number;
@@ -105,6 +108,11 @@ function cloneStepRows(
 export function createStepBookkeepingMock(
   options: StepBookkeepingMockOptions = {},
 ): StepBookkeepingMock {
+  const { migrationsTable, stepsTable } = resolveMigrationTableNames(
+    options.prefix,
+  );
+  const migrations = `\`${migrationsTable}\``;
+  const steps = `\`${stepsTable}\``;
   const mainRows = new Map<string, MockMainRow>();
   (options.rows ?? []).forEach((row, index) => {
     const id = String(row.id ?? index + 1);
@@ -135,10 +143,10 @@ export function createStepBookkeepingMock(
     for (const [key, value] of Object.entries(raw))
       params[key] = valueOf(value);
 
-    if (sql.startsWith('CREATE TABLE IF NOT EXISTS `ydb_migrations`')) {
+    if (sql.startsWith(`CREATE TABLE IF NOT EXISTS ${migrations}`)) {
       return [[]];
     }
-    if (sql.startsWith('CREATE TABLE IF NOT EXISTS `ydb_migration_steps`')) {
+    if (sql.startsWith(`CREATE TABLE IF NOT EXISTS ${steps}`)) {
       stepsTableCreated = true;
       stepsTableCreateCount += 1;
       return [[]];
@@ -159,7 +167,7 @@ export function createStepBookkeepingMock(
           .map((row) => ({ ...row })),
       ];
     }
-    if (sql.startsWith('INSERT INTO `ydb_migrations`')) {
+    if (sql.startsWith(`INSERT INTO ${migrations}`)) {
       const id = scalarString(params.id);
       if (mainRows.has(id)) {
         throw new Error(`Duplicate key lookup: id=${id} already exists`);
@@ -183,7 +191,7 @@ export function createStepBookkeepingMock(
       });
       return [[]];
     }
-    if (sql.startsWith('UPDATE `ydb_migrations`')) {
+    if (sql.startsWith(`UPDATE ${migrations}`)) {
       const row = mainRows.get(scalarString(params.id));
       if (row) {
         row.state = scalarString(params.state);
@@ -194,11 +202,11 @@ export function createStepBookkeepingMock(
       }
       return [[]];
     }
-    if (sql.startsWith('DELETE FROM `ydb_migrations`')) {
+    if (sql.startsWith(`DELETE FROM ${migrations}`)) {
       mainRows.delete(scalarString(params.id));
       return [[]];
     }
-    if (sql.startsWith('UPSERT INTO `ydb_migration_steps`')) {
+    if (sql.startsWith(`UPSERT INTO ${steps}`)) {
       const migrationId = scalarString(params.migration_id);
       const stepIndex = Number(params.step_index);
       const updatedRaw = params.updated_at;

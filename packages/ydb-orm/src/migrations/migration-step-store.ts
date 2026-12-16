@@ -88,7 +88,12 @@ export function migrationStepRecordFromRow(
     stepIndex,
     direction,
     state,
-    updatedAt: stepDateFromRow(row.updated_at, migrationId, stepIndex, tableName),
+    updatedAt: stepDateFromRow(
+      row.updated_at,
+      migrationId,
+      stepIndex,
+      tableName,
+    ),
   };
 }
 

@@ -264,7 +264,11 @@ export class MigrationStepExecutor {
 
     let records: MigrationStepRecord[];
     try {
-      records = await getMigrationStepRecords(this.executor, hash, this.stepsTable);
+      records = await getMigrationStepRecords(
+        this.executor,
+        hash,
+        this.stepsTable,
+      );
     } catch (error) {
       await this.deps.markMainFailed(rowId);
       throw new Error(

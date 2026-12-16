@@ -1,4 +1,11 @@
 import 'reflect-metadata';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { exec } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from '@jest/globals';
 import {
   EagerLoad,
@@ -28,12 +35,17 @@ import {
   createE2eContext,
   createTableForEntity,
   hasYdbCredentials,
+  writeCliConfig,
   type E2eContext,
 } from './setup.js';
+
+const execAsync = promisify(exec);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const TS = Date.now().toString(36);
 const PREFIX_A = `p315a_${TS}_`;
 const PREFIX_B = `p315b_${TS}_`;
+const PREFIX_C = `p315c_${TS}_`;
 
 const U1 = '11111111-1111-4111-8111-111111111111';
 const T1 = '33333333-3333-4333-8333-333333333333';
@@ -328,6 +340,228 @@ describeE2e()('table prefix e2e (#315)', () => {
     );
     expect(prefixedCheck[0]?.length).toBe(1);
   }, 60000);
+
+  it('runs prefixed legacy and stepped migrations: compensation, check --json, repair', async () => {
+    if (!ctx) return;
+    const tmpDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'ydb-orm-prefix-steps-'),
+    );
+    const migrationsDir = path.join(tmpDir, 'migrations');
+    fs.mkdirSync(migrationsDir, { recursive: true });
+    const endpoint = process.env.YDB_ENDPOINT ?? '';
+    writeCliConfig(tmpDir, endpoint, { prefix: PREFIX_C });
+
+    const legacyTable = `${PREFIX_C}e2e_legacy_${TS}`;
+    const stepTable = `${PREFIX_C}e2e_steps_${TS}`;
+    const legacyName = '9223150000000-PrefixLegacy';
+    const stepName = '9223150000001-PrefixStep';
+    const legacyBody = `export default {
+  async up(executor) {
+    await executor\`CREATE TABLE \\\`${legacyTable}\\\` (\\\`id\\\` Int64, PRIMARY KEY (\\\`id\\\`))\`;
+  },
+  async down(executor) {
+    await executor\`DROP TABLE \\\`${legacyTable}\\\`\`;
+  },
+};
+`;
+    fs.writeFileSync(
+      path.join(migrationsDir, `${legacyName}.mjs`),
+      legacyBody,
+      'utf-8',
+    );
+    const stepBody = `import { ddl, step, tx } from '@ycforge/ydb-orm';
+
+export default {
+  name: '${stepName}',
+  steps: [
+    step('create', {
+      up: ddl('CREATE TABLE \\\`${stepTable}\\\` (\\\`id\\\` Int64, PRIMARY KEY (\\\`id\\\`))'),
+      down: ddl('DROP TABLE \\\`${stepTable}\\\`'),
+    }),
+    step('insert', {
+      up: tx(async ({ executor }) => {
+        await executor\`INSERT INTO \\\`${stepTable}\\\` (\\\`id\\\`) VALUES (1)\`;
+      }),
+      down: tx(async ({ executor }) => {
+        await executor\`DELETE FROM \\\`${stepTable}\\\`\`;
+      }),
+    }),
+    step('fail-missing', {
+      up: ddl('DROP TABLE \\\`${stepTable}_missing_${TS}\\\`'),
+      down: ddl('DROP TABLE IF EXISTS \\\`${stepTable}_down_${TS}\\\`'),
+    }),
+  ],
+};
+`;
+    fs.writeFileSync(
+      path.join(migrationsDir, `${stepName}.mjs`),
+      stepBody,
+      'utf-8',
+    );
+    const stepHash = createHash('sha256').update(stepBody).digest('hex');
+
+    const cliBin = path.resolve(__dirname, '../../dist/cli/cli.js');
+    const authKeyPath = process.env.YDB_AUTHORIZED_KEY_PATH ?? '';
+    const cliEnv = {
+      ...process.env,
+      YDB_ENDPOINT: endpoint,
+      YDB_AUTH_TYPE: process.env.YDB_AUTH_TYPE ?? 'anonymous',
+      ...(authKeyPath ? { YDB_AUTHORIZED_KEY_PATH: authKeyPath } : {}),
+    };
+    const runCli = async (args: string[]) => {
+      const command = `${JSON.stringify(process.execPath)} ${JSON.stringify(
+        cliBin,
+      )} ${args.map((arg) => JSON.stringify(arg)).join(' ')}`;
+      try {
+        const result = await execAsync(command, {
+          cwd: tmpDir,
+          env: cliEnv,
+          timeout: 60000,
+        });
+        return {
+          code: 0,
+          stdout: String(result.stdout ?? ''),
+          stderr: String(result.stderr ?? ''),
+        };
+      } catch (error: any) {
+        return {
+          code: Number(error.code ?? 1),
+          stdout: String(error.stdout ?? ''),
+          stderr: String(error.stderr ?? ''),
+        };
+      }
+    };
+    const checkJson = async () => {
+      const result = await runCli([
+        'migration:check',
+        '--json',
+        '--dir',
+        migrationsDir,
+      ]);
+      return {
+        ...result,
+        report: JSON.parse(result.stdout) as Record<string, any>,
+      };
+    };
+
+    try {
+      const run = await runCli(['migration:run', '--dir', migrationsDir]);
+      expect(run.code).not.toBe(0);
+      expect(run.stderr).toMatch(/failed at step 3[\s\S]*compensated/);
+      expect(
+        await new YdbSchemaSyncer(ctx.driver, ctx.executor).describeTable(
+          legacyTable,
+        ),
+      ).not.toBeNull();
+      expect(
+        await new YdbSchemaSyncer(ctx.driver, ctx.executor).describeTable(
+          stepTable,
+        ),
+      ).toBeNull();
+
+      const failedCheck = await checkJson();
+      expect(failedCheck.code).toBe(2);
+      expect(failedCheck.report.state).toBe('failed');
+      expect(failedCheck.report.failed).toContain(stepName);
+      const failedLegacy = failedCheck.report.migrations.find(
+        (m: any) => m.name === legacyName,
+      );
+      expect(failedLegacy).toMatchObject({ applied: true, kind: 'legacy' });
+      const failedStep = failedCheck.report.migrations.find(
+        (m: any) => m.name === stepName,
+      );
+      expect(failedStep).toMatchObject({
+        applied: false,
+        failed: true,
+        kind: 'step',
+      });
+      expect(failedCheck.report.steps.records).toEqual([
+        expect.objectContaining({
+          migrationId: stepHash,
+          stepIndex: 1,
+          direction: 'down',
+          state: 'applied',
+        }),
+        expect.objectContaining({
+          migrationId: stepHash,
+          stepIndex: 2,
+          direction: 'down',
+          state: 'applied',
+        }),
+        expect.objectContaining({
+          migrationId: stepHash,
+          stepIndex: 3,
+          direction: 'up',
+          state: 'failed',
+        }),
+      ]);
+
+      const repairedApplied = await runCli([
+        'migration:repair',
+        stepName,
+        '--as-applied',
+        '--dir',
+        migrationsDir,
+      ]);
+      expect(repairedApplied.code).toBe(0);
+      expect(repairedApplied.stdout).toContain(
+        `Marked as applied: ${stepName}`,
+      );
+      const afterRepair = await readBookkeepingSnapshot({
+        driver: ctx.driver,
+        executor: ctx.executor,
+        prefix: PREFIX_C,
+      });
+      expect(
+        afterRepair.records.find((record) => record.name === legacyName),
+      ).toMatchObject({ state: 'applied', kind: 'legacy' });
+      expect(
+        afterRepair.records.find((record) => record.name === stepName),
+      ).toMatchObject({ state: 'applied', kind: 'step' });
+      expect(afterRepair.steps?.records).toEqual([
+        expect.objectContaining({
+          migrationId: stepHash,
+          stepIndex: 1,
+          direction: 'up',
+          state: 'applied',
+        }),
+        expect.objectContaining({
+          migrationId: stepHash,
+          stepIndex: 2,
+          direction: 'up',
+          state: 'applied',
+        }),
+        expect.objectContaining({
+          migrationId: stepHash,
+          stepIndex: 3,
+          direction: 'up',
+          state: 'applied',
+        }),
+      ]);
+
+      const unprefixedMain = await execRaw(
+        'SELECT `name` FROM `ydb_migrations`',
+      ).catch(() => [[]]);
+      expect(
+        (unprefixedMain[0] ?? []).map((row: any) => row.name),
+      ).not.toContain(legacyName);
+      expect(
+        (unprefixedMain[0] ?? []).map((row: any) => row.name),
+      ).not.toContain(stepName);
+      const unprefixedSteps = await execRaw(
+        'SELECT `migration_id` FROM `ydb_migration_steps`',
+      ).catch(() => [[]]);
+      expect(
+        (unprefixedSteps[0] ?? []).map((row: any) => row.migration_id),
+      ).not.toContain(stepHash);
+    } finally {
+      await dropIfExists(stepTable);
+      await dropIfExists(legacyTable);
+      await dropIfExists(`${PREFIX_C}ydb_migration_steps`);
+      await dropIfExists(`${PREFIX_C}ydb_migrations`);
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }, 240000);
 
   it('creates envelope keys/jobs/audit per prefix and encrypts/reads rows in its own configuration', async () => {
     if (!ctx) return;

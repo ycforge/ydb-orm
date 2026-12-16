@@ -37,7 +37,9 @@ import {
 type AnyRecord = Record<string, unknown>;
 
 /** Strict executor: SELECT — ok (records SQL, returns rows), everything else — failure. */
-function makeStrictExecutor(resultRows: AnyRecord[] = []) {
+function makeStrictExecutor(
+  resultRows: AnyRecord[] | ((sql: string) => AnyRecord[]) = [],
+) {
   const executedSql: string[] = [];
 
   const executor: any = jest.fn((strings: TemplateStringsArray) => {
@@ -68,7 +70,9 @@ function makeStrictExecutor(resultRows: AnyRecord[] = []) {
               );
             }
             executedSql.push(sql);
-            return [resultRows];
+            return [
+              typeof resultRows === 'function' ? resultRows(sql) : resultRows,
+            ];
           })
           .then(onFulfilled ?? undefined, onRejected ?? undefined);
       },
@@ -100,6 +104,10 @@ function bookkeepingDescribeResponse(columnNames: string[]): unknown {
     hash: column('hash', Type_PrimitiveTypeId.UTF8),
     state: column('state', Type_PrimitiveTypeId.UTF8),
     kind: column('kind', Type_PrimitiveTypeId.UTF8),
+    migration_id: column('migration_id', Type_PrimitiveTypeId.UTF8),
+    step_index: column('step_index', Type_PrimitiveTypeId.INT32),
+    direction: column('direction', Type_PrimitiveTypeId.UTF8),
+    updated_at: column('updated_at', Type_PrimitiveTypeId.TIMESTAMP),
   };
 
   return {
@@ -117,7 +125,7 @@ function bookkeepingDescribeResponse(columnNames: string[]): unknown {
   };
 }
 
-function notFoundDescribeResponse(): unknown {
+function notFoundDescribeResponse(tableName = 'ydb_migrations'): unknown {
   const issueMsg = (message: string, children?: IssueMessage[]): IssueMessage =>
     create(IssueMessageSchema, {
       message,
@@ -128,7 +136,7 @@ function notFoundDescribeResponse(): unknown {
   return {
     operation: {
       status: StatusIds_StatusCode.SCHEME_ERROR,
-      issues: [issueMsg("path '/local/ydb_migrations' does not exist")],
+      issues: [issueMsg(`path '/local/${tableName}' does not exist`)],
     },
   };
 }
@@ -179,6 +187,7 @@ type VerifyCommand = 'migration:check' | 'migration:show' | 'migration:status';
 async function runReal(options: {
   command: VerifyCommand;
   json?: boolean;
+  prefix?: string;
   driver: Driver;
   executor: unknown;
   migrations: Array<{ name: string; hash?: string }>;
@@ -188,6 +197,7 @@ async function runReal(options: {
     command: options.command,
     migrationsDir: './migrations',
     ...(options.json ? { json: true } : {}),
+    ...(options.prefix !== undefined ? { prefix: options.prefix } : {}),
     connect: () =>
       Promise.resolve({
         driver: options.driver,
@@ -441,6 +451,178 @@ describe('runMigrationVerification: real path emits no DDL/DML (#152)', () => {
       expect(verdict.state).toBe('ok');
       expect(verdict.totalMigrations).toBe(0);
       mock.expectNoSqlAtAll();
+    });
+  });
+
+  describe('prefixed bookkeeping (#315 + #313): physical tables only', () => {
+    const PREFIX = 'billing_';
+    const PREFIXED_TABLES = {
+      migrations: 'billing_ydb_migrations',
+      steps: 'billing_ydb_migration_steps',
+    };
+
+    it('migration:check --json reads prefixed main and step tables without DDL', async () => {
+      const updatedAt = new Date('2026-01-02T03:04:05.000Z');
+      const mainRows: AnyRecord[] = [
+        {
+          id: 1,
+          timestamp: 1000,
+          name: '1-Step',
+          hash: 'h-step',
+          state: 'applied',
+          kind: 'step',
+        },
+      ];
+      const stepRows: AnyRecord[] = [
+        {
+          migration_id: 'h-step',
+          step_index: 1,
+          direction: 'up',
+          state: 'applied',
+          updated_at: updatedAt,
+        },
+        {
+          migration_id: 'h-step',
+          step_index: 2,
+          direction: 'up',
+          state: 'applied',
+          updated_at: updatedAt,
+        },
+      ];
+      const mock = makeStrictExecutor((sql) =>
+        sql.includes(`\`${PREFIXED_TABLES.steps}\``) ? stepRows : mainRows,
+      );
+      const driver = makeFakeDriver({
+        describeTable: (tableName) => {
+          if (tableName === PREFIXED_TABLES.migrations) {
+            return Promise.resolve(
+              bookkeepingDescribeResponse([
+                'id',
+                'timestamp',
+                'name',
+                'hash',
+                'state',
+                'kind',
+              ]),
+            );
+          }
+          if (tableName === PREFIXED_TABLES.steps) {
+            return Promise.resolve(
+              bookkeepingDescribeResponse([
+                'migration_id',
+                'step_index',
+                'direction',
+                'state',
+                'updated_at',
+              ]),
+            );
+          }
+          return Promise.resolve(notFoundDescribeResponse(tableName));
+        },
+      });
+
+      const { verdict, io } = await runReal({
+        command: 'migration:check',
+        json: true,
+        prefix: PREFIX,
+        driver,
+        executor: mock.executor,
+        migrations: [{ name: '1-Step', hash: 'h-step' }],
+      });
+
+      expect(verdict.ready).toBe(true);
+      expect(verdict.state).toBe('ok');
+      expect(io.stderrLines).toEqual([]);
+      const report = JSON.parse(io.stdoutLines.join('\n'));
+      expect(report.bookkeeping).toEqual({ exists: true, legacy: false });
+      expect(report.migrations).toEqual([
+        {
+          name: '1-Step',
+          applied: true,
+          appliedAt: new Date(1000).toISOString(),
+          interrupted: false,
+          kind: 'step',
+          orphan: false,
+          contentChanged: false,
+        },
+      ]);
+      expect(report.steps).toEqual({
+        records: [
+          {
+            migrationId: 'h-step',
+            stepIndex: 1,
+            direction: 'up',
+            state: 'applied',
+            updatedAt: updatedAt.toISOString(),
+          },
+          {
+            migrationId: 'h-step',
+            stepIndex: 2,
+            direction: 'up',
+            state: 'applied',
+            updatedAt: updatedAt.toISOString(),
+          },
+        ],
+      });
+      mock.expectExactly([
+        'SELECT `id`, `timestamp`, `name`, `hash`, `state`, `kind` FROM `billing_ydb_migrations`',
+        'SELECT `migration_id`, `step_index`, `direction`, `state`, `updated_at` FROM `billing_ydb_migration_steps`',
+      ]);
+    });
+
+    it('missing prefixed bookkeeping: text names the physical table, zero SQL', async () => {
+      const mock = makeStrictExecutor();
+      const driver = makeFakeDriver({
+        describeTable: (tableName) =>
+          Promise.resolve(notFoundDescribeResponse(tableName)),
+      });
+      const { verdict, io } = await runReal({
+        command: 'migration:check',
+        prefix: PREFIX,
+        driver,
+        executor: mock.executor,
+        migrations: [{ name: '1-New' }],
+      });
+
+      expect(verdict.state).toBe('pending');
+      const stdout = io.stdoutLines.join('\n');
+      expect(stdout).toContain(
+        'Bookkeeping table billing_ydb_migrations does not exist yet — ' +
+          'no migrations have been applied (nothing was created).',
+      );
+      expect(stdout).not.toContain('Bookkeeping table ydb_migrations');
+      mock.expectNoSqlAtAll();
+    });
+
+    it('prefixed legacy table (no hash/state/kind): read without ALTER', async () => {
+      const mock = makeStrictExecutor([
+        { id: 1, timestamp: 1000, name: '1-LegacyApplied' },
+      ]);
+      const driver = makeFakeDriver({
+        describeTable: (tableName) =>
+          Promise.resolve(
+            tableName === PREFIXED_TABLES.migrations
+              ? bookkeepingDescribeResponse(['id', 'timestamp', 'name'])
+              : notFoundDescribeResponse(tableName),
+          ),
+      });
+      const { verdict, io } = await runReal({
+        command: 'migration:check',
+        json: true,
+        prefix: PREFIX,
+        driver,
+        executor: mock.executor,
+        migrations: [{ name: '1-LegacyApplied' }, { name: '2-Pending' }],
+      });
+
+      expect(verdict.state).toBe('pending');
+      expect(verdict.appliedCount).toBe(1);
+      const report = JSON.parse(io.stdoutLines.join('\n'));
+      expect(report.bookkeeping).toEqual({ exists: true, legacy: true });
+      expect(report.steps).toBeUndefined();
+      mock.expectExactly([
+        'SELECT `id`, `timestamp`, `name` FROM `billing_ydb_migrations`',
+      ]);
     });
   });
 });

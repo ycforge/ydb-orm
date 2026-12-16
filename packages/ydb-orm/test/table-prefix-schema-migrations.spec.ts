@@ -318,6 +318,7 @@ describe('prefixed schema generation and migrations (#315)', () => {
           { name: 'name', type: 'Utf8' },
           { name: 'hash', type: 'Utf8' },
           { name: 'state', type: 'Utf8' },
+          { name: 'kind', type: 'Utf8' },
         ],
         primaryKey: ['id'],
       }),
@@ -329,7 +330,7 @@ describe('prefixed schema generation and migrations (#315)', () => {
       [],
     );
     db.expect(
-      'SELECT `id`, `timestamp`, `name`, `hash`, `state` FROM `billing_ydb_migrations`',
+      'SELECT `id`, `timestamp`, `name`, `hash`, `state`, `kind` FROM `billing_ydb_migrations`',
     ).returns([]);
     db.expect(/^INSERT INTO `billing_ydb_migrations`/).returns([]);
     db.expect('CREATE TABLE `hand_written`').returns([]);
@@ -368,6 +369,7 @@ describe('prefixed schema generation and migrations (#315)', () => {
     );
     expect(snapshot).toEqual({ exists: false, legacy: false, records: [] });
     expect(describeTable).toHaveBeenCalledWith('billing_ydb_migrations');
+    expect(describeTable).toHaveBeenCalledWith('billing_ydb_migration_steps');
     expect(mock.queries).toHaveLength(0);
     await expect(
       readBookkeepingSnapshot(
@@ -384,24 +386,35 @@ describe('prefixed schema generation and migrations (#315)', () => {
       { id: 1, timestamp: 1000, name: '1-a', hash: 'h', state: 'applied' },
     ];
     const selectMock = makeSelectExecutor(rows);
+    const snap2DescribeTable = jest.fn((tableName: string) =>
+      Promise.resolve(
+        tableName === 'billing_ydb_migrations'
+          ? ({
+              columns: new Map([
+                ['id', 3 as never],
+                ['timestamp', 3 as never],
+                ['name', 4 as never],
+                ['hash', 4 as never],
+                ['state', 4 as never],
+              ]),
+              primaryKey: ['id'],
+              indexes: [],
+            } as any)
+          : null,
+      ),
+    );
     const snap2 = await readBookkeepingSnapshot(
       { driver: {} as any, executor: selectMock.executor, prefix: 'billing_' },
       {
-        describeTable: () =>
-          Promise.resolve({
-            columns: new Map([
-              ['id', 3 as never],
-              ['timestamp', 3 as never],
-              ['name', 4 as never],
-              ['hash', 4 as never],
-              ['state', 4 as never],
-            ]),
-            primaryKey: ['id'],
-            indexes: [],
-          } as any),
+        describeTable: snap2DescribeTable,
       },
     );
     expect(snap2.records.map((r) => r.name)).toEqual(['1-a']);
+    expect(snap2.steps).toBeUndefined();
+    expect(snap2DescribeTable).toHaveBeenCalledWith('billing_ydb_migrations');
+    expect(snap2DescribeTable).toHaveBeenCalledWith(
+      'billing_ydb_migration_steps',
+    );
     expect(selectMock.sqls).toEqual([
       'SELECT `id`, `timestamp`, `name`, `hash`, `state` FROM `billing_ydb_migrations`',
     ]);
