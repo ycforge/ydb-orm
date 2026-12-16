@@ -80,17 +80,14 @@ export class MigrationStepExecutor {
       try {
         await executeDdlAction(this.executor, action);
       } catch (error) {
-        const outcome = classifyMigrationStepError(error);
-        if (outcome === 'applied') {
-          await upsertMigrationStepRecord(
-            this.executor,
-            migrationId,
-            stepIndex,
-            direction,
-            'applied',
-          );
-          return { outcome: 'applied' };
-        }
+        // DDL runs outside any ORM transaction: there is no transaction
+        // completion phase, so a completion-style error cannot prove the
+        // statement was applied. Success is recognized ONLY by normal return
+        // from executeDdlAction; every thrown error is not-applied or
+        // indeterminate.
+        const outcome = classifyMigrationStepError(error, {
+          allowApplied: false,
+        });
         if (outcome === 'not-applied') {
           await upsertMigrationStepRecord(
             this.executor,

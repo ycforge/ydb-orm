@@ -283,7 +283,16 @@ function isCallbackOrigin(
  */
 export function classifyMigrationStepError(
   error: unknown,
-  options?: { userCallbackError?: unknown },
+  options?: {
+    userCallbackError?: unknown;
+    /**
+     * Whether a top-level TransactionCompletionError(committed=true) may be
+     * classified as `applied` (only for transactional DML steps). DDL steps
+     * run outside any ORM transaction, so completion errors are never
+     * evidence that the DDL was applied (`allowApplied: false`).
+     */
+    allowApplied?: boolean;
+  },
 ): MigrationStepOutcome {
   const hasCallbackError =
     options !== undefined && 'userCallbackError' in options;
@@ -298,7 +307,10 @@ export function classifyMigrationStepError(
 
   // Only the top-level SDK-owned completion error after a successful
   // callback+commit proves the step's transaction committed.
-  if (isTransactionCompletionCommitted(error)) {
+  if (
+    options?.allowApplied !== false &&
+    isTransactionCompletionCommitted(error)
+  ) {
     return 'applied';
   }
   return classifyWithoutApplied(error);

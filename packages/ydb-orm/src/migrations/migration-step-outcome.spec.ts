@@ -150,6 +150,16 @@ describe('migration step outcome classifier (#313)', () => {
   it('completion error is applied only at the top level; nested completion causes are not', () => {
     const completion = transactionCompletionError();
     expect(classifyMigrationStepError(completion)).toBe('applied');
+    // DDL has no transaction completion phase: allowApplied:false refuses it.
+    expect(
+      classifyMigrationStepError(completion, { allowApplied: false }),
+    ).toBe('indeterminate');
+    expect(
+      classifyMigrationStepError(
+        ydbStatusError(StatusIds_StatusCode.SCHEME_ERROR),
+        { allowApplied: false },
+      ),
+    ).toBe('not-applied');
     expect(
       classifyMigrationStepError(
         new Error('Transaction failed.', { cause: completion }),

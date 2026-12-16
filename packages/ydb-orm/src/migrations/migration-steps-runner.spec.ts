@@ -594,6 +594,53 @@ describe('YdbMigrationRunner micro-steps (#313)', () => {
       }
     });
 
+    it('DDL action throwing TransactionCompletionError(committed=true) is indeterminate (no DDL transaction phase)', async () => {
+      const completion = transactionCompletionError(
+        new Error('no transaction exists for DDL'),
+      );
+      const mock = createStepBookkeepingMock({
+        failOn: (sql) =>
+          sql.includes('`ddl_completion`') ? completion : undefined,
+      });
+      const steps = [
+        ddlStep('s1', 'CREATE TABLE `s1` (`id` Int32)', 'DROP TABLE `s1`'),
+        ddlStep(
+          's2',
+          'CREATE TABLE `ddl_completion` (`id` Int32)',
+          'DROP TABLE `ddl_completion`',
+        ),
+      ];
+      const migration = makeStepMigration('208b-ddl-completion', steps);
+      const runner = new YdbMigrationRunner(mock.executor);
+
+      const error = await runner.run([migration]).then(
+        () => null,
+        (e: Error) => e,
+      );
+
+      expect(error?.message).toMatch(/outcome is indeterminate/);
+      expect(error?.cause).toBe(completion);
+      expect(stepRow(mock, migration.hash!, 1)).toEqual({
+        direction: 'up',
+        state: 'applied',
+      });
+      expect(stepRow(mock, migration.hash!, 2)).toEqual({
+        direction: 'up',
+        state: 'started',
+      });
+      expect([...mock.mainRows.values()][0].state).toBe('started');
+      // No compensation of step 1 and no applied/failed write for step 2.
+      expect(userSqls(mock)).not.toContain('DROP TABLE `s1`');
+      expect(
+        mock.calls.some(
+          (call) =>
+            call.sql.startsWith('UPSERT INTO `ydb_migration_steps`') &&
+            call.params.step_index === 2 &&
+            call.params.state !== 'started',
+        ),
+      ).toBe(false);
+    });
+
     it('compensation failure stops immediately, marks main failed and requires repair', async () => {
       const downError = schemeError('compensation down failed');
       const mock = createStepBookkeepingMock({
@@ -1363,7 +1410,14 @@ describe('YdbMigrationRunner micro-steps (#313)', () => {
           direction === 'as-applied'
             ? runner.markMigrationApplied(hash)
             : runner.removeMigrationRecord(hash);
-        await expect(stepCall).rejects.toThrow(
+        const refusal = await stepCall.then(
+          () => null,
+          (error: Error) => error,
+        );
+        expect(refusal?.message).toMatch(
+          /bookkeeping kind=step; no step rows yet/,
+        );
+        expect(refusal?.message).toMatch(
           /requires the migration file with declared steps/,
         );
         expect([...mock.mainRows.values()][0].state).toBe('started');
@@ -1438,7 +1492,7 @@ describe('YdbMigrationRunner micro-steps (#313)', () => {
             failMidway &&
             sql.startsWith('UPSERT INTO `ydb_migration_steps`') &&
             params.step_index === 2
-              ? new Error('crash during repair')
+              ? schemeError('crash during repair')
               : undefined,
         });
         const runner = new YdbMigrationRunner(mock.executor);
@@ -1455,10 +1509,13 @@ describe('YdbMigrationRunner micro-steps (#313)', () => {
               );
 
         expect(error?.message).toMatch(
-          /Repair of migration "511-atomic" failed[\s\S]*no partial step\/main-row repair/,
+          /Repair of migration "511-atomic" failed: the bookkeeping transaction did not commit[\s\S]*no partial step\/main-row repair is visible and nothing was changed[\s\S]*retry migration:repair/,
+        );
+        expect(error?.message).not.toMatch(
+          /outcome of the bookkeeping transaction is unknown/,
         );
         expect(error?.cause).toMatchObject({
-          message: 'crash during repair',
+          code: StatusIds_StatusCode.SCHEME_ERROR,
         });
         // Half-written step 1 + main-row change were rolled back together.
         expect([...mock.mainRows.values()][0]).toMatchObject({
@@ -1537,6 +1594,67 @@ describe('YdbMigrationRunner micro-steps (#313)', () => {
       }
     });
 
+    it('repair reports an indeterminate outcome for raw commit transport errors and leaves no partial rows', async () => {
+      const hash = sha256('512-repair-indeterminate');
+      const steps = [
+        ddlStep('s1', 'CREATE TABLE `s1` (`id` Int32)', 'DROP TABLE `s1`'),
+        ddlStep('s2', 'CREATE TABLE `s2` (`id` Int32)', 'DROP TABLE `s2`'),
+      ];
+      const migration = makeStepMigration(
+        '512-repair-indeterminate',
+        steps,
+        hash,
+      );
+
+      for (const direction of ['as-applied', 'as-reverted'] as const) {
+        const mock = createStepBookkeepingMock({
+          rows: [
+            {
+              id: 1,
+              timestamp: 1000,
+              name: '512-repair-indeterminate',
+              hash,
+              state: 'failed',
+              kind: 'step',
+            },
+          ],
+        });
+        const commitTransportError = grpcClientError();
+        mock.failNextCommit(commitTransportError);
+        const runner = new YdbMigrationRunner(mock.executor);
+
+        const error =
+          direction === 'as-applied'
+            ? await runner.markMigrationApplied(migration).then(
+                () => null,
+                (e: Error) => e,
+              )
+            : await runner.removeMigrationRecord(migration).then(
+                () => null,
+                (e: Error) => e,
+              );
+
+        expect(error?.message).toMatch(
+          /Repair of migration "512-repair-indeterminate" failed: the outcome of the bookkeeping transaction is unknown \(indeterminate\)[\s\S]*may have committed or rolled back, though never partially[\s\S]*Inspect the bookkeeping record and step rows before retrying migration:repair/,
+        );
+        expect(error?.message).not.toMatch(
+          /did not commit|nothing was changed/,
+        );
+        expect(error?.cause).toBe(commitTransportError);
+        // No partial repair rows were left behind.
+        expect([...mock.mainRows.values()][0]).toMatchObject({
+          state: 'failed',
+          kind: 'step',
+        });
+        expect(mock.mainRows.size).toBe(1);
+        expect(mock.stepRows.size).toBe(0);
+        expect(mock.transactionEvents.map((event) => event.type)).toEqual([
+          'begin',
+          'rollback',
+        ]);
+      }
+    });
+
     it('removeMigrationRecord on a step migration deletes only main row and upserts steps down/applied', async () => {
       const hash = sha256('501-repair');
       const callbacks = jest.fn(() => Promise.resolve());
@@ -1604,6 +1722,7 @@ describe('YdbMigrationRunner micro-steps (#313)', () => {
             name: '502-missing',
             hash,
             state: 'failed',
+            kind: 'step',
           },
         ],
         stepRows: [
@@ -1649,7 +1768,7 @@ describe('YdbMigrationRunner micro-steps (#313)', () => {
       );
 
       await expect(runner.markMigrationApplied(hash)).rejects.toThrow(
-        /requires the migration file with declared steps/,
+        /bookkeeping kind=step; step rows present in ydb_migration_steps[\s\S]*requires the migration file with declared steps/,
       );
       expect([...mock.mainRows.values()][0].state).toBe('failed');
       expect(mock.stepsTableCreateCount).toBe(0);

@@ -906,14 +906,33 @@ export class YdbMigrationRunner {
     }
   }
 
-  private stepFileRequiredError(record: AppliedMigration): Error {
+  private async stepFileRequiredError(
+    record: AppliedMigration,
+  ): Promise<Error> {
+    let rowsNote: string;
+    if (record.kind === 'step') {
+      // Best-effort read-only note for the message; the refusal itself is
+      // fail-closed regardless of whether rows exist or inspection fails.
+      try {
+        const hasRows = record.hash
+          ? await this.hasStepRowsFor(record.hash)
+          : false;
+        rowsNote = hasRows
+          ? `step rows present in ${MIGRATION_STEPS_TABLE}`
+          : 'no step rows yet';
+      } catch {
+        rowsNote = `step rows could not be inspected in ${MIGRATION_STEPS_TABLE}`;
+      }
+    } else {
+      rowsNote = `durable step rows in ${MIGRATION_STEPS_TABLE}`;
+    }
     return new YdbMigrationError(
       'MIGRATION_INVALID_STEP',
       `Migration "${record.name}" is a step migration (` +
-        `bookkeeping kind=${record.kind ?? 'unknown'}; durable step rows in ` +
-        `${MIGRATION_STEPS_TABLE}); repair requires the migration file with ` +
-        `declared steps (pass the loaded migration object / keep the file ` +
-        `present and valid). Nothing was written.`,
+        `bookkeeping kind=${record.kind ?? 'unknown'}; ${rowsNote}); repair ` +
+        `requires the migration file with declared steps (pass the loaded ` +
+        `migration object / keep the file present and valid). Nothing was ` +
+        `written.`,
     );
   }
 
@@ -957,7 +976,10 @@ export class YdbMigrationRunner {
    * upserts and the main-row transition (state applied + kind step, or main
    * row delete) commit in ONE serializableReadWrite transaction. A throw,
    * crash or failed commit leaves either the old bookkeeping state or the
-   * fully repaired one — never a partial subset; retry is idempotent.
+   * fully repaired one — never a partial subset. A proven not-applied
+   * failure leaves the old state and is safe to retry; an indeterminate
+   * commit outcome (e.g. raw transport failure at commit) may already have
+   * committed, so the bookkeeping must be inspected before retrying.
    */
   private async repairStepMigration(
     record: AppliedMigration,
@@ -992,14 +1014,25 @@ export class YdbMigrationRunner {
           }
         });
     } catch (error) {
-      if (classifyMigrationStepError(error) === 'applied') {
+      const outcome = classifyMigrationStepError(error);
+      if (outcome === 'applied') {
         // The repair transaction committed; only a completion hook failed.
         return;
       }
+      if (outcome === 'not-applied') {
+        throw new Error(
+          `Repair of migration "${record.name}" failed: the bookkeeping ` +
+            `transaction did not commit, so no partial step/main-row repair ` +
+            `is visible and nothing was changed. Resolve the cause and retry ` +
+            `migration:repair.`,
+          { cause: error },
+        );
+      }
       throw new Error(
-        `Repair of migration "${record.name}" failed: the bookkeeping ` +
-          `transaction did not commit, so no partial step/main-row repair is ` +
-          `visible. Retry migration:repair after resolving the cause.`,
+        `Repair of migration "${record.name}" failed: the outcome of the ` +
+          `bookkeeping transaction is unknown (indeterminate) — it may have ` +
+          `committed or rolled back, though never partially. Inspect the ` +
+          `bookkeeping record and step rows before retrying migration:repair.`,
         { cause: error },
       );
     }
@@ -1027,11 +1060,11 @@ export class YdbMigrationRunner {
       return;
     }
     if (record.kind === 'step') {
-      throw this.stepFileRequiredError(record);
+      throw await this.stepFileRequiredError(record);
     }
     if (record.kind === undefined) {
       if (record.hash && (await this.hasStepRowsFor(record.hash))) {
-        throw this.stepFileRequiredError(record);
+        throw await this.stepFileRequiredError(record);
       }
     }
     await this.finishRecord(record.id);
@@ -1056,11 +1089,11 @@ export class YdbMigrationRunner {
       return;
     }
     if (record.kind === 'step') {
-      throw this.stepFileRequiredError(record);
+      throw await this.stepFileRequiredError(record);
     }
     if (record.kind === undefined) {
       if (record.hash && (await this.hasStepRowsFor(record.hash))) {
-        throw this.stepFileRequiredError(record);
+        throw await this.stepFileRequiredError(record);
       }
     }
     await this.deleteRecord(record.id);
