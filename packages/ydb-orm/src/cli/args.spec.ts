@@ -47,6 +47,21 @@ describe('parseArgs (#103)', () => {
     );
   });
 
+  it('rejects both migration:repair directions at parse time (#313)', () => {
+    // Deterministic usage error before any config load/DB connection.
+    expect(() =>
+      parseArgs(['migration:repair', 'name', '--as-applied', '--as-reverted']),
+    ).toThrow(
+      /migration:repair accepts exactly one of --as-applied or --as-reverted, not both/,
+    );
+    expect(
+      parseArgs(['migration:repair', 'name', '--as-applied']).asApplied,
+    ).toBe(true);
+    expect(
+      parseArgs(['migration:repair', 'name', '--as-reverted']).asReverted,
+    ).toBe(true);
+  });
+
   it('rejects unknown flag instead of making it positional', () => {
     // Previously `migration:create --nme foo` created a migration named "--nme".
     expect(() => parseArgs(['migration:create', '--nme', 'foo'])).toThrow(

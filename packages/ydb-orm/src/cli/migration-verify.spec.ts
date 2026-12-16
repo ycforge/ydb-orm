@@ -66,6 +66,7 @@ interface RowSpec {
   timestamp?: number;
   hash?: string | null;
   state?: string;
+  kind?: 'legacy' | 'step';
 }
 
 function recordFromRow(row: RowSpec, id: number): AppliedMigration {
@@ -74,7 +75,9 @@ function recordFromRow(row: RowSpec, id: number): AppliedMigration {
     timestamp: row.timestamp ?? 1000,
     name: row.name,
     hash: row.hash ?? undefined,
-    state: row.state === 'started' ? 'started' : 'applied',
+    state:
+      row.state === 'started' || row.state === 'failed' ? row.state : 'applied',
+    ...(row.kind !== undefined ? { kind: row.kind } : {}),
   };
 }
 
@@ -802,6 +805,9 @@ describe('renderStatusLine (#152)', () => {
       renderStatusLine({ name: 'a', applied: true, appliedAt: new Date(0) }),
     ).toBe(`[x] a (${new Date(0).toISOString()})`);
     expect(renderStatusLine({ name: 'a', applied: false })).toBe('[ ] a');
+    expect(renderStatusLine({ name: 'a', applied: false, failed: true })).toBe(
+      '[F] a — failed, resolve via migration:repair',
+    );
     expect(
       renderStatusLine({ name: 'a', applied: true, interrupted: true }),
     ).toBe('[~] a — interrupted, resolve via migration:repair');
@@ -823,9 +829,188 @@ describe('renderStatusLine (#152)', () => {
       renderStatusLine({
         name: 'a',
         applied: false,
+        orphan: true,
+        failed: true,
+      }),
+    ).toBe('[!] a — orphan record (no matching migration file) [failed]');
+    expect(
+      renderStatusLine({
+        name: 'a',
+        applied: false,
         interrupted: true,
         contentChanged: true,
       }),
     ).toContain('interrupted and content changed after apply');
+  });
+});
+
+describe('failed state and optional steps section (#313)', () => {
+  it('failed migration: readiness state failed, exit 2, not pending, stderr repair hint', async () => {
+    const mock = makeRecordingExecutor();
+    const io = makeIo();
+    const verdict = await runMigrationVerification({
+      command: 'migration:check',
+      migrationsDir: './migrations',
+      connect: makeConnect(mock.executor),
+      loadMigrations: () =>
+        Promise.resolve(
+          makeMigrations([
+            { name: '1-Failed', hash: 'h1' },
+            { name: '2-Pending' },
+          ]),
+        ),
+      inspectBookkeeping: makeInspect([
+        { name: '1-Failed', timestamp: 1000, hash: 'h1', state: 'failed' },
+      ]),
+      io,
+    });
+
+    expect(verdict.state).toBe('failed');
+    expect(verdict.ready).toBe(false);
+    expect(verdict.failed).toEqual(['1-Failed']);
+    expect(verdict.pending).toEqual(['2-Pending']);
+    expect(io.stderrLines.join('\n')).toContain(
+      'Failed migrations (1) — a step migration failed and requires repair:',
+    );
+    expect(io.stderrLines.join('\n')).toContain(
+      "1-Failed (state='failed'; resolve via migration:repair)",
+    );
+    expect(io.stderrLines.join('\n')).toContain(
+      'Not ready: failed migrations, pending migrations',
+    );
+    mock.expectNoSqlAtAll();
+  });
+
+  it('migration:status text uses the [F] failed marker', async () => {
+    const mock = makeRecordingExecutor();
+    const io = makeIo();
+    await runMigrationVerification({
+      command: 'migration:status',
+      migrationsDir: './migrations',
+      connect: makeConnect(mock.executor),
+      loadMigrations: () =>
+        Promise.resolve(makeMigrations([{ name: '1-Failed', hash: 'h1' }])),
+      inspectBookkeeping: makeInspect([
+        { name: '1-Failed', timestamp: 1000, hash: 'h1', state: 'failed' },
+      ]),
+      io,
+    });
+    expect(io.stdoutLines.join('\n')).toContain(
+      '[F] 1-Failed — failed, resolve via migration:repair',
+    );
+    mock.expectNoSqlAtAll();
+  });
+
+  it('--json: additive failed fields and top-level failed[]; no steps key without the table', async () => {
+    const mock = makeRecordingExecutor();
+    const io = makeIo();
+    await runMigrationVerification({
+      command: 'migration:check',
+      migrationsDir: './migrations',
+      json: true,
+      connect: makeConnect(mock.executor),
+      loadMigrations: () =>
+        Promise.resolve(
+          makeMigrations([
+            { name: '1-Failed', hash: 'h1' },
+            { name: '2-Pending' },
+          ]),
+        ),
+      inspectBookkeeping: makeInspect([
+        { name: '1-Failed', timestamp: 1000, hash: 'h1', state: 'failed' },
+      ]),
+      io,
+    });
+
+    expect(io.stderrLines).toEqual([]);
+    const report = JSON.parse(io.stdoutLines.join('\n'));
+    expect(report.state).toBe('failed');
+    expect(report.exitCode).toBe(2);
+    expect(report.applied).toBe(false);
+    expect(report.failed).toEqual(['1-Failed']);
+    expect(report.pending).toEqual(['2-Pending']);
+    expect(report.migrations[0]).toMatchObject({
+      name: '1-Failed',
+      applied: false,
+      failed: true,
+    });
+    expect(report.migrations[1]).not.toHaveProperty('failed');
+    expect(report).not.toHaveProperty('steps');
+    mock.expectNoSqlAtAll();
+  });
+
+  it('--json: optional steps section when the steps table exists', async () => {
+    const mock = makeRecordingExecutor();
+    const io = makeIo();
+    await runMigrationVerification({
+      command: 'migration:status',
+      migrationsDir: './migrations',
+      json: true,
+      connect: makeConnect(mock.executor),
+      loadMigrations: () =>
+        Promise.resolve(makeMigrations([{ name: '1-Steps', hash: 'h1' }])),
+      inspectBookkeeping: makeInspect(
+        [{ name: '1-Steps', timestamp: 1000, hash: 'h1' }],
+        {
+          steps: {
+            records: [
+              {
+                migrationId: 'h1',
+                stepIndex: 1,
+                direction: 'up',
+                state: 'applied',
+                updatedAt: new Date('2026-12-13T10:11:00.000Z'),
+              },
+            ],
+          },
+        },
+      ),
+      io,
+    });
+
+    const report = JSON.parse(io.stdoutLines.join('\n'));
+    expect(report.steps).toEqual({
+      records: [
+        {
+          migrationId: 'h1',
+          stepIndex: 1,
+          direction: 'up',
+          state: 'applied',
+          updatedAt: '2026-12-13T10:11:00.000Z',
+        },
+      ],
+    });
+    mock.expectNoSqlAtAll();
+  });
+
+  it('--json: additive kind is exposed only when the bookkeeping row has it (#313)', async () => {
+    const mock = makeRecordingExecutor();
+    const io = makeIo();
+    await runMigrationVerification({
+      command: 'migration:check',
+      migrationsDir: './migrations',
+      json: true,
+      connect: makeConnect(mock.executor),
+      loadMigrations: () =>
+        Promise.resolve(
+          makeMigrations([
+            { name: '1-Step', hash: 'h1' },
+            { name: '2-Legacy', hash: 'h2' },
+            { name: '3-Old', hash: 'h3' },
+          ]),
+        ),
+      inspectBookkeeping: makeInspect([
+        { name: '1-Step', timestamp: 1000, hash: 'h1', kind: 'step' },
+        { name: '2-Legacy', timestamp: 2000, hash: 'h2', kind: 'legacy' },
+        { name: '3-Old', timestamp: 3000, hash: 'h3' },
+      ]),
+      io,
+    });
+
+    const report = JSON.parse(io.stdoutLines.join('\n'));
+    expect(report.migrations[0].kind).toBe('step');
+    expect(report.migrations[1].kind).toBe('legacy');
+    expect(report.migrations[2]).not.toHaveProperty('kind');
+    mock.expectNoSqlAtAll();
   });
 });

@@ -592,18 +592,44 @@ export type {
   YdbMigrationClass,
 } from './migrations/migration.interface.js';
 export { executeSql } from './migrations/migration.interface.js';
+export { ddl, step, tx } from './migrations/migration-steps.js';
+export type {
+  YdbMigrationDdlAction,
+  YdbMigrationDdlOptions,
+  YdbMigrationStep,
+  YdbMigrationStepAction,
+  YdbMigrationTxAction,
+  YdbMigrationTxContext,
+  YdbStepMigrationDefinition,
+} from './migrations/migration-steps.js';
+export {
+  YdbMigrationError,
+  YDB_MIGRATION_DDL_ERROR_CODES,
+} from './migrations/migration-errors.js';
+export type {
+  YdbMigrationDdlErrorCode,
+  YdbMigrationErrorCode,
+  DdlStatementSpan,
+} from './migrations/migration-errors.js';
+export {
+  classifyMigrationStepError,
+  NOT_APPLIED_YDB_STATUS_CODES,
+} from './migrations/migration-step-outcome.js';
+export type { MigrationStepOutcome } from './migrations/migration-step-outcome.js';
 export {
   YdbMigrationRunner,
   MIGRATIONS_TABLE,
-} from './migrations/migration-runner.js';
-export {
   MIGRATION_STEPS_TABLE,
-  resolveMigrationTableNames,
-} from './migrations/migration-table-names.js';
+} from './migrations/migration-runner.js';
+export { resolveMigrationTableNames } from './migrations/migration-table-names.js';
 export type {
   AppliedMigration,
+  MigrationRecordKind,
   MigrationRecordState,
+  MigrationStepRecord,
   YdbMigrationStatus,
+  YdbMigrationStepDirection,
+  YdbMigrationStepState,
 } from './migrations/migration-runner.js';
 export { loadMigrationsFromDir } from './migrations/migration-loader.js';
 export {
@@ -619,13 +645,19 @@ export { readBookkeepingSnapshot } from './migrations/migration-bookkeeping.js';
 export type {
   MigrationBookkeepingSnapshot,
   MigrationBookkeepingDeps,
+  MigrationStepsSnapshot,
 } from './migrations/migration-bookkeeping.js';
 export { computeMigrationStatuses } from './migrations/migration-runner.js';
 export {
   planMigration,
   renderMigrationFile,
+  renderStepMigrationFile,
+  escapeTemplateLiteral,
 } from './migrations/migration-generator.js';
-export type { PlannedMigration } from './migrations/migration-generator.js';
+export type {
+  PlannedMigration,
+  PlannedMigrationOperation,
+} from './migrations/migration-generator.js';
 
 // Connection without NestJS (CLI, scripts)
 export {

@@ -478,6 +478,16 @@ export function validateParsedArgs(args: CliArgs): void {
     return;
   }
 
+  if (
+    args.command === 'migration:repair' &&
+    args.asApplied === true &&
+    args.asReverted === true
+  ) {
+    throw new CliArgsError(
+      'migration:repair accepts exactly one of --as-applied or --as-reverted, not both.',
+    );
+  }
+
   const present = flagsOfArgs(args);
 
   if (isEncryptionCommand(args.command)) {

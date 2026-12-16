@@ -3,6 +3,18 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { YdbMigration } from './migration.interface.js';
+import {
+  isMigrationStep,
+  isMigrationStepAction,
+  runStepActionsSequentially,
+  validateMigrationSteps,
+  type YdbStepMigrationDefinition,
+} from './migration-steps.js';
+import {
+  isBrandedStepArray,
+  registerLegacyMigration,
+  registerStepMigration,
+} from './migration-metadata.js';
 
 const MIGRATION_FILE_RE = /\.(ts|mts|js|mjs)$/;
 
@@ -22,8 +34,13 @@ function isMigrationFileName(file: string): boolean {
   return true;
 }
 
-/** Checks whether a value looks like a migration: a class or object with up/down. */
+/** Checks whether a value looks like a legacy migration: a class or object with up/down. */
 function isMigrationLike(candidate: unknown): boolean {
+  // Branded step descriptors and action objects carry `up`/`down` data and
+  // must never be mistaken for migrations (e.g. a shared exported step).
+  if (isMigrationStep(candidate) || isMigrationStepAction(candidate)) {
+    return false;
+  }
   if (typeof candidate === 'function') {
     const proto = (candidate as { prototype?: unknown }).prototype as
       Record<string, unknown> | null | undefined;
@@ -40,6 +57,56 @@ function isMigrationLike(candidate: unknown): boolean {
   return false;
 }
 
+/**
+ * Checks whether a value looks like a declarative step migration definition.
+ * A `steps` property that is not an array (or a legacy shape with up/down
+ * functions whose `steps` value is not a valid branded step array) falls
+ * back to the legacy migration classification.
+ */
+function isStepDefinitionLike(
+  candidate: unknown,
+): candidate is YdbStepMigrationDefinition {
+  if (
+    typeof candidate !== 'object' ||
+    candidate === null ||
+    isMigrationStep(candidate) ||
+    isMigrationStepAction(candidate)
+  ) {
+    return false;
+  }
+  const steps = (candidate as Record<string, unknown>).steps;
+  if (!Array.isArray(steps)) return false;
+  if (isMigrationLike(candidate)) {
+    return isBrandedStepArray(steps);
+  }
+  return true;
+}
+
+/**
+ * Adapts a declarative step definition into a `YdbMigration`: validates the
+ * declared steps and synthesizes `up`/`down` running the step engine.
+ */
+function adaptStepDefinition(
+  definition: YdbStepMigrationDefinition,
+): YdbMigration {
+  const steps = validateMigrationSteps(definition.steps);
+  const migration: YdbMigration = {
+    ...(typeof definition.name === 'string' ? { name: definition.name } : {}),
+    ...(typeof definition.hash === 'string' ? { hash: definition.hash } : {}),
+    steps,
+    async up(executor): Promise<void> {
+      await runStepActionsSequentially(executor, steps, 'up');
+    },
+    async down(executor): Promise<void> {
+      await runStepActionsSequentially(executor, steps, 'down');
+    },
+  };
+  // Internal marker: runner/repair must use this instead of interpreting a
+  // legacy migration's own `steps` property as a declaration.
+  registerStepMigration(migration, steps);
+  return migration;
+}
+
 interface MigrationCandidate {
   /** Names of the exports pointing at this class/object (for error messages). */
   names: string[];
@@ -54,16 +121,26 @@ interface MigrationCandidate {
 function collectCandidates(mod: Record<string, any>): MigrationCandidate[] {
   const byValue = new Map<unknown, MigrationCandidate>();
   for (const [exportName, value] of Object.entries(mod)) {
-    if (!isMigrationLike(value)) continue;
+    const stepDefinition = isStepDefinitionLike(value);
+    if (!stepDefinition && !isMigrationLike(value)) continue;
 
     let entry = byValue.get(value);
     if (!entry) {
       entry = {
         names: [],
-        create: () =>
-          typeof value === 'function'
-            ? new (value as new () => YdbMigration)()
-            : (value as YdbMigration),
+        create: () => {
+          if (stepDefinition) {
+            return adaptStepDefinition(value);
+          }
+          const legacy =
+            typeof value === 'function'
+              ? new (value as new () => YdbMigration)()
+              : (value as YdbMigration);
+          // Keep the user's object untouched (including any own `steps`
+          // property); mark it internally as legacy.
+          registerLegacyMigration(legacy);
+          return legacy;
+        },
       };
       byValue.set(value, entry);
     }
@@ -139,7 +216,8 @@ export async function loadMigrationsFromDir(
     if (candidates.length === 0) {
       throw new Error(
         `File ${file} does not export a migration class ` +
-          `(expected default or named export of a class or object with up()/down() methods)`,
+          `(expected default or named export of a class or object with up()/down() methods, ` +
+          `or a declarative object with a non-empty "steps" array)`,
       );
     }
     // Several migrations in one file are ambiguous (#100): previously the first

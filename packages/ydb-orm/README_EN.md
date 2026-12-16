@@ -2880,7 +2880,7 @@ Execution reliability (#101):
 - **Identity from content only (#169)**: a migration file cannot declare its own `hash` — the loader strips it and always recomputes it from the file contents. A declared hash that differs from the content one is a load error (a sign of tampering or an outdated template). This behavior is intentional; see «Upgrading from versions before content-based identity» below.
 - **Partial application**: DDL in YDB is not transactional, so before `up()`/`down()` a marker `state='started'` is written, which is replaced by `'applied'` only after success. A crash in the middle of a migration leaves the marker: a repeated `run()` will not start it blindly again, and `revert()` will refuse to roll back such a record until its state is explicitly resolved — `runner.markMigrationApplied(name)` (changes manually marked/reconciled) or `runner.removeMigrationRecord(name)` (changes manually reverted). The same in the CLI: `ydb-orm migration:repair <name> --as-applied|--as-reverted`.
 - **Parallel runs**: the claim to apply is an INSERT of a row with an id deterministically derived from the migration hash. Two processes that started one migration collide on the PRIMARY KEY: the second fails with a clear error before executing `up()` — double application is impossible without in-process locks.
-- **`migration:show`** shows orphan records (`[!]` — applied, but the migration file no longer exists), interrupted (`[~]`), and modified after application (`[#]`) ones.
+- **`migration:show`** shows orphan records (`[!]` — applied, but the migration file no longer exists), interrupted (`[~]`), failed (`[F]`), and modified after application (`[#]`) ones.
 
 ```ts
 import type { YdbMigration, YdbExecutor } from '@ycforge/ydb-orm';
@@ -2901,6 +2901,64 @@ export class CreateUsers1755000000000 implements YdbMigration {
   }
 }
 ```
+
+### Micro-step migrations (#313)
+
+Besides a legacy migration, you can declare **paired steps**: every operation has its own `up`/`down`, durable per-step progress and deterministic compensation:
+
+```ts
+import { ddl, step, tx } from '@ycforge/ydb-orm';
+import type { YdbStepMigrationDefinition } from '@ycforge/ydb-orm';
+
+const migration: YdbStepMigrationDefinition = {
+  name: '1755000000000-AddUsers',
+  steps: [
+    step('create-users', {
+      up: ddl(`
+        CREATE TABLE \`users\` (
+          \`id\` Uuid,
+          PRIMARY KEY (\`id\`)
+        )
+      `),
+      down: ddl('DROP TABLE `users`'),
+    }),
+    step('backfill-users', {
+      // Several DML statements — one logical serializable transaction.
+      up: tx(async ({ executor }) => {
+        await executor`UPSERT INTO \`users\` (\`id\`) VALUES ($id)`
+          .parameter('id', /* ... */ null);
+      }),
+      down: tx(async ({ executor }) => {
+        await executor`DELETE FROM \`users\``;
+      }),
+    }),
+  ],
+};
+
+export default migration;
+```
+
+Rules:
+
+- `steps` is a non-empty array; step names are non-empty and unique within the migration; each step has exactly one `up` and one `down` action.
+- `ddl(sql)` validates SQL synchronously before the migration is created: exactly one top-level statement (respecting `'…'`/`"…"` strings, `@@…@@` literals, backticks and comments) and a leading keyword phrase from the YDB DDL whitelist. Error codes: `MIGRATION_DDL_EMPTY`, `MIGRATION_DDL_SCAN_ERROR`, `MIGRATION_DDL_MULTIPLE_STATEMENTS`, `MIGRATION_DDL_NOT_DDL`; errors carry a position (`offset`/`line`/`column`) and, for multiple statements, each statement span. The `--!ansi_lexer` directive is unsupported and produces `MIGRATION_DDL_SCAN_ERROR`. `ddl(sql, { force: true })` is an emergency bypass of both checks (empty SQL is still rejected); in that case there is no "exactly one statement" guarantee and no per-statement compensation.
+- `tx(fn)` runs the callback in one logical `serializableReadWrite` transaction with `idempotent: false`. The SDK may physically replay the callback on retryable errors: callbacks SHOULD be deterministic and MUST NOT have unsafe-to-repeat side effects. All statements must go through `ctx.executor`; a nested `.transaction()` throws the domain error `MIGRATION_NESTED_TRANSACTION`. Closing over an outer executor escapes the step transaction.
+- A DDL step runs outside a transaction; a DML step and its step-success row are committed atomically. A `started` row is written before the action, `applied` after success.
+- Progress is stored in `ydb_migration_steps` (`migration_id` — the full SHA-256 of the file content, one-based `step_index`, `direction`, `state`, `updated_at`; PK `(migration_id, step_index)`). The table is created lazily, only immediately before the first step/revert/repair that mutates step rows; legacy operations and read-only commands never create it.
+- The main `ydb_migrations` table has a `kind` column (`legacy` or `step`) written at claim time. Older tables are upgraded via DescribeTable (`ALTER TABLE ADD COLUMN kind`, like `hash`/`state`); rows without `kind` are read fail-safe: repair determines the kind from the migration file when available, else from `ydb_migration_steps` rows, else treats it as legacy. An unknown `kind` value is a bookkeeping error. This lets repair recognise a step migration that crashed between claim and the first step row and never mark it `applied` without step rows. The `migration:check/status/show --json` report additively exposes `migrations[].kind` when the column is populated.
+- A proven not-applied `up(k)` failure (explicitly recognized YDB statuses, a rejected commit, or an ordinary callback error after rollback) compensates already applied steps `k-1 … 1` in reverse order; `down(k)` is never executed. After full compensation the main record becomes `failed`.
+- An indeterminate outcome (raw transport/socket/session errors, `AbortError`/`TimeoutError`, `UNDETERMINED` and unknown statuses) is **never** compensated: the main record and the step stay `started`. A compensation failure stops it immediately, marks the main record `failed` and requires an explicit repair.
+- A successful explicit revert runs `down` steps in descending index order, retains terminal `down/applied` rows and deletes only the main record. A failed `down` step is not compensated forward: the main record stays `started`, the step row is `down/failed` or `down/started`.
+
+#### The `failed` state and recovery
+
+`MigrationRecordState` is widened with `failed` (2.0.0; additive for types, but an exhaustive switch in application code may need an update). A `failed` record is **never** read as applied: `applied=false`, `YdbMigrationStatus.failed=true`, `migration:run` and `migration:revert` are blocked until repair, and later migrations never run over it. The `failed` readiness state is blocking and reuses exit code **2** (like `interrupted`); text output uses the `[F] failed` marker and a repair hint section; `--json` adds `migrations[].failed` (when present) and a top-level `failed[]`. An unknown `state` value in the bookkeeping table is a fail-closed bookkeeping error.
+
+> **Breaking note:** older CLI/library versions read `failed` as `applied`. Do not run an old CLI against bookkeeping updated by the new version.
+
+`migration:repair <name>` for a step migration requires the file to be present and valid (so declared steps can be listed). `--as-applied` runs no callbacks: the main record becomes `applied`, and every declared step is upserted as `up/applied` — all in one `serializableReadWrite` transaction. `--as-reverted`: only the main record is deleted and every step is upserted as `down/applied` (step rows are never deleted), also in one transaction. The transaction guarantees no partial rows, but not unconditional retry idempotency: on a proven not-applied failure nothing was committed and retry is safe; on an indeterminate outcome (for example a raw transport error at commit) the transaction may already have committed — inspect the bookkeeping record and step rows before retrying `migration:repair` (re-running `--as-reverted` after the record was actually deleted fails with "No migration record found"). Passing both flags is a deterministic usage error before connecting to the DB. Repair must not run while another migration process may be active; no fencing/lease is added.
+
+`migration:generate` now plans operations pairwise and renders step migrations (`ddl(\`…\`)` with TS escaping), while the legacy renderer and its output stay byte-identical. Legacy migrations without `steps` keep the previous behavior: one logical step, `started` on failure, no step rows/table and no automatic compensation.
 
 ### Upgrading from versions before content-based identity
 
@@ -2939,16 +2997,17 @@ Options: `--dir <path>` (the migrations directory, default `./migrations`; for `
 | -------------- | --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
 | ready          | 0         | all migrations are applied; the schema matches, if it was checked                                                                                    |
 | `pending`      | 1         | there are unapplied migrations                                                                                                                       |
+| `failed`       | 2         | there are failed migrations (`state='failed'`, #313): a step migration requires `migration:repair`                                                   |
 | `interrupted`  | 2         | there are interrupted migrations (`state='started'`, #101): a previous run was cut off in the middle of a migration, the DB may be partially changed |
 | `schema-drift` | 3         | the DB schema diverges from the entity metadata (only checked if an `entities` array is set in the config)                                           |
 | `modified`     | 4         | the contents of an applied migration changed after application (#101)                                                                                |
 | command error  | 5         | failed to connect/read the state/an unexpected failure                                                                                               |
 
-Interrupted and modified migrations are explicitly NOT considered successfully applied; orphan records (a file deleted after application) are shown in the report, but on their own they do not break readiness. With several states at once, the exit code is chosen by priority: `interrupted` → `modified` → `pending` → `schema-drift`.
+Failed, interrupted and modified migrations are explicitly NOT considered successfully applied; orphan records (a file deleted after application) are shown in the report, but on their own they do not break readiness (except orphan records in `started`/`failed`). With several states at once, the exit code is chosen by priority: `failed` → `interrupted` → `modified` → `pending` → `schema-drift`.
 
 If the `ydb_migrations` bookkeeping table does not exist yet (a fresh database), it is not created: it is considered that nothing is applied — with migration files present this is pending (exit 1), without them — ready (exit 0). In `--json` such a state is distinguished by the field `bookkeeping: {exists: false}`; legacy tables without the `hash`/`state` columns are read as is, without ALTER.
 
-Text mode: the summary/list to stdout, problems and the schema diff to stderr, the final line starts with `Up to date:` or `Not ready:`. The diff color is determined by the real output stream and is disabled outside a TTY and with `NO_COLOR`. For machine parsing use `--json`: the whole report is on stdout with a stable schema (`ready`, `state`, `states`, `exitCode`, `pending`/`interrupted`/`modified`/`orphaned`, a detailed `migrations` array, and a `schema` block with the issues list); do not rely on the colors and wording of the text output.
+Text mode: the summary/list to stdout, problems and the schema diff to stderr, the final line starts with `Up to date:` or `Not ready:`. The diff color is determined by the real output stream and is disabled outside a TTY and with `NO_COLOR`. For machine parsing use `--json`: the whole report is on stdout with a stable schema (`ready`, `state`, `states`, `exitCode`, `pending`/`failed`/`interrupted`/`modified`/`orphaned`, a detailed `migrations` array with optional `failed` and `kind`, a `schema` block with the issues list, and an optional additive `steps.records` section present only when the `ydb_migration_steps` table exists); do not rely on the colors and wording of the text output.
 
 #### Interactive `entity:create` (#24)
 
