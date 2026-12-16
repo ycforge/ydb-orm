@@ -28,6 +28,18 @@ export type { QueryLogger, QueryLogEntry } from './query-logger.js';
 export interface YdbModuleOptions {
   endpoint: string;
   /**
+   * Optional physical table-name prefix (#315): literal concatenation
+   * `prefix + logicalName` for entity tables (unless the entity declares
+   * `@YdbEntity(..., { ignoreGlobalPrefix: true })`), many-to-many join
+   * tables, migration bookkeeping and enabled envelope internal tables.
+   *
+   * Allowed characters: ASCII letters, digits and underscores; `undefined`
+   * disables prefixing, an explicit empty string is a configuration error
+   * (`INVALID_TABLE_PREFIX`). The effective name must be a valid SQL
+   * identifier of at most 255 characters.
+   */
+  prefix?: string;
+  /**
    * A ready-made CredentialsProvider (#96) — the useExisting pattern: passed
    * through as is (an OAuth token, test implementations, reusing a provider
    * from another module).

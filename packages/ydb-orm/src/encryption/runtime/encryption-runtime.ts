@@ -5,8 +5,6 @@ import type {
   YdbEncryptionProvider,
 } from '../ydb-encryption-provider.interface.js';
 import {
-  DEFAULT_ENCRYPTION_AUDIT_TABLE,
-  DEFAULT_ENCRYPTION_JOB_TABLE,
   isEnvelopeMode,
   type YdbEncryptionMode,
   type YdbEncryptionOptions,
@@ -23,8 +21,14 @@ import {
 import {
   getReferencedTenantDescriptors,
   getExtendedTenantRegistry,
+  getTenantDescriptor as resolveMetadataTenantDescriptor,
   type YdbTenantDescriptor,
+  type YdbTenantDescriptorClass,
 } from '../metadata/tenant-metadata.js';
+import {
+  resolveEncryptionTableNames,
+  resolveTenantDescriptorTables,
+} from '../resolved-table-names.js';
 import {
   hasDeclaredTenantBinding,
   resolveTenantBinding,
@@ -54,13 +58,20 @@ export interface LegacyEncryptionProviders {
  */
 export interface YdbEncryptionRuntime {
   readonly scopeName: string;
+  /** Physical table prefix of the owning ORM scope (#315). */
+  readonly prefix?: string;
   readonly options?: YdbEncryptionOptions;
   readonly registry: YdbEncryptionProviderRegistry;
   readonly keyCache: YdbTekKeyCache;
+  /** Effective physical names of the internal encryption tables. */
   readonly jobTableName: string;
   readonly auditTableName: string;
   getEntityConfig(entity: typeof YdbBaseEntity): ResolvedEntityEncryptionConfig;
-  getTenantDescriptor(name: string): YdbTenantDescriptor;
+  getTenantDescriptor(
+    ref: string | YdbTenantDescriptorClass | object,
+  ): YdbTenantDescriptor;
+  /** Resolves table names of a logical descriptor for this runtime's prefix. */
+  resolveTenantDescriptor(descriptor: YdbTenantDescriptor): YdbTenantDescriptor;
   dispose(): Promise<void>;
 }
 
@@ -165,9 +176,19 @@ function normalizeEncryptionOptions(
 function buildLegacyEntityConfig(
   entity: typeof YdbBaseEntity,
   legacy: LegacyEncryptionProviders,
+  prefix?: string,
 ): ResolvedEntityEncryptionConfig {
-  const tenantBinding = hasDeclaredTenantBinding(entity)
+  const rawTenantBinding = hasDeclaredTenantBinding(entity)
     ? resolveTenantBinding(entity)
+    : undefined;
+  const tenantBinding = rawTenantBinding
+    ? {
+        ...rawTenantBinding,
+        descriptor: resolveTenantDescriptorTables(
+          rawTenantBinding.descriptor,
+          prefix,
+        ),
+      }
     : undefined;
   return {
     mode: 'legacy',
@@ -217,14 +238,19 @@ export function createEncryptionRuntime(
       keyCacheOptions?.maxEntries ?? DEFAULT_ENCRYPTION_KEY_CACHE_MAX_ENTRIES,
   });
 
+  const prefix = scope.prefix;
+  const tableNames = resolveEncryptionTableNames(normalized, prefix);
+  const resolveDescriptor = (
+    descriptor: YdbTenantDescriptor,
+  ): YdbTenantDescriptor => resolveTenantDescriptorTables(descriptor, prefix);
   const runtime: YdbEncryptionRuntime = {
     scopeName: scope.name,
+    ...(prefix !== undefined ? { prefix } : {}),
     ...(normalized !== undefined ? { options: normalized } : {}),
     registry,
     keyCache,
-    jobTableName: normalized?.jobs?.tableName ?? DEFAULT_ENCRYPTION_JOB_TABLE,
-    auditTableName:
-      normalized?.audit?.tableName ?? DEFAULT_ENCRYPTION_AUDIT_TABLE,
+    jobTableName: tableNames.jobTableName,
+    auditTableName: tableNames.auditTableName,
     getEntityConfig(
       entity: typeof YdbBaseEntity,
     ): ResolvedEntityEncryptionConfig {
@@ -232,19 +258,37 @@ export function createEncryptionRuntime(
       if (cached) return cached;
       const resolved =
         normalized !== undefined
-          ? resolveEffectiveEncryptionConfig(entity, normalized, registry)
-          : buildLegacyEntityConfig(entity, legacy);
+          ? resolveEffectiveEncryptionConfig(
+              entity,
+              normalized,
+              registry,
+              prefix,
+            )
+          : buildLegacyEntityConfig(entity, legacy, prefix);
       configCache.set(entity, resolved);
       return resolved;
     },
-    getTenantDescriptor(name: string): YdbTenantDescriptor {
+    resolveTenantDescriptor(
+      descriptor: YdbTenantDescriptor,
+    ): YdbTenantDescriptor {
+      return resolveDescriptor(descriptor);
+    },
+    getTenantDescriptor(
+      ref: string | YdbTenantDescriptorClass | object,
+    ): YdbTenantDescriptor {
+      if (typeof ref !== 'string') {
+        return resolveDescriptor(
+          resolveMetadataTenantDescriptor(ref as YdbTenantDescriptorClass),
+        );
+      }
+      const name = ref;
       const referenced = getReferencedTenantDescriptors([...scope.entities]);
       const known = referenced.find((descriptor) => descriptor.name === name);
-      if (known) return known;
+      if (known) return resolveDescriptor(known);
       const registered = [...getExtendedTenantRegistry().values()].filter(
         (descriptor) => descriptor.name === name,
       );
-      if (registered.length === 1) return registered[0];
+      if (registered.length === 1) return resolveDescriptor(registered[0]);
       if (registered.length > 1) {
         const keysTables = new Set(
           registered.map((descriptor) => descriptor.keysTable),
@@ -256,7 +300,7 @@ export function createEncryptionRuntime(
             { keyspace: name },
           );
         }
-        return registered[0];
+        return resolveDescriptor(registered[0]);
       }
       return modeInvalid(
         `tenant keyspace "${name}" is not referenced by the current configuration`,

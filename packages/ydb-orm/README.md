@@ -371,7 +371,7 @@ export class ReportService {
 | `getRepositoryToken(Entity, connectionName?)`        | DI-токен репозитория. Для `'default'` — исторический формат; для именованных — токен суффицируется `@<name>`.                                                  |
 | `@InjectRepository(Entity, connectionName?)`         | Декоратор для инъекции репозитория.                                                                                                                            |
 | `getTransactionManagerToken(name)`                   | DI-токен `YdbTransactionManager`. Для `'default'` — класс-токен; для именованных — символ.                                                                     |
-| `createOrmScope(name, { transactions })`             | Standalone: создаёт скоуп конфигурации. Передаётся в `configureEntities(..., { scope })`.                                                                      |
+| `createOrmScope(name, { transactions, prefix })`     | Standalone: создаёт скоуп конфигурации (включая необязательный префикс таблиц, #315). Передаётся в `configureEntities(..., { scope })`.                         |
 | `releaseOrmScope(scope)`                             | Освобождает все сущности скоупа (вызывается автоматически `app.close()` в NestJS).                                                                             |
 
 ### Изоляция настроек транзакций
@@ -389,6 +389,17 @@ export class ReportService {
 3. Инъекции репозиториев и менеджера транзакций для второй конфигурации используйте с именем: `@InjectRepository(Entity, 'имя')`, `getTransactionManagerToken('имя')`.
 
 Сущности не могут быть разделены между конфигурациями: если `UserEntity` нужна и в `'default'`, и в `'reporting'`, объявите отдельный класс-сущность для каждой конфигурации.
+
+### Префикс таблиц (`prefix`, #315)
+
+`YdbModuleOptions.prefix` (опции NestJS `forRoot`/`forRootAsync`, standalone-скоуп `createOrmScope(name, { prefix })`, CLI `ydb-orm.config.*`) задаёт буквальную конкатенацию имён таблиц `prefix + logicalName`:
+
+- допустимый `prefix`: только ASCII-буквы, цифры и подчёркивание (`[A-Za-z0-9_]+`); `undefined` отключает префикс, явный `''` или иное значение дают `TypeError` с `code: 'INVALID_TABLE_PREFIX'`. Исходное и итоговое имя должны быть корректными SQL-идентификаторами; итоговое имя — не длиннее 255 символов;
+- `@YdbEntity('countries', { ignoreGlobalPrefix: true })` оставляет логическое имя `countries`; флаг — собственная метадата и не наследуется. Таблицы `@JoinTable` для M:N всегда получают префикс независимо от флага на любой стороне;
+- учёт миграций (`ydb_migrations` и зарезервированное имя `ydb_migration_steps`), keys/jobs/audit envelope-шифрования и их физические имена используют тот же префикс; имена keyspace и tenant PK остаются логическими; привязанные к таблице контексты AAD/blind-index и payload job-ов используют физическое имя;
+- `schema:verify`, `metadata:dump` и `entity:diagram` показывают физические имена; сгенерированный SQL миграций содержит физические имена, ручной SQL выполняется дословно. Read-only команды не откатываются к непрефиксованному учёту;
+- коллизии физических имён в одной конфигурации (включая `ignoreGlobalPrefix`, join-таблицы, учёт миграций и служебные таблицы envelope) — ошибка конфигурации; две активные NestJS-конфигурации с одинаковым непустым `prefix` (разные `name`) печатают одно предупреждение на пару;
+- ключи и теги встроенного кеша включают пару `(scope.name, prefix)`; без префикса SQL, DDL, дампы и форматы кеша байт-в-байт совпадают с прежними версиями.
 
 ---
 
@@ -647,7 +658,7 @@ class Order extends YdbBaseEntity {
 - `@YdbEntity('table')` — имя таблицы; класс попадает в глобальный реестр сущностей (используется schema sync).
 - `@YdbColumn('Uuid' | 'Utf8' | 'Bytes' | 'Int32' | 'Int64' | 'Bool' | 'Double' | 'Float' | 'Date' | 'Datetime' | 'Timestamp' | 'Json' | 'JsonDocument')` — колонка. Дата-типы принимают `Date`, число (мс от эпохи) или ISO-строку; **точность `Timestamp` ограничена миллисекундами**: JS `Date` хранит только мс, поэтому субмиллисекундные значения (микро-/наносекунды) не сохраняются — при чтении младшие разряды YDB-микросекунд теряются.
 - `@YdbPrimaryColumn(type)` — колонка первичного ключа (поддерживается составной PK: несколько таких колонок). **PK обязателен**: без `@YdbPrimaryColumn` сущность нельзя инициализировать — `validateEntityMetadata` (при старте модуля), schema sync и runtime-операции бросают ошибку `must declare at least one primary key via @YdbPrimaryColumn или primary-связи ({ primary: true })`. «Дефолтного `uuid`-PK» не существует. Если среди PK-колонок объявлена колонка `uuid` типа `Uuid`, её значение генерируется автоматически при вставке (по умолчанию UUID v7, настраивается опцией `uuidVersion`).
-- `@YdbEntity('table', { primaryKeyOrder?: readonly string[] })` — явный физический порядок колонок PK. YDB хранит строки отсортированными по PK, и ведущая колонка определяет локальность данных и шардирование, поэтому `[tenant_id, id]` и `[id, tenant_id]` — физически разные таблицы. `primaryKeyOrder` перечисляет **физические (database) имена колонок**, а не имена свойств: если имя колонки в БД отличается от имени свойства, в порядке нужно указывать имя колонки. Если порядок задан, он должен перечислить **каждую** физическую PK-колонку ровно один раз: объявленные `@YdbPrimaryColumn` и relation-owned shadow-компоненты (`@ManyToOne(..., { primary: true })`, `@YdbTenant(..., { primary: true })`). Пропуск, лишнее или неизвестное имя дают `PRIMARY_KEY_ORDER_MISMATCH` при разрешении метаданных (`forFeature`/`configureEntities`, до первого запроса к БД); дубликат и неверная форма — `PRIMARY_KEY_ORDER_INVALID` сразу при декорировании. Без опции порядок прежний: объявленные PK, затем shadow-компоненты в порядке объявления связей. `primaryKeyOrder` не наследуется подклассом (как `tableName`); подкласс со своим `@YdbEntity` может переупорядочить унаследованные PK, перечислив все колонки, включая добавленные. Порядок задаётся до первой записи: YDB не умеет менять PK на месте — для существующей таблицы нужен rebuild, а для per-tenant encrypted данных ещё и перешифрование (`pk:v1`/AAD привязаны к порядку).
+- `@YdbEntity('table', { primaryKeyOrder?: readonly string[], ignoreGlobalPrefix?: boolean })` — явный физический порядок колонок PK и опциональное исключение из префикса таблиц (#315). YDB хранит строки отсортированными по PK, и ведущая колонка определяет локальность данных и шардирование, поэтому `[tenant_id, id]` и `[id, tenant_id]` — физически разные таблицы. `primaryKeyOrder` перечисляет **физические (database) имена колонок**, а не имена свойств: если имя колонки в БД отличается от имени свойства, в порядке нужно указывать имя колонки. Если порядок задан, он должен перечислить **каждую** физическую PK-колонку ровно один раз: объявленные `@YdbPrimaryColumn` и relation-owned shadow-компоненты (`@ManyToOne(..., { primary: true })`, `@YdbTenant(..., { primary: true })`). Пропуск, лишнее или неизвестное имя дают `PRIMARY_KEY_ORDER_MISMATCH` при разрешении метаданных (`forFeature`/`configureEntities`, до первого запроса к БД); дубликат и неверная форма — `PRIMARY_KEY_ORDER_INVALID` сразу при декорировании. Без опции порядок прежний: объявленные PK, затем shadow-компоненты в порядке объявления связей. `primaryKeyOrder` не наследуется подклассом (как `tableName`); подкласс со своим `@YdbEntity` может переупорядочить унаследованные PK, перечислив все колонки, включая добавленные. Порядок задаётся до первой записи: YDB не умеет менять PK на месте — для существующей таблицы нужен rebuild, а для per-tenant encrypted данных ещё и перешифрование (`pk:v1`/AAD привязаны к порядку).
 
 ```ts
 import {
@@ -685,7 +696,7 @@ describeEntityPrimaryKey(Order);
 
 Правила наследования декораторов между родительским и дочерним классами (#92):
 
-- **`@YdbEntity` не наследуется.** Сущностью является только класс, непосредственно декорированный `@YdbEntity`. Подкласс без собственного `@YdbEntity` — не сущность: он не наследует tableName родителя, не попадает в реестр и в expected-схемы schema sync/миграций, а Active Record-вызовы на нём падают с понятной ошибкой «is not decorated with @YdbEntity». Передавать такой класс в `forFeature`/`configureEntities`/список entities нельзя. Опции `@YdbEntity`, включая `primaryKeyOrder`, — тоже own metadata: подкласс со своим `@YdbEntity` не наследует порядок и должен задать его явно.
+- **`@YdbEntity` не наследуется.** Сущностью является только класс, непосредственно декорированный `@YdbEntity`. Подкласс без собственного `@YdbEntity` — не сущность: он не наследует tableName родителя, не попадает в реестр и в expected-схемы schema sync/миграций, а Active Record-вызовы на нём падают с понятной ошибкой «is not decorated with @YdbEntity». Передавать такой класс в `forFeature`/`configureEntities`/список entities нельзя. Опции `@YdbEntity`, включая `primaryKeyOrder` и `ignoreGlobalPrefix`, — тоже own metadata: подкласс со своим `@YdbEntity` не наследует их и должен задать явно.
 - **Колонки наследуются** (`@YdbColumn`, `@YdbPrimaryColumn`, `@YdbEncrypted`, `@YdbSecurityAAD`, `@YdbJson`, `@YdbEnum`, timestamp-декораторы, lifecycle-хуки): дочерний класс получает объединение метаданных предков, переопределение на наследнике не меняет родителя (copy-on-write). Повторы и переопределения: `@YdbEnum` — last-write-wins, AAD/PK — дедупликация по имени поля.
 - **`@YdbIndex` и `@YdbTtl` не наследуются** — они привязаны к физической таблице класса. Класс со своим `@YdbEntity` начинает без индексов и TTL и объявляет свои явно; это гарантирует, что индексы/TTL родителя (возможно, по чужим или переопределённым колонкам) никогда не попадут в DDL дочерней таблицы.
 - **`@EagerLoad` наследуется объединением**: связи родителя сохраняются, список ребёнка дополняет их без повторов (первое объявление выигрывает).
@@ -3364,7 +3375,7 @@ export default {
 };
 ```
 
-Без конфига CLI читает `YDB_ENDPOINT` (или `YDB_CONNECTION_STRING`), но для задания `auth` всё равно потребуется `ydb-orm.config.ts`.
+Без конфига CLI читает `YDB_ENDPOINT` (или `YDB_CONNECTION_STRING`), но для задания `auth` всё равно потребуется `ydb-orm.config.ts`. Необязательный `prefix` верхнего уровня (тот же контракт, что `YdbModuleOptions.prefix`, #315) проверяется при загрузке конфига, включая офлайн-команды (`metadata:dump`, `entity:diagram`).
 
 `migration:generate` строит diff по всем `entities` из конфига: нет таблицы → `CREATE TABLE` (+ `DROP TABLE` в `down`), нет колонок → `ADD COLUMN` (+ `DROP COLUMN` в `down`). Расхождения типа/PK и лишние колонки не меняются автоматически — попадают в миграцию как `WARNING`-комментарии.
 

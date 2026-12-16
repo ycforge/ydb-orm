@@ -1,4 +1,6 @@
 import type { YdbTransactionsSettings } from './interfaces.js';
+import { validateTablePrefix } from './table-names.js';
+import { resolveMigrationTableNames } from '../migrations/migration-table-names.js';
 
 /**
  * Scope of one independent ORM configuration (#199).
@@ -24,6 +26,11 @@ export interface YdbOrmScope {
    * preserves the previous standalone/test behavior.
    */
   transactions?: Required<YdbTransactionsSettings>;
+  /**
+   * Optional physical table-name prefix of this configuration (#315).
+   * Immutable after scope creation; undefined — unprefixed tables.
+   */
+  readonly prefix?: string;
   /** Entities bound to this configuration. */
   readonly entities: Set<YdbEntityClass>;
 }
@@ -60,18 +67,32 @@ function normalizeTransactions(
  */
 export function createOrmScope(
   name: string = DEFAULT_ORM_SCOPE_NAME,
-  options?: { transactions?: YdbTransactionsSettings },
+  options?: { transactions?: YdbTransactionsSettings; prefix?: string },
 ): YdbOrmScope {
   if (!name) {
     throw new Error('createOrmScope(): scope name must be a non-empty string.');
   }
-  return {
+  const prefix = validateTablePrefix(options?.prefix);
+  // Reserved system table names participate in prefix validation even when
+  // the scope has no entities yet (for example a prefix starting with a digit
+  // is impossible for `ydb_migrations`).
+  resolveMigrationTableNames(prefix);
+  const scope: YdbOrmScope = {
     name,
     transactions: options?.transactions
       ? normalizeTransactions(options.transactions)
       : undefined,
     entities: new Set(),
   };
+  if (prefix !== undefined) {
+    Object.defineProperty(scope, 'prefix', {
+      value: prefix,
+      enumerable: true,
+      writable: false,
+      configurable: false,
+    });
+  }
+  return scope;
 }
 
 let defaultScope: YdbOrmScope | undefined;

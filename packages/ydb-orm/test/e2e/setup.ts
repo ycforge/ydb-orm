@@ -80,7 +80,11 @@ function createCredentialsProvider(authType: string): CredentialsProvider {
  * Environment variables alone are not enough for the CLI: it requires an
  * explicit auth source, so an anonymous inline provider is used for local YDB.
  */
-export function writeCliConfig(dir: string, endpoint: string): void {
+export function writeCliConfig(
+  dir: string,
+  endpoint: string,
+  options: { prefix?: string } = {},
+): void {
   // The config is imported by Node directly, so bare specifiers must resolve
   // from the temporary directory. A node_modules symlink keeps the temp dir
   // isolated while allowing the config to construct a real provider class.
@@ -119,7 +123,11 @@ export default {
   endpoint: ${JSON.stringify(endpoint)},
   credentialsProvider: new AnonymousCredentialsProvider(),
   // Single-node local YDB: go straight to the endpoint.
-  driverOptions: { 'ydb.sdk.enable_discovery': false },
+  driverOptions: { 'ydb.sdk.enable_discovery': false },${
+    options.prefix !== undefined
+      ? `\n  prefix: ${JSON.stringify(options.prefix)},`
+      : ''
+  }
 };
 `,
     'utf-8',

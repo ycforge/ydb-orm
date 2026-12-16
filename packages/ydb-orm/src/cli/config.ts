@@ -4,6 +4,41 @@ import { pathToFileURL } from 'node:url';
 import { Driver } from '@ydbjs/core';
 import { YdbExecutor, YdbModuleOptions } from '../core/interfaces.js';
 import { createDriver, createExecutor } from '../core/driver.js';
+import { validateTablePrefix } from '../core/table-names.js';
+import { resolveMigrationTableNames } from '../migrations/migration-table-names.js';
+import { resolveEncryptionTableNames } from '../encryption/resolved-table-names.js';
+
+/**
+ * Validates the prefix and the directly configured/reserved table names of a
+ * CLI configuration (#315) before any connection is opened. Entity tables
+ * are validated later by the canonical schema builders.
+ */
+function validateCliTablePrefix(config: YdbCliConfig): void {
+  const prefix = validateTablePrefix(config.prefix);
+  if (prefix === undefined) return;
+  const migration = resolveMigrationTableNames(prefix);
+  const encryptionNames = config.encryption
+    ? resolveEncryptionTableNames(config.encryption, prefix)
+    : undefined;
+  if (!encryptionNames) return;
+  const owners = new Map<string, string>([
+    [migration.migrationsTable, 'the migration bookkeeping table'],
+    [migration.stepsTable, 'the migration step bookkeeping table'],
+  ]);
+  for (const [table, owner] of [
+    [encryptionNames.jobTableName, 'encryption jobs table'],
+    [encryptionNames.auditTableName, 'encryption audit table'],
+  ] as const) {
+    const prev = owners.get(table);
+    if (prev !== undefined) {
+      throw new Error(
+        `Duplicate table name "${table}": ${prev} and ${owner} both map to it ` +
+          `under table prefix "${prefix}".`,
+      );
+    }
+    owners.set(table, owner);
+  }
+}
 
 /** CLI config: connection options + migration paths. */
 export interface YdbCliConfig extends YdbModuleOptions {
@@ -148,6 +183,7 @@ export async function loadCliConfig(
     )) as Record<string, unknown>;
     const config = extractCliConfig(mod, file);
     assertCliAuth(config);
+    validateCliTablePrefix(config);
     return config;
   }
 

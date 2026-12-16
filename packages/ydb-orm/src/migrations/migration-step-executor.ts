@@ -31,6 +31,14 @@ export const STEP_RECOVERY_HINT =
   `migration:repair <name> --as-applied|--as-reverted (markMigrationApplied / ` +
   `removeMigrationRecord).`;
 
+/** Recovery hint with the effective (prefix-aware) step bookkeeping table. */
+export function stepRecoveryHint(
+  tableName: string = MIGRATION_STEPS_TABLE,
+): string {
+  if (tableName === MIGRATION_STEPS_TABLE) return STEP_RECOVERY_HINT;
+  return STEP_RECOVERY_HINT.replace(MIGRATION_STEPS_TABLE, tableName);
+}
+
 /** Result of executing one step action (DL or DML transaction). */
 export interface StepActionExecution {
   outcome: 'applied' | 'failed' | 'indeterminate';
@@ -43,13 +51,23 @@ export interface MigrationStepExecutorDeps {
   ensureStepsTable: () => Promise<void>;
   /** Marks the main bookkeeping row failed after a step/compensation failure. */
   markMainFailed: (rowId: number) => Promise<void>;
+  /** Effective physical name of the step bookkeeping table (#315). */
+  stepsTable?: string;
 }
 
 export class MigrationStepExecutor {
+  private readonly stepsTable: string;
+
   constructor(
     private readonly executor: YdbExecutor,
     private readonly deps: MigrationStepExecutorDeps,
-  ) {}
+  ) {
+    this.stepsTable = deps.stepsTable ?? MIGRATION_STEPS_TABLE;
+  }
+
+  private recoveryHint(): string {
+    return stepRecoveryHint(this.stepsTable);
+  }
 
   /**
    * Executes one step action with the §3.1 transition protocol:
@@ -74,6 +92,7 @@ export class MigrationStepExecutor {
       stepIndex,
       direction,
       'started',
+      this.stepsTable,
     );
 
     if (action.kind === 'ddl') {
@@ -95,6 +114,7 @@ export class MigrationStepExecutor {
             stepIndex,
             direction,
             'failed',
+            this.stepsTable,
           );
           return { outcome: 'failed', error };
         }
@@ -106,6 +126,7 @@ export class MigrationStepExecutor {
         stepIndex,
         direction,
         'applied',
+        this.stepsTable,
       );
       return { outcome: 'applied' };
     }
@@ -139,6 +160,7 @@ export class MigrationStepExecutor {
             stepIndex,
             direction,
             'applied',
+            this.stepsTable,
           );
         });
       return { outcome: 'applied' };
@@ -167,6 +189,7 @@ export class MigrationStepExecutor {
           stepIndex,
           direction,
           'failed',
+          this.stepsTable,
         );
         return { outcome: 'failed', error: reportedError };
       }
@@ -202,7 +225,7 @@ export class MigrationStepExecutor {
           `Migration "${name}" stopped at step ${stepIndex} ("${currentStep.name}"): ` +
             `step bookkeeping could not be written, so no further action or ` +
             `compensation was attempted. The main record remains in "started" ` +
-            `state. ${STEP_RECOVERY_HINT}`,
+            `state. ${this.recoveryHint()}`,
           { cause: error },
         );
       }
@@ -213,7 +236,7 @@ export class MigrationStepExecutor {
         throw new Error(
           `Migration "${name}" step ${stepIndex} ("${currentStep.name}") ` +
             `outcome is indeterminate — the step and main record remain in ` +
-            `"started" state; no compensation was attempted. ${STEP_RECOVERY_HINT}`,
+            `"started" state; no compensation was attempted. ${this.recoveryHint()}`,
           { cause: result.error },
         );
       }
@@ -241,13 +264,17 @@ export class MigrationStepExecutor {
 
     let records: MigrationStepRecord[];
     try {
-      records = await getMigrationStepRecords(this.executor, hash);
+      records = await getMigrationStepRecords(
+        this.executor,
+        hash,
+        this.stepsTable,
+      );
     } catch (error) {
       await this.deps.markMainFailed(rowId);
       throw new Error(
         `Migration "${name}" failed at step ${failedIndex} ("${failedStep.name}") ` +
           `and durable step rows could not be re-read — compensation was not ` +
-          `attempted; the main record is "failed". ${STEP_RECOVERY_HINT}`,
+          `attempted; the main record is "failed". ${this.recoveryHint()}`,
         { cause: error },
       );
     }
@@ -268,7 +295,7 @@ export class MigrationStepExecutor {
         throw new Error(
           `Migration "${name}" has a durable applied step row ${record.stepIndex} ` +
             `that is not declared by the migration — compensation stopped; the ` +
-            `main record is "failed". ${STEP_RECOVERY_HINT}`,
+            `main record is "failed". ${this.recoveryHint()}`,
           { cause: failedError },
         );
       }
@@ -287,7 +314,7 @@ export class MigrationStepExecutor {
           `Migration "${name}" failed at step ${failedIndex} and compensation of ` +
             `step ${record.stepIndex} ("${targetStep.name}") could not write ` +
             `bookkeeping — compensation stopped; the main record is "failed". ` +
-            `${STEP_RECOVERY_HINT}`,
+            `${this.recoveryHint()}`,
           { cause: error },
         );
       }
@@ -304,7 +331,7 @@ export class MigrationStepExecutor {
           `("${failedStep.name}") and compensation of step ${record.stepIndex} ` +
           `("${targetStep.name}") ${reason} — remaining earlier steps were NOT ` +
           `compensated; the main record is "failed" and requires explicit ` +
-          `repair. ${STEP_RECOVERY_HINT}`,
+          `repair. ${this.recoveryHint()}`,
         { cause: result.error ?? failedError },
       );
     }
@@ -314,7 +341,7 @@ export class MigrationStepExecutor {
       `Migration "${name}" failed at step ${failedIndex} ("${failedStep.name}") ` +
         `and was proven not applied; completed previous steps were compensated ` +
         `in reverse order. The bookkeeping record is in "failed" state. ` +
-        `${STEP_RECOVERY_HINT}`,
+        `${this.recoveryHint()}`,
       { cause: failedError },
     );
   }

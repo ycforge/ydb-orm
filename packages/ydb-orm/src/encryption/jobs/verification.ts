@@ -2,6 +2,7 @@ import type { YdbExecutor } from '../../core/interfaces.js';
 import type { YdbPrimitive } from '../../core/types.js';
 import type { YdbBaseEntity } from '../../entity/base-entity.js';
 import { getYdbEntityMetadata } from '../../metadata/entity-metadata.js';
+import { resolveEntityTableMetadata } from '../../core/table-names.js';
 import { getPhysicalDbSchema } from '../../persistence/physical-columns.js';
 import { isEntityEnvelopeEnrolled } from '../../persistence/physical-columns.js';
 import { getPhysicalPrimaryKeys } from '../../relations/relation-join-columns.js';
@@ -775,6 +776,7 @@ export class YdbEnvelopeVerifier {
  */
 export function describeEnvelopeVerificationTables(
   entities: readonly (typeof YdbBaseEntity)[],
+  prefix?: string,
 ): {
   tables: YdbEnvelopeVerificationTable[];
   coverageLimitations: string[];
@@ -782,13 +784,14 @@ export function describeEnvelopeVerificationTables(
   const tables: YdbEnvelopeVerificationTable[] = [];
   const coverageLimitations: string[] = [];
   for (const entity of entities) {
-    const meta = getYdbEntityMetadata(entity);
-    if (!meta) {
+    const logicalMeta = getYdbEntityMetadata(entity);
+    if (!logicalMeta) {
       coverageLimitations.push(
         `Class "${entity.name}" has no @YdbEntity metadata and is outside this proof.`,
       );
       continue;
     }
+    const meta = resolveEntityTableMetadata(logicalMeta, prefix);
     if (!isEntityEnvelopeEnrolled(meta)) {
       coverageLimitations.push(
         `Entity "${entity.name}" is not enrolled for envelope encryption and is outside this proof.`,

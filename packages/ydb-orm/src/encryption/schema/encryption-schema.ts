@@ -10,6 +10,11 @@ import { YdbEncryptionError } from '../errors.js';
 import { buildTekExpectedTableSchema } from '../keys/tek-schema.js';
 import { buildJobExpectedTableSchema } from '../keys/job-schema.js';
 import { buildAuditExpectedTableSchema } from '../keys/audit-schema.js';
+import {
+  resolveEffectiveTableName,
+  validateTablePrefix,
+} from '../../core/table-names.js';
+import { resolveTenantDescriptorTables } from '../resolved-table-names.js';
 
 /** Input of `buildEncryptionExpectedSchemas` (contract E.4). */
 export interface YdbEncryptionSchemaOptions {
@@ -54,8 +59,13 @@ export function buildEntityEnvelopeColumns(
  */
 export function buildEncryptionExpectedSchemas(
   options: YdbEncryptionSchemaOptions,
+  prefix?: string,
 ): ExpectedTableSchema[] {
-  const descriptors = dedupeTenantDescriptors(options.tenantDescriptors);
+  const validatedPrefix = validateTablePrefix(prefix);
+  const deduped = dedupeTenantDescriptors(options.tenantDescriptors);
+  const descriptors = deduped.map((descriptor) =>
+    resolveTenantDescriptorTables(descriptor, validatedPrefix),
+  );
   const keysTables = new Map<string, string>();
   for (const descriptor of descriptors) {
     const owner = keysTables.get(descriptor.keysTable);
@@ -71,10 +81,16 @@ export function buildEncryptionExpectedSchemas(
 
   const jobTableName = options.jobTableName;
   const auditTableName = options.auditTableName;
-  const resolvedJobTable =
-    jobTableName ?? buildJobExpectedTableSchema().tableName;
-  const resolvedAuditTable =
-    auditTableName ?? buildAuditExpectedTableSchema().tableName;
+  const resolvedJobTable = resolveEffectiveTableName(
+    jobTableName ?? buildJobExpectedTableSchema().tableName,
+    validatedPrefix,
+    false,
+  );
+  const resolvedAuditTable = resolveEffectiveTableName(
+    auditTableName ?? buildAuditExpectedTableSchema().tableName,
+    validatedPrefix,
+    false,
+  );
 
   if (resolvedJobTable === resolvedAuditTable) {
     invalid(

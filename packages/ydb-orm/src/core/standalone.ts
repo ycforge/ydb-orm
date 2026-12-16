@@ -38,6 +38,9 @@ import {
   type YdbEncryptionSchemaInspector,
 } from '../encryption/runtime/ydb-encryption-manager.js';
 import { validateEncryptionNamespaces } from '../encryption/config/bootstrap.js';
+import { buildExpectedSchemas } from '../schema/schema-sync.js';
+import { validateTablePrefix } from './table-names.js';
+import { getReferencedTenantDescriptors } from '../encryption/metadata/tenant-metadata.js';
 
 /**
  * Entity configuration for programmatic use without NestJS.
@@ -141,10 +144,30 @@ export function configureEntities(
     for (const entity of entities) {
       assertEntityClass(entity);
     }
+    validateTablePrefix(scope.prefix);
     validateEncryptionNamespaces(
       entities as unknown as (typeof YdbBaseEntity)[],
       options.encryption,
+      scope.prefix,
     );
+    if (scope.prefix !== undefined) {
+      const encryptionSchema = options.encryption
+        ? {
+            mode: options.encryption.mode,
+            tenantDescriptors: getReferencedTenantDescriptors(entities),
+            ...(options.encryption.jobs?.tableName !== undefined
+              ? { jobTableName: options.encryption.jobs.tableName }
+              : {}),
+            ...(options.encryption.audit?.tableName !== undefined
+              ? { auditTableName: options.encryption.audit.tableName }
+              : {}),
+          }
+        : undefined;
+      buildExpectedSchemas(entities, {
+        ...(encryptionSchema ? { encryption: encryptionSchema } : {}),
+        prefix: scope.prefix,
+      });
+    }
     for (const entity of entities) {
       const entityClass = entity as unknown as typeof YdbBaseEntity;
       const resolvedEncryptionConfig =

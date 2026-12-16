@@ -6,6 +6,7 @@ import {
   getYdbEntityMetadata,
   type YdbEntityMetadata,
 } from '../../metadata/entity-metadata.js';
+import { resolveEntityTableMetadata } from '../../core/table-names.js';
 import {
   getPhysicalDbSchema,
   isEntityEnvelopeEnrolled,
@@ -200,8 +201,9 @@ export function describeEnvelopeEntityTables(
 ): YdbEnvelopeEntityTable[] {
   const tables: YdbEnvelopeEntityTable[] = [];
   for (const entity of entities) {
-    const meta = getYdbEntityMetadata(entity);
-    if (!meta) continue;
+    const logicalMeta = getYdbEntityMetadata(entity);
+    if (!logicalMeta) continue;
+    const meta = resolveEntityTableMetadata(logicalMeta, runtime.prefix);
     const config = runtime.getEntityConfig(entity);
     const schema = getPhysicalDbSchema(meta);
     const keysetColumns: YdbKeysetColumn[] = [];

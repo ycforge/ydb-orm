@@ -46,6 +46,7 @@ import {
 } from './relation-identity.js';
 import { getYdbEnumMetadata } from '../decorators/enum.decorator.js';
 import { YdbRelationError } from '../core/relation-error.js';
+import { assertRelationTargetScopeCompatible } from './relation-scope.js';
 
 /** Canonical value key for relations (#174): Bytes and Date are compared by
  * value, not by reference (hydration creates independent Uint8Array/Date
@@ -60,6 +61,8 @@ function relationKey(value: unknown): string {
 export interface RelationsDeps {
   encryptionProvider?: YdbEncryptionProvider;
   blindIndexProvider?: YdbBlindIndexProvider;
+  /** Prefix of the executor's ORM configuration (#315). */
+  prefix?: string;
   /**
    * @internal Shared hydration context of one read operation.
    * Passed to the persistence of related entities during batch fetch so that
@@ -96,10 +99,16 @@ export class YdbEntityRelations<T extends YdbBaseEntity> {
     );
   }
 
+  private getPrefix(): string | undefined {
+    if (this.options.prefix !== undefined) return this.options.prefix;
+    return getEntityRuntime(this.entityClass).scope?.prefix;
+  }
+
   private createTargetPersistence(
     Target: typeof YdbBaseEntity,
     trx?: YdbExecutor,
   ): YdbEntityPersistence<YdbBaseEntity> {
+    assertRelationTargetScopeCompatible(this.entityClass, Target);
     return new YdbEntityPersistence(
       Target,
       resolveOperationExecutor(
@@ -109,7 +118,7 @@ export class YdbEntityRelations<T extends YdbBaseEntity> {
         getEntityRuntime(this.entityClass).transactions,
         resolveExecutorLogger(this.executor),
       ),
-      this.options,
+      { ...this.options, prefix: this.getPrefix() },
     );
   }
 
@@ -570,7 +579,11 @@ export class YdbEntityRelations<T extends YdbBaseEntity> {
     }
 
     if (rel.type === 'many-to-many') {
-      const joinTable = resolveManyToManyJoinTable(constructor, rel);
+      const joinTable = resolveManyToManyJoinTable(
+        constructor,
+        rel,
+        this.getPrefix(),
+      );
       if (!joinTable) {
         if (strict) {
           throw new Error(

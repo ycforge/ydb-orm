@@ -51,6 +51,12 @@ import {
   type YdbEncryptionSchemaOptions,
 } from '../encryption/schema/encryption-schema.js';
 import { YdbEncryptionError } from '../encryption/errors.js';
+import {
+  resolveEffectiveTableName,
+  resolveEntityTableMetadata,
+  validateTablePrefix,
+} from '../core/table-names.js';
+import { resolveMigrationTableNames } from '../migrations/migration-table-names.js';
 
 /** Expected secondary index of the table. */
 export interface ExpectedIndex {
@@ -286,7 +292,7 @@ const TTL_UNIT_BY_PROTO: Record<
  */
 export function buildExpectedTableSchema(
   meta: YdbEntityMetadata,
-  options?: { enrolled?: boolean },
+  options?: { enrolled?: boolean; prefix?: string },
 ): ExpectedTableSchema {
   const columns: Record<string, YdbPrimitive> = { ...meta.schema };
   for (const ef of meta.encryptedFields) {
@@ -322,6 +328,9 @@ export function buildExpectedTableSchema(
     }
   }
 
+  // Automatic index names are derived from the LOGICAL table name (#315):
+  // the index belongs to its table (ALTER TABLE ... DROP INDEX) and keeping
+  // the logical basis preserves unprefixed names and existing schemas.
   const indexes: ExpectedIndex[] = getYdbIndexesMetadata(meta.target).map(
     (idx) => ({
       name: idx.name ?? resolveIndexName(meta.tableName, idx.columns),
@@ -345,7 +354,11 @@ export function buildExpectedTableSchema(
   }
 
   const schema: ExpectedTableSchema = {
-    tableName: meta.tableName,
+    tableName: resolveEffectiveTableName(
+      meta.tableName,
+      options?.prefix,
+      meta.ignoreGlobalPrefix,
+    ),
     columns,
     primaryKey,
     indexes,
@@ -375,9 +388,16 @@ export function buildExpectedTableSchema(
  */
 export function buildExpectedJoinTableSchema(
   joinTable: ManyToManyJoinTable,
+  options?: { prefix?: string },
 ): ExpectedTableSchema {
   return {
-    tableName: joinTable.tableName,
+    // M:N join tables are always prefixed, regardless of either side's
+    // ignoreGlobalPrefix flag (#315).
+    tableName: resolveEffectiveTableName(
+      joinTable.tableName,
+      options?.prefix,
+      false,
+    ),
     columns: {
       [joinTable.joinColumn]: joinTable.joinColumnType,
       [joinTable.inverseJoinColumn]: joinTable.inverseJoinColumnType,
@@ -403,11 +423,40 @@ export function buildExpectedJoinTableSchema(
  */
 export function buildExpectedSchemas(
   entities: (new (...args: any[]) => any)[],
-  options?: { encryption?: YdbEncryptionSchemaOptions },
+  options?: { encryption?: YdbEncryptionSchemaOptions; prefix?: string },
 ): ExpectedTableSchema[] {
+  const prefix = validateTablePrefix(options?.prefix);
   const schemas: ExpectedTableSchema[] = [];
   const seenEntities = new Set<new (...args: any[]) => any>();
   const tableOwners = new Map<string, new (...args: any[]) => any>();
+  // Prefixed configurations additionally check collisions by PHYSICAL names
+  // across all table categories (#315). Unprefixed configurations keep their
+  // existing checks byte-for-byte.
+  const physicalOwners = new Map<string, string>();
+  const reservePhysical = (table: string, owner: string): void => {
+    if (prefix === undefined) return;
+    const prev = physicalOwners.get(table);
+    if (prev !== undefined) {
+      throw new Error(
+        `Duplicate table name "${table}": ${prev} and ${owner} both map to it ` +
+          `under table prefix "${prefix}" — choose distinct logical table names ` +
+          `or adjust ignoreGlobalPrefix.`,
+      );
+    }
+    physicalOwners.set(table, owner);
+  };
+  if (prefix !== undefined) {
+    // Reserved migration names always participate (even with no entities).
+    const migrationNames = resolveMigrationTableNames(prefix);
+    reservePhysical(
+      migrationNames.migrationsTable,
+      'the migration bookkeeping table',
+    );
+    reservePhysical(
+      migrationNames.stepsTable,
+      'the migration step bookkeeping table',
+    );
+  }
 
   for (const entity of entities) {
     if (seenEntities.has(entity)) continue;
@@ -427,18 +476,34 @@ export function buildExpectedSchemas(
     }
     tableOwners.set(meta.tableName, entity);
 
+    const resolvedMeta = resolveEntityTableMetadata(meta, prefix);
+    reservePhysical(resolvedMeta.tableName, `entity ${entity.name}`);
+
     const enrolled = options?.encryption
       ? isEntityEnrolledForSchema(entity, options.encryption.mode)
       : isEntityEnvelopeEnrolled(meta);
-    schemas.push(buildExpectedTableSchema(meta, { enrolled }));
+    schemas.push(
+      buildExpectedTableSchema(meta, {
+        enrolled,
+        ...(prefix !== undefined ? { prefix } : {}),
+      }),
+    );
   }
 
   for (const joinTable of getManyToManyJoinTables([...seenEntities])) {
-    schemas.push(buildExpectedJoinTableSchema(joinTable));
+    const joinSchema = buildExpectedJoinTableSchema(
+      joinTable,
+      prefix !== undefined ? { prefix } : undefined,
+    );
+    reservePhysical(
+      joinSchema.tableName,
+      `many-to-many join table of ${joinTable.ownerEntity.name}.${joinTable.ownerProperty}`,
+    );
+    schemas.push(joinSchema);
   }
 
   if (options?.encryption) {
-    const internal = buildEncryptionExpectedSchemas(options.encryption);
+    const internal = buildEncryptionExpectedSchemas(options.encryption, prefix);
     const existing = new Map(
       schemas.map((schema) => [schema.tableName, schema]),
     );
@@ -451,6 +516,9 @@ export function buildExpectedSchemas(
             `entity/join table of the same name`,
           { table: schema.tableName },
         );
+      }
+      if (prefix !== undefined) {
+        reservePhysical(schema.tableName, `internal encryption table`);
       }
       existing.set(schema.tableName, schema);
       schemas.push(schema);
@@ -1035,11 +1103,18 @@ export function diffSchemas(
  */
 export class YdbSchemaSyncer {
   private readonly logger = new YdbDevLogger(YdbSchemaSyncer.name);
+  private readonly prefix?: string;
 
   constructor(
     private readonly driver: Driver,
     private readonly executor: YdbExecutor,
-  ) {}
+    options?: { prefix?: string },
+  ) {
+    this.prefix = validateTablePrefix(options?.prefix);
+    if (this.prefix !== undefined) {
+      resolveMigrationTableNames(this.prefix);
+    }
+  }
 
   /**
    * Checks the DB schema against the entity metadata without changing anything.
@@ -1047,11 +1122,14 @@ export class YdbSchemaSyncer {
    */
   async verify(
     entities: (new (...args: any[]) => any)[],
-    options?: { encryption?: YdbEncryptionSchemaOptions },
+    options?: { encryption?: YdbEncryptionSchemaOptions; prefix?: string },
   ): Promise<YdbSchemaIssue[]> {
     const issues: YdbSchemaIssue[] = [];
 
-    for (const expected of buildExpectedSchemas(entities, options)) {
+    for (const expected of buildExpectedSchemas(entities, {
+      ...options,
+      ...(this.prefix !== undefined ? { prefix: this.prefix } : {}),
+    })) {
       const existing = await this.describeTable(expected.tableName);
       if (!existing) {
         issues.push({
@@ -1082,9 +1160,12 @@ export class YdbSchemaSyncer {
    */
   async sync(
     entities: (new (...args: any[]) => any)[],
-    options?: { encryption?: YdbEncryptionSchemaOptions },
+    options?: { encryption?: YdbEncryptionSchemaOptions; prefix?: string },
   ): Promise<void> {
-    const schemas = buildExpectedSchemas(entities, options);
+    const schemas = buildExpectedSchemas(entities, {
+      ...options,
+      ...(this.prefix !== undefined ? { prefix: this.prefix } : {}),
+    });
     const descriptions = new Map<string, YdbTableDescription | null>();
     // Bound cold-start concurrency; wait for every RPC before propagating errors.
     for (let start = 0; start < schemas.length; start += 4) {

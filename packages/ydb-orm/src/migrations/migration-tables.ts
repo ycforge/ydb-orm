@@ -1,5 +1,8 @@
-/** Bookkeeping table recording applied migrations. */
-export const MIGRATIONS_TABLE = 'ydb_migrations';
-
-/** Bookkeeping table recording per-step direction and outcome (#313). */
-export const MIGRATION_STEPS_TABLE = 'ydb_migration_steps';
+/**
+ * Logical bookkeeping table names, re-exported from migration-table-names so
+ * the #313 constants and the #315 prefix resolver share one source.
+ */
+export {
+  MIGRATIONS_TABLE,
+  MIGRATION_STEPS_TABLE,
+} from './migration-table-names.js';

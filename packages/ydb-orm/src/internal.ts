@@ -29,6 +29,7 @@ export type {
   YdbEncryptionRuntime,
 } from './encryption/runtime/encryption-runtime.js';
 export { detachEncryptionManager } from './encryption/runtime/ydb-encryption-manager.js';
+export { validateEncryptionNamespaces } from './encryption/config/bootstrap.js';
 export {
   YdbTenantMoveRows,
   decodeTenantMoveStoredValue,

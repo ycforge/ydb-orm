@@ -69,6 +69,12 @@ import {
   ENVELOPE_SCHEME_COLUMN,
 } from '../encryption/envelope/columns.js';
 import { isEntityEnvelopeEnrolled } from '../persistence/physical-columns.js';
+import {
+  resolveEffectiveTableName,
+  resolveEntityTableMetadata,
+  validateTablePrefix,
+} from '../core/table-names.js';
+import { resolveTenantDescriptorTables } from '../encryption/resolved-table-names.js';
 
 /** Dump format identifier (top-level `format` field). */
 export const METADATA_DUMP_FORMAT = 'ydb-orm/metadata-dump';
@@ -280,13 +286,14 @@ type EntityCtor = new (...args: any[]) => any;
  */
 export function buildMetadataDump(
   entities: EntityCtor[],
-  options?: { encryption?: YdbEncryptionSchemaOptions },
+  options?: { encryption?: YdbEncryptionSchemaOptions; prefix?: string },
 ): MetadataDump {
   // requireEntityMeta fails immediately for a class without its own @YdbEntity —
   // otherwise other canonical functions would silently pass such a class.
   for (const entity of entities) {
     requireEntityMeta(entity);
   }
+  const prefix = validateTablePrefix(options?.prefix);
 
   // Duplicate class in list is deduplicated (like in buildExpectedSchemas).
   const seen = new Set<EntityCtor>();
@@ -304,23 +311,24 @@ export function buildMetadataDump(
   // source of physical columns (including synthetic `{field}_bi` and
   // envelope columns), indexes with resolved names, and TTL.
   const expectedByTable = new Map(
-    buildExpectedSchemas(uniqueEntities, options).map((schema) => [
-      schema.tableName,
-      schema,
-    ]),
+    buildExpectedSchemas(uniqueEntities, {
+      ...options,
+      ...(prefix !== undefined ? { prefix } : {}),
+    }).map((schema) => [schema.tableName, schema]),
   );
 
   // Many-to-many join tables: canonical resolution with deduplication and
   // detection of conflicting declarations (#139) — conflicts fail the dump.
   const joinTableDefs = getManyToManyJoinTables(uniqueEntities);
 
-  const tenantDescriptors =
+  const tenantDescriptors = (
     options?.encryption?.tenantDescriptors ??
-    getReferencedTenantDescriptors(uniqueEntities);
+    getReferencedTenantDescriptors(uniqueEntities)
+  ).map((descriptor) => resolveTenantDescriptorTables(descriptor, prefix));
 
   const dumpedEntities = uniqueEntities
     .map((entity) =>
-      dumpEntity(entity, expectedByTable, joinTableDefs, options),
+      dumpEntity(entity, expectedByTable, joinTableDefs, options, prefix),
     )
     .sort((a, b) => compareStrings(a.table, b.table));
 
@@ -330,7 +338,7 @@ export function buildMetadataDump(
     tenantDescriptors: tenantDescriptors.map(dumpTenantDescriptor),
     entities: dumpedEntities,
     joinTables: joinTableDefs
-      .map(dumpJoinTable)
+      .map((def) => dumpJoinTable(def, prefix))
       .sort((a, b) => compareStrings(a.table, b.table)),
   };
 }
@@ -359,9 +367,11 @@ function dumpEntity(
   Entity: EntityCtor,
   expectedByTable: Map<string, ReturnType<typeof buildExpectedTableSchema>>,
   joinTableDefs: ManyToManyJoinTable[],
-  options?: { encryption?: YdbEncryptionSchemaOptions },
+  options?: { encryption?: YdbEncryptionSchemaOptions; prefix?: string },
+  prefix?: string,
 ): DumpedEntity {
-  const meta = getYdbEntityMetadata(Entity)!;
+  const logicalMeta = getYdbEntityMetadata(Entity)!;
+  const meta = resolveEntityTableMetadata(logicalMeta, prefix);
   // Expected schema built canonically above (buildExpectedSchemas):
   // physical columns (including synthetic `{field}_bi` and envelope columns),
   // indexes with resolved names, and TTL.
@@ -415,7 +425,7 @@ function dumpEntity(
     .sort((a, b) => compareStrings(a.name, b.name));
 
   const relations = getYdbRelationsMetadata(Entity)
-    .map((rel) => dumpRelation(Entity, rel, joinTableDefs))
+    .map((rel) => dumpRelation(Entity, rel, joinTableDefs, prefix))
     .sort((a, b) => compareStrings(a.property, b.property));
 
   return {
@@ -553,15 +563,17 @@ function dumpRelation(
   Entity: EntityCtor,
   relation: RelationMetadata,
   joinTableDefs: ManyToManyJoinTable[],
+  prefix?: string,
 ): DumpedRelation {
   const TargetCtor = relation.target();
-  const targetMeta = getYdbEntityMetadata(TargetCtor);
-  if (!targetMeta) {
+  const rawTargetMeta = getYdbEntityMetadata(TargetCtor);
+  if (!rawTargetMeta) {
     throw new Error(
       `relation "${relation.propertyKey}" targets ${TargetCtor.name}, ` +
         `which is not decorated with @YdbEntity`,
     );
   }
+  const targetMeta = resolveEntityTableMetadata(rawTargetMeta, prefix);
 
   const dumped: DumpedRelation = {
     property: relation.propertyKey,
@@ -581,7 +593,12 @@ function dumpRelation(
       dumped.joinColumns = join.columns.map(toDumpedJoinColumn);
     }
   } else {
-    dumped.joinTable = resolveJoinTableRef(Entity, relation, joinTableDefs);
+    dumped.joinTable = resolveJoinTableRef(
+      Entity,
+      relation,
+      joinTableDefs,
+      prefix,
+    );
   }
 
   return dumped;
@@ -598,21 +615,32 @@ function toDumpedJoinColumn(column: YdbRelationJoinColumn): DumpedJoinColumn {
   };
 }
 
-function dumpJoinTable(def: ManyToManyJoinTable): DumpedJoinTable {
+function effectiveEntityTable(
+  Entity: EntityCtor,
+  prefix: string | undefined,
+): string {
+  const meta = getYdbEntityMetadata(Entity);
+  return meta ? resolveEntityTableMetadata(meta, prefix).tableName : '';
+}
+
+function dumpJoinTable(
+  def: ManyToManyJoinTable,
+  prefix?: string,
+): DumpedJoinTable {
   return {
-    table: def.tableName,
+    table: resolveEffectiveTableName(def.tableName, prefix, false),
     joinColumn: def.joinColumn,
     joinColumnType: def.joinColumnType,
     inverseJoinColumn: def.inverseJoinColumn,
     inverseJoinColumnType: def.inverseJoinColumnType,
     owner: {
       entity: def.ownerEntity.name,
-      table: def.ownerTableName,
+      table: effectiveEntityTable(def.ownerEntity, prefix),
       property: def.ownerProperty,
     },
     inverse: {
       entity: def.inverseEntity.name,
-      table: def.inverseTableName,
+      table: effectiveEntityTable(def.inverseEntity, prefix),
     },
   };
 }
@@ -621,6 +649,7 @@ function resolveJoinTableRef(
   Entity: EntityCtor,
   relation: RelationMetadata,
   joinTableDefs: ManyToManyJoinTable[],
+  prefix?: string,
 ): DumpedJoinTableRef | null {
   const ownJoin = getYdbJoinTableMetadata(Entity).find(
     (jt) => jt.propertyKey === relation.propertyKey,
@@ -637,7 +666,10 @@ function resolveJoinTableRef(
           `on ${Entity.name} despite a @JoinTable declaration.`,
       );
     }
-    return { table: definition.tableName, side: 'owner' };
+    return {
+      table: resolveEffectiveTableName(definition.tableName, prefix, false),
+      side: 'owner',
+    };
   }
 
   // Inverse side: join table is searched among definitions whose owners
@@ -657,7 +689,11 @@ function resolveJoinTableRef(
 
   return candidates.length === 1
     ? {
-        table: candidates[0].tableName,
+        table: resolveEffectiveTableName(
+          candidates[0].tableName,
+          prefix,
+          false,
+        ),
         side: 'inverse',
         owner: {
           entity: candidates[0].ownerEntity.name,

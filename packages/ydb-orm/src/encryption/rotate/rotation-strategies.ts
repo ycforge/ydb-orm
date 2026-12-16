@@ -4,7 +4,6 @@ import { mapToYdb } from '../../core/mapper.js';
 import { quoteIdentifier } from '../../core/sql-utils.js';
 import {
   getReferencedTenantDescriptors,
-  getTenantDescriptor,
   type YdbTenantDescriptor,
 } from '../metadata/tenant-metadata.js';
 import { YdbEncryptionError } from '../errors.js';
@@ -293,12 +292,13 @@ class RotationEnvironment {
     const known = getReferencedTenantDescriptors(this.context.entities).find(
       (descriptor) => descriptor.name === name,
     );
-    return known ?? this.context.runtime.getTenantDescriptor(name);
+    if (known) return this.context.runtime.resolveTenantDescriptor(known);
+    return this.context.runtime.getTenantDescriptor(name);
   }
 
   descriptorRef(ref: YdbTenantKeyspaceRef): YdbTenantDescriptor {
     if (typeof ref === 'string') return this.descriptor(ref);
-    return getTenantDescriptor(ref);
+    return this.context.runtime.getTenantDescriptor(ref);
   }
 
   resolveTenant(

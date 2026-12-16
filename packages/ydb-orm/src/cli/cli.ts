@@ -34,10 +34,15 @@ import { runEncryptionCommand } from './encryption-commands.js';
 import { consoleEncryptionIo } from './encryption-output.js';
 import { cliFailure } from './failure.js';
 import { configureEntities } from '../core/standalone.js';
-import { getDefaultOrmScope } from '../core/orm-scope.js';
+import {
+  createOrmScope,
+  getDefaultOrmScope,
+  type YdbOrmScope,
+} from '../core/orm-scope.js';
 import { getEncryptionManager } from '../encryption/runtime/ydb-encryption-manager.js';
 import { getAttachedEncryptionRuntime } from '../encryption/runtime/encryption-runtime.js';
-import { DEFAULT_ENCRYPTION_JOB_TABLE } from '../encryption/config/ydb-encryption-options.js';
+import { resolveEncryptionTableNames } from '../encryption/resolved-table-names.js';
+import { validateEncryptionNamespaces } from '../encryption/config/bootstrap.js';
 
 /** Encryption schema options from a CLI config, when `encryption` is present. */
 function encryptionSchemaOptions(
@@ -54,6 +59,31 @@ function encryptionSchemaOptions(
       ? { auditTableName: config.encryption.audit.tableName }
       : {}),
   };
+}
+
+function tableOptions(config: YdbCliConfig): { prefix?: string } | undefined {
+  return config.prefix !== undefined ? { prefix: config.prefix } : undefined;
+}
+
+/**
+ * Validates the prefixed table namespace of configured entities before any
+ * connection is opened (#315).
+ */
+function validatePrefixedConfigTables(config: YdbCliConfig): void {
+  if (config.prefix === undefined || !config.entities?.length) return;
+  for (const entity of config.entities) {
+    requireEntityMeta(entity);
+  }
+  validateEncryptionNamespaces(
+    config.entities as unknown as (typeof YdbBaseEntity)[],
+    config.encryption,
+    config.prefix,
+  );
+  const encryption = encryptionSchemaOptions(config);
+  buildExpectedSchemas(config.entities, {
+    ...(encryption ? { encryption } : {}),
+    prefix: config.prefix,
+  });
 }
 
 const HELP = `ydb-orm — CLI для миграций и генерации кода
@@ -81,7 +111,8 @@ const HELP = `ydb-orm — CLI для миграций и генерации ко
 
 Опции:
   --config <path>   Путь к конфигу (ищется в CWD и выше:
-                    ydb-orm.config.ts|mts|mjs|js, иначе env: YDB_ENDPOINT)
+                    ydb-orm.config.ts|mts|mjs|js, иначе env: YDB_ENDPOINT);
+                    необязательный prefix в конфиге префиксирует таблицы (#315)
   --dir <path>      Директория миграций (по умолчанию ./migrations)
                     или сущностей для entity:create (по умолчанию ./src)
   --output <file>   Файл вывода для entity:diagram (существующий файл —
@@ -188,6 +219,7 @@ async function runCommand(args: CliArgs): Promise<void> {
   }
 
   const config = await loadCliConfig(args.config);
+  validatePrefixedConfigTables(config);
   const migrationsDir = args.dir ?? config.migrationsDir ?? './migrations';
 
   if (command === 'migration:generate') {
@@ -203,12 +235,13 @@ async function runCommand(args: CliArgs): Promise<void> {
       for (const entity of config.entities) {
         requireEntityMeta(entity);
       }
-      const syncer = new YdbSchemaSyncer(driver, executor);
+      const prefixOptions = tableOptions(config);
+      const syncer = new YdbSchemaSyncer(driver, executor, prefixOptions);
       const encryption = encryptionSchemaOptions(config);
-      const expected = buildExpectedSchemas(
-        config.entities,
-        encryption ? { encryption } : undefined,
-      );
+      const expected = buildExpectedSchemas(config.entities, {
+        ...(encryption ? { encryption } : {}),
+        ...(prefixOptions ?? {}),
+      });
       const existing = await Promise.all(
         expected.map((schema) => syncer.describeTable(schema.tableName)),
       );
@@ -252,7 +285,11 @@ async function runCommand(args: CliArgs): Promise<void> {
       for (const entity of config.entities) {
         requireEntityMeta(entity);
       }
-      const syncer = new YdbSchemaSyncer(driver, executor);
+      const syncer = new YdbSchemaSyncer(
+        driver,
+        executor,
+        tableOptions(config),
+      );
       const encryption = encryptionSchemaOptions(config);
       const issues = await syncer.verify(
         config.entities,
@@ -285,10 +322,10 @@ async function runCommand(args: CliArgs): Promise<void> {
       );
     }
     const encryption = encryptionSchemaOptions(config);
-    const dump = buildMetadataDump(
-      config.entities,
-      encryption ? { encryption } : undefined,
-    );
+    const dump = buildMetadataDump(config.entities, {
+      ...(encryption ? { encryption } : {}),
+      ...(tableOptions(config) ?? {}),
+    });
     // The command is JSON-only by nature: the single output mode is the whole
     // dump to stdout, deterministic (stable order and structure).
     console.log(JSON.stringify(dump, null, 2));
@@ -306,10 +343,10 @@ async function runCommand(args: CliArgs): Promise<void> {
       );
     }
     const encryption = encryptionSchemaOptions(config);
-    const diagram = buildEntityDiagram(
-      config.entities,
-      encryption ? { encryption } : undefined,
-    );
+    const diagram = buildEntityDiagram(config.entities, {
+      ...(encryption ? { encryption } : {}),
+      ...(tableOptions(config) ?? {}),
+    });
     if (args.output !== undefined) {
       writeDiagramFile(args.output, diagram);
       console.log(`Diagram written: ${args.output}`);
@@ -339,7 +376,12 @@ async function runCommand(args: CliArgs): Promise<void> {
     const targetName = args.positional as string;
     const { driver, executor, close } = await connectCli(config);
     try {
-      const runner = new YdbMigrationRunner(executor, driver);
+      const runner = new YdbMigrationRunner(
+        executor,
+        driver,
+        undefined,
+        tableOptions(config),
+      );
       // Resolve the record first; the migrations directory is loaded only
       // when the record actually has durable step rows and therefore needs
       // its declared steps (#313). A step file renamed after apply (#101) is
@@ -365,7 +407,12 @@ async function runCommand(args: CliArgs): Promise<void> {
   if (command === 'migration:run' || command === 'migration:revert') {
     const { driver, executor, close } = await connectCli(config);
     try {
-      const runner = new YdbMigrationRunner(executor, driver);
+      const runner = new YdbMigrationRunner(
+        executor,
+        driver,
+        undefined,
+        tableOptions(config),
+      );
       const migrations = await loadMigrationsFromDir(migrationsDir);
 
       if (command === 'migration:run') {
@@ -399,6 +446,13 @@ async function runCommand(args: CliArgs): Promise<void> {
       migrationsDir,
       entities: config.entities,
       json: args.json === true,
+      ...(config.prefix !== undefined ? { prefix: config.prefix } : {}),
+      ...(config.prefix !== undefined
+        ? (() => {
+            const encryption = encryptionSchemaOptions(config);
+            return encryption ? { encryption } : {};
+          })()
+        : {}),
       io: { stdout: console.log, stderr: console.error },
       connect: () => connectCli(config),
     });
@@ -425,6 +479,7 @@ function requireName(command: string, name?: string): void {
  */
 async function runEncryptionCli(args: CliArgs, command: string): Promise<void> {
   const config = await loadCliConfig(args.config);
+  validatePrefixedConfigTables(config);
   const encryption = config.encryption;
   if (encryption === undefined || encryption.mode === undefined) {
     throw new Error(
@@ -443,22 +498,31 @@ async function runEncryptionCli(args: CliArgs, command: string): Promise<void> {
     []) as unknown as (typeof YdbBaseEntity)[];
   const { driver, executor, close } = await connectCli(config);
   try {
-    const syncer = new YdbSchemaSyncer(driver, executor);
+    const prefixOptions = tableOptions(config);
+    const scope: YdbOrmScope =
+      config.prefix !== undefined
+        ? createOrmScope('cli', { prefix: config.prefix })
+        : getDefaultOrmScope();
+    const syncer = new YdbSchemaSyncer(driver, executor, prefixOptions);
     configureEntities(entities, {
       executor,
       encryption,
       encryptionSchemaInspector: syncer,
+      scope,
     });
-    const manager = getEncryptionManager();
-    const runtime = getAttachedEncryptionRuntime(getDefaultOrmScope());
+    const manager = getEncryptionManager(scope);
+    const runtime = getAttachedEncryptionRuntime(scope);
+    const { jobTableName } = resolveEncryptionTableNames(
+      config.encryption,
+      config.prefix,
+    );
     process.exitCode = await runEncryptionCommand(args, {
       manager,
       io: consoleEncryptionIo,
       runtime,
       executor,
       entities,
-      jobTableName:
-        config.encryption?.jobs?.tableName ?? DEFAULT_ENCRYPTION_JOB_TABLE,
+      jobTableName,
     });
   } finally {
     close();

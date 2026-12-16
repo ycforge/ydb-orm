@@ -80,12 +80,14 @@ export interface RotationHarness extends ManagerHarness {
 export function createRotationHarness(options: {
   db: ScriptedMockExecutor;
   entities?: readonly (typeof YdbBaseEntity)[];
+  prefix?: string;
   additionalMasters?: readonly import('../../src/index.js').YdbMasterKeyProvider[];
   managerOptions?: import('../../src/index.js').YdbEncryptionManagerOptions;
 }): RotationHarness {
   const harness = createManagerHarness({
     db: options.db,
     entities: options.entities ?? [ManagerDocument, ManagerLocalOrg],
+    ...(options.prefix !== undefined ? { prefix: options.prefix } : {}),
     ...(options.additionalMasters !== undefined
       ? { additionalMasters: options.additionalMasters }
       : {}),

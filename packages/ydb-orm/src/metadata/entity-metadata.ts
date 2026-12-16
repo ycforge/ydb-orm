@@ -43,6 +43,11 @@ export interface YdbEntityMetadata<T = any> {
    * Own metadata only (never inherited, like `tableName`), frozen on read.
    */
   primaryKeyOrder?: readonly string[];
+  /**
+   * Copy of `@YdbEntity({ ignoreGlobalPrefix })`; own metadata only, never
+   * inherited. True leaves this table unprefixed by a configured prefix (#315).
+   */
+  ignoreGlobalPrefix?: boolean;
   encryptedFields: EncryptedFieldMeta[];
   aadFields: string[];
   /** Columns with automatic JSON serialization (stored as Utf8). */
@@ -79,12 +84,19 @@ export function getYdbEntityMetadata<T>(
     YDB_ENTITY_KEY,
     target,
   );
-  const entityOptions: { primaryKeyOrder?: readonly string[] } | undefined =
-    Reflect.getOwnMetadata(YDB_ENTITY_OPTIONS_KEY, target);
+  const entityOptions:
+    | { primaryKeyOrder?: readonly string[]; ignoreGlobalPrefix?: boolean }
+    | undefined = Reflect.getOwnMetadata(YDB_ENTITY_OPTIONS_KEY, target);
   assertPrimaryKeyOrderShape(
     (target as { name?: string }).name ?? 'class',
     entityOptions?.primaryKeyOrder,
   );
+  if (
+    entityOptions?.ignoreGlobalPrefix !== undefined &&
+    typeof entityOptions.ignoreGlobalPrefix !== 'boolean'
+  ) {
+    throw new Error('@YdbEntity: "ignoreGlobalPrefix" must be a boolean');
+  }
   const primaryKeyOrder =
     entityOptions?.primaryKeyOrder !== undefined
       ? Object.freeze([...entityOptions.primaryKeyOrder])
@@ -125,6 +137,9 @@ export function getYdbEntityMetadata<T>(
     schema,
     primaryKeys,
     ...(primaryKeyOrder !== undefined ? { primaryKeyOrder } : {}),
+    ...(entityOptions?.ignoreGlobalPrefix !== undefined
+      ? { ignoreGlobalPrefix: entityOptions.ignoreGlobalPrefix }
+      : {}),
     encryptedFields,
     aadFields,
     jsonColumns,

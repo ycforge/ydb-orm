@@ -1,6 +1,8 @@
 import { getEntityDbSchema } from '../persistence/entity-persistence.js';
 import type { YdbBaseEntity } from '../entity/base-entity.js';
 import { getYdbEntityMetadata } from '../metadata/entity-metadata.js';
+import { resolveEntityTableMetadata } from '../core/table-names.js';
+import { getEntityRuntime } from '../entity/entity-runtime.js';
 import { quoteIdentifier } from '../core/sql-utils.js';
 import type { QueryOptions } from '../core/query-options.js';
 import { assertValidCacheTtl } from '../core/query-cache.js';
@@ -491,7 +493,10 @@ export class YdbQueryBuilder<T extends YdbBaseEntity> {
           `via @YdbColumn/@YdbPrimaryColumn.`,
       );
     }
-    return meta;
+    return resolveEntityTableMetadata(
+      meta,
+      getEntityRuntime(this.entity).scope?.prefix,
+    );
   }
 
   private assertOrderField(field: string): void {

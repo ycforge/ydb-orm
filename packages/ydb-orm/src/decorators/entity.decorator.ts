@@ -18,6 +18,13 @@ export interface YdbEntityOptions {
    * the automatic declaration order is kept byte-for-byte.
    */
   readonly primaryKeyOrder?: readonly string[];
+  /**
+   * When true, a configured table prefix (#315) is not applied to this
+   * entity's own table. M:N join tables are always prefixed regardless of
+   * this flag. Own metadata only: a subclass with its own @YdbEntity and no
+   * flag uses the prefix again. Default: false.
+   */
+  readonly ignoreGlobalPrefix?: boolean;
 }
 
 /**
@@ -45,6 +52,12 @@ export function YdbEntity(
 
     Reflect.defineMetadata(YDB_ENTITY_KEY, tableName, target);
     if (options !== undefined) {
+      if (
+        options.ignoreGlobalPrefix !== undefined &&
+        typeof options.ignoreGlobalPrefix !== 'boolean'
+      ) {
+        throw new Error('@YdbEntity: "ignoreGlobalPrefix" must be a boolean');
+      }
       assertPrimaryKeyOrderShape(
         (target as { name?: string }).name ?? 'class',
         options.primaryKeyOrder,

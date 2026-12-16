@@ -32,6 +32,7 @@ function stepDateFromRow(
   value: unknown,
   migrationId: string,
   index: number,
+  tableName: string,
 ): Date {
   let date: Date;
   if (value instanceof Date) {
@@ -43,13 +44,13 @@ function stepDateFromRow(
   } else {
     throw new YdbMigrationError(
       'MIGRATION_BOOKKEEPING_INVALID',
-      `Invalid updated_at for step ${index} of migration "${migrationId}" in ${MIGRATION_STEPS_TABLE}`,
+      `Invalid updated_at for step ${index} of migration "${migrationId}" in ${tableName}`,
     );
   }
   if (Number.isNaN(date.getTime())) {
     throw new YdbMigrationError(
       'MIGRATION_BOOKKEEPING_INVALID',
-      `Invalid updated_at for step ${index} of migration "${migrationId}" in ${MIGRATION_STEPS_TABLE}`,
+      `Invalid updated_at for step ${index} of migration "${migrationId}" in ${tableName}`,
     );
   }
   return date;
@@ -58,27 +59,28 @@ function stepDateFromRow(
 /** Maps a `ydb_migration_steps` row into a typed record; fail-closed. */
 export function migrationStepRecordFromRow(
   row: Record<string, any>,
+  tableName: string = MIGRATION_STEPS_TABLE,
 ): MigrationStepRecord {
   const migrationId = String(row.migration_id);
   const stepIndex = Number(row.step_index);
   if (!Number.isInteger(stepIndex) || stepIndex < 1) {
     throw new YdbMigrationError(
       'MIGRATION_BOOKKEEPING_INVALID',
-      `Invalid step_index ${JSON.stringify(row.step_index)} for migration "${migrationId}" in ${MIGRATION_STEPS_TABLE}`,
+      `Invalid step_index ${JSON.stringify(row.step_index)} for migration "${migrationId}" in ${tableName}`,
     );
   }
   const direction = row.direction;
   if (direction !== 'up' && direction !== 'down') {
     throw new YdbMigrationError(
       'MIGRATION_BOOKKEEPING_INVALID',
-      `Invalid direction ${JSON.stringify(direction)} for step ${stepIndex} of migration "${migrationId}" in ${MIGRATION_STEPS_TABLE}`,
+      `Invalid direction ${JSON.stringify(direction)} for step ${stepIndex} of migration "${migrationId}" in ${tableName}`,
     );
   }
   const state = row.state;
   if (state !== 'started' && state !== 'applied' && state !== 'failed') {
     throw new YdbMigrationError(
       'MIGRATION_BOOKKEEPING_INVALID',
-      `Invalid state ${JSON.stringify(state)} for step ${stepIndex} of migration "${migrationId}" in ${MIGRATION_STEPS_TABLE}`,
+      `Invalid state ${JSON.stringify(state)} for step ${stepIndex} of migration "${migrationId}" in ${tableName}`,
     );
   }
   return {
@@ -86,7 +88,12 @@ export function migrationStepRecordFromRow(
     stepIndex,
     direction,
     state,
-    updatedAt: stepDateFromRow(row.updated_at, migrationId, stepIndex),
+    updatedAt: stepDateFromRow(
+      row.updated_at,
+      migrationId,
+      stepIndex,
+      tableName,
+    ),
   };
 }
 
@@ -107,10 +114,11 @@ export function compareStepRecords(
 export async function getMigrationStepRecords(
   executor: YdbExecutor,
   migrationId: string,
+  tableName: string = MIGRATION_STEPS_TABLE,
 ): Promise<MigrationStepRecord[]> {
   const query = executor([
     `SELECT \`migration_id\`, \`step_index\`, \`direction\`, \`state\`, \`updated_at\` ` +
-      `FROM ${quoteIdentifier(MIGRATION_STEPS_TABLE)} ` +
+      `FROM ${quoteIdentifier(tableName)} ` +
       `WHERE \`migration_id\` = $migration_id`,
   ] as unknown as TemplateStringsArray);
   query.parameter(
@@ -119,7 +127,7 @@ export async function getMigrationStepRecords(
   );
   const sets = (await query) as Record<string, any>[][];
   return (sets[0] ?? [])
-    .map(migrationStepRecordFromRow)
+    .map((row) => migrationStepRecordFromRow(row, tableName))
     .sort(compareStepRecords);
 }
 
@@ -130,9 +138,10 @@ export async function upsertMigrationStepRecord(
   stepIndex: number,
   direction: YdbMigrationStepDirection,
   state: YdbMigrationStepState,
+  tableName: string = MIGRATION_STEPS_TABLE,
 ): Promise<void> {
   const query = executor([
-    `UPSERT INTO ${quoteIdentifier(MIGRATION_STEPS_TABLE)} ` +
+    `UPSERT INTO ${quoteIdentifier(tableName)} ` +
       '(`migration_id`, `step_index`, `direction`, `state`, `updated_at`) ' +
       'VALUES ($migration_id, $step_index, $direction, $state, $updated_at)',
   ] as unknown as TemplateStringsArray);

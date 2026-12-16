@@ -117,6 +117,20 @@ YdbOrmModule.forFeature([ReportEntity], 'reporting'),
 `getTopicsToken(name)`, `getCoreCleanupToken(name)` и `getScopedToken(base, name)`.
 Одна сущность может принадлежать только одной активной конфигурации.
 
+## Префикс таблиц
+
+Задайте `prefix` в объекте `YdbModuleOptions`, возвращаемом
+`useFactory`/`useClass`/`useExisting` (это не поле
+`YdbModuleAsyncOptions`): таблицы сущностей (кроме объявивших
+`@YdbEntity(..., { ignoreGlobalPrefix: true })`), M:N join-таблицы, учёт
+миграций и служебные таблицы envelope получают имя `prefix + logicalName`.
+Допустимы ASCII-буквы, цифры и подчёркивание; `undefined` отключает префикс,
+явная пустая строка завершает bootstrap ошибкой `INVALID_TABLE_PREFIX`.
+Коллизии имён проверяются при bootstrap даже при `sync: false`, а две активные
+конфигурации с разными именами и одинаковым непустым `prefix` печатают
+предупреждение. Именованные и префиксованные default-конфигурации получают
+изолированные ORM scope, освобождаемые при shutdown.
+
 ## Envelope-шифрование
 
 Nest-пакет не содержит криптографии: он регистрирует scoped

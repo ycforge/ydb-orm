@@ -28,14 +28,17 @@ import {
   type YdbTableDescription,
 } from '../schema/schema-sync.js';
 import {
-  MIGRATIONS_TABLE,
-  MIGRATION_STEPS_TABLE,
   appliedRecordFromRow,
   compareStepRecords,
   migrationStepRecordFromRow,
   type AppliedMigration,
   type MigrationStepRecord,
 } from './migration-runner.js';
+import {
+  resolveMigrationTableNames,
+  type MigrationTableNames,
+} from './migration-table-names.js';
+import { validateTablePrefix } from '../core/table-names.js';
 
 /** Optional read-only snapshot of the step bookkeeping table (#313). */
 export interface MigrationStepsSnapshot {
@@ -64,6 +67,8 @@ export interface MigrationBookkeepingSnapshot {
 export interface MigrationBookkeepingDeps {
   driver: Driver;
   executor: YdbExecutor;
+  /** Table prefix of the configuration (#315); undefined — unprefixed. */
+  prefix?: string;
 }
 
 /**
@@ -78,13 +83,19 @@ export async function readBookkeepingSnapshot(
     describeTable?: (tableName: string) => Promise<YdbTableDescription | null>;
   },
 ): Promise<MigrationBookkeepingSnapshot> {
+  const prefix = validateTablePrefix(deps.prefix);
+  const tableNames: MigrationTableNames = resolveMigrationTableNames(prefix);
   const describeTable =
     options?.describeTable ??
     ((tableName: string) =>
-      new YdbSchemaSyncer(deps.driver, deps.executor).describeTable(tableName));
+      new YdbSchemaSyncer(
+        deps.driver,
+        deps.executor,
+        prefix !== undefined ? { prefix } : undefined,
+      ).describeTable(tableName));
 
-  const description = await describeTable(MIGRATIONS_TABLE);
-  const stepsDescription = await describeTable(MIGRATION_STEPS_TABLE);
+  const description = await describeTable(tableNames.migrationsTable);
+  const stepsDescription = await describeTable(tableNames.stepsTable);
 
   let snapshot: MigrationBookkeepingSnapshot;
   if (!description) {
@@ -100,14 +111,14 @@ export async function readBookkeepingSnapshot(
     if (description.columns.has('kind')) selected.push('`kind`');
 
     const sets = (await deps.executor([
-      `SELECT ${selected.join(', ')} FROM ${quoteIdentifier(MIGRATIONS_TABLE)}`,
+      `SELECT ${selected.join(', ')} FROM ${quoteIdentifier(tableNames.migrationsTable)}`,
     ] as unknown as TemplateStringsArray)) as Record<string, any>[][];
 
     snapshot = {
       exists: true,
       legacy,
       records: (sets[0] ?? [])
-        .map(appliedRecordFromRow)
+        .map((row) => appliedRecordFromRow(row, tableNames.migrationsTable))
         .sort((a, b) => a.timestamp - b.timestamp || a.id - b.id),
     };
   }
@@ -115,11 +126,11 @@ export async function readBookkeepingSnapshot(
   if (stepsDescription) {
     const stepsSets = (await deps.executor([
       `SELECT \`migration_id\`, \`step_index\`, \`direction\`, \`state\`, \`updated_at\` ` +
-        `FROM ${quoteIdentifier(MIGRATION_STEPS_TABLE)}`,
+        `FROM ${quoteIdentifier(tableNames.stepsTable)}`,
     ] as unknown as TemplateStringsArray)) as Record<string, any>[][];
     snapshot.steps = {
       records: (stepsSets[0] ?? [])
-        .map(migrationStepRecordFromRow)
+        .map((row) => migrationStepRecordFromRow(row, tableNames.stepsTable))
         .sort(compareStepRecords),
     };
   }

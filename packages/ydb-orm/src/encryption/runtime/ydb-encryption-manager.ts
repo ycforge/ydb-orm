@@ -11,6 +11,7 @@ import {
   getYdbEntityMetadata,
   type YdbEntityMetadata,
 } from '../../metadata/entity-metadata.js';
+import { resolveEntityTableMetadata } from '../../core/table-names.js';
 import {
   getPhysicalDbSchema,
   isEntityEnvelopeEnrolled,
@@ -44,7 +45,6 @@ import {
 import type { ResolvedEntityEncryptionConfig } from '../config/effective-config.js';
 import {
   getReferencedTenantDescriptors,
-  getTenantDescriptor,
   type YdbTenantDescriptor,
 } from '../metadata/tenant-metadata.js';
 import {
@@ -713,7 +713,10 @@ export class YdbEncryptionManager {
       );
     }
     const schemaOptions = this.schemaOptions();
-    const expected = buildEncryptionExpectedSchemas(schemaOptions);
+    const expected = buildEncryptionExpectedSchemas(
+      schemaOptions,
+      this.runtime.prefix,
+    );
     const result: YdbEncryptionInitResult = {
       createdTables: [],
       createdColumns: [],
@@ -731,8 +734,14 @@ export class YdbEncryptionManager {
     return {
       mode,
       tenantDescriptors: getReferencedTenantDescriptors(this.entities),
-      jobTableName: this.runtime.jobTableName,
-      auditTableName: this.runtime.auditTableName,
+      // Logical option values: the schema builder applies runtime.prefix once
+      // (#315) — never pass already physical runtime.jobTableName here.
+      ...(this.runtime.options?.jobs?.tableName !== undefined
+        ? { jobTableName: this.runtime.options.jobs.tableName }
+        : {}),
+      ...(this.runtime.options?.audit?.tableName !== undefined
+        ? { auditTableName: this.runtime.options.audit.tableName }
+        : {}),
     };
   }
 
@@ -862,7 +871,9 @@ export class YdbEncryptionManager {
     this.assertRuntimeCurrent();
     const limit = resolveRetrieveLimit(query.limit ?? DEFAULT_STATUS_LIMIT);
     const mode = this.runtime.options?.mode ?? 'legacy';
-    const descriptors = getReferencedTenantDescriptors(this.entities);
+    const descriptors = getReferencedTenantDescriptors(this.entities).map(
+      (descriptor) => this.runtime.resolveTenantDescriptor(descriptor),
+    );
 
     const keyspaces: YdbEncryptionKeyspaceStatus[] = [];
     for (const descriptor of descriptors) {
@@ -2823,8 +2834,9 @@ export class YdbEncryptionManager {
   private entityTables(): EntityTableInfo[] {
     const tables: EntityTableInfo[] = [];
     for (const entity of this.entities) {
-      const meta = getYdbEntityMetadata(entity);
-      if (!meta) continue;
+      const logicalMeta = getYdbEntityMetadata(entity);
+      if (!logicalMeta) continue;
+      const meta = resolveEntityTableMetadata(logicalMeta, this.runtime.prefix);
       const config = this.runtime.getEntityConfig(entity);
       const schema = getPhysicalDbSchema(meta);
       const keysetColumns: YdbKeysetColumn[] = [];
@@ -2882,10 +2894,10 @@ export class YdbEncryptionManager {
       const known = getReferencedTenantDescriptors(this.entities).find(
         (descriptor) => descriptor.name === ref,
       );
-      if (known) return known;
+      if (known) return this.runtime.resolveTenantDescriptor(known);
       return this.runtime.getTenantDescriptor(ref);
     }
-    return getTenantDescriptor(ref);
+    return this.runtime.getTenantDescriptor(ref);
   }
 
   private keysetOfDescriptor(
