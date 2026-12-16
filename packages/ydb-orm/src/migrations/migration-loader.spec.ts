@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import { createScriptedExecutor } from '../../test/helpers/ydb-mock.js';
 import { loadMigrationsFromDir } from './migration-loader.js';
 import { ddl, step, tx } from './migration-steps.js';
+import { getStepMigrationSteps } from './migration-metadata.js';
 
 let dir: string;
 
@@ -518,29 +519,32 @@ export default { steps: [s, s] };`,
       );
     });
 
-    it('keeps legacy migrations with a non-array or non-branded steps property', async () => {
+    it('keeps legacy migrations and their own steps property/method untouched', async () => {
       writeMigration(
         '6000-LegacySteps.mjs',
         `export default class LegacySteps {
   steps = ['not', 'step', 'descriptors'];
-  async up() {}
-  async down() {}
+  upUsed = [];
+  downUsed = [];
+  async up() { this.upUsed = [...this.steps]; }
+  async down() { this.downUsed = [...this.steps]; }
 }`,
       );
       writeMigration(
         '6100-LegacyStepsMethod.mjs',
         `export default {
-  steps() { return []; },
-  async up() {},
-  async down() {},
+  calls: [],
+  steps() { return ['from-method']; },
+  async up() { this.calls.push(['up', ...this.steps()]); },
+  async down() { this.calls.push(['down', ...this.steps()]); },
 };`,
       );
       writeMigration(
         '6200-LegacyNonBrandedSteps.mjs',
         `export default {
   steps: [{ name: 'fake', up: () => {}, down: () => {} }],
-  async up() {},
-  async down() {},
+  async up() { this.upCalled = this.steps.length; },
+  async down() { this.downCalled = this.steps.length; },
 };`,
       );
 
@@ -550,11 +554,41 @@ export default { steps: [s, s] };`,
         '6100-LegacyStepsMethod',
         '6200-LegacyNonBrandedSteps',
       ]);
-      for (const migration of migrations) {
-        expect(migration.steps).toBeUndefined();
-        expect(typeof migration.up).toBe('function');
-        expect(typeof migration.down).toBe('function');
-      }
+      const [classMigration, methodMigration, arrayMigration] = migrations;
+      expect(getStepMigrationSteps(classMigration)).toBeUndefined();
+      expect(getStepMigrationSteps(methodMigration)).toBeUndefined();
+      expect(getStepMigrationSteps(arrayMigration)).toBeUndefined();
+
+      // The user's own steps property/method is preserved and usable.
+      expect(classMigration.steps).toEqual(['not', 'step', 'descriptors']);
+      await classMigration.up({} as never);
+      await classMigration.down({} as never);
+      expect((classMigration as any).upUsed).toEqual([
+        'not',
+        'step',
+        'descriptors',
+      ]);
+      expect((classMigration as any).downUsed).toEqual([
+        'not',
+        'step',
+        'descriptors',
+      ]);
+
+      expect(typeof methodMigration.steps).toBe('function');
+      await methodMigration.up({} as never);
+      await methodMigration.down({} as never);
+      expect((methodMigration as any).calls).toEqual([
+        ['up', 'from-method'],
+        ['down', 'from-method'],
+      ]);
+
+      expect(arrayMigration.steps).toEqual([
+        { name: 'fake', up: expect.any(Function), down: expect.any(Function) },
+      ]);
+      await arrayMigration.up({} as never);
+      await arrayMigration.down({} as never);
+      expect((arrayMigration as any).upCalled).toBe(1);
+      expect((arrayMigration as any).downCalled).toBe(1);
     });
   });
 

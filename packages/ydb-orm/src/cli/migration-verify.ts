@@ -259,6 +259,7 @@ interface JsonMigrationEntry {
   appliedAt: string | null;
   interrupted: boolean;
   failed?: true;
+  kind?: 'legacy' | 'step';
   orphan: boolean;
   contentChanged: boolean;
 }
@@ -290,6 +291,7 @@ export function buildJsonReport(
     appliedAt: isoOrNull(s.appliedAt),
     interrupted: s.interrupted === true,
     ...(s.failed === true ? { failed: true as const } : {}),
+    ...(s.kind !== undefined ? { kind: s.kind } : {}),
     orphan: s.orphan === true,
     contentChanged: s.contentChanged === true,
   }));

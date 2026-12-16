@@ -59,6 +59,7 @@ const modernColumns = () =>
     ['name', 4],
     ['hash', 4],
     ['state', 4],
+    ['kind', 4],
   ]);
 
 /** Table-aware DescribeTable seam: steps table is absent by default. */
@@ -121,8 +122,82 @@ describe('readBookkeepingSnapshot (#152, read-only)', () => {
     expect(mock.executedSql).toHaveLength(1);
     const sql = mock.executedSql[0];
     expect(sql).toMatch(
-      /^SELECT `id`, `timestamp`, `name`, `hash`, `state` FROM `ydb_migrations`$/,
+      /^SELECT `id`, `timestamp`, `name`, `hash`, `state`, `kind` FROM `ydb_migrations`$/,
     );
+  });
+
+  it('pre-#313 modern table (hash/state, no kind): reads without kind and leaves it undefined', async () => {
+    const rows = [
+      { id: 1, timestamp: 1000, name: '1-A', hash: 'ha', state: 'applied' },
+    ];
+    const mock = makeExecutor(rows);
+    const describeTable = describeMainOnly({
+      columns: new Map([
+        ['id', 3 as never],
+        ['timestamp', 3 as never],
+        ['name', 4 as never],
+        ['hash', 4 as never],
+        ['state', 4 as never],
+      ]),
+      primaryKey: ['id'],
+      indexes: [],
+    });
+
+    const snapshot = await readBookkeepingSnapshot(depsOf(mock.executor), {
+      describeTable,
+    });
+
+    expect(snapshot.exists).toBe(true);
+    expect(snapshot.legacy).toBe(false);
+    expect(snapshot.records[0].kind).toBeUndefined();
+    expect(mock.executedSql).toEqual([
+      'SELECT `id`, `timestamp`, `name`, `hash`, `state` FROM `ydb_migrations`',
+    ]);
+  });
+
+  it('reads and validates the kind column (#313)', async () => {
+    const mock = makeExecutor([
+      {
+        id: 1,
+        timestamp: 1000,
+        name: '1-A',
+        hash: 'ha',
+        state: 'applied',
+        kind: 'step',
+      },
+      {
+        id: 2,
+        timestamp: 2000,
+        name: '2-B',
+        hash: 'hb',
+        state: 'applied',
+        kind: 'legacy',
+      },
+    ]);
+    const describeTable = describeMainOnly({
+      columns: modernColumns(),
+      primaryKey: ['id'],
+      indexes: [],
+    });
+
+    const snapshot = await readBookkeepingSnapshot(depsOf(mock.executor), {
+      describeTable,
+    });
+    expect(snapshot.records.map((r) => r.kind)).toEqual(['step', 'legacy']);
+
+    const invalid = makeExecutor([
+      {
+        id: 1,
+        timestamp: 1000,
+        name: '1-A',
+        hash: 'ha',
+        state: 'applied',
+        kind: 'bogus',
+      },
+    ]);
+    await expect(
+      readBookkeepingSnapshot(depsOf(invalid.executor), { describeTable }),
+    ).rejects.toMatchObject({ code: 'MIGRATION_BOOKKEEPING_INVALID' });
   });
 
   it('legacy table (no hash/state columns): SELECT without them, no ALTER (#101)', async () => {
@@ -339,7 +414,7 @@ describe('readBookkeepingSnapshot (#152, read-only)', () => {
         updatedAt: new Date('2026-12-13T10:11:00.000Z'),
       });
       expect(mock.executedSql).toEqual([
-        'SELECT `id`, `timestamp`, `name`, `hash`, `state` FROM `ydb_migrations`',
+        'SELECT `id`, `timestamp`, `name`, `hash`, `state`, `kind` FROM `ydb_migrations`',
         'SELECT `migration_id`, `step_index`, `direction`, `state`, `updated_at` FROM `ydb_migration_steps`',
       ]);
       expect(

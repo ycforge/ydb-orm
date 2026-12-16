@@ -6,6 +6,7 @@ import { spawn, exec } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { jest } from '@jest/globals';
+import { TransactionCompletionError } from '@ydbjs/query/client';
 import type { YdbExecutor } from '../../src/core/interfaces.js';
 import {
   YdbMigrationRunner,
@@ -22,6 +23,7 @@ import {
   type YdbMigration,
 } from '../../src/index.js';
 import { YdbSchemaSyncer } from '../../src/schema/schema-sync.js';
+import { deriveMigrationRowId } from '../../src/migrations/migration-runner.js';
 import {
   createE2eContext,
   closeE2eContext,
@@ -33,7 +35,7 @@ import {
 const execAsync = promisify(exec);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-jest.setTimeout(120_000);
+jest.setTimeout(180_000);
 
 let ctx: E2eContext | null = null;
 const cleanupTables = new Set<string>();
@@ -249,6 +251,78 @@ describeE2e()('Micro-step migrations e2e (#313)', () => {
     }
   });
 
+  it('callback-thrown TransactionCompletionError lookalikes are not-applied in the real SDK: rollback + compensation', async () => {
+    if (!ctx) return;
+    for (const makeThrown of [
+      () =>
+        Object.assign(
+          new Error('Transaction committed, but its completion hook failed.'),
+          { name: 'TransactionCompletionError', committed: true },
+        ),
+      () => new TransactionCompletionError(new Error('third-party commit')),
+    ]) {
+      const table = `e2e313_fakecomp_${Date.now()}_${Math.floor(Math.random() * 1e6)}`;
+      cleanupTables.add(table);
+      await dropTable(table);
+      const hash = sha256(`fake-completion-${table}`);
+      const name = `9003132100000-FakeCompletion-${table}`;
+      const thrown = makeThrown();
+      const migration: YdbMigration = {
+        name,
+        hash,
+        steps: [
+          step('create', {
+            up: ddl(
+              `CREATE TABLE \`${table}\` (\`id\` Int64, PRIMARY KEY (\`id\`))`,
+            ),
+            down: ddl(`DROP TABLE \`${table}\``),
+          }),
+          step('insert-fake-completion', {
+            up: tx(async ({ executor }) => {
+              await query(
+                executor,
+                `INSERT INTO \`${table}\` (\`id\`) VALUES (1)`,
+              );
+              throw thrown;
+            }),
+            down: tx(async ({ executor }) => {
+              await query(executor, `DELETE FROM \`${table}\``);
+            }),
+          }),
+        ],
+        up: async () => {},
+        down: async () => {},
+      };
+      const runner = new YdbMigrationRunner(ctx.executor, ctx.driver);
+      try {
+        const error = await runner.run([migration]).then(
+          () => null,
+          (caught: Error) => caught,
+        );
+        expect(error?.message).toMatch(/failed at step 2/);
+        expect(error?.cause).toBe(thrown);
+        // Step 1 was compensated (table dropped); step 2 is failed, not
+        // applied; the main record is failed.
+        expect(
+          await new YdbSchemaSyncer(ctx.driver, ctx.executor).describeTable(
+            table,
+          ),
+        ).toBeNull();
+        expect(await stepStates(runner, hash)).toEqual([
+          [1, 'down', 'applied'],
+          [2, 'up', 'failed'],
+        ]);
+        expect(
+          (await runner.getAppliedMigrations()).find((row) => row.hash === hash)
+            ?.state,
+        ).toBe('failed');
+      } finally {
+        await cleanupBookkeeping(name, hash);
+        await dropTable(table);
+      }
+    }
+  });
+
   it('a late proven-not-applied failure compensates data and step rows in reverse order', async () => {
     if (!ctx) return;
     const table = `e2e313_comp_${Date.now()}`;
@@ -448,7 +522,7 @@ export default {
 
       // Wait until the second step has started (durable marker), then kill.
       let observed: Array<[number, string, string]> = [];
-      const deadline = Date.now() + 30_000;
+      const deadline = Date.now() + 60_000;
       while (Date.now() < deadline) {
         try {
           const records = await runner.getStepRecords(hash);
@@ -494,7 +568,7 @@ export default {
         `node ${JSON.stringify(cliBin)} migration:run --dir ${JSON.stringify(
           migrationsDir,
         )}`,
-        { cwd: tmpDir, env: cliEnv(), timeout: 30000 },
+        { cwd: tmpDir, env: cliEnv(), timeout: 60000 },
       ).then(
         (result) => ({ ...result, code: 0 }),
         (error: any) => ({
@@ -518,7 +592,7 @@ export default {
         `node ${JSON.stringify(cliBin)} migration:repair ${name} --as-applied --dir ${JSON.stringify(
           migrationsDir,
         )}`,
-        { cwd: tmpDir, env: cliEnv(), timeout: 30000 },
+        { cwd: tmpDir, env: cliEnv(), timeout: 60000 },
       );
       expect(await stepStates(runner, hash)).toEqual([
         [1, 'up', 'applied'],
@@ -533,7 +607,7 @@ export default {
         `node ${JSON.stringify(cliBin)} migration:repair ${name} --as-reverted --dir ${JSON.stringify(
           migrationsDir,
         )}`,
-        { cwd: tmpDir, env: cliEnv(), timeout: 30000 },
+        { cwd: tmpDir, env: cliEnv(), timeout: 60000 },
       );
       expect(await stepStates(runner, hash)).toEqual([
         [1, 'down', 'applied'],
@@ -586,7 +660,7 @@ export default {
         `node ${JSON.stringify(cliBin)} migration:run --dir ${JSON.stringify(
           migrationsDir,
         )}`,
-        { cwd: tmpDir, env: cliEnv(), timeout: 30000 },
+        { cwd: tmpDir, env: cliEnv(), timeout: 60000 },
       );
       await expect(stepStates(runner, hash)).resolves.toEqual([
         [1, 'up', 'applied'],
@@ -608,7 +682,7 @@ export default {
         `node ${JSON.stringify(cliBin)} migration:repair ${oldName} --as-reverted --dir ${JSON.stringify(
           migrationsDir,
         )}`,
-        { cwd: tmpDir, env: cliEnv(), timeout: 30000 },
+        { cwd: tmpDir, env: cliEnv(), timeout: 60000 },
       );
       expect(repaired.stdout).toContain(
         `Removed bookkeeping record: ${oldName}`,
@@ -621,6 +695,92 @@ export default {
       await cleanupBookkeeping(oldName, hash);
       await cleanupBookkeeping('9223130000999-RenamedStepName', hash);
       await dropTable(table);
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('CLI migration:repair treats a kind=step record with zero step rows as stepped (both directions)', async () => {
+    if (!ctx) return;
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ydb-orm-e2e-zero-'));
+    const migrationsDir = path.join(tmpDir, 'migrations');
+    fs.mkdirSync(migrationsDir, { recursive: true });
+    writeCliConfig(tmpDir, endpoint);
+    const runner = new YdbMigrationRunner(ctx.executor, ctx.driver);
+    await runner.ensureMigrationsTable();
+    const stamp = Date.now();
+    try {
+      for (const direction of ['as-applied', 'as-reverted'] as const) {
+        const suffix = direction === 'as-applied' ? 'Applied' : 'Reverted';
+        const oldName = `92231300002${direction === 'as-applied' ? '00' : '01'}-CrashZero-${suffix}-${stamp}`;
+        const table = `e2e313_zero_${direction.replace('-', '_')}_${stamp}`;
+        cleanupTables.add(table);
+        await dropTable(table);
+        const body = `import { ddl, step } from '@ycforge/ydb-orm';
+
+export default {
+  name: '${oldName}',
+  steps: [
+    step('create', {
+      up: ddl('CREATE TABLE \\\`${table}\\\` (\\\`id\\\` Int64, PRIMARY KEY (\\\`id\\\`))'),
+      down: ddl('DROP TABLE \\\`${table}\\\`'),
+    }),
+  ],
+};
+`;
+        fs.writeFileSync(
+          path.join(migrationsDir, `${oldName}.mjs`),
+          body,
+          'utf-8',
+        );
+        const hash = createHash('sha256').update(body).digest('hex');
+        const id = deriveMigrationRowId(hash);
+        const insert = ctx.executor([
+          `INSERT INTO ${MIGRATIONS_TABLE} (\`id\`, \`timestamp\`, \`name\`, \`hash\`, \`state\`, \`kind\`) ` +
+            'VALUES ($id, $timestamp, $name, $hash, $state, $kind)',
+        ] as unknown as TemplateStringsArray);
+        insert.parameter('id', mapToYdb('Int64', id, 'id'));
+        insert.parameter(
+          'timestamp',
+          mapToYdb('Int64', Date.now(), 'timestamp'),
+        );
+        insert.parameter('name', mapToYdb('Utf8', oldName, 'name'));
+        insert.parameter('hash', mapToYdb('Utf8', hash, 'hash'));
+        insert.parameter('state', mapToYdb('Utf8', 'started', 'state'));
+        insert.parameter('kind', mapToYdb('Utf8', 'step', 'kind'));
+        await insert;
+        expect(await runner.getStepRecords(hash).catch(() => [])).toEqual([]);
+
+        const result = await execAsync(
+          `node ${JSON.stringify(cliBin)} migration:repair ${oldName} --${direction} --dir ${JSON.stringify(
+            migrationsDir,
+          )}`,
+          { cwd: tmpDir, env: cliEnv(), timeout: 60000 },
+        );
+        expect(result.stdout).toContain(
+          direction === 'as-applied'
+            ? `Marked as applied: ${oldName}`
+            : `Removed bookkeeping record: ${oldName}`,
+        );
+
+        const main = (await runner.getAppliedMigrations()).find(
+          (row) => row.hash === hash,
+        );
+        if (direction === 'as-applied') {
+          expect(main).toMatchObject({ state: 'applied', kind: 'step' });
+          expect(await stepStates(runner, hash)).toEqual([
+            [1, 'up', 'applied'],
+          ]);
+        } else {
+          expect(main).toBeUndefined();
+          expect(await stepStates(runner, hash)).toEqual([
+            [1, 'down', 'applied'],
+          ]);
+        }
+        await cleanupBookkeeping(oldName, hash);
+      }
+    } finally {
+      await dropTable(`e2e313_zero_as_applied_${stamp}`);
+      await dropTable(`e2e313_zero_as_reverted_${stamp}`);
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });

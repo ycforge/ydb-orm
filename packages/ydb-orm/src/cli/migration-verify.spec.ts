@@ -66,6 +66,7 @@ interface RowSpec {
   timestamp?: number;
   hash?: string | null;
   state?: string;
+  kind?: 'legacy' | 'step';
 }
 
 function recordFromRow(row: RowSpec, id: number): AppliedMigration {
@@ -76,6 +77,7 @@ function recordFromRow(row: RowSpec, id: number): AppliedMigration {
     hash: row.hash ?? undefined,
     state:
       row.state === 'started' || row.state === 'failed' ? row.state : 'applied',
+    ...(row.kind !== undefined ? { kind: row.kind } : {}),
   };
 }
 
@@ -978,6 +980,37 @@ describe('failed state and optional steps section (#313)', () => {
         },
       ],
     });
+    mock.expectNoSqlAtAll();
+  });
+
+  it('--json: additive kind is exposed only when the bookkeeping row has it (#313)', async () => {
+    const mock = makeRecordingExecutor();
+    const io = makeIo();
+    await runMigrationVerification({
+      command: 'migration:check',
+      migrationsDir: './migrations',
+      json: true,
+      connect: makeConnect(mock.executor),
+      loadMigrations: () =>
+        Promise.resolve(
+          makeMigrations([
+            { name: '1-Step', hash: 'h1' },
+            { name: '2-Legacy', hash: 'h2' },
+            { name: '3-Old', hash: 'h3' },
+          ]),
+        ),
+      inspectBookkeeping: makeInspect([
+        { name: '1-Step', timestamp: 1000, hash: 'h1', kind: 'step' },
+        { name: '2-Legacy', timestamp: 2000, hash: 'h2', kind: 'legacy' },
+        { name: '3-Old', timestamp: 3000, hash: 'h3' },
+      ]),
+      io,
+    });
+
+    const report = JSON.parse(io.stdoutLines.join('\n'));
+    expect(report.migrations[0].kind).toBe('step');
+    expect(report.migrations[1].kind).toBe('legacy');
+    expect(report.migrations[2]).not.toHaveProperty('kind');
     mock.expectNoSqlAtAll();
   });
 });

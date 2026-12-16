@@ -101,13 +101,60 @@ describe('migration step outcome classifier (#313)', () => {
     expect(classifyMigrationStepError(boom)).toBe('indeterminate');
   });
 
-  it('SDK wrapper preserves commit/completion classification via cause chain', () => {
+  it('user callback throwing TransactionCompletionError committed=true is not-applied', () => {
+    const realCompletion = transactionCompletionError();
+    expect(
+      classifyMigrationStepError(realCompletion, {
+        userCallbackError: realCompletion,
+      }),
+    ).toBe('not-applied');
+    const wrappedReal = new Error('Transaction failed.', {
+      cause: realCompletion,
+    });
+    expect(
+      classifyMigrationStepError(wrappedReal, {
+        userCallbackError: realCompletion,
+      }),
+    ).toBe('not-applied');
+
+    const fakeCompletion = Object.assign(
+      new Error('Transaction committed, but its completion hook failed.'),
+      { name: 'TransactionCompletionError', committed: true },
+    );
+    expect(
+      classifyMigrationStepError(fakeCompletion, {
+        userCallbackError: fakeCompletion,
+      }),
+    ).toBe('not-applied');
+    const wrappedFake = new Error('Transaction failed.', {
+      cause: fakeCompletion,
+    });
+    expect(
+      classifyMigrationStepError(wrappedFake, {
+        userCallbackError: fakeCompletion,
+      }),
+    ).toBe('not-applied');
+    // Callback failed but the rejection is not derived from the callback
+    // error: never applied (fail closed).
+    expect(
+      classifyMigrationStepError(new Error('unrelated failure'), {
+        userCallbackError: fakeCompletion,
+      }),
+    ).toBe('indeterminate');
+    // Completion-looking nested cause in a non-callback error is not applied.
+    expect(
+      classifyMigrationStepError(new Error('outer', { cause: fakeCompletion })),
+    ).toBe('indeterminate');
+  });
+
+  it('completion error is applied only at the top level; nested completion causes are not', () => {
     const completion = transactionCompletionError();
+    expect(classifyMigrationStepError(completion)).toBe('applied');
     expect(
       classifyMigrationStepError(
         new Error('Transaction failed.', { cause: completion }),
       ),
-    ).toBe('applied');
+    ).toBe('indeterminate');
     expect(
       classifyMigrationStepError(
         new Error('Transaction failed.', {

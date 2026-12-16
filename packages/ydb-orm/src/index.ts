@@ -615,6 +615,7 @@ export {
 } from './migrations/migration-runner.js';
 export type {
   AppliedMigration,
+  MigrationRecordKind,
   MigrationRecordState,
   MigrationStepRecord,
   YdbMigrationStatus,

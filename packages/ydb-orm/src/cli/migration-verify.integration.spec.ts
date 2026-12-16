@@ -99,6 +99,7 @@ function bookkeepingDescribeResponse(columnNames: string[]): unknown {
     name: column('name', Type_PrimitiveTypeId.UTF8),
     hash: column('hash', Type_PrimitiveTypeId.UTF8),
     state: column('state', Type_PrimitiveTypeId.UTF8),
+    kind: column('kind', Type_PrimitiveTypeId.UTF8),
   };
 
   return {
@@ -271,6 +272,7 @@ describe('runMigrationVerification: real path emits no DDL/DML (#152)', () => {
                       'name',
                       'hash',
                       'state',
+                      'kind',
                     ])
                   : notFoundDescribeResponse(),
               ),
@@ -323,7 +325,7 @@ describe('runMigrationVerification: real path emits no DDL/DML (#152)', () => {
 
           // The only allowed SQL is the bare SELECT of the bookkeeping table.
           mock.expectExactly([
-            'SELECT `id`, `timestamp`, `name`, `hash`, `state` FROM `ydb_migrations`',
+            'SELECT `id`, `timestamp`, `name`, `hash`, `state`, `kind` FROM `ydb_migrations`',
           ]);
         });
       }

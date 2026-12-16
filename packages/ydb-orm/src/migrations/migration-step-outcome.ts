@@ -4,8 +4,10 @@
  * Deliberately separate from core/retry.ts: the retry classifier maps every
  * non-YDBError to "fatal", which is the wrong polarity for commit safety.
  *
- * - `applied` — the transaction definitely committed (success return or
- *   TransactionCompletionError with committed=true). Never compensate.
+ * - `applied` — THIS step's transaction definitely committed: the SDK threw
+ *   its own top-level TransactionCompletionError(committed=true) from the
+ *   completion/close phase after a successful callback and commit. Never
+ *   compensate.
  * - `not-applied` — the failure is proven to have left no effects:
  *   explicitly whitelisted YDB status codes, CommitError with a whitelisted
  *   YDBError cause, or an ordinary user callback error after rollback.
@@ -13,9 +15,15 @@
  *   errors, unknown errors, AbortError/TimeoutError, UNDETERMINED and any
  *   unrecognized status. Never compensate; leave started markers.
  *
- * The SDK may wrap transaction failures in `Error('Transaction failed.',
- * { cause })`; classification therefore inspects the whole cause chain
- * structurally, never message text.
+ * The SDK's transaction() wrapper wraps non-retryable callback failures as
+ * `Error('Transaction failed.', { cause: callbackError })` after rollback.
+ * Origin is established from the captured callback error identity (direct
+ * rejection or direct SDK wrapper cause), never by scanning arbitrary user
+ * cause chains. In particular, a user callback that throws an arbitrary
+ * object named TransactionCompletionError with committed=true is a normal
+ * not-applied callback failure: it is wrapped by the SDK and the transaction
+ * rolls back. Only a top-level SDK-owned TransactionCompletionError can mean
+ * this step's transaction committed.
  */
 import { CommitError, YDBError } from '@ydbjs/error';
 import { StatusIds_StatusCode } from '@ydbjs/api/operation';
@@ -25,7 +33,40 @@ export type MigrationStepOutcome = 'applied' | 'not-applied' | 'indeterminate';
 
 /**
  * Explicit whitelist of YDB status codes that prove the statement/transaction
- * was rejected or aborted and therefore was not applied.
+ * was rejected or aborted and therefore not applied.
+ *
+ * Phase justification:
+ *  - DDL step: it runs as ONE statement outside an ORM transaction. The
+ *    listed statuses are deterministic request/schema/precondition
+ *    rejections or explicit server aborts, so the single DDL statement was
+ *    not applied (YDB DDL statements are not transactional across multiple
+ *    statements, but an individual rejected/aborted statement has no effect;
+ *    the step is still single-statement by the ddl() scanner contract or
+ *    `force` operator responsibility).
+ *  - DML/TX step: it runs inside one serializableReadWrite transaction with
+ *    auto-commit. For errors from the callback/body, YDB rejected or aborted
+ *    the statement/transaction and the SDK rolled the transaction back; the
+ *    failed step-success row in the same transaction is rolled back with it.
+ *    For CommitError, its cause is inspected: only a whitelisted YDBError
+ *    cause proves the commit RPC was explicitly rejected (not committed).
+ *    Raw transport errors during commit are NOT whitelisted and stay
+ *    indeterminate.
+ *
+ * Why each code is safe:
+ *  - ABORTED: server aborted the transaction/statement; SDK rolls back (or
+ *    commit was rejected with ABORTED).
+ *  - OVERLOADED / UNAVAILABLE / BAD_SESSION / SESSION_BUSY: request rejected
+ *    at session/server admission before execution (server guarantee); some
+ *    are SDK-retryable, but after the final rejection no effects remain.
+ *  - SCHEME_ERROR / BAD_REQUEST: schema/request validation rejected the
+ *    statement before execution (e.g. missing table/column, malformed SQL).
+ *  - PRECONDITION_FAILED / ALREADY_EXISTS / NOT_FOUND: deterministic
+ *    DDL/DML rejection with no partial effects.
+ * Deliberately NOT whitelisted (indeterminate): UNDETERMINED (commit outcome
+ * unknown), TIMEOUT/CANCELLED (cancellation may race with server execution /
+ * commit), SESSION_EXPIRED/INTERNAL_ERROR/GENERIC_ERROR/UNSUPPORTED/
+ * EXTERNAL_ERROR (may be raised after partial execution or by transport),
+ * and every unrecognized code/error. Unknown defaults to indeterminate.
  */
 export const NOT_APPLIED_YDB_STATUS_CODES: ReadonlySet<number> = new Set([
   StatusIds_StatusCode.ABORTED,
@@ -117,6 +158,12 @@ export function isRawTransportError(error: unknown): boolean {
   return false;
 }
 
+/**
+ * True only for a top-level TransactionCompletionError(committed=true):
+ * the form emitted by the SDK transaction wrapper after this transaction
+ * committed but a completion/close hook failed. Never applied to nested
+ * causes of arbitrary errors.
+ */
 export function isTransactionCompletionCommitted(error: unknown): boolean {
   if (error instanceof TransactionCompletionError) {
     return (
@@ -135,6 +182,12 @@ function findYdbError(chain: unknown[]): YDBError | undefined {
   return chain.find((entry): entry is YDBError => entry instanceof YDBError);
 }
 
+function findCommitError(chain: unknown[]): CommitError | undefined {
+  return chain.find(
+    (entry): entry is CommitError => entry instanceof CommitError,
+  );
+}
+
 function classifyYdbError(error: YDBError): MigrationStepOutcome {
   return NOT_APPLIED_YDB_STATUS_CODES.has(error.code)
     ? 'not-applied'
@@ -142,57 +195,113 @@ function classifyYdbError(error: YDBError): MigrationStepOutcome {
 }
 
 /**
- * Classifies a thrown step error into `applied`, `not-applied` or
- * `indeterminate`.
- *
- * `options.userCallbackError` is the exact error captured from inside the
- * user's transaction callback. The SDK may wrap it into
- * `Error('Transaction failed.', { cause })`; the wrapper's cause chain
- * identifies the proven rollback of an ordinary application error.
+ * Shared structural classification without ever returning `applied`:
+ * used for callback failures and for rejections not proven to originate
+ * from this transaction's completion phase.
  */
-export function classifyMigrationStepError(
-  error: unknown,
-  options?: { userCallbackError?: unknown },
-): MigrationStepOutcome {
+function classifyWithoutApplied(error: unknown): MigrationStepOutcome {
   const chain = causeChain(error);
-
-  if (chain.some((entry) => isTransactionCompletionCommitted(entry))) {
-    return 'applied';
-  }
   if (chain.some((entry) => isAbortOrTimeoutValue(entry))) {
     return 'indeterminate';
   }
   if (chain.some((entry) => entry instanceof AggregateError)) {
     return 'indeterminate';
   }
-
-  const commitError = chain.find(
-    (entry): entry is CommitError => entry instanceof CommitError,
-  );
+  const commitError = findCommitError(chain);
   if (commitError) {
-    const causeChainOfCommit = causeChain(commitError.cause);
-    const ydbCause = findYdbError(causeChainOfCommit);
-    if (ydbCause) return classifyYdbError(ydbCause);
-    return 'indeterminate';
+    const ydbCause = findYdbError(causeChain(commitError.cause));
+    return ydbCause ? classifyYdbError(ydbCause) : 'indeterminate';
   }
-
   const ydbError = findYdbError(chain);
   if (ydbError) {
     return classifyYdbError(ydbError);
   }
-
   if (chain.some((entry) => isRawTransportError(entry))) {
     return 'indeterminate';
   }
-
-  if (
-    options &&
-    'userCallbackError' in options &&
-    chain.includes(options.userCallbackError)
-  ) {
-    return 'not-applied';
-  }
   return 'indeterminate';
+}
+
+/**
+ * Classification of an error thrown BY the user callback after the SDK
+ * rolled the transaction back. It can never be `applied`; an ordinary
+ * application error is `not-applied`, while abort/timeout/YDB/transport
+ * signals keep their conservative classification.
+ */
+function classifyCallbackFailure(callbackError: unknown): MigrationStepOutcome {
+  const chain = causeChain(callbackError);
+  if (chain.some((entry) => isAbortOrTimeoutValue(entry))) {
+    return 'indeterminate';
+  }
+  if (chain.some((entry) => entry instanceof AggregateError)) {
+    return 'indeterminate';
+  }
+  const commitError = findCommitError(chain);
+  if (commitError) {
+    const ydbCause = findYdbError(causeChain(commitError.cause));
+    return ydbCause ? classifyYdbError(ydbCause) : 'indeterminate';
+  }
+  const ydbError = findYdbError(chain);
+  if (ydbError) {
+    return classifyYdbError(ydbError);
+  }
+  if (chain.some((entry) => isRawTransportError(entry))) {
+    return 'indeterminate';
+  }
+  // Ordinary callback/application error after successful rollback —
+  // including user-thrown lookalikes of TransactionCompletionError.
+  return 'not-applied';
+}
+
+/**
+ * Whether `error` is the rejection produced from the captured callback error:
+ * either the callback error itself (SDK retryable path) or the SDK's direct
+ * `Error('Transaction failed.', { cause: callbackError })` wrapper.
+ */
+function isCallbackOrigin(
+  error: unknown,
+  hasCallbackError: boolean,
+  callbackError: unknown,
+): boolean {
+  if (!hasCallbackError) return false;
+  if (error === callbackError) return true;
+  return (
+    error instanceof Error &&
+    error.cause === callbackError &&
+    !(error instanceof TransactionCompletionError)
+  );
+}
+
+/**
+ * Classifies a thrown step error into `applied`, `not-applied` or
+ * `indeterminate`.
+ *
+ * `options.userCallbackError` must be present (own property) when the error
+ * originated in the user's transaction callback. The runner records the
+ * exact callback error captured inside the transaction callback and resets
+ * it on every SDK retry attempt.
+ */
+export function classifyMigrationStepError(
+  error: unknown,
+  options?: { userCallbackError?: unknown },
+): MigrationStepOutcome {
+  const hasCallbackError =
+    options !== undefined && 'userCallbackError' in options;
+  if (hasCallbackError) {
+    if (isCallbackOrigin(error, true, options.userCallbackError)) {
+      return classifyCallbackFailure(options.userCallbackError);
+    }
+    // Callback failed, but rejection is not the expected SDK-derived
+    // callback error (e.g. rollback cleanup AggregateError): never applied.
+    return classifyWithoutApplied(error);
+  }
+
+  // Only the top-level SDK-owned completion error after a successful
+  // callback+commit proves the step's transaction committed.
+  if (isTransactionCompletionCommitted(error)) {
+    return 'applied';
+  }
+  return classifyWithoutApplied(error);
 }
 
 /** Convenience predicate: whether the error proves the action was applied. */

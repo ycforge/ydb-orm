@@ -10,6 +10,11 @@ import {
   validateMigrationSteps,
   type YdbStepMigrationDefinition,
 } from './migration-steps.js';
+import {
+  isBrandedStepArray,
+  registerLegacyMigration,
+  registerStepMigration,
+} from './migration-metadata.js';
 
 const MIGRATION_FILE_RE = /\.(ts|mts|js|mjs)$/;
 
@@ -52,14 +57,6 @@ function isMigrationLike(candidate: unknown): boolean {
   return false;
 }
 
-function isBrandedStepArray(value: unknown): boolean {
-  return (
-    Array.isArray(value) &&
-    value.length > 0 &&
-    value.every((item) => isMigrationStep(item))
-  );
-}
-
 /**
  * Checks whether a value looks like a declarative step migration definition.
  * A `steps` property that is not an array (or a legacy shape with up/down
@@ -86,24 +83,6 @@ function isStepDefinitionLike(
 }
 
 /**
- * A legacy migration may have an unrelated property/method named `steps`
- * (the loader falls back to legacy classification when it is not a valid
- * branded step array). Shadow it so the runner's `steps !== undefined`
- * check does not misclassify the legacy migration as a step migration.
- */
-function normalizeLegacyMigration(migration: YdbMigration): YdbMigration {
-  if (migration.steps !== undefined && !isBrandedStepArray(migration.steps)) {
-    Object.defineProperty(migration, 'steps', {
-      value: undefined,
-      writable: true,
-      configurable: true,
-      enumerable: false,
-    });
-  }
-  return migration;
-}
-
-/**
  * Adapts a declarative step definition into a `YdbMigration`: validates the
  * declared steps and synthesizes `up`/`down` running the step engine.
  */
@@ -122,6 +101,9 @@ function adaptStepDefinition(
       await runStepActionsSequentially(executor, steps, 'down');
     },
   };
+  // Internal marker: runner/repair must use this instead of interpreting a
+  // legacy migration's own `steps` property as a declaration.
+  registerStepMigration(migration, steps);
   return migration;
 }
 
@@ -150,9 +132,14 @@ function collectCandidates(mod: Record<string, any>): MigrationCandidate[] {
           if (stepDefinition) {
             return adaptStepDefinition(value);
           }
-          return typeof value === 'function'
-            ? new (value as new () => YdbMigration)()
-            : (value as YdbMigration);
+          const legacy =
+            typeof value === 'function'
+              ? new (value as new () => YdbMigration)()
+              : (value as YdbMigration);
+          // Keep the user's object untouched (including any own `steps`
+          // property); mark it internally as legacy.
+          registerLegacyMigration(legacy);
+          return legacy;
         },
       };
       byValue.set(value, entry);
@@ -247,9 +234,6 @@ export async function loadMigrationsFromDir(
     }
 
     const migration = candidates[0].create();
-    if (migration.steps === undefined || !isBrandedStepArray(migration.steps)) {
-      normalizeLegacyMigration(migration);
-    }
     migration.name ??= file.replace(MIGRATION_FILE_RE, '');
     // Stable identity (#101): the hash always comes from the file content. A
     // hash declared in the migration code can neither override it (it is never

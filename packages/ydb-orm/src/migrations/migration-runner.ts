@@ -11,40 +11,43 @@ import {
 } from '../schema/schema-sync.js';
 import { YdbMigration, executeSql } from './migration.interface.js';
 import { YdbMigrationError } from './migration-errors.js';
-import {
-  createGuardedTransactionExecutor,
-  executeDdlAction,
-  validateMigrationSteps,
-  type YdbMigrationStep,
-  type YdbMigrationStepAction,
-} from './migration-steps.js';
+import { getStepMigrationSteps } from './migration-metadata.js';
 import { classifyMigrationStepError } from './migration-step-outcome.js';
+import { MIGRATIONS_TABLE, MIGRATION_STEPS_TABLE } from './migration-tables.js';
+import {
+  getMigrationStepRecords,
+  upsertMigrationStepRecord,
+  type MigrationStepRecord,
+  type YdbMigrationStepDirection,
+} from './migration-step-store.js';
+import {
+  MigrationStepExecutor,
+  STEP_RECOVERY_HINT,
+  type StepActionExecution,
+} from './migration-step-executor.js';
+import type { YdbMigrationStep } from './migration-steps.js';
 
-/** Bookkeeping table recording applied migrations. */
-export const MIGRATIONS_TABLE = 'ydb_migrations';
-
-/** Bookkeeping table recording per-step direction and outcome (#313). */
-export const MIGRATION_STEPS_TABLE = 'ydb_migration_steps';
+export { MIGRATIONS_TABLE, MIGRATION_STEPS_TABLE } from './migration-tables.js';
+export {
+  compareStepRecords,
+  migrationStepRecordFromRow,
+} from './migration-step-store.js';
+export type {
+  MigrationStepRecord,
+  YdbMigrationStepDirection,
+  YdbMigrationStepState,
+} from './migration-step-store.js';
 
 /** State of a migration's bookkeeping record (#101, #313). */
 export type MigrationRecordState = 'applied' | 'started' | 'failed';
 
-/** Direction of a step bookkeeping row (#313). */
-export type YdbMigrationStepDirection = 'up' | 'down';
-
-/** State of a step bookkeeping row (#313). */
-export type YdbMigrationStepState = 'started' | 'applied' | 'failed';
-
-/** Current durable state of one step of a migration (#313). */
-export interface MigrationStepRecord {
-  /** Full SHA-256 content hash of the parent migration. */
-  migrationId: string;
-  /** One-based ordinal of the step in the declared steps array. */
-  stepIndex: number;
-  direction: YdbMigrationStepDirection;
-  state: YdbMigrationStepState;
-  updatedAt: Date;
-}
+/**
+ * Kind of migration recorded in the main bookkeeping row (#313):
+ * `legacy` — one up()/down() with no durable step rows; `step` — declarative
+ * paired steps stored in `ydb_migration_steps`. Recorded at claim time so
+ * repair is deterministic even before the first step row is written.
+ */
+export type MigrationRecordKind = 'legacy' | 'step';
 
 /** One bookkeeping record of an applied migration. */
 export interface AppliedMigration {
@@ -64,6 +67,11 @@ export interface AppliedMigration {
    * explicit repair. For old-format records `applied` is implied.
    */
   state: MigrationRecordState;
+  /**
+   * Migration kind recorded at claim time (#313). Absent for pre-kind
+   * records (backward compatibility; repair falls back to file/step rows).
+   */
+  kind?: MigrationRecordKind;
 }
 
 /** Status of one migration relative to the bookkeeping table. */
@@ -85,6 +93,8 @@ export interface YdbMigrationStatus {
   interrupted?: boolean;
   /** The migration is in the `failed` state (#313) and requires repair. */
   failed?: boolean;
+  /** Recorded migration kind when the bookkeeping row carries it (#313). */
+  kind?: MigrationRecordKind;
   /**
    * The file content changed after the migration was applied (#101): the
    * bookkeeping record was matched by name, but the hashes differ. For
@@ -171,13 +181,28 @@ function parseRecordState(row: Record<string, any>): MigrationRecordState {
   );
 }
 
+function parseRecordKind(
+  row: Record<string, any>,
+): MigrationRecordKind | undefined {
+  const raw = row.kind;
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  if (raw === 'legacy' || raw === 'step') return raw;
+  throw new YdbMigrationError(
+    'MIGRATION_BOOKKEEPING_INVALID',
+    `Invalid migration bookkeeping kind ${JSON.stringify(String(raw))} ` +
+      `for record "${String(row.name ?? row.id ?? 'unknown')}" in ${MIGRATIONS_TABLE}`,
+  );
+}
+
 function appliedFromRow(row: Record<string, any>): AppliedMigration {
+  const kind = parseRecordKind(row);
   return {
     id: Number(row.id),
     timestamp: Number(row.timestamp),
     name: String(row.name),
     hash: row.hash == null ? undefined : String(row.hash),
     state: parseRecordState(row),
+    ...(kind !== undefined ? { kind } : {}),
   };
 }
 
@@ -187,78 +212,6 @@ function appliedFromRow(row: Record<string, any>): AppliedMigration {
  * pre-#101 format: `applied` is implied and matching is by name.
  */
 export const appliedRecordFromRow = appliedFromRow;
-
-function stepDateFromRow(
-  value: unknown,
-  migrationId: string,
-  index: number,
-): Date {
-  let date: Date;
-  if (value instanceof Date) {
-    date = value;
-  } else if (typeof value === 'string') {
-    date = new Date(value);
-  } else if (typeof value === 'number' || typeof value === 'bigint') {
-    date = new Date(Number(value));
-  } else {
-    throw new YdbMigrationError(
-      'MIGRATION_BOOKKEEPING_INVALID',
-      `Invalid updated_at for step ${index} of migration "${migrationId}" in ${MIGRATION_STEPS_TABLE}`,
-    );
-  }
-  if (Number.isNaN(date.getTime())) {
-    throw new YdbMigrationError(
-      'MIGRATION_BOOKKEEPING_INVALID',
-      `Invalid updated_at for step ${index} of migration "${migrationId}" in ${MIGRATION_STEPS_TABLE}`,
-    );
-  }
-  return date;
-}
-
-/** Maps a `ydb_migration_steps` row into a typed record; fail-closed. */
-export function migrationStepRecordFromRow(
-  row: Record<string, any>,
-): MigrationStepRecord {
-  const migrationId = String(row.migration_id);
-  const stepIndex = Number(row.step_index);
-  if (!Number.isInteger(stepIndex) || stepIndex < 1) {
-    throw new YdbMigrationError(
-      'MIGRATION_BOOKKEEPING_INVALID',
-      `Invalid step_index ${JSON.stringify(row.step_index)} for migration "${migrationId}" in ${MIGRATION_STEPS_TABLE}`,
-    );
-  }
-  const direction = row.direction;
-  if (direction !== 'up' && direction !== 'down') {
-    throw new YdbMigrationError(
-      'MIGRATION_BOOKKEEPING_INVALID',
-      `Invalid direction ${JSON.stringify(direction)} for step ${stepIndex} of migration "${migrationId}" in ${MIGRATION_STEPS_TABLE}`,
-    );
-  }
-  const state = row.state;
-  if (state !== 'started' && state !== 'applied' && state !== 'failed') {
-    throw new YdbMigrationError(
-      'MIGRATION_BOOKKEEPING_INVALID',
-      `Invalid state ${JSON.stringify(state)} for step ${stepIndex} of migration "${migrationId}" in ${MIGRATION_STEPS_TABLE}`,
-    );
-  }
-  return {
-    migrationId,
-    stepIndex,
-    direction,
-    state,
-    updatedAt: stepDateFromRow(row.updated_at, migrationId, stepIndex),
-  };
-}
-
-/** Deterministic step record order: full migration id, then numeric index. */
-export function compareStepRecords(
-  a: MigrationStepRecord,
-  b: MigrationStepRecord,
-): number {
-  if (a.migrationId < b.migrationId) return -1;
-  if (a.migrationId > b.migrationId) return 1;
-  return a.stepIndex - b.stepIndex;
-}
 
 /**
  * Duplicates in the input array are an error (#101): previously the second
@@ -295,8 +248,8 @@ function assertNoDuplicates(migrations: YdbMigration[]): void {
  * without it. Checked before any DB access / claim.
  */
 function assertStepMigrationIdentity(migration: YdbMigration): void {
-  if (migration.steps === undefined) return;
-  validateMigrationSteps(migration.steps);
+  const steps = getStepMigrationSteps(migration);
+  if (steps === undefined) return;
   if (!migration.hash || !CONTENT_HASH_RE.test(migration.hash)) {
     throw new YdbMigrationError(
       'MIGRATION_INVALID_STEP_IDENTITY',
@@ -408,6 +361,7 @@ export function computeMigrationStatuses(
       appliedAt: new Date(match.record.timestamp),
       interrupted: state === 'started',
       ...(state === 'failed' ? { failed: true } : {}),
+      ...(match.record.kind !== undefined ? { kind: match.record.kind } : {}),
       // The name matches but the content hash differs (#101): the file was
       // modified after being applied. For the readiness check this is not a
       // successfully applied migration — the state is flagged explicitly.
@@ -427,6 +381,7 @@ export function computeMigrationStatuses(
       orphan: true,
       interrupted: record.state === 'started',
       ...(record.state === 'failed' ? { failed: true } : {}),
+      ...(record.kind !== undefined ? { kind: record.kind } : {}),
     });
   }
 
@@ -437,18 +392,6 @@ const RECOVERY_HINT =
   `Do not re-run it blindly: finish or roll back the database changes manually, ` +
   `then resolve the bookkeeping row explicitly via ` +
   `markMigrationApplied(...) or removeMigrationRecord(...).`;
-
-const STEP_RECOVERY_HINT =
-  `Do not re-run it blindly: inspect the step bookkeeping rows in ` +
-  `${MIGRATION_STEPS_TABLE}, finish or roll back the database changes manually, ` +
-  `then resolve the bookkeeping row explicitly via ` +
-  `migration:repair <name> --as-applied|--as-reverted (markMigrationApplied / ` +
-  `removeMigrationRecord).`;
-
-interface StepActionExecution {
-  outcome: 'applied' | 'failed' | 'indeterminate';
-  error?: unknown;
-}
 
 /**
  * Migration executor: maintains the `ydb_migrations` bookkeeping table,
@@ -477,6 +420,7 @@ export class YdbMigrationRunner {
   private ensurePromise?: Promise<void>;
   /** Lazy ensure cache for the step bookkeeping table (#313). */
   private stepsEnsurePromise?: Promise<void>;
+  private readonly stepExecutor: MigrationStepExecutor;
 
   constructor(
     private readonly executor: YdbExecutor,
@@ -494,7 +438,12 @@ export class YdbMigrationRunner {
     private readonly describeTable?: (
       tableName: string,
     ) => Promise<YdbTableDescription | null>,
-  ) {}
+  ) {
+    this.stepExecutor = new MigrationStepExecutor(this.executor, {
+      ensureStepsTable: () => this.ensureMigrationStepsTable(),
+      markMainFailed: (rowId) => this.markMainFailed(rowId),
+    });
+  }
 
   /** Creates the migration bookkeeping table if it is missing (once per instance). */
   async ensureMigrationsTable(): Promise<void> {
@@ -510,23 +459,23 @@ export class YdbMigrationRunner {
       this.executor,
       `CREATE TABLE IF NOT EXISTS ${quoteIdentifier(MIGRATIONS_TABLE)} (` +
         '`id` Int64, `timestamp` Int64, `name` Utf8, `hash` Utf8, `state` Utf8, ' +
-        'PRIMARY KEY (`id`)' +
+        '`kind` Utf8, PRIMARY KEY (`id`)' +
         ')',
     );
 
-    // Upgrade of an old-format table (created before #101): the `hash`/`state`
-    // columns may be absent. Columns are added ONLY based on real DescribeTable
-    // metadata (#176): a SELECT probe could not tell a missing column from a
-    // transient/authorization error, and an unconditional ALTER pair could not
-    // survive a partial upgrade (a failure between the ALTERs left the table so
-    // that a re-run crashed on the duplicate column and never reached the
-    // second one).
+    // Upgrade of an old-format table (created before #101/#313): the
+    // `hash`/`state`/`kind` columns may be absent. Columns are added ONLY
+    // based on real DescribeTable metadata (#176): a SELECT probe could not
+    // tell a missing column from a transient/authorization error, and an
+    // unconditional ALTER tuple could not survive a partial upgrade (a
+    // failure between the ALTERs left the table so that a re-run crashed on
+    // a duplicate column and never reached the remaining ones).
     let description: YdbTableDescription | null = null;
     if (this.driver || this.describeTable) {
       description = await this.describeMigrationsTable();
     }
     if (description) {
-      const missing = (['hash', 'state'] as const).filter(
+      const missing = (['hash', 'state', 'kind'] as const).filter(
         (column) => !description.columns.has(column),
       );
       for (const column of missing) {
@@ -545,14 +494,14 @@ export class YdbMigrationRunner {
     try {
       await executeSql(
         this.executor,
-        `SELECT \`hash\`, \`state\` FROM ${quoteIdentifier(MIGRATIONS_TABLE)} LIMIT 1`,
+        `SELECT \`hash\`, \`state\`, \`kind\` FROM ${quoteIdentifier(MIGRATIONS_TABLE)} LIMIT 1`,
       );
     } catch (error) {
       throw new Error(
         `Legacy bookkeeping upgrade of ${quoteIdentifier(MIGRATIONS_TABLE)} ` +
           `cannot run without a driver: SELECT probe failed ` +
           `(${(error as Error)?.message ?? error}), so the absence of the ` +
-          `hash/state columns is not reliably confirmed. No ALTER was ` +
+          `hash/state/kind columns is not reliably confirmed. No ALTER was ` +
           `attempted. Rerun through a driver-backed runner (CLI or NestJS) ` +
           `which decides DDL from DescribeTable metadata.`,
         { cause: error },
@@ -637,7 +586,7 @@ export class YdbMigrationRunner {
   async getAppliedMigrations(): Promise<AppliedMigration[]> {
     await this.ensureMigrationsTable();
     const sets = (await this.executor([
-      `SELECT \`id\`, \`timestamp\`, \`name\`, \`hash\`, \`state\` FROM ${quoteIdentifier(MIGRATIONS_TABLE)}`,
+      `SELECT \`id\`, \`timestamp\`, \`name\`, \`hash\`, \`state\`, \`kind\` FROM ${quoteIdentifier(MIGRATIONS_TABLE)}`,
     ] as unknown as TemplateStringsArray)) as Record<string, any>[][];
 
     return (sets[0] ?? []).map(appliedFromRow).sort(byChronology);
@@ -648,159 +597,7 @@ export class YdbMigrationRunner {
    * numerically by `step_index`; deterministic by full `migration_id`.
    */
   async getStepRecords(migrationId: string): Promise<MigrationStepRecord[]> {
-    const query = this.executor([
-      `SELECT \`migration_id\`, \`step_index\`, \`direction\`, \`state\`, \`updated_at\` ` +
-        `FROM ${quoteIdentifier(MIGRATION_STEPS_TABLE)} ` +
-        `WHERE \`migration_id\` = $migration_id`,
-    ] as unknown as TemplateStringsArray);
-    query.parameter(
-      'migration_id',
-      mapToYdb('Utf8', migrationId, 'migration_id'),
-    );
-    const sets = (await query) as Record<string, any>[][];
-    return (sets[0] ?? [])
-      .map(migrationStepRecordFromRow)
-      .sort(compareStepRecords);
-  }
-
-  private async upsertStepRecord(
-    executor: YdbExecutor,
-    migrationId: string,
-    stepIndex: number,
-    direction: YdbMigrationStepDirection,
-    state: YdbMigrationStepState,
-  ): Promise<void> {
-    const query = executor([
-      `UPSERT INTO ${quoteIdentifier(MIGRATION_STEPS_TABLE)} ` +
-        '(`migration_id`, `step_index`, `direction`, `state`, `updated_at`) ' +
-        'VALUES ($migration_id, $step_index, $direction, $state, $updated_at)',
-    ] as unknown as TemplateStringsArray);
-    query.parameter(
-      'migration_id',
-      mapToYdb('Utf8', migrationId, 'migration_id'),
-    );
-    query.parameter('step_index', mapToYdb('Int32', stepIndex, 'step_index'));
-    query.parameter('direction', mapToYdb('Utf8', direction, 'direction'));
-    query.parameter('state', mapToYdb('Utf8', state, 'state'));
-    query.parameter(
-      'updated_at',
-      mapToYdb('Timestamp', new Date(), 'updated_at'),
-    );
-    await query;
-  }
-
-  /**
-   * Executes one step action with the §3.1 transition protocol:
-   *  - `started` row is written before the action;
-   *  - DDL runs outside a transaction, then `applied` (or `failed`) is written;
-   *  - TX runs in one serializableReadWrite transaction (idempotent:false)
-   *    that includes the user callback and the `applied` row atomically;
-   *  - after a proven not-applied failure the existing row becomes `failed`;
-   *  - after an indeterminate failure the `started` row is left untouched.
-   */
-  private async executeStepAction(
-    migrationId: string,
-    stepIndex: number,
-    action: YdbMigrationStepAction,
-    direction: YdbMigrationStepDirection,
-  ): Promise<StepActionExecution> {
-    // A bookkeeping write failure stops execution: no untracked action and
-    // no untracked compensation may happen.
-    await this.upsertStepRecord(
-      this.executor,
-      migrationId,
-      stepIndex,
-      direction,
-      'started',
-    );
-
-    if (action.kind === 'ddl') {
-      try {
-        await executeDdlAction(this.executor, action);
-      } catch (error) {
-        const outcome = classifyMigrationStepError(error);
-        if (outcome === 'applied') {
-          await this.upsertStepRecord(
-            this.executor,
-            migrationId,
-            stepIndex,
-            direction,
-            'applied',
-          );
-          return { outcome: 'applied' };
-        }
-        if (outcome === 'not-applied') {
-          await this.upsertStepRecord(
-            this.executor,
-            migrationId,
-            stepIndex,
-            direction,
-            'failed',
-          );
-          return { outcome: 'failed', error };
-        }
-        return { outcome: 'indeterminate', error };
-      }
-      await this.upsertStepRecord(
-        this.executor,
-        migrationId,
-        stepIndex,
-        direction,
-        'applied',
-      );
-      return { outcome: 'applied' };
-    }
-
-    let callbackFailed = false;
-    let callbackError: unknown;
-    try {
-      await this.executor
-        .transaction({ isolation: 'serializableReadWrite', idempotent: false })
-        .execute(async (trx, signal) => {
-          const guarded = createGuardedTransactionExecutor(trx);
-          try {
-            await action.run({
-              executor: guarded,
-              ...(signal !== undefined ? { signal } : {}),
-            });
-          } catch (error) {
-            callbackFailed = true;
-            callbackError = error;
-            throw error;
-          }
-          // Step success is written in the SAME transaction as the user DML:
-          // both commit or roll back together.
-          await this.upsertStepRecord(
-            trx,
-            migrationId,
-            stepIndex,
-            direction,
-            'applied',
-          );
-        });
-      return { outcome: 'applied' };
-    } catch (error) {
-      const outcome = classifyMigrationStepError(
-        error,
-        callbackFailed ? { userCallbackError: callbackError } : undefined,
-      );
-      if (outcome === 'applied') {
-        // TransactionCompletionError(committed=true): the transaction
-        // (including the applied step row) has committed.
-        return { outcome: 'applied' };
-      }
-      if (outcome === 'not-applied') {
-        await this.upsertStepRecord(
-          this.executor,
-          migrationId,
-          stepIndex,
-          direction,
-          'failed',
-        );
-        return { outcome: 'failed', error };
-      }
-      return { outcome: 'indeterminate', error };
-    }
+    return getMigrationStepRecords(this.executor, migrationId);
   }
 
   /** Marks the main bookkeeping row failed; bookkeeping errors stop execution. */
@@ -816,160 +613,6 @@ export class YdbMigrationRunner {
         { cause: error },
       );
     }
-  }
-
-  /**
-   * Applies all declared steps of a step migration. Throws on the first
-   * failed/indeterminate step (after compensation/`failed` marking).
-   */
-  private async applySteps(
-    migration: YdbMigration,
-    rowId: number,
-    steps: readonly YdbMigrationStep[],
-    hash: string,
-  ): Promise<void> {
-    const name = migrationName(migration);
-    await this.ensureMigrationStepsTable();
-
-    for (let stepIndex = 1; stepIndex <= steps.length; stepIndex++) {
-      const currentStep = steps[stepIndex - 1];
-      let result: StepActionExecution;
-      try {
-        result = await this.executeStepAction(
-          hash,
-          stepIndex,
-          currentStep.up,
-          'up',
-        );
-      } catch (error) {
-        if (error instanceof YdbMigrationError) throw error;
-        throw new Error(
-          `Migration "${name}" stopped at step ${stepIndex} ("${currentStep.name}"): ` +
-            `step bookkeeping could not be written, so no further action or ` +
-            `compensation was attempted. The main record remains in "started" ` +
-            `state. ${STEP_RECOVERY_HINT}`,
-          { cause: error },
-        );
-      }
-
-      if (result.outcome === 'applied') continue;
-
-      if (result.outcome === 'indeterminate') {
-        throw new Error(
-          `Migration "${name}" step ${stepIndex} ("${currentStep.name}") ` +
-            `outcome is indeterminate — the step and main record remain in ` +
-            `"started" state; no compensation was attempted. ${STEP_RECOVERY_HINT}`,
-          { cause: result.error },
-        );
-      }
-
-      // `up(k)` is proven not applied: compensate completed steps k-1..1
-      // from durable rows only (never from in-memory state) and mark the
-      // main record failed.
-      await this.compensate(
-        migration,
-        rowId,
-        steps,
-        hash,
-        stepIndex,
-        result.error,
-      );
-    }
-  }
-
-  /**
-   * Reverse compensation of durable `up/applied` rows with index < failedIndex.
-   * Always throws: after full compensation the main record is `failed`.
-   */
-  private async compensate(
-    migration: YdbMigration,
-    rowId: number,
-    steps: readonly YdbMigrationStep[],
-    hash: string,
-    failedIndex: number,
-    failedError: unknown,
-  ): Promise<never> {
-    const name = migrationName(migration);
-    const failedStep = steps[failedIndex - 1];
-
-    let records: MigrationStepRecord[];
-    try {
-      records = await this.getStepRecords(hash);
-    } catch (error) {
-      await this.markMainFailed(rowId);
-      throw new Error(
-        `Migration "${name}" failed at step ${failedIndex} ("${failedStep.name}") ` +
-          `and durable step rows could not be re-read — compensation was not ` +
-          `attempted; the main record is "failed". ${STEP_RECOVERY_HINT}`,
-        { cause: error },
-      );
-    }
-
-    const candidates = records
-      .filter(
-        (record) =>
-          record.direction === 'up' &&
-          record.state === 'applied' &&
-          record.stepIndex < failedIndex,
-      )
-      .sort((a, b) => b.stepIndex - a.stepIndex);
-
-    for (const record of candidates) {
-      const targetStep = steps[record.stepIndex - 1];
-      if (!targetStep) {
-        await this.markMainFailed(rowId);
-        throw new Error(
-          `Migration "${name}" has a durable applied step row ${record.stepIndex} ` +
-            `that is not declared by the migration — compensation stopped; the ` +
-            `main record is "failed". ${STEP_RECOVERY_HINT}`,
-          { cause: failedError },
-        );
-      }
-
-      let result: StepActionExecution;
-      try {
-        result = await this.executeStepAction(
-          hash,
-          record.stepIndex,
-          targetStep.down,
-          'down',
-        );
-      } catch (error) {
-        await this.markMainFailed(rowId);
-        throw new Error(
-          `Migration "${name}" failed at step ${failedIndex} and compensation of ` +
-            `step ${record.stepIndex} ("${targetStep.name}") could not write ` +
-            `bookkeeping — compensation stopped; the main record is "failed". ` +
-            `${STEP_RECOVERY_HINT}`,
-          { cause: error },
-        );
-      }
-
-      if (result.outcome === 'applied') continue;
-
-      await this.markMainFailed(rowId);
-      const reason =
-        result.outcome === 'indeterminate'
-          ? 'outcome is indeterminate (down/started left)'
-          : 'failed (down/failed recorded)';
-      throw new Error(
-        `Migration "${name}" failed at step ${failedIndex} ` +
-          `("${failedStep.name}") and compensation of step ${record.stepIndex} ` +
-          `("${targetStep.name}") ${reason} — remaining earlier steps were NOT ` +
-          `compensated; the main record is "failed" and requires explicit ` +
-          `repair. ${STEP_RECOVERY_HINT}`,
-        { cause: result.error ?? failedError },
-      );
-    }
-
-    await this.markMainFailed(rowId);
-    throw new Error(
-      `Migration "${name}" failed at step ${failedIndex} ("${failedStep.name}") ` +
-        `and was proven not applied; completed previous steps were compensated ` +
-        `in reverse order. The bookkeeping record is in "failed" state. ` +
-        `${STEP_RECOVERY_HINT}`,
-      { cause: failedError },
-    );
   }
 
   /**
@@ -1028,17 +671,17 @@ export class YdbMigrationRunner {
       }
 
       const rowId = deriveMigrationRowId(migrationIdentity(migration));
-      let steps: readonly YdbMigrationStep[] | undefined;
-      if (migration.steps !== undefined) {
-        steps = validateMigrationSteps(migration.steps);
+      const steps = getStepMigrationSteps(migration);
+      const kind: MigrationRecordKind = steps !== undefined ? 'step' : 'legacy';
+      if (steps !== undefined) {
         // Lazy table creation only for a migration that will actually mutate
         // step rows, immediately before the claim/first step.
         await this.ensureMigrationStepsTable();
       }
-      await this.claim(rowId, migration);
+      await this.claim(rowId, migration, kind);
       if (steps !== undefined) {
-        await this.applySteps(
-          migration,
+        await this.stepExecutor.applySteps(
+          name,
           rowId,
           steps,
           migration.hash as string,
@@ -1108,8 +751,9 @@ export class YdbMigrationRunner {
       );
     }
 
-    if (migration.steps !== undefined) {
-      return this.revertStepMigration(migration, last);
+    const steps = getStepMigrationSteps(migration);
+    if (steps !== undefined) {
+      return this.revertStepMigration(migration, last, steps);
     }
 
     // Intent marker before down(): a failure between down() and the record
@@ -1139,9 +783,16 @@ export class YdbMigrationRunner {
   private async revertStepMigration(
     migration: YdbMigration,
     record: AppliedMigration,
+    steps: readonly YdbMigrationStep[],
   ): Promise<string> {
     const name = migrationName(migration);
-    const steps = validateMigrationSteps(migration.steps);
+    if (record.kind === 'legacy') {
+      throw new YdbMigrationError(
+        'MIGRATION_INVALID_STEP_IDENTITY',
+        `Cannot revert step migration "${name}": its bookkeeping record is ` +
+          `marked as "legacy" kind`,
+      );
+    }
     if (!migration.hash || !CONTENT_HASH_RE.test(migration.hash)) {
       throw new YdbMigrationError(
         'MIGRATION_INVALID_STEP_IDENTITY',
@@ -1163,7 +814,7 @@ export class YdbMigrationRunner {
       const currentStep = steps[stepIndex - 1];
       let result: StepActionExecution;
       try {
-        result = await this.executeStepAction(
+        result = await this.stepExecutor.runStepAction(
           migration.hash,
           stepIndex,
           currentStep.down,
@@ -1258,8 +909,9 @@ export class YdbMigrationRunner {
   private stepFileRequiredError(record: AppliedMigration): Error {
     return new YdbMigrationError(
       'MIGRATION_INVALID_STEP',
-      `Migration "${record.name}" has step bookkeeping rows in ` +
-        `${MIGRATION_STEPS_TABLE}; repair requires the migration file with ` +
+      `Migration "${record.name}" is a step migration (` +
+        `bookkeeping kind=${record.kind ?? 'unknown'}; durable step rows in ` +
+        `${MIGRATION_STEPS_TABLE}); repair requires the migration file with ` +
         `declared steps (pass the loaded migration object / keep the file ` +
         `present and valid). Nothing was written.`,
     );
@@ -1273,8 +925,15 @@ export class YdbMigrationRunner {
   private validateRepairStepMigration(
     migration: YdbMigration,
     record: AppliedMigration,
+    steps: readonly YdbMigrationStep[],
   ): { steps: readonly YdbMigrationStep[]; hash: string } {
-    const steps = validateMigrationSteps(migration.steps);
+    if (record.kind === 'legacy') {
+      throw new YdbMigrationError(
+        'MIGRATION_INVALID_STEP_IDENTITY',
+        `Cannot repair step migration "${migrationName(migration)}": its ` +
+          `bookkeeping record is marked as "legacy" kind. Nothing was written.`,
+      );
+    }
     if (!migration.hash || !CONTENT_HASH_RE.test(migration.hash)) {
       throw new YdbMigrationError(
         'MIGRATION_INVALID_STEP_IDENTITY',
@@ -1294,6 +953,59 @@ export class YdbMigrationRunner {
   }
 
   /**
+   * Persists a step migration repair atomically: all declared step row
+   * upserts and the main-row transition (state applied + kind step, or main
+   * row delete) commit in ONE serializableReadWrite transaction. A throw,
+   * crash or failed commit leaves either the old bookkeeping state or the
+   * fully repaired one — never a partial subset; retry is idempotent.
+   */
+  private async repairStepMigration(
+    record: AppliedMigration,
+    migration: YdbMigration,
+    steps: readonly YdbMigrationStep[],
+    asApplied: boolean,
+  ): Promise<void> {
+    const { steps: declared, hash } = this.validateRepairStepMigration(
+      migration,
+      record,
+      steps,
+    );
+    const direction: YdbMigrationStepDirection = asApplied ? 'up' : 'down';
+    await this.ensureMigrationStepsTable();
+    try {
+      await this.executor
+        .transaction({ isolation: 'serializableReadWrite', idempotent: false })
+        .execute(async (trx) => {
+          for (let stepIndex = 1; stepIndex <= declared.length; stepIndex++) {
+            await upsertMigrationStepRecord(
+              trx,
+              hash,
+              stepIndex,
+              direction,
+              'applied',
+            );
+          }
+          if (asApplied) {
+            await this.updateStateOn(trx, record.id, 'applied', 'step');
+          } else {
+            await this.deleteRecordOn(trx, record.id);
+          }
+        });
+    } catch (error) {
+      if (classifyMigrationStepError(error) === 'applied') {
+        // The repair transaction committed; only a completion hook failed.
+        return;
+      }
+      throw new Error(
+        `Repair of migration "${record.name}" failed: the bookkeeping ` +
+          `transaction did not commit, so no partial step/main-row repair is ` +
+          `visible. Retry migration:repair after resolving the cause.`,
+        { cause: error },
+      );
+    }
+  }
+
+  /**
    * Recovery mechanism (#101): explicitly marks a migration as applied.
    * Use it when the database schema has been brought to the target state
    * manually after an interrupted run.
@@ -1301,32 +1013,26 @@ export class YdbMigrationRunner {
    *
    * For a step migration (#313), callbacks are never executed: the main
    * record becomes `applied` and every declared step is upserted as
-   * `up/applied`. The migration file (loaded migration object) is required
-   * when step rows already exist.
+   * `up/applied` atomically. A step record (kind `step`) requires the
+   * loaded migration file with declared steps even when no step rows exist
+   * yet (crash between claim and first step row). For pre-kind rows, the
+   * legacy fallback probes durable step rows.
    */
   async markMigrationApplied(target: YdbMigration | string): Promise<void> {
     const record = await this.resolveRecord(target);
     const migration = typeof target === 'string' ? undefined : target;
-    if (migration?.steps !== undefined) {
-      const { steps, hash } = this.validateRepairStepMigration(
-        migration,
-        record,
-      );
-      await this.ensureMigrationStepsTable();
-      for (let stepIndex = 1; stepIndex <= steps.length; stepIndex++) {
-        await this.upsertStepRecord(
-          this.executor,
-          hash,
-          stepIndex,
-          'up',
-          'applied',
-        );
-      }
-      await this.finishRecord(record.id);
+    const steps = migration ? getStepMigrationSteps(migration) : undefined;
+    if (steps !== undefined && migration) {
+      await this.repairStepMigration(record, migration, steps, true);
       return;
     }
-    if (record.hash && (await this.hasStepRowsFor(record.hash))) {
+    if (record.kind === 'step') {
       throw this.stepFileRequiredError(record);
+    }
+    if (record.kind === undefined) {
+      if (record.hash && (await this.hasStepRowsFor(record.hash))) {
+        throw this.stepFileRequiredError(record);
+      }
     }
     await this.finishRecord(record.id);
   }
@@ -1338,41 +1044,37 @@ export class YdbMigrationRunner {
    * Accepts a migration object or a string (hash or name).
    *
    * For a step migration (#313), callbacks are never executed: only the main
-   * record is deleted and every declared step is upserted as `down/applied`.
-   * Step rows are never deleted.
+   * record is deleted and every declared step is upserted as `down/applied`
+   * atomically. Step rows are never deleted.
    */
   async removeMigrationRecord(target: YdbMigration | string): Promise<void> {
     const record = await this.resolveRecord(target);
     const migration = typeof target === 'string' ? undefined : target;
-    if (migration?.steps !== undefined) {
-      const { steps, hash } = this.validateRepairStepMigration(
-        migration,
-        record,
-      );
-      await this.ensureMigrationStepsTable();
-      for (let stepIndex = 1; stepIndex <= steps.length; stepIndex++) {
-        await this.upsertStepRecord(
-          this.executor,
-          hash,
-          stepIndex,
-          'down',
-          'applied',
-        );
-      }
-      await this.deleteRecord(record.id);
+    const steps = migration ? getStepMigrationSteps(migration) : undefined;
+    if (steps !== undefined && migration) {
+      await this.repairStepMigration(record, migration, steps, false);
       return;
     }
-    if (record.hash && (await this.hasStepRowsFor(record.hash))) {
+    if (record.kind === 'step') {
       throw this.stepFileRequiredError(record);
+    }
+    if (record.kind === undefined) {
+      if (record.hash && (await this.hasStepRowsFor(record.hash))) {
+        throw this.stepFileRequiredError(record);
+      }
     }
     await this.deleteRecord(record.id);
   }
 
   /** Claims the migration for application: INSERT with state='started'. */
-  private async claim(id: number, migration: YdbMigration): Promise<void> {
+  private async claim(
+    id: number,
+    migration: YdbMigration,
+    kind: MigrationRecordKind,
+  ): Promise<void> {
     const name = migrationName(migration);
     try {
-      await this.insertRecord(id, name, migration.hash, 'started');
+      await this.insertRecord(id, name, migration.hash, kind, 'started');
     } catch (error) {
       throw new Error(
         `Failed to start migration "${name}": its bookkeeping row already exists ` +
@@ -1388,18 +1090,20 @@ export class YdbMigrationRunner {
     id: number,
     name: string,
     hash: string | undefined,
+    kind: MigrationRecordKind,
     state: MigrationRecordState,
   ): Promise<void> {
     const query = this.executor([
       `INSERT INTO ${quoteIdentifier(MIGRATIONS_TABLE)} ` +
-        '(`id`, `timestamp`, `name`, `hash`, `state`) ' +
-        'VALUES ($id, $timestamp, $name, $hash, $state)',
+        '(`id`, `timestamp`, `name`, `hash`, `state`, `kind`) ' +
+        'VALUES ($id, $timestamp, $name, $hash, $state, $kind)',
     ] as unknown as TemplateStringsArray);
     query.parameter('id', mapToYdb('Int64', id, 'id'));
     query.parameter('timestamp', mapToYdb('Int64', Date.now(), 'timestamp'));
     query.parameter('name', mapToYdb('Utf8', name, 'name'));
     query.parameter('hash', mapToYdb('Utf8', hash ?? null, 'hash'));
     query.parameter('state', mapToYdb('Utf8', state, 'state'));
+    query.parameter('kind', mapToYdb('Utf8', kind, 'kind'));
     await query;
   }
 
@@ -1415,17 +1119,38 @@ export class YdbMigrationRunner {
     id: number,
     state: MigrationRecordState,
   ): Promise<void> {
-    const query = this.executor([
-      `UPDATE ${quoteIdentifier(MIGRATIONS_TABLE)} SET \`state\` = $state, \`timestamp\` = $timestamp WHERE \`id\` = $id`,
+    await this.updateStateOn(this.executor, id, state);
+  }
+
+  private async updateStateOn(
+    executor: YdbExecutor,
+    id: number,
+    state: MigrationRecordState,
+    kind?: MigrationRecordKind,
+  ): Promise<void> {
+    const assignments = ['`state` = $state', '`timestamp` = $timestamp'];
+    if (kind !== undefined) assignments.push('`kind` = $kind');
+    const query = executor([
+      `UPDATE ${quoteIdentifier(MIGRATIONS_TABLE)} SET ${assignments.join(', ')} WHERE \`id\` = $id`,
     ] as unknown as TemplateStringsArray);
     query.parameter('state', mapToYdb('Utf8', state, 'state'));
     query.parameter('timestamp', mapToYdb('Int64', Date.now(), 'timestamp'));
+    if (kind !== undefined) {
+      query.parameter('kind', mapToYdb('Utf8', kind, 'kind'));
+    }
     query.parameter('id', mapToYdb('Int64', id, 'id'));
     await query;
   }
 
   private async deleteRecord(id: number): Promise<void> {
-    const query = this.executor([
+    await this.deleteRecordOn(this.executor, id);
+  }
+
+  private async deleteRecordOn(
+    executor: YdbExecutor,
+    id: number,
+  ): Promise<void> {
+    const query = executor([
       `DELETE FROM ${quoteIdentifier(MIGRATIONS_TABLE)} WHERE \`id\` = $id`,
     ] as unknown as TemplateStringsArray);
     query.parameter('id', mapToYdb('Int64', id, 'id'));

@@ -20,6 +20,7 @@ interface StoreRow {
   name: string;
   hash: string | null;
   state: string | null;
+  kind?: string | null;
 }
 
 interface RecordedQuery {
@@ -37,6 +38,7 @@ interface StatefulExecutor {
 interface BookkeepingSchema {
   hash: boolean;
   state: boolean;
+  kind: boolean;
 }
 
 const paramValue = (param: unknown): unknown =>
@@ -93,6 +95,7 @@ function createStatefulExecutor(
       name: String(row.name),
       hash: row.hash ?? null,
       state: row.state ?? 'applied',
+      kind: row.kind ?? null,
     });
   });
 
@@ -105,7 +108,7 @@ function createStatefulExecutor(
       if (schema) {
         // Realistic model: the probe reads hash/state and fails until
         // at least one of the columns is missing.
-        if (!schema.hash || !schema.state) {
+        if (!schema.hash || !schema.state || !schema.kind) {
           throw new Error('column `hash` was not found');
         }
       } else if (options.failProbe) {
@@ -116,9 +119,11 @@ function createStatefulExecutor(
     if (sql.startsWith('ALTER TABLE')) {
       const addHash = sql.includes('ADD COLUMN `hash`');
       const addState = sql.includes('ADD COLUMN `state`');
+      const addKind = sql.includes('ADD COLUMN `kind`');
       for (const [name, add] of [
         ['hash', addHash],
         ['state', addState],
+        ['kind', addKind],
       ] as const) {
         if (!add) continue;
         if (schema?.[name]) {
@@ -146,6 +151,7 @@ function createStatefulExecutor(
         name: paramString(params.name),
         hash: (paramValue(params.hash) as string | undefined) || null,
         state: paramString(params.state, 'applied'),
+        kind: paramString(params.kind) || null,
       });
       return [];
     }
@@ -154,6 +160,9 @@ function createStatefulExecutor(
       if (row) {
         row.state = paramString(params.state);
         row.timestamp = paramBigInt(params.timestamp);
+        if (paramValue(params.kind) !== undefined) {
+          row.kind = paramString(params.kind) || null;
+        }
       }
       return [];
     }
@@ -248,6 +257,7 @@ describe('YdbMigrationRunner (#101)', () => {
       );
       expect(mock.queries[0].sql).toContain('`hash` Utf8');
       expect(mock.queries[0].sql).toContain('`state` Utf8');
+      expect(mock.queries[0].sql).toContain('`kind` Utf8');
       expect(mock.queries[0].sql).toContain('PRIMARY KEY (`id`)');
     });
 
@@ -301,13 +311,18 @@ describe('YdbMigrationRunner (#101)', () => {
     });
 
     /** Bookkeeping columns for the DescribeTable seam (#176). */
-    const bookkeepingColumns = (hasHash: boolean, hasState: boolean) =>
+    const bookkeepingColumns = (
+      hasHash: boolean,
+      hasState: boolean,
+      hasKind = true,
+    ) =>
       new Map<string, unknown>([
         ['id', 3],
         ['timestamp', 3],
         ['name', 4],
         ...(hasHash ? ([['hash', 4]] as const) : []),
         ...(hasState ? ([['state', 4]] as const) : []),
+        ...(hasKind ? ([['kind', 4]] as const) : []),
       ]);
 
     it('#176 adds both missing columns by DescribeTable metadata', async () => {
@@ -432,6 +447,47 @@ describe('YdbMigrationRunner (#101)', () => {
       expect(alters[0].sql).toContain('ADD COLUMN `state` Utf8');
     });
 
+    it('#313 adds only the missing `kind` column by DescribeTable metadata', async () => {
+      const mock = createStatefulExecutor();
+      const describeTable = jest.fn((_t: string): Promise<any> =>
+        Promise.resolve({
+          columns: bookkeepingColumns(true, true, false),
+          primaryKey: ['id'],
+          indexes: [],
+        }),
+      );
+      const runner = new YdbMigrationRunner(
+        mock.executor,
+        undefined,
+        describeTable,
+      );
+
+      await runner.getAppliedMigrations();
+
+      const alters = mock.queries.filter((q) =>
+        q.sql.startsWith('ALTER TABLE'),
+      );
+      expect(alters).toHaveLength(1);
+      expect(alters[0].sql).toContain('ADD COLUMN `kind` Utf8');
+    });
+
+    it('#313 rejects an unknown bookkeeping kind fail-closed', async () => {
+      const mock = createStatefulExecutor({
+        rows: [
+          {
+            timestamp: 1000,
+            name: '1-Weird',
+            hash: sha256('weird'),
+            kind: 'mystery' as any,
+          },
+        ],
+      });
+      const runner = new YdbMigrationRunner(mock.executor);
+      await expect(runner.getAppliedMigrations()).rejects.toMatchObject({
+        code: 'MIGRATION_BOOKKEEPING_INVALID',
+      });
+    });
+
     it('#176 fully upgraded table performs no ALTER statements', async () => {
       const mock = createStatefulExecutor();
       const describeTable = jest.fn((_t: string): Promise<any> =>
@@ -494,12 +550,16 @@ describe('YdbMigrationRunner (#101)', () => {
 
     it('#186 two concurrent DescribeTable upgrades converge (no duplicate error)', async () => {
       const store = new Map<string, StoreRow>();
-      const schema: BookkeepingSchema = { hash: false, state: false };
+      const schema: BookkeepingSchema = {
+        hash: false,
+        state: false,
+        kind: false,
+      };
       const describeBarrier = makeBarrier(2);
       const describeTable = jest.fn(async (_t: string): Promise<any> => {
         await describeBarrier();
         return {
-          columns: bookkeepingColumns(schema.hash, schema.state),
+          columns: bookkeepingColumns(schema.hash, schema.state, schema.kind),
           primaryKey: ['id'],
           indexes: [],
         };
@@ -523,6 +583,7 @@ describe('YdbMigrationRunner (#101)', () => {
 
       expect(schema.hash).toBe(true);
       expect(schema.state).toBe(true);
+      expect(schema.kind).toBe(true);
     });
 
     it('ensures the table only once per runner instance (#101)', async () => {
@@ -1165,6 +1226,8 @@ describe('YdbMigrationRunner (#101)', () => {
     );
     expect(inserts[0].params.hash.value).toBe(hashA);
     expect(String(inserts[0].params.state.value)).toBe('started');
+    expect(String(inserts[0].params.kind.value)).toBe('legacy');
+    expect(String(inserts[1].params.kind.value)).toBe('legacy');
   });
 
   it('throws when migration has no name and no hash', async () => {

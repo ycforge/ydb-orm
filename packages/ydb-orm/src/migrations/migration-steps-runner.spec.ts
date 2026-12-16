@@ -162,9 +162,10 @@ describe('YdbMigrationRunner micro-steps (#313)', () => {
       expect(executed).toEqual(['100-steps']);
       expect(migration.up).not.toHaveBeenCalled();
       expect(migration.down).not.toHaveBeenCalled();
-      expect(mock.mainRows.get([...mock.mainRows.keys()][0])?.state).toBe(
-        'applied',
-      );
+      expect(mock.mainRows.get([...mock.mainRows.keys()][0])).toMatchObject({
+        state: 'applied',
+        kind: 'step',
+      });
       expect(stepRowsArray(mock, migration.hash!)).toEqual([
         expect.objectContaining({
           stepIndex: 1,
@@ -446,6 +447,72 @@ describe('YdbMigrationRunner micro-steps (#313)', () => {
       ]);
       expect([...mock.mainRows.values()][0].state).toBe('applied');
       expect(mock.calls.some((c) => c.sql.startsWith('DOWN'))).toBe(false);
+    });
+
+    it('user callback throwing TransactionCompletionError/fake committed errors is not-applied and compensates', async () => {
+      const cases: Array<() => Error> = [
+        () =>
+          Object.assign(
+            new Error('Transaction committed, but its completion hook failed.'),
+            { name: 'TransactionCompletionError', committed: true },
+          ),
+        () => transactionCompletionError(new Error('third-party hook failed')),
+        () =>
+          new Error('third-party service failed', {
+            cause: Object.assign(new Error('nested fake completion'), {
+              name: 'TransactionCompletionError',
+              committed: true,
+            }),
+          }),
+      ];
+      for (const makeThrown of cases) {
+        const mock = createStepBookkeepingMock({
+          wrapTransactionCallbackErrors: true,
+        });
+        const thrown = makeThrown();
+        const log: string[] = [];
+        const steps = [
+          ddlStep('s1', 'CREATE TABLE `s1` (`id` Int32)', 'DROP TABLE `s1`'),
+          txStep('s2', log, {
+            up: async ({ executor }: any) => {
+              await query(executor, 'INSERT fake');
+              throw thrown;
+            },
+            downSql: 'DOWN s2',
+          }),
+        ];
+        const migration = makeStepMigration('216-fake-completion', steps);
+        const runner = new YdbMigrationRunner(mock.executor);
+
+        const error = await runner.run([migration]).then(
+          () => null,
+          (e: Error) => e,
+        );
+
+        expect(error?.message).toMatch(/failed at step 2 \("s2"\)/);
+        expect(error?.cause).toBe(thrown);
+        expect(stepRow(mock, migration.hash!, 1)).toEqual({
+          direction: 'down',
+          state: 'applied',
+        });
+        expect(stepRow(mock, migration.hash!, 2)).toEqual({
+          direction: 'up',
+          state: 'failed',
+        });
+        expect([...mock.mainRows.values()][0].state).toBe('failed');
+        expect(log).toEqual([]);
+        expect(userSqls(mock)).toEqual([
+          'CREATE TABLE `s1` (`id` Int32)',
+          'INSERT fake',
+          'DROP TABLE `s1`',
+        ]);
+        expect(
+          mock.transactionEvents.filter((e) => e.type === 'commit'),
+        ).toHaveLength(0);
+        expect(
+          mock.transactionEvents.filter((e) => e.type === 'rollback'),
+        ).toHaveLength(1);
+      }
     });
 
     it.each([
@@ -813,6 +880,42 @@ describe('YdbMigrationRunner micro-steps (#313)', () => {
         }),
       ]);
       expect([...mock.mainRows.values()][0].state).toBe('applied');
+    });
+  });
+
+  describe('legacy migrations with their own steps data', () => {
+    it('runs as legacy (kind legacy, no step rows) and preserves the user steps property', async () => {
+      const mock = createStepBookkeepingMock();
+      const hash = sha256('515-legacy-steps');
+      const up = jest.fn(async (executor: YdbExecutor) => {
+        await query(executor, 'LEGACY UP');
+      });
+      const down = jest.fn(async (executor: YdbExecutor) => {
+        await query(executor, 'LEGACY DOWN');
+      });
+      const legacy = {
+        name: '515-legacy-steps',
+        hash,
+        steps: ['CREATE TABLE `legacy` (`id` Int32)'],
+        up,
+        down,
+      } as unknown as YdbMigration;
+      const runner = new YdbMigrationRunner(mock.executor);
+
+      await expect(runner.run([legacy])).resolves.toEqual(['515-legacy-steps']);
+      expect(up).toHaveBeenCalledTimes(1);
+      expect(legacy.steps).toEqual(['CREATE TABLE `legacy` (`id` Int32)']);
+      expect([...mock.mainRows.values()][0]).toMatchObject({
+        state: 'applied',
+        kind: 'legacy',
+      });
+      expect(mock.stepRows.size).toBe(0);
+      expect(mock.stepsTableCreateCount).toBe(0);
+
+      await expect(runner.revert([legacy])).resolves.toBe('515-legacy-steps');
+      expect(down).toHaveBeenCalledTimes(1);
+      expect(mock.mainRows.size).toBe(0);
+      expect(mock.stepsTableCreateCount).toBe(0);
     });
   });
 
@@ -1222,6 +1325,216 @@ describe('YdbMigrationRunner micro-steps (#313)', () => {
         }),
       ]);
       expect(userSqls(mock)).toEqual([]);
+      expect([...mock.mainRows.values()][0]).toMatchObject({
+        state: 'applied',
+        kind: 'step',
+      });
+    });
+
+    it('crash between claim and first step row: kind=step repair requires the file and writes all step rows atomically', async () => {
+      const hash = sha256('500b-crash-window');
+      const steps = [
+        ddlStep('s1', 'CREATE TABLE `s1` (`id` Int32)', 'DROP TABLE `s1`'),
+        txStep('s2', [], {
+          up: jest.fn(() => Promise.resolve()),
+          down: jest.fn(() => Promise.resolve()),
+        }),
+      ];
+      const migration = makeStepMigration('500b-crash-window', steps, hash);
+
+      for (const direction of ['as-applied', 'as-reverted'] as const) {
+        const mock = createStepBookkeepingMock({
+          rows: [
+            {
+              id: 1,
+              timestamp: 1000,
+              name: '500b-crash-window',
+              hash,
+              state: 'started',
+              kind: 'step',
+            },
+          ],
+        });
+        const runner = new YdbMigrationRunner(mock.executor);
+
+        // String target without declared steps must refuse before any write
+        // even when zero step rows exist (kind persisted at claim time).
+        const stepCall =
+          direction === 'as-applied'
+            ? runner.markMigrationApplied(hash)
+            : runner.removeMigrationRecord(hash);
+        await expect(stepCall).rejects.toThrow(
+          /requires the migration file with declared steps/,
+        );
+        expect([...mock.mainRows.values()][0].state).toBe('started');
+        expect(mock.stepsTableCreateCount).toBe(0);
+        expect(mock.stepRows.size).toBe(0);
+
+        if (direction === 'as-applied') {
+          await runner.markMigrationApplied(migration);
+          expect([...mock.mainRows.values()][0]).toMatchObject({
+            state: 'applied',
+            kind: 'step',
+          });
+          expect(stepRowsArray(mock, hash)).toEqual([
+            expect.objectContaining({
+              stepIndex: 1,
+              direction: 'up',
+              state: 'applied',
+            }),
+            expect.objectContaining({
+              stepIndex: 2,
+              direction: 'up',
+              state: 'applied',
+            }),
+          ]);
+        } else {
+          await runner.removeMigrationRecord(migration);
+          expect(mock.mainRows.size).toBe(0);
+          expect(stepRowsArray(mock, hash)).toEqual([
+            expect.objectContaining({
+              stepIndex: 1,
+              direction: 'down',
+              state: 'applied',
+            }),
+            expect.objectContaining({
+              stepIndex: 2,
+              direction: 'down',
+              state: 'applied',
+            }),
+          ]);
+        }
+        // Step rows + main-row transition committed in one transaction.
+        expect(mock.transactionEvents.map((e) => e.type)).toEqual([
+          'begin',
+          'commit',
+        ]);
+      }
+    });
+
+    it('step repair is atomic: failure midway leaves no partial bookkeeping and retry succeeds', async () => {
+      const hash = sha256('511-atomic');
+      const steps = [
+        ddlStep('s1', 'CREATE TABLE `s1` (`id` Int32)', 'DROP TABLE `s1`'),
+        ddlStep('s2', 'CREATE TABLE `s2` (`id` Int32)', 'DROP TABLE `s2`'),
+        ddlStep('s3', 'CREATE TABLE `s3` (`id` Int32)', 'DROP TABLE `s3`'),
+      ];
+      const migration = makeStepMigration('511-atomic', steps, hash);
+
+      for (const direction of ['as-applied', 'as-reverted'] as const) {
+        let failMidway = true;
+        const mock = createStepBookkeepingMock({
+          rows: [
+            {
+              id: 1,
+              timestamp: 1000,
+              name: '511-atomic',
+              hash,
+              state: 'failed',
+              kind: 'step',
+            },
+          ],
+          failOn: (sql, params) =>
+            failMidway &&
+            sql.startsWith('UPSERT INTO `ydb_migration_steps`') &&
+            params.step_index === 2
+              ? new Error('crash during repair')
+              : undefined,
+        });
+        const runner = new YdbMigrationRunner(mock.executor);
+
+        const error =
+          direction === 'as-applied'
+            ? await runner.markMigrationApplied(migration).then(
+                () => null,
+                (e: Error) => e,
+              )
+            : await runner.removeMigrationRecord(migration).then(
+                () => null,
+                (e: Error) => e,
+              );
+
+        expect(error?.message).toMatch(
+          /Repair of migration "511-atomic" failed[\s\S]*no partial step\/main-row repair/,
+        );
+        expect(error?.cause).toMatchObject({
+          message: 'crash during repair',
+        });
+        // Half-written step 1 + main-row change were rolled back together.
+        expect([...mock.mainRows.values()][0]).toMatchObject({
+          state: 'failed',
+          kind: 'step',
+        });
+        expect(mock.mainRows.size).toBe(1);
+        expect(mock.stepRows.size).toBe(0);
+        expect(mock.transactionEvents.map((event) => event.type)).toEqual([
+          'begin',
+          'rollback',
+        ]);
+
+        failMidway = false;
+        if (direction === 'as-applied') {
+          await runner.markMigrationApplied(migration);
+          expect([...mock.mainRows.values()][0]).toMatchObject({
+            state: 'applied',
+            kind: 'step',
+          });
+          expect(stepRowsArray(mock, hash)).toEqual([
+            expect.objectContaining({
+              stepIndex: 1,
+              direction: 'up',
+              state: 'applied',
+            }),
+            expect.objectContaining({
+              stepIndex: 2,
+              direction: 'up',
+              state: 'applied',
+            }),
+            expect.objectContaining({
+              stepIndex: 3,
+              direction: 'up',
+              state: 'applied',
+            }),
+          ]);
+        } else {
+          await runner.removeMigrationRecord(migration);
+          expect(mock.mainRows.size).toBe(0);
+          expect(stepRowsArray(mock, hash)).toEqual([
+            expect.objectContaining({
+              stepIndex: 1,
+              direction: 'down',
+              state: 'applied',
+            }),
+            expect.objectContaining({
+              stepIndex: 2,
+              direction: 'down',
+              state: 'applied',
+            }),
+            expect.objectContaining({
+              stepIndex: 3,
+              direction: 'down',
+              state: 'applied',
+            }),
+          ]);
+        }
+        // All successful repair step upserts and the main-row write share
+        // one transaction scope; the failed first attempt used another one.
+        const lastCommit = [...mock.transactionEvents]
+          .reverse()
+          .find((event) => event.type === 'commit');
+        expect(lastCommit).toBeDefined();
+        const finalRepairCalls = mock.calls.filter(
+          (call) =>
+            call.scope === lastCommit?.label &&
+            call.inTransaction &&
+            ((call.sql.startsWith('UPSERT INTO `ydb_migration_steps`') &&
+              call.params.state === 'applied') ||
+              ((call.sql.startsWith('UPDATE `ydb_migrations`') ||
+                call.sql.startsWith('DELETE FROM `ydb_migrations`')) &&
+                call.sql.includes('$id'))),
+        );
+        expect(finalRepairCalls).toHaveLength(4);
+      }
     });
 
     it('removeMigrationRecord on a step migration deletes only main row and upserts steps down/applied', async () => {

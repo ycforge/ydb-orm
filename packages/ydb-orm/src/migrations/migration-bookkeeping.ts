@@ -11,8 +11,9 @@
  *     only when the table is truly absent; any other error propagates,
  *     nothing is swallowed);
  *  2. records are read via a bare SELECT of only the columns that actually
- *     exist: legacy tables (created before #101) may lack `hash`/`state` —
- *     instead of ALTER, their absence is merely accounted for on read;
+ *     exist: legacy tables (created before #101) may lack `hash`/`state`,
+ *     and pre-#313 tables may lack `kind` — instead of ALTER, their absence
+ *     is merely accounted for on read (kind is optional/backward-compatible);
  *  3. no DDL or writes happen here at all.
  *
  * The step table is optional: absent -> no `steps` section in the snapshot;
@@ -89,14 +90,17 @@ export async function readBookkeepingSnapshot(
   if (!description) {
     snapshot = { exists: false, legacy: false, records: [] };
   } else {
-    const legacy =
-      !description.columns.has('hash') || !description.columns.has('state');
-    const columns = legacy
-      ? '`id`, `timestamp`, `name`'
-      : '`id`, `timestamp`, `name`, `hash`, `state`';
+    const hasHash = description.columns.has('hash');
+    const hasState = description.columns.has('state');
+    const legacy = !hasHash || !hasState;
+    const selected = ['`id`', '`timestamp`', '`name`'];
+    if (!legacy) selected.push('`hash`', '`state`');
+    // Pre-#313 tables have no `kind` column: read without it (records come
+    // back with kind undefined, the backward-compatible pre-kind format).
+    if (description.columns.has('kind')) selected.push('`kind`');
 
     const sets = (await deps.executor([
-      `SELECT ${columns} FROM ${quoteIdentifier(MIGRATIONS_TABLE)}`,
+      `SELECT ${selected.join(', ')} FROM ${quoteIdentifier(MIGRATIONS_TABLE)}`,
     ] as unknown as TemplateStringsArray)) as Record<string, any>[][];
 
     snapshot = {

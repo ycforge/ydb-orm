@@ -14,6 +14,7 @@ export interface MockMainRow {
   name: string;
   hash: string | null;
   state: string | null;
+  kind?: string | null;
 }
 
 export interface MockStepRow {
@@ -53,6 +54,11 @@ export interface StepBookkeepingMockOptions {
     }
   >;
   stepRows?: MockStepRow[];
+  /**
+   * Simulate @ydbjs/query's transaction() wrapper for callback failures:
+   * `Error('Transaction failed.', { cause: callbackError })`.
+   */
+  wrapTransactionCallbackErrors?: boolean;
   /** When set, a read of `ydb_migration_steps` rejects with this error. */
   stepsSelectError?: Error;
   failOn?: (
@@ -108,6 +114,7 @@ export function createStepBookkeepingMock(
       name: row.name,
       hash: row.hash ?? null,
       state: row.state ?? 'applied',
+      kind: row.kind ?? null,
     });
   });
   const stepRows = new Map<string, MockStepRow>();
@@ -137,14 +144,10 @@ export function createStepBookkeepingMock(
       return [[]];
     }
     if (sql.startsWith('ALTER TABLE')) return [[]];
-    if (sql.startsWith('SELECT `hash`, `state` FROM `ydb_migrations`')) {
+    if (sql.startsWith('SELECT `hash`, `state`')) {
       return [[]];
     }
-    if (
-      sql.startsWith(
-        'SELECT `id`, `timestamp`, `name`, `hash`, `state` FROM `ydb_migrations`',
-      )
-    ) {
+    if (sql.startsWith('SELECT `id`, `timestamp`, `name`, `hash`, `state`')) {
       return [Array.from(mainRows.values()).map((row) => ({ ...row }))];
     }
     if (sql.startsWith('SELECT `migration_id`')) {
@@ -173,6 +176,10 @@ export function createStepBookkeepingMock(
           params.state === null || params.state === undefined
             ? null
             : scalarString(params.state),
+        kind:
+          params.kind === null || params.kind === undefined
+            ? null
+            : scalarString(params.kind),
       });
       return [[]];
     }
@@ -181,6 +188,9 @@ export function createStepBookkeepingMock(
       if (row) {
         row.state = scalarString(params.state);
         row.timestamp = Number(params.timestamp);
+        if (params.kind !== undefined && params.kind !== null) {
+          row.kind = scalarString(params.kind);
+        }
       }
       return [[]];
     }
@@ -288,9 +298,30 @@ export function createStepBookkeepingMock(
         const stepSnapshot = cloneStepRows(stepRows);
         const trx = makeScoped(label, true);
         let completionAfterCommit = false;
+        const rollback = (error: unknown) => {
+          mainRows.clear();
+          for (const [k, row] of mainSnapshot) mainRows.set(k, row);
+          stepRows.clear();
+          for (const [k, row] of stepSnapshot) stepRows.set(k, row);
+          transactionEvents.push({ type: 'rollback', label, error });
+        };
         // A real transaction-scoped executor has no .transaction at runtime.
+        let result: T;
         try {
-          const result = await fn(trx, undefined);
+          result = await fn(trx, undefined);
+        } catch (error) {
+          rollback(error);
+          if (
+            options.wrapTransactionCallbackErrors === true &&
+            !(error instanceof AggregateError) &&
+            (error as { name?: unknown } | null)?.name !==
+              'TransactionCompletionError'
+          ) {
+            throw new Error('Transaction failed.', { cause: error });
+          }
+          throw error;
+        }
+        try {
           if (nextCommitFailure) {
             const failure = nextCommitFailure;
             nextCommitFailure = undefined;
@@ -307,11 +338,7 @@ export function createStepBookkeepingMock(
           return result;
         } catch (error) {
           if (completionAfterCommit) throw error;
-          mainRows.clear();
-          for (const [k, row] of mainSnapshot) mainRows.set(k, row);
-          stepRows.clear();
-          for (const [k, row] of stepSnapshot) stepRows.set(k, row);
-          transactionEvents.push({ type: 'rollback', label, error });
+          rollback(error);
           throw error;
         }
       },
