@@ -6,6 +6,8 @@ import { relationJoinColumnName } from '../core/relation-naming.js';
 import { getYdbEntityMetadata } from '../metadata/entity-metadata.js';
 import { orderPrimaryKeyColumns } from '../metadata/primary-key-order.js';
 import { getRegisteredYdbEntities } from '../metadata/entity-registry.js';
+import { getEntityOrmScope } from '../core/orm-scope.js';
+import { resolveEffectiveTableName } from '../core/table-names.js';
 
 /** Metadata key for relations (`@OneToMany`/`@ManyToOne`/`@OneToOne`/`@ManyToMany`). */
 export const YDB_RELATIONS_KEY = 'ydb:relations';
@@ -830,8 +832,20 @@ export function getManyToManyJoinTables(
  */
 export function assertNoForeignJoinTableConflicts(
   canonical: ManyToManyJoinTable,
+  prefix?: string,
 ): void {
+  const canonicalTable = resolveEffectiveTableName(
+    canonical.tableName,
+    prefix,
+    false,
+  );
   for (const Entity of getRegisteredYdbEntities()) {
+    // Each declaration belongs to its owning configuration's table namespace
+    // (#315): use the owning scope's prefix when claimed, falling back to the
+    // current prefix for unclaimed classes (preserves #139 strictness inside
+    // one unscoped model). A claimed scope with no prefix stays unprefixed.
+    const otherScope = getEntityOrmScope(Entity);
+    const otherPrefix = otherScope ? otherScope.prefix : prefix;
     const relations = getYdbRelationsMetadata(Entity);
     for (const relation of relations) {
       // Broken irrelevant declarations must not break reading another
@@ -844,7 +858,13 @@ export function assertNoForeignJoinTableConflicts(
       } catch {
         continue;
       }
-      if (!other || other.tableName !== canonical.tableName) continue;
+      if (!other) continue;
+      const otherTable = resolveEffectiveTableName(
+        other.tableName,
+        otherPrefix,
+        false,
+      );
+      if (otherTable !== canonicalTable) continue;
       // Equivalent (e.g. mirrored) declarations are allowed.
       if (joinTableDefinitionsEquivalent(canonical, other)) continue;
       throw new Error(

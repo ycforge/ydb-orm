@@ -6,6 +6,7 @@ import {
 } from '../decorators/relation.decorators.js';
 import type { YdbPrimitive } from '../core/types.js';
 import { resolveEffectiveTableName } from '../core/table-names.js';
+import { assertRelationTargetScopeCompatible } from './relation-scope.js';
 
 /**
  * Many-to-many join-table metadata, oriented relative to the requesting
@@ -46,6 +47,7 @@ export function resolveManyToManyJoinTable(
   const inverseEntity = relation.target();
   const inverseMeta = getYdbEntityMetadata(inverseEntity);
   if (!ownerMeta || !inverseMeta) return undefined;
+  assertRelationTargetScopeCompatible(owner, inverseEntity);
 
   // All join-table declarations visible for the (owner, inverse) pair: PKs and
   // conflicts of same-name declarations are checked here as well (#90/#139).
@@ -56,7 +58,7 @@ export function resolveManyToManyJoinTable(
     (d) => d.ownerEntity === owner && d.ownerProperty === relation.propertyKey,
   );
   if (own) {
-    assertNoForeignJoinTableConflicts(own);
+    assertNoForeignJoinTableConflicts(own, prefix);
     return {
       tableName: resolveEffectiveTableName(own.tableName, prefix, false),
       ownerColumn: own.joinColumn,
@@ -77,7 +79,7 @@ export function resolveManyToManyJoinTable(
     (d) => d.ownerEntity === inverseEntity && d.inverseEntity === owner,
   );
   if (inverseOwned) {
-    assertNoForeignJoinTableConflicts(inverseOwned);
+    assertNoForeignJoinTableConflicts(inverseOwned, prefix);
     return {
       tableName: resolveEffectiveTableName(
         inverseOwned.tableName,
