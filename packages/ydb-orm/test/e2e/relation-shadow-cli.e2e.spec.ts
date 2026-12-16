@@ -146,8 +146,10 @@ describeE2e()('relation shadow FK: CLI migration flow', () => {
       path.join(migrationsDir, files[0]),
       'utf8',
     );
-    expect(migration).toContain('`organizationId` Uuid');
-    expect(migration).toContain('`organizationRegionId` Utf8');
+    // #313: generated step migrations use ddl(`…`) template literals, so
+    // backticks identifiers are TS-escaped in the source text.
+    expect(migration).toContain('\\`organizationId\\` Uuid');
+    expect(migration).toContain('\\`organizationRegionId\\` Utf8');
 
     await execAsync(`node ${cliBin} migration:run --dir ${migrationsDir}`, {
       cwd: tmpDir,

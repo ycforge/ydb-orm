@@ -2,7 +2,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { createScriptedExecutor } from '../../test/helpers/ydb-mock.js';
 import { loadMigrationsFromDir } from './migration-loader.js';
+import { ddl, step, tx } from './migration-steps.js';
+import { getStepMigrationSteps } from './migration-metadata.js';
 
 let dir: string;
 
@@ -329,6 +332,263 @@ describe('loadMigrationsFromDir', () => {
       const changed = after.find((m) => m.name === '2000-Mutable')!;
 
       expect(changed.hash).not.toBe(before[0].hash);
+    });
+  });
+
+  describe('#313 declarative step migrations', () => {
+    // Migration files are executed in this same JS realm, so exposing the
+    // actual module instance (private Symbol brands included) on globalThis
+    // lets temp .mjs files create real step/action descriptors.
+    const dslGlobal = globalThis as unknown as {
+      __ydbStepDsl?: { step: typeof step; ddl: typeof ddl; tx: typeof tx };
+    };
+    const stepModule = (body: string) =>
+      `const { step, ddl, tx } = globalThis.__ydbStepDsl;\n${body}`;
+
+    beforeAll(() => {
+      dslGlobal.__ydbStepDsl = { step, ddl, tx };
+    });
+    afterAll(() => {
+      delete dslGlobal.__ydbStepDsl;
+    });
+
+    it('loads a declarative steps export, keeps content hash and synthesizes up/down', async () => {
+      const body = stepModule(`
+export const sharedStep = step('shared', {
+  up: ddl('CREATE TABLE \`shared\` (\`id\` Int32)'),
+  down: ddl('DROP TABLE \`shared\`'),
+});
+
+export default {
+  name: '1000-Steps',
+  steps: [
+    step('create-users', {
+      up: ddl('CREATE TABLE \`users\` (\`id\` Int32)'),
+      down: ddl('DROP TABLE \`users\`'),
+    }),
+    step('backfill', {
+      up: tx(async ({ executor }) => { await executor\`SELECT 1\`; }),
+      down: tx(async () => {}),
+    }),
+  ],
+};`);
+      writeMigration('1000-Steps.mjs', body);
+
+      const migrations = await loadMigrationsFromDir(dir);
+
+      expect(migrations).toHaveLength(1);
+      const migration = migrations[0];
+      expect(migration.name).toBe('1000-Steps');
+      expect(migration.hash).toBe(
+        createHash('sha256').update(body).digest('hex'),
+      );
+      expect(migration.hash).toMatch(/^[0-9a-f]{64}$/);
+      expect(migration.steps).toHaveLength(2);
+      expect(migration.steps?.map((s) => s.name)).toEqual([
+        'create-users',
+        'backfill',
+      ]);
+      expect(typeof migration.up).toBe('function');
+      expect(typeof migration.down).toBe('function');
+
+      // Synthesized up/down invoke the step engine.
+      const upDb = createScriptedExecutor();
+      upDb.expect('CREATE TABLE `users`').outsideTransaction();
+      upDb.expect('SELECT 1').inTransaction();
+      await migration.up(upDb.executor);
+      upDb.assertComplete();
+      expect(upDb.transactionOptions).toEqual([
+        { isolation: 'serializableReadWrite', idempotent: false },
+      ]);
+
+      const downDb = createScriptedExecutor();
+      downDb.expect('DROP TABLE `users`').outsideTransaction();
+      await migration.down(downDb.executor);
+      downDb.assertComplete();
+    });
+
+    it('accepts legacy and step forms in one directory, hash depends on content only', async () => {
+      writeMigration(
+        '1000-Legacy.mjs',
+        `export default class Legacy { async up() {} async down() {} }`,
+      );
+      const stepBody = stepModule(`export default {
+  steps: [
+    step('s1', {
+      up: ddl('CREATE TABLE \`t\` (\`id\` Int32)'),
+      down: ddl('DROP TABLE \`t\`'),
+    }),
+  ],
+};`);
+      writeMigration('2000-Steps.mjs', stepBody);
+
+      const migrations = await loadMigrationsFromDir(dir);
+      expect(migrations.map((m) => m.name)).toEqual([
+        '1000-Legacy',
+        '2000-Steps',
+      ]);
+      expect(migrations[0].steps).toBeUndefined();
+      expect(migrations[1].steps).toHaveLength(1);
+      const stepHash = migrations[1].hash;
+      expect(stepHash).toBe(
+        createHash('sha256').update(stepBody).digest('hex'),
+      );
+
+      // Renaming the step migration file keeps the content hash.
+      fs.renameSync(
+        path.join(dir, '2000-Steps.mjs'),
+        path.join(dir, '2500-Renamed.mjs'),
+      );
+      const renamed = await loadMigrationsFromDir(dir);
+      const moved = renamed.find((m) => m.name === '2500-Renamed');
+      expect(moved?.hash).toBe(stepHash);
+    });
+
+    it('excludes branded step exports from migration candidates', async () => {
+      // A module exporting only a reusable step has no migration.
+      writeMigration(
+        '3000-Helper.mjs',
+        stepModule(`export const reusable = step('x', {
+  up: ddl('DROP TABLE \`x\`'),
+  down: ddl('DROP TABLE \`x\`'),
+});`),
+      );
+      await expect(loadMigrationsFromDir(dir)).rejects.toThrow(
+        /3000-Helper\.mjs does not export a migration class/,
+      );
+      fs.rmSync(path.join(dir, '3000-Helper.mjs'));
+
+      // With a real migration next to the shared step, only one candidate.
+      writeMigration(
+        '3000-Real.mjs',
+        stepModule(`export const reusable = step('x', {
+  up: ddl('DROP TABLE \`x\`'),
+  down: ddl('DROP TABLE \`x\`'),
+});
+export default {
+  steps: [reusable],
+};`),
+      );
+      const migrations = await loadMigrationsFromDir(dir);
+      expect(migrations.map((m) => m.name)).toEqual(['3000-Real']);
+    });
+
+    it('rejects invalid step definitions (empty/duplicate/non-branded)', async () => {
+      const cases: Array<[string, string]> = [
+        ['4000-Empty.mjs', stepModule(`export default { steps: [] };`)],
+        [
+          '4100-Dup.mjs',
+          stepModule(
+            `const s = step('dup', { up: ddl('DROP TABLE \`a\`'), down: ddl('DROP TABLE \`a\`') });
+export default { steps: [s, s] };`,
+          ),
+        ],
+        [
+          '4200-Fake.mjs',
+          `export default { steps: [{ name: 'x', up: () => {}, down: () => {} }] };`,
+        ],
+      ];
+      for (const [file, body] of cases) {
+        const isolated = fs.mkdtempSync(path.join(os.tmpdir(), 'ydb-step-'));
+        try {
+          fs.writeFileSync(path.join(isolated, file), body, 'utf-8');
+          await expect(loadMigrationsFromDir(isolated)).rejects.toMatchObject({
+            code: expect.stringMatching(/^MIGRATION_INVALID_STEP/),
+          });
+        } finally {
+          fs.rmSync(isolated, { recursive: true, force: true });
+        }
+      }
+    });
+
+    it('rejects a declared hash on a step definition (same #169 rule)', async () => {
+      writeMigration(
+        '5000-Forged.mjs',
+        stepModule(`export default {
+  hash: 'forged-hash',
+  steps: [
+    step('s1', {
+      up: ddl('DROP TABLE \`t\`'),
+      down: ddl('DROP TABLE \`t\`'),
+    }),
+  ],
+};`),
+      );
+      await expect(loadMigrationsFromDir(dir)).rejects.toThrow(
+        /5000-Forged\.mjs declares its own migration hash \("forged-hash"\)/,
+      );
+    });
+
+    it('keeps legacy migrations and their own steps property/method untouched', async () => {
+      writeMigration(
+        '6000-LegacySteps.mjs',
+        `export default class LegacySteps {
+  steps = ['not', 'step', 'descriptors'];
+  upUsed = [];
+  downUsed = [];
+  async up() { this.upUsed = [...this.steps]; }
+  async down() { this.downUsed = [...this.steps]; }
+}`,
+      );
+      writeMigration(
+        '6100-LegacyStepsMethod.mjs',
+        `export default {
+  calls: [],
+  steps() { return ['from-method']; },
+  async up() { this.calls.push(['up', ...this.steps()]); },
+  async down() { this.calls.push(['down', ...this.steps()]); },
+};`,
+      );
+      writeMigration(
+        '6200-LegacyNonBrandedSteps.mjs',
+        `export default {
+  steps: [{ name: 'fake', up: () => {}, down: () => {} }],
+  async up() { this.upCalled = this.steps.length; },
+  async down() { this.downCalled = this.steps.length; },
+};`,
+      );
+
+      const migrations = await loadMigrationsFromDir(dir);
+      expect(migrations.map((m) => m.name)).toEqual([
+        '6000-LegacySteps',
+        '6100-LegacyStepsMethod',
+        '6200-LegacyNonBrandedSteps',
+      ]);
+      const [classMigration, methodMigration, arrayMigration] = migrations;
+      expect(getStepMigrationSteps(classMigration)).toBeUndefined();
+      expect(getStepMigrationSteps(methodMigration)).toBeUndefined();
+      expect(getStepMigrationSteps(arrayMigration)).toBeUndefined();
+
+      // The user's own steps property/method is preserved and usable.
+      expect(classMigration.steps).toEqual(['not', 'step', 'descriptors']);
+      await classMigration.up({} as never);
+      await classMigration.down({} as never);
+      expect((classMigration as any).upUsed).toEqual([
+        'not',
+        'step',
+        'descriptors',
+      ]);
+      expect((classMigration as any).downUsed).toEqual([
+        'not',
+        'step',
+        'descriptors',
+      ]);
+
+      expect(typeof methodMigration.steps).toBe('function');
+      await methodMigration.up({} as never);
+      await methodMigration.down({} as never);
+      expect((methodMigration as any).calls).toEqual([
+        ['up', 'from-method'],
+        ['down', 'from-method'],
+      ]);
+
+      expect(arrayMigration.steps).toEqual([
+        { name: 'fake', up: expect.any(Function), down: expect.any(Function) },
+      ]);
+      await arrayMigration.up({} as never);
+      await arrayMigration.down({} as never);
+      expect((arrayMigration as any).upCalled).toBe(1);
+      expect((arrayMigration as any).downCalled).toBe(1);
     });
   });
 

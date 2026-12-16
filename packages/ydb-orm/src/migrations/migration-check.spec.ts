@@ -70,6 +70,68 @@ describe('evaluateMigrationCheck (#152)', () => {
     expect(migrationStateExitCode(verdict.state)).toBe(2);
   });
 
+  it('failed (#313) is a blocking state with exit code 2 and never pending', () => {
+    const verdict = evaluateMigrationCheck([
+      status({ name: 'a', applied: true }),
+      status({ name: 'f', applied: false, failed: true }),
+      status({ name: 'p' }),
+    ]);
+
+    expect(verdict.ready).toBe(false);
+    expect(verdict.state).toBe('failed');
+    expect(verdict.states).toEqual(['failed', 'pending']);
+    expect(verdict.failed).toEqual(['f']);
+    expect(verdict.pending).toEqual(['p']);
+    expect(verdict.appliedCount).toBe(1);
+    expect(migrationStateExitCode(verdict.state)).toBe(2);
+  });
+
+  it('failed has priority over interrupted/modified/pending/schema-drift', () => {
+    const verdict = evaluateMigrationCheck(
+      [
+        status({ name: 'f', failed: true }),
+        status({ name: 'i', applied: true, interrupted: true }),
+        status({ name: 'm', contentChanged: true }),
+        status({ name: 'p' }),
+      ],
+      { schemaIssues },
+    );
+    expect(verdict.states).toEqual([
+      'failed',
+      'interrupted',
+      'modified',
+      'pending',
+      'schema-drift',
+    ]);
+    expect(verdict.state).toBe('failed');
+  });
+
+  it('failed orphan is blocking and applied=false', () => {
+    const verdict = evaluateMigrationCheck([
+      status({
+        name: 'gone',
+        applied: false,
+        orphan: true,
+        failed: true,
+      }),
+    ]);
+    expect(verdict.orphaned).toEqual(['gone']);
+    expect(verdict.failed).toEqual(['gone']);
+    expect(verdict.state).toBe('failed');
+    expect(verdict.appliedCount).toBe(0);
+    expect(verdict.totalMigrations).toBe(0);
+  });
+
+  it('a failed status can never satisfy the healthy-applied condition', () => {
+    const verdict = evaluateMigrationCheck([
+      status({ name: 'f', applied: true, failed: true }),
+    ]);
+    expect(verdict.ready).toBe(false);
+    expect(verdict.state).toBe('failed');
+    expect(verdict.appliedCount).toBe(0);
+    expect(verdict.pending).toEqual([]);
+  });
+
   it('modified after apply (#101) is its own state', () => {
     // #212: the producer gives applied=false for a changed migration.
     const verdict = evaluateMigrationCheck([

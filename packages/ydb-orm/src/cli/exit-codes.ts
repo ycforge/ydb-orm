@@ -7,7 +7,8 @@
  *
  *  0 — ready: all migrations applied; schema matches if checked;
  *  1 — pending migrations exist;
- *  2 — interrupted migrations exist (`state='started'`, #101);
+ *  2 — interrupted (`state='started'`, #101) or failed (`state='failed'`,
+ *      #313) migrations exist;
  *  3 — DB schema diverges from entity metadata (requires entities in config);
  *  4 — applied migration content changed (#101);
  *  5 — command execution error (connection, config, unexpected crash).
@@ -22,8 +23,10 @@
 export const EXIT_OK = 0;
 /** Pending migrations exist. */
 export const EXIT_PENDING_MIGRATIONS = 1;
-/** Interrupted migrations exist (#101). */
+/** Interrupted (#101) or failed (#313) migrations exist. */
 export const EXIT_INTERRUPTED_MIGRATIONS = 2;
+/** Failed step migrations exist (#313); same code as interrupted. */
+export const EXIT_FAILED_MIGRATIONS = 2;
 /** DB schema diverges from entity metadata. */
 export const EXIT_SCHEMA_DRIFT = 3;
 /** Applied migration content changed (#101). */

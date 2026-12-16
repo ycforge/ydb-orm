@@ -11,6 +11,7 @@ import {
 import type { TtlSettings } from '@ydbjs/api/table';
 import { IssueMessageSchema, StatusIds_StatusCode } from '@ydbjs/api/operation';
 import { YDBError, CommitError } from '@ydbjs/error';
+import { TransactionCompletionError } from '@ydbjs/query/client';
 import type { Driver } from '@ydbjs/core';
 
 /**
@@ -51,6 +52,87 @@ export const schemeError = (message = 'scheme error') =>
 /** Ошибка коммита с причиной — как у @ydbjs/query. */
 export function commitError(cause: unknown): CommitError {
   return new CommitError('Transaction failed.', cause);
+}
+
+/**
+ * TransactionCompletionError(committed=true): the transaction committed,
+ * but a completion/close hook failed afterwards (SDK contract).
+ */
+export function transactionCompletionError(
+  cause: unknown = new Error('close hook failed'),
+): TransactionCompletionError {
+  return new TransactionCompletionError(cause);
+}
+
+/**
+ * Raw gRPC transport error shape (nice-grpc ClientError): numeric status
+ * code + details + metadata; NOT a YDBError.
+ */
+export function grpcClientError(
+  code = 14,
+  message = '14 UNAVAILABLE: connection dropped',
+): Error {
+  const error = new Error(message) as Error & {
+    code: number;
+    details: string;
+    metadata: unknown;
+  };
+  error.name = 'ClientError';
+  error.code = code;
+  error.details = message;
+  error.metadata = {};
+  return error;
+}
+
+/** Stream closed transport error (with optional cause chain). */
+export function streamClosedError(cause?: unknown): Error {
+  const error = new Error(
+    'Stream closed',
+    cause !== undefined ? { cause } : {},
+  );
+  error.name = 'StreamClosedError';
+  (error as Error & { code?: number }).code = 14;
+  return error;
+}
+
+/** Raw socket error (Node system error shape). */
+export function socketError(code = 'ECONNRESET', cause?: unknown): Error {
+  const error = new Error(
+    `socket ${code}`,
+    cause !== undefined ? { cause } : {},
+  );
+  Object.assign(error, {
+    code,
+    errno: -54,
+    syscall: 'read',
+  });
+  return error;
+}
+
+/** Raw session-aborted error as surfaced by the SDK session layer. */
+export function sessionAbortedError(
+  message = 'Session was aborted',
+  cause?: unknown,
+): Error {
+  const error = new Error(message, cause !== undefined ? { cause } : undefined);
+  error.name = 'SessionAbortedError';
+  return error;
+}
+
+/** AbortError with the SDK cancellation name (not retried/not compensated). */
+export function abortedSignalError(
+  message = 'The operation was aborted',
+): Error {
+  const error = new Error(message);
+  error.name = 'AbortError';
+  return error;
+}
+
+/** TimeoutError with the SDK cancellation name (indeterminate). */
+export function timeoutError(message = 'The operation timed out'): Error {
+  const error = new Error(message);
+  error.name = 'TimeoutError';
+  return error;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
