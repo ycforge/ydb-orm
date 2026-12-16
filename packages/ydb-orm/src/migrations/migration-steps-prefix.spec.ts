@@ -21,7 +21,8 @@ const sha256 = (value: string): string =>
 const query = (executor: YdbExecutor, sql: string) =>
   executor([sql] as unknown as TemplateStringsArray);
 
-type StepMigrationFixture = Omit<YdbMigration, 'up' | 'down'> & {
+type StepMigrationFixture = Omit<YdbMigration, 'up' | 'down' | 'hash'> & {
+  hash: string;
   up: jest.Mock<(...args: any[]) => Promise<void>>;
   down: jest.Mock<(...args: any[]) => Promise<void>>;
 };
