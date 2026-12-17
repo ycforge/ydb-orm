@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "license": "MIT",
-  "description": "Monorepo for @ycforge/ydb-orm and @ycforge/ydb-orm-nestjs",
+  "description": "Monorepo for @ycforge/ydb-orm, @ycforge/ydb-orm-nestjs, @ycforge/orm-security-providers and @ycforge/eslint-plugin-ydb-orm",
   "packageManager": "yarn@4.19.0+sha512.2cb9e5a36f7f11f2bc6ff444830d87368d419e0d83b6a0fb6077d3e6fed0f476c9514dff4ba4d84b049bd34ef32954e550f264ad2fbbfebcba6c89e869530bba",
   "engines": {
     "node": ">=22.18.0"
@@ -13,20 +13,21 @@
   ],
   "scripts": {
     "build": "yarn workspaces foreach --all -p --topological-dev run build",
-    "lint": "yarn workspaces foreach --all -p run lint",
+    "lint": "yarn workspace @ycforge/eslint-plugin-ydb-orm build && yarn workspaces foreach --all -p run lint",
     "format": "yarn workspaces foreach --all -p run format",
     "test": "yarn workspaces foreach --all -p run test",
     "test:unit": "yarn workspaces foreach --all -p run test:unit",
     "test:cov": "yarn workspaces foreach --all -p run test:cov",
     "test:e2e": "yarn workspace @ycforge/ydb-orm test:e2e --runInBand && yarn workspace @ycforge/ydb-orm-nestjs test:e2e --runInBand",
     "test:package": "yarn build && yarn check:versions && yarn workspaces foreach --all -p --topological-dev run test:package",
-    "examples:build": "yarn build && yarn workspaces foreach --all -p --topological-dev run examples:build",
+    "examples:build": "yarn build && yarn workspaces foreach --all --exclude @ycforge/eslint-plugin-ydb-orm -p --topological-dev run examples:build",
     "check:versions": "node scripts/check-workspace-versions.mjs",
     "check:boundaries": "node scripts/check-boundaries.mjs",
     "verify:packs": "node scripts/verify-packs.mjs"
   },
   "devDependencies": {
     "@eslint/js": "^9.18.0",
+    "@ycforge/eslint-plugin-ydb-orm": "workspace:^",
     "eslint": "^9.18.0",
     "eslint-config-prettier": "^10.0.1",
     "eslint-plugin-prettier": "^5.2.2",

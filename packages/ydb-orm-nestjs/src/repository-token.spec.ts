@@ -13,6 +13,7 @@ let uniqueNameCounter = 0;
  */
 function makeNamedEntityClass(nameSuffix?: string): typeof YdbBaseEntity {
   const name = `TokenSpec_${nameSuffix ?? ++uniqueNameCounter}`;
+  // eslint-disable-next-line @ycforge/ydb-orm/valid-entity-table-name -- dynamic per-test table name
   @YdbEntity(`token_spec_${name}`)
   class Dynamic extends YdbBaseEntity {
     @YdbPrimaryColumn('Uuid')

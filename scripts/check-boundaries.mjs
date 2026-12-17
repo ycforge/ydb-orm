@@ -293,6 +293,121 @@ if (providersManifest.dependencies?.['@ycforge/ydb-orm']) {
   );
 }
 
+const eslintPluginDir = join(root, 'packages', 'eslint-plugin-ydb-orm');
+
+function hasEslintValueImport(fileName, source) {
+  const sourceFile = ts.createSourceFile(
+    fileName,
+    source,
+    ts.ScriptTarget.Latest,
+    false,
+    ts.ScriptKind.TS,
+  );
+  let found = false;
+  const visit = (node) => {
+    if (found) return;
+    if (
+      ts.isImportDeclaration(node) &&
+      ts.isStringLiteral(node.moduleSpecifier) &&
+      node.moduleSpecifier.text === 'eslint'
+    ) {
+      const clause = node.importClause;
+      const typeOnly =
+        Boolean(clause?.isTypeOnly) ||
+        (clause?.namedBindings &&
+          ts.isNamedImports(clause.namedBindings) &&
+          clause.namedBindings.elements.length > 0 &&
+          clause.namedBindings.elements.every((element) => element.isTypeOnly));
+      if (!typeOnly) {
+        found = true;
+        return;
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  return found;
+}
+
+for (const part of ['src', 'test']) {
+  const base = join(eslintPluginDir, part);
+  if (!existsSync(base)) continue;
+  const isTest = part === 'test';
+  for (const file of codeFiles(base, ['.ts', '.mts', '.cts'])) {
+    const source = readFileSync(file, 'utf8');
+    for (const specifier of importSpecifiers(file, source)) {
+      if (specifier.startsWith('./') || specifier.startsWith('../')) {
+        const target = resolve(dirname(file), specifier);
+        if (!target.startsWith(eslintPluginDir + sep)) {
+          fail(
+            `${relative(root, file)} must not import outside the ESLint plugin package: ${specifier}`,
+          );
+        }
+        continue;
+      }
+      if (isTest) {
+        if (
+          specifier === '@jest/globals' ||
+          specifier === 'eslint' ||
+          specifier === '@typescript-eslint/parser'
+        ) {
+          continue;
+        }
+        fail(
+          `${relative(root, file)} imports unsupported module ${specifier} (ESLint plugin tests may use only relative imports, @jest/globals, eslint and @typescript-eslint/parser)`,
+        );
+        continue;
+      }
+      if (specifier === 'node:module' || specifier === 'node:url') continue;
+      if (specifier === 'eslint') continue;
+      fail(
+        `${relative(root, file)} imports unsupported module ${specifier} (ESLint plugin sources may use only relative imports, node:module, node:url and type-only eslint imports)`,
+      );
+    }
+    if (!isTest && hasEslintValueImport(file, source)) {
+      fail(
+        `${relative(root, file)} must import eslint types with import type only`,
+      );
+    }
+  }
+}
+
+if (existsSync(eslintPluginDir)) {
+  const eslintPluginManifest = JSON.parse(
+    readFileSync(join(eslintPluginDir, 'package.json'), 'utf8'),
+  );
+  const eslintPluginExports = Object.keys(eslintPluginManifest.exports ?? {});
+  if (
+    eslintPluginExports.length !== 2 ||
+    !eslintPluginExports.includes('.') ||
+    !eslintPluginExports.includes('./package.json')
+  ) {
+    fail(
+      `ESLint plugin package.json exports must contain only . and ./package.json, got ${eslintPluginExports.join(', ')}`,
+    );
+  }
+  for (const forbidden of ['./internal', './cjs']) {
+    if (eslintPluginExports.includes(forbidden)) {
+      fail(`ESLint plugin package.json must not export ${forbidden}`);
+    }
+  }
+  if (eslintPluginManifest.peerDependencies?.eslint !== '>=9') {
+    fail('ESLint plugin package.json peerDependencies.eslint must be >=9');
+  }
+  for (const group of [
+    'dependencies',
+    'devDependencies',
+    'peerDependencies',
+    'optionalDependencies',
+  ]) {
+    for (const name of Object.keys(eslintPluginManifest[group] ?? {})) {
+      if (name === '@ycforge/ydb-orm' || name === '@ycforge/ydb-orm-nestjs') {
+        fail(`ESLint plugin package.json ${group} must not contain ${name}`);
+      }
+    }
+  }
+}
+
 const codeExtensions = ['.ts', '.mts', '.cts', '.js', '.mjs', '.cjs', '.json'];
 for (const dir of [
   join(root, 'scripts'),
@@ -308,6 +423,9 @@ for (const dir of [
   join(nestDir, 'test'),
   join(nestDir, 'examples'),
   join(nestDir, 'scripts'),
+  join(eslintPluginDir, 'src'),
+  join(eslintPluginDir, 'test'),
+  join(eslintPluginDir, 'scripts'),
 ]) {
   if (!existsSync(dir)) continue;
   for (const file of codeFiles(dir, codeExtensions)) {

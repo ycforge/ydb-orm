@@ -3,6 +3,7 @@ import eslint from '@eslint/js';
 import eslintPluginPrettierRecommended from 'eslint-plugin-prettier/recommended';
 import globals from 'globals';
 import tseslint from 'typescript-eslint';
+import ydbOrm from '@ycforge/eslint-plugin-ydb-orm';
 
 export default tseslint.config(
   {
@@ -30,6 +31,23 @@ export default tseslint.config(
         projectService: true,
         tsconfigRootDir: import.meta.dirname,
       },
+    },
+  },
+  {
+    files: [
+      'packages/*/src/**/*.ts',
+      'packages/*/test/**/*.ts',
+      'packages/*/examples/**/*.ts',
+    ],
+    ...ydbOrm.configs.recommended,
+  },
+  {
+    files: [
+      'packages/ydb-orm-nestjs/src/**/*.ts',
+      'packages/ydb-orm-nestjs/test/**/*.ts',
+    ],
+    rules: {
+      '@ycforge/ydb-orm/no-internal-subpath-import': 'off',
     },
   },
   {

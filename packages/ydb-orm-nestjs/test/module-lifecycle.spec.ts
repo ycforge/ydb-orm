@@ -40,6 +40,7 @@ class TestFeatureModule {}
 
 /** Metadata-invalid entity: no primary key (validation throws in forFeature). */
 @YdbEntity('invalid_no_pk')
+// eslint-disable-next-line @ycforge/ydb-orm/require-entity-primary-key -- intentional invalid fixture
 class InvalidEntity extends YdbBaseEntity {
   @YdbColumn('Utf8')
   name!: string;
