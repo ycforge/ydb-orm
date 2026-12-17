@@ -50,6 +50,7 @@ export class NestEnvelopeBetaNote extends YdbBaseEntity {
 
 /** Metadata-invalid entity (no primary key) for failed-bootstrap coverage. */
 @YdbEntity('nest_env_invalid')
+// eslint-disable-next-line @ycforge/ydb-orm/require-entity-primary-key -- intentional invalid fixture
 export class NestEnvelopeInvalidEntity extends YdbBaseEntity {
   @YdbColumn('Utf8')
   declare name: string;

@@ -148,7 +148,8 @@ jobs:
           git switch -C "release/$version"
           git add packages/ydb-orm/package.json \
             packages/orm-security-providers/package.json \
-            packages/ydb-orm-nestjs/package.json
+            packages/ydb-orm-nestjs/package.json \
+            packages/eslint-plugin-ydb-orm/package.json
           git commit -m "chore(release): $version"
           git tag -a "$tag" -m "$version"
 
@@ -178,6 +179,16 @@ jobs:
           version="$(node -p "require('./package.json').version")"
           if npm view "@ycforge/ydb-orm-nestjs@$version" version >/dev/null 2>&1; then
             echo "@ycforge/ydb-orm-nestjs@$version is already published; skipping."
+            exit 0
+          fi
+          npm publish --tag "${{ steps.release.outputs.npm_tag }}" --access public --provenance
+
+      - name: Publish ESLint plugin
+        working-directory: packages/eslint-plugin-ydb-orm
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          if npm view "@ycforge/eslint-plugin-ydb-orm@$version" version >/dev/null 2>&1; then
+            echo "@ycforge/eslint-plugin-ydb-orm@$version is already published; skipping."
             exit 0
           fi
           npm publish --tag "${{ steps.release.outputs.npm_tag }}" --access public --provenance

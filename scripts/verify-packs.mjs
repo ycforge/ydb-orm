@@ -24,13 +24,16 @@ function pack(packageDir, name) {
 const coreTgz = pack('ydb-orm', 'ydb-orm');
 const providersTgz = pack('orm-security-providers', 'orm-security-providers');
 const nestTgz = pack('ydb-orm-nestjs', 'ydb-orm-nestjs');
+const eslintPluginTgz = pack('eslint-plugin-ydb-orm', 'eslint-plugin-ydb-orm');
 
 const core = readPackageJsonFromTarball(coreTgz);
 const providers = readPackageJsonFromTarball(providersTgz);
 const nest = readPackageJsonFromTarball(nestTgz);
+const eslintPlugin = readPackageJsonFromTarball(eslintPluginTgz);
 assertNoWorkspaceProtocol(core, 'core');
 assertNoWorkspaceProtocol(providers, 'security-providers');
 assertNoWorkspaceProtocol(nest, 'nestjs');
+assertNoWorkspaceProtocol(eslintPlugin, 'eslint-plugin');
 
 const peer = `^${core.version}`;
 for (const manifest of [providers, nest]) {
@@ -45,7 +48,56 @@ for (const manifest of [providers, nest]) {
     );
   }
 }
-for (const manifest of [core, providers, nest]) {
+if (eslintPlugin.version !== core.version) {
+  throw new Error(
+    `Versions must match: ${core.version} vs ${eslintPlugin.name}@${eslintPlugin.version}`,
+  );
+}
+if (eslintPlugin.peerDependencies?.eslint !== '>=9') {
+  throw new Error('ESLint plugin peerDependencies.eslint must be >=9');
+}
+for (const group of [
+  'dependencies',
+  'peerDependencies',
+  'devDependencies',
+  'optionalDependencies',
+]) {
+  for (const forbidden of ['@ycforge/ydb-orm', '@ycforge/ydb-orm-nestjs']) {
+    if (eslintPlugin[group]?.[forbidden]) {
+      throw new Error(
+        `ESLint plugin ${group} must not contain ${forbidden}`,
+      );
+    }
+  }
+}
+if (eslintPlugin.dependencies) {
+  throw new Error('ESLint plugin must not declare runtime dependencies');
+}
+const eslintPluginExports = Object.keys(eslintPlugin.exports ?? {});
+if (
+  eslintPluginExports.length !== 2 ||
+  !eslintPluginExports.includes('.') ||
+  !eslintPluginExports.includes('./package.json')
+) {
+  throw new Error(
+    `ESLint plugin exports must contain only . and ./package.json, got ${eslintPluginExports.join(', ')}`,
+  );
+}
+for (const forbidden of ['./internal', './cjs']) {
+  if (eslintPluginExports.includes(forbidden)) {
+    throw new Error(`ESLint plugin must not export ${forbidden}`);
+  }
+}
+if (eslintPlugin.bin) {
+  throw new Error('ESLint plugin must not declare bin');
+}
+if (
+  !eslintPlugin.files?.includes('dist') ||
+  !eslintPlugin.files?.includes('README_EN.md')
+) {
+  throw new Error('ESLint plugin files must include dist and README_EN.md');
+}
+for (const manifest of [core, providers, nest, eslintPlugin]) {
   if (Object.keys(manifest.exports ?? {}).includes('./nest')) {
     throw new Error(`${manifest.name} must not export ./nest`);
   }
@@ -79,6 +131,7 @@ for (const [tgz, label] of [
   [coreTgz, 'core'],
   [providersTgz, 'security-providers'],
   [nestTgz, 'nestjs'],
+  [eslintPluginTgz, 'eslint-plugin'],
 ]) {
   const entries = listTarEntries(tgz);
   if (entries.some((entry) => entry.startsWith('package/src/'))) {
@@ -87,8 +140,16 @@ for (const [tgz, label] of [
   if (!hasTarEntry(tgz, 'package/dist/index.js')) {
     throw new Error(`${label} tarball must contain dist/index.js`);
   }
-  if (!hasTarEntry(tgz, 'package/dist/cjs/index.cjs')) {
+  if (label !== 'eslint-plugin' && !hasTarEntry(tgz, 'package/dist/cjs/index.cjs')) {
     throw new Error(`${label} tarball must contain dist/cjs/index.cjs`);
+  }
+  if (label === 'eslint-plugin' && hasTarEntry(tgz, 'package/dist/cjs/index.cjs')) {
+    throw new Error('eslint-plugin tarball must not contain dist/cjs/index.cjs');
+  }
+}
+for (const required of ['package/dist/index.d.ts', 'package/README_EN.md']) {
+  if (!hasTarEntry(eslintPluginTgz, required)) {
+    throw new Error(`ESLint plugin tarball must contain ${required}`);
   }
 }
 if (!hasTarEntry(nestTgz, 'package/MIGRATION.md')) {

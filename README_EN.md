@@ -1,12 +1,13 @@
 # ycforge YDB ORM
 
-A monorepo with three packages for [YDB (Yandex Database)](https://ydb.tech/):
+A monorepo with four packages for [YDB (Yandex Database)](https://ydb.tech/):
 
 | Package                                                                          | Purpose                                                                                                                                             |
 | -------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
 | [`@ycforge/ydb-orm`](packages/ydb-orm/README_EN.md)                              | TypeORM-like ORM: Active Record, relations, field encryption, three-level envelope encryption (MEK → TEK → EEK), schema sync, transactions, migrations and CLI. Framework-neutral. |
 | [`@ycforge/orm-security-providers`](packages/orm-security-providers/README_EN.md) | Local envelope-encryption providers: raw MEK, AES-256-GCM, HMAC-SHA256. Not a KMS/HSM replacement.                                                 |
 | [`@ycforge/ydb-orm-nestjs`](packages/ydb-orm-nestjs/README_EN.md)                | NestJS integration: `YdbOrmModule`, `YdbCoreModule`, DI tokens, `InjectRepository` and a scoped `YdbEncryptionManager`.                             |
+| [`@ycforge/eslint-plugin-ydb-orm`](packages/eslint-plugin-ydb-orm/README_EN.md)  | ESLint 9 flat-config rules for decorators, SQL API, encryption and topics (`configs.recommended`, 12 rules).                                        |
 
 ## Installation
 
@@ -39,6 +40,7 @@ modules and DI come from `@ycforge/ydb-orm-nestjs`.
 - [Core guide](packages/ydb-orm/README_EN.md) and [RU](packages/ydb-orm/README.md)
 - [Security providers](packages/orm-security-providers/README_EN.md) and [RU](packages/orm-security-providers/README.md)
 - [NestJS integration](packages/ydb-orm-nestjs/README_EN.md) and [RU](packages/ydb-orm-nestjs/README.md)
+- [ESLint plugin](packages/eslint-plugin-ydb-orm/README_EN.md) and [RU](packages/eslint-plugin-ydb-orm/README.md)
 - [2.0.0 migration](packages/ydb-orm-nestjs/MIGRATION.md)
 - [Core examples](packages/ydb-orm/examples/README.md)
 - [NestJS examples](packages/ydb-orm-nestjs/examples/README.md)
@@ -53,15 +55,15 @@ yarn install --immutable
 yarn build
 yarn test
 yarn test:e2e          # requires a real YDB (YDB_ENDPOINT)
-yarn test:package      # CJS bridges, pack manifests, consumer type-check
+yarn test:package      # CJS bridges, pack manifests, consumer type-check, ESLint plugin smoke
 yarn examples:build
 yarn lint
 yarn format
 ```
 
 Package manager: Yarn 4.19.0 (`nodeLinker: node-modules`), committed via
-`packageManager`. All three packages are published from one `vX.Y.Z` tag in
-dependency order: core → `@ycforge/orm-security-providers` → NestJS integration.
+`packageManager`. All four packages are published from one `vX.Y.Z` tag in
+dependency order: core → `@ycforge/orm-security-providers` → NestJS integration → ESLint plugin.
 
 ## License
 

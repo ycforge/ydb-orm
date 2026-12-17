@@ -84,6 +84,7 @@ const batchTopic = defineTopic<{ id: string; text: string }>({
   path: batchPath,
 });
 
+// eslint-disable-next-line @ycforge/ydb-orm/valid-entity-table-name -- per-run e2e table name
 @YdbEntity(`nest_topic_consumer_rows_${RUN_ID}`)
 class NotificationEntity extends YdbBaseEntity {
   @YdbPrimaryColumn('Uuid')

@@ -20,6 +20,7 @@ const packages = [
   'packages/ydb-orm/package.json',
   'packages/orm-security-providers/package.json',
   'packages/ydb-orm-nestjs/package.json',
+  'packages/eslint-plugin-ydb-orm/package.json',
 ];
 
 for (const path of packages) {
