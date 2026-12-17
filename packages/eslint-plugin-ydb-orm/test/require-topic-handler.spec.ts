@@ -167,6 +167,17 @@ class Child extends Base {
   onMessage() {}
 }`,
     },
+    {
+      code: `import { defineTopic } from '@ycforge/ydb-orm';
+import { YdbTopicConsumer, OnTopicMessage } from '@ycforge/ydb-orm-nestjs';
+const orders = defineTopic({ path: '/local/orders' });
+class BaseHandler {
+  @OnTopicMessage(orders)
+  onMessage() {}
+}
+@YdbTopicConsumer(orders)
+class OrdersConsumer extends BaseHandler {}`,
+    },
   ],
   invalid: [
     {
@@ -389,6 +400,20 @@ class Plain {
   @OnTopicMessage()
   onMessage() {}
 }`,
+      errors: [
+        {
+          messageId: 'handlerOutsideConsumer',
+          data: { decorator: 'OnTopicMessage' },
+        },
+      ],
+    },
+    {
+      code: `import { OnTopicMessage } from '@ycforge/ydb-orm-nestjs';
+class BaseHandler {
+  @OnTopicMessage()
+  onMessage() {}
+}
+class UndecoratedSubclass extends BaseHandler {}`,
       errors: [
         {
           messageId: 'handlerOutsideConsumer',

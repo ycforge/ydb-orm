@@ -6,7 +6,11 @@ import {
   isUndefinedLiteral,
   memberKeyName,
 } from '../utils/ast.js';
-import { resolveClassChain, resolveTopicHost } from '../utils/inheritance.js';
+import {
+  findSameFileSubclasses,
+  resolveClassChain,
+  resolveTopicHost,
+} from '../utils/inheritance.js';
 import { findDecorators, getDecoratorRefs } from '../utils/imports.js';
 import { parseConsumerTopics, resolveTopicPath } from '../utils/topics.js';
 
@@ -51,6 +55,14 @@ function hasOwnClassDecorator(
   name: string,
 ): boolean {
   return findDecorators(classNode, sourceCode, NEST_PACKAGE, [name]).length > 0;
+}
+
+function hasDecoratedSubclass(classNode: any, sourceCode: SourceCode): boolean {
+  return findSameFileSubclasses(classNode, sourceCode).some(
+    (subclass) =>
+      hasOwnClassDecorator(subclass, sourceCode, 'YdbTopicConsumer') ||
+      hasOwnClassDecorator(subclass, sourceCode, 'YdbTopicEventsListener'),
+  );
 }
 
 function hasMeaningfulTopicArg(args: any[]): boolean {
@@ -124,6 +136,7 @@ export const rule: Rule.RuleModule = {
               hasOwnClassDecorator(cls, sourceCode, 'YdbTopicEventsListener'),
           );
         if (inheritedDecorated || chain.hasUnknownBase) return;
+        if (hasDecoratedSubclass(node, sourceCode)) return;
         for (const entry of localEntries) {
           context.report({
             node: entry.decorator,

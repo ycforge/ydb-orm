@@ -112,6 +112,37 @@ export function resolveClassChain(
   return { classes, hasUnknownBase };
 }
 
+export function findSameFileSubclasses(
+  classNode: ClassNode,
+  sourceCode: SourceCode,
+): ClassNode[] {
+  const subclasses: ClassNode[] = [];
+  const visitorKeys = sourceCode.visitorKeys ?? {};
+  const visit = (node: any) => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item);
+      return;
+    }
+    if (typeof node.type !== 'string') return;
+    if (
+      node !== classNode &&
+      (node.type === 'ClassDeclaration' || node.type === 'ClassExpression')
+    ) {
+      const chain = resolveClassChain(node, sourceCode);
+      if (chain.classes.slice(1).includes(classNode)) {
+        subclasses.push(node);
+      }
+    }
+    for (const key of visitorKeys[node.type] ?? []) {
+      const child = node[key];
+      if (child && typeof child === 'object') visit(child);
+    }
+  };
+  visit(sourceCode.ast);
+  return subclasses;
+}
+
 export function resolveTopicHost(
   classNode: ClassNode,
   sourceCode: SourceCode,

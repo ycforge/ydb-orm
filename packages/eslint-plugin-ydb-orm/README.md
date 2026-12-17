@@ -303,7 +303,7 @@ class RawMulti {
 
 ### `valid-join-table-pairing`
 
-`@JoinTable` применяется только к свойству с `@ManyToMany`; `@ManyToMany` без `@JoinTable` допустим (inverse side). Повторный `@JoinTable` сообщается на каждом декораторе начиная со второго. Свойство не должно совмещать несколько relation-декораторов (`OneToMany`, `ManyToOne`, `OneToOne`, `ManyToMany`). При неизвестном base отсутствие локального `@ManyToMany` не считается ошибкой (связь может наследоваться), но дубль `@JoinTable` сообщается всегда.
+`@JoinTable` применяется только к свойству с `@ManyToMany`; `@ManyToMany` без `@JoinTable` допустим (inverse side). Повторный `@JoinTable` сообщается на каждом декораторе начиная со второго. Если свойство содержит `@JoinTable`, правило также сообщает, когда на нём совмещено несколько relation-декораторов (`OneToMany`, `ManyToOne`, `OneToOne`, `ManyToMany`); свойства без `@JoinTable` на такое сочетание этим правилом не проверяются. При неизвестном base отсутствие локального `@ManyToMany` не считается ошибкой (связь может наследоваться), но дубль `@JoinTable` сообщается всегда.
 
 ```ts
 // плохо

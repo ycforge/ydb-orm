@@ -303,7 +303,7 @@ class RawMulti {
 
 ### `valid-join-table-pairing`
 
-`@JoinTable` is allowed only on a property with `@ManyToMany`; `@ManyToMany` without `@JoinTable` is valid (inverse side). Duplicate `@JoinTable` is reported on every decorator starting from the second one. A property must not combine several relation decorators (`OneToMany`, `ManyToOne`, `OneToOne`, `ManyToMany`). When the base class is unknown, a missing local `@ManyToMany` is not reported (the relation may be inherited), but a duplicate `@JoinTable` is always reported.
+`@JoinTable` is allowed only on a property with `@ManyToMany`; `@ManyToMany` without `@JoinTable` is valid (inverse side). Duplicate `@JoinTable` is reported on every decorator starting from the second one. If a property carries `@JoinTable`, the rule also reports when it combines several relation decorators (`OneToMany`, `ManyToOne`, `OneToOne`, `ManyToMany`); properties without `@JoinTable` are not checked for that combination by this rule. When the base class is unknown, a missing local `@ManyToMany` is not reported (the relation may be inherited), but a duplicate `@JoinTable` is always reported.
 
 ```ts
 // bad
