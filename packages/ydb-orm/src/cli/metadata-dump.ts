@@ -117,6 +117,8 @@ export interface DumpedIndex {
   /** Index columns — order is significant (YDB prefix search). */
   columns: string[];
   unique: boolean;
+  /** Optional COVER columns stored in the index in addition to the key. */
+  cover?: string[];
 }
 
 export interface DumpedTtl {
@@ -441,6 +443,7 @@ function dumpEntity(
         name: idx.name,
         columns: [...idx.columns],
         unique: idx.unique,
+        ...(idx.cover !== undefined ? { cover: [...idx.cover] } : {}),
       }))
       .sort((a, b) => compareStrings(a.name, b.name)),
     ttl: expected.ttl ? dumpTtl(expected.ttl) : null,

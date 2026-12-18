@@ -686,7 +686,7 @@ describeEntityPrimaryKey(Order);
 - `@YdbSecurityAAD()` — незашифрованное поле участвует в AAD (может применяться только к PK-колонкам).
 - `@YdbJson()` — поле хранится как JSON-строка в `Utf8`; ORM автоматически сериализует/парсит значения. Нативные `Json`/`JsonDocument` доступны через `@YdbColumn('Json')` / `@YdbColumn('JsonDocument')`.
 - `@OneToMany` / `@ManyToOne` / `@OneToOne` / `@ManyToMany` — relations; `@EagerLoad([...])` — batch-загрузка одним `IN (...)` запросом (без N+1). `@ManyToMany` требует `@JoinTable('join_table_name')` на владеющей стороне; join-таблица попадает в schema sync и миграции автоматически.
-- `@YdbIndex({ columns, name? })` — вторичный индекс (GLOBAL SYNC); класс-декоратор, можно несколько. Имя по умолчанию `{table}__{col1}_{col2}`. Попадает в CREATE TABLE при schema sync и в `migration:generate` для новых таблиц.
+- `@YdbIndex({ columns, name?, unique?, cover? })` — вторичный индекс (GLOBAL SYNC); класс-декоратор, можно несколько. Имя по умолчанию `{table}__{col1}_{col2}`; `unique: true` даёт `GLOBAL UNIQUE SYNC`, `cover` — дополнительные COVER-колонки. Попадает в CREATE TABLE при schema sync и в `migration:generate` для новых таблиц.
 - `@YdbEnum({ values, storage? })` — enum-колонка. `storage: 'Utf8'` (по умолчанию) хранит строковое значение enum; `storage: 'Int32'` — порядковый номер значения в `values`. Навешивается на свойство вместе с `@YdbColumn` соответствующего типа (`Utf8` или `Int32`).
 - `@YdbCreateDateColumn()` / `@YdbUpdateDateColumn()` — колонка автоматически заполняется `new Date()`: `@YdbCreateDateColumn` — на вставке (при значении `undefined` → если задано явно, не перезаписывается); `@YdbUpdateDateColumn` — на вставке и на обновлении: `save()` существующей записи перезаписывает поле всегда, `updateBy` и `insertMany` заполняют только если значение не задано. Сам объявляет `Timestamp`, если тип колонки не задан явно.
 - `@YdbTtl({ interval, column, unit? })` — декларативный TTL таблицы (класс-декоратор, один раз на класс). `interval` — ISO 8601 duration (`"PT2H"`, `"P30D"`); `column` — обязательная колонка, объявленная через `@YdbColumn` (типы `Date`/`Datetime`/`Timestamp` без `unit`, либо числовые `Uint32`/`Uint64`/`DyNumber` — тогда обязателен `unit`); `unit` — единица для числовой колонки (`seconds` | `milliseconds` | `microseconds` | `nanoseconds`). Генерирует секцию `WITH (TTL = Interval(...) ON column)` в CREATE TABLE. Ошибки формата бросаются сразу при декорировании, несовместимость со схемой сущности — при инициализации модуля.
@@ -3169,21 +3169,27 @@ const migration: YdbStepMigrationDefinition = {
   steps: [
     step('create-users', {
       up: ddl(`
-        CREATE TABLE \`users\` (
-          \`id\` Uuid,
-          PRIMARY KEY (\`id\`)
+        CREATE TABLE users (
+          id Uuid,
+          email Utf8,
+
+          INDEX by_email GLOBAL UNIQUE SYNC ON (email),
+
+          PRIMARY KEY (id)
         )
       `),
-      down: ddl('DROP TABLE `users`'),
+      down: ddl(`
+        DROP TABLE users
+      `),
     }),
     step('backfill-users', {
       // Несколько DML-стейтментов — одна логическая serializable-транзакция.
       up: tx(async ({ executor }) => {
-        await executor`UPSERT INTO \`users\` (\`id\`) VALUES ($id)`
+        await executor`UPSERT INTO users (id) VALUES ($id)`
           .parameter('id', /* ... */ null);
       }),
       down: tx(async ({ executor }) => {
-        await executor`DELETE FROM \`users\``;
+        await executor`DELETE FROM users`;
       }),
     }),
   ],
@@ -3212,7 +3218,86 @@ export default migration;
 
 `migration:repair <name>` для step-миграции требует присутствующий и валидный файл (перечислить объявленные шаги). `--as-applied` не выполняет колбэки: основная запись → `applied`, каждый объявленный шаг upsert'ится как `up/applied` — всё одной транзакцией `serializableReadWrite`. `--as-reverted`: удаляется только основная запись, шаги upsert'ятся как `down/applied` (строки шагов не удаляются), также одной транзакцией. Транзакция гарантирует отсутствие частичных строк, но не безусловную идемпотентность повтора: при доказанно не-применённом сбое (`not-applied`) изменения не закоммичены и повтор безопасен; при неопределённом исходе (`indeterminate`, например сырой транспортный сбой на commit) транзакция могла уже закоммититься — перед повтором `migration:repair` проверьте запись учёта и строки шагов (повтор `--as-reverted` по уже удалённой записи завершится «No migration record found»). Оба флага одновременно — детерминированная usage-ошибка до подключения к БД. Repair запрещён при возможном активном прогоне другой миграции; fencing/lease не добавляются.
 
-`migration:generate` теперь планирует операции попарно и рендерит step-миграции (`ddl(\`…\`)` с TS-экранированием), а legacy-рендер и его вывод остаются байт-в-байт. Legacy-миграции без `steps` сохраняют прежнее поведение: один логический шаг, `started` при сбое, никаких строк/таблицы шагов и автокомпенсации.
+#### Автоматическая генерация миграций и форматирование YQL
+
+`ydb-orm migration:generate <Name>` сравнивает ожидаемые схемы сущностей (с учётом `prefix`, связей и `encryption`) с фактическим состоянием БД через `DescribeTable` и создаёт миграцию из операций `planMigration`. Каталог миграций по умолчанию содержит **только исполняемые файлы миграций** — `.schema.json` и другие снимки схемы не создаются и не требуются ни для генерации next-миграций, ни для `migration:run`/`migration:revert`/`migration:show`/`migration:check`: история хранится в `ydb_migrations`/`ydb_migration_steps`, а каждый следующий `migration:generate` заново сравнивает текущие модели с БД. Явная выгрузка метаданных сущностей доступна отдельной командой `metadata:dump` (для миграций она не нужна).
+
+Каталог миграций выглядит так:
+
+```text
+migrations/
+├── 1755000000000-CreateUsers.ts
+├── 1755000000001-AddPhotos.ts
+└── 1755000000002-AddSessions.ts
+```
+
+`migration:generate` планирует операции попарно и рендерит step-миграции; legacy-рендер и вывод `renderMigrationFile` остаются байт-в-байт, а ранее созданные миграции выполняются без изменений. Сгенерированный YQL форматируется детерминированно: отступ в два пробела, вложенность относительно JavaScript-конструкции (`ddl(\`…\`)`), настоящие переносы строк, пустые строки между колонками, индексами, `PRIMARY KEY` и `WITH`/TTL, без пробелов в конце строк. Идентификаторы экранируются минимально: безопасные ASCII-имена выводятся без кавычек, зарезервированные слова YQL и имена со спецсимволами/пробелами/путями — в бэктиках с C-экранированием; безопасная сериализация backtick/`\`/`${...}` в template literals выполняется при сборке JS-модуля.
+
+Пример сгенерированного файла:
+
+```ts
+import { ddl, step } from '@ycforge/ydb-orm';
+import type { YdbStepMigrationDefinition } from '@ycforge/ydb-orm';
+
+/**
+ * Migration: 0001-baseline
+ */
+const migration: YdbStepMigrationDefinition = {
+  name: '0001-baseline',
+  steps: [
+    step('create-table-id_users', {
+      up: ddl(`
+        CREATE TABLE id_users (
+          uuid Uuid,
+          email Utf8,
+          first_name Utf8,
+          last_name Utf8,
+          created_at Timestamp,
+          updated_at Timestamp,
+
+          INDEX by_email GLOBAL UNIQUE SYNC ON (email),
+          INDEX by_created_at GLOBAL SYNC ON (created_at),
+
+          PRIMARY KEY (uuid)
+        )
+      `),
+      down: ddl(`
+        DROP TABLE id_users
+      `),
+    }),
+  ],
+};
+
+export default migration;
+```
+
+Программная генерация модуля миграции (публичный API):
+
+```ts
+import fs from 'node:fs';
+import {
+  planMigration,
+  renderMigrationModule,
+  YdbSchemaSyncer,
+  type ExpectedTableSchema,
+} from '@ycforge/ydb-orm';
+
+const syncer = new YdbSchemaSyncer(driver, executor);
+const expected: ExpectedTableSchema = {
+  tableName: 'users',
+  columns: { id: 'Uuid', email: 'Utf8' },
+  primaryKey: ['id'],
+  indexes: [{ name: 'by_email', columns: ['email'], unique: true }],
+};
+const existing = await syncer.describeTable(expected.tableName);
+const plan = planMigration([expected], [existing]);
+fs.writeFileSync(
+  'migrations/1755000000000-AddUsers.ts',
+  renderMigrationModule('AddUsers1755000000000', '1755000000000-AddUsers', plan),
+);
+```
+
+`renderMigrationModule` выбирает step- или legacy-формат автоматически; также экспортируются `planMigration`, `renderStepMigrationFile`, `renderMigrationFile`, `createMigrationFile`, `escapeTemplateLiteral`, `formatDdlStatement`, `formatYqlIdentifier` и `quoteYqlIdentifier`. Структурированное представление операций (`YqlDdlStatement`) отделено от форматирования YQL и сериализации JavaScript-модуля. Проектам, использующим ORM, изменения не требуются: новые файлы миграций сразу генерируются отформатированными, старые продолжают загружаться и выполняться по прежнему контракту.
 
 ### Обновление с версий до content-based identity
 

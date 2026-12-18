@@ -601,8 +601,36 @@ describe('createMigrationFile', () => {
     expect(content).not.toContain('executeSql');
     expect(content).not.toContain('force');
     expect(content).toContain(
-      'up: ddl(`ALTER TABLE \\`users\\` ADD COLUMN \\`display_name\\` Utf8`),',
+      '      up: ddl(`\n' +
+        '        ALTER TABLE \\`users\\` ADD COLUMN \\`display_name\\` Utf8\n' +
+        '      `),',
     );
+  });
+
+  it('creates only executable migration files — no .schema.json snapshots', () => {
+    const emptyDir = path.join(dir, 'empty');
+    const empty = createMigrationFile(emptyDir, 'baseline');
+    expect(fs.readdirSync(emptyDir)).toEqual([path.basename(empty.filePath)]);
+    expect(path.extname(empty.filePath)).toBe('.ts');
+
+    const stepDir = path.join(dir, 'with-plan');
+    const step = createMigrationFile(stepDir, 'add display name', {
+      up: ['ALTER TABLE users ADD COLUMN display_name Utf8'],
+      down: ['ALTER TABLE users DROP COLUMN display_name'],
+      warnings: [],
+      operations: [
+        {
+          name: 'add-columns-users',
+          up: 'ALTER TABLE users ADD COLUMN display_name Utf8',
+          down: 'ALTER TABLE users DROP COLUMN display_name',
+        },
+      ],
+    });
+
+    const files = fs.readdirSync(stepDir);
+    expect(files).toEqual([path.basename(step.filePath)]);
+    expect(files.some((file) => file.endsWith('.json'))).toBe(false);
+    expect(files.some((file) => file.includes('schema'))).toBe(false);
   });
 
   it('does not collide when called repeatedly at the same millisecond (#102)', () => {

@@ -271,8 +271,8 @@ describe('prefixed schema generation and migrations (#315)', () => {
     const syncer = new YdbSchemaSyncer(driver, db.executor, {
       prefix: 'billing_',
     });
-    db.expect('CREATE TABLE `billing_tp_schema_users`').returns([]);
-    db.expect('CREATE TABLE `tp_schema_countries`').returns([]);
+    db.expect('CREATE TABLE billing_tp_schema_users').returns([]);
+    db.expect('CREATE TABLE tp_schema_countries').returns([]);
     await syncer.sync([TpSchemaUser, TpSchemaCountry]);
     db.assertComplete();
 
@@ -300,12 +300,14 @@ describe('prefixed schema generation and migrations (#315)', () => {
       prefix: 'billing_',
     });
     const plan = planMigration(expected, [null, null]);
-    expect(plan.up[0]).toContain('CREATE TABLE `billing_tp_schema_users`');
-    expect(plan.down).toContain('DROP TABLE `billing_tp_schema_users`');
-    expect(plan.up.some((s) => s.includes('`tp_schema_countries`'))).toBe(true);
+    expect(plan.up[0]).toContain('CREATE TABLE billing_tp_schema_users');
+    expect(plan.down).toContain('DROP TABLE billing_tp_schema_users');
+    expect(
+      plan.up.some((s) => s.includes('CREATE TABLE tp_schema_countries')),
+    ).toBe(true);
     const file = renderMigrationFile('M1', 'M1', plan);
-    expect(file).toContain('CREATE TABLE `billing_tp_schema_users`');
-    expect(file).toContain('CREATE TABLE `tp_schema_countries`');
+    expect(file).toContain('CREATE TABLE billing_tp_schema_users');
+    expect(file).toContain('CREATE TABLE tp_schema_countries');
   });
 
   it('migration runner uses prefixed bookkeeping and runs migration SQL verbatim', async () => {

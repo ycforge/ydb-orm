@@ -12,8 +12,16 @@ import { StatusIds_StatusCode, IssueMessage } from '@ydbjs/api/operation';
 import { Type, Type_PrimitiveTypeId } from '@ydbjs/api/value';
 import { YdbPrimitive } from '../core/types.js';
 import { YdbExecutor } from '../core/interfaces.js';
-import { quoteIdentifier } from '../core/sql-utils.js';
 import { YdbDevLogger } from '../core/dev-logger.js';
+import {
+  formatAddColumnsYql,
+  formatAddIndexYql,
+  formatCreateTableYql,
+  formatDropIndexYql,
+  formatResetTtlYql,
+  formatSetTtlYql,
+  formatTtlWithClause,
+} from './yql-ddl.js';
 import {
   getYdbEntityMetadata,
   YdbEntityMetadata,
@@ -63,6 +71,8 @@ export interface ExpectedIndex {
   name: string;
   columns: string[];
   unique: boolean;
+  /** Optional COVER columns stored in the index in addition to the key. */
+  cover?: string[];
 }
 
 /**
@@ -117,7 +127,12 @@ export interface YdbTableDescription {
   columns: Map<string, Type_PrimitiveTypeId>;
   primaryKey: string[];
   /** Indexes described in the DB. */
-  indexes?: Array<{ name: string; columns: string[]; unique: boolean }>;
+  indexes?: Array<{
+    name: string;
+    columns: string[];
+    unique: boolean;
+    cover?: string[];
+  }>;
   /**
    * Table TTL settings from DescribeTable (undefined — no TTL set).
    * Compared against @YdbTtl metadata during verify/migrations (#88).
@@ -336,6 +351,7 @@ export function buildExpectedTableSchema(
       name: idx.name ?? resolveIndexName(meta.tableName, idx.columns),
       columns: [...idx.columns],
       unique: idx.unique ?? false,
+      ...(idx.cover !== undefined ? { cover: [...idx.cover] } : {}),
     }),
   );
 
@@ -531,33 +547,17 @@ export function buildExpectedSchemas(
 /**
  * Generates the WITH (...) TTL clause for CREATE TABLE.
  * In YQL syntax the TTL is specified only in WITH, not inside the table body:
- *   WITH (TTL = Interval("PT2H") ON `col` [AS SECONDS])
+ *   WITH (
+ *     TTL = Interval("PT2H") ON col [AS SECONDS]
+ *   )
  */
 export function generateTtlWithClause(ttl: YdbTtlMetadata): string {
-  return `WITH (\n  ${ttlExpression(ttl)}\n)`;
+  return formatTtlWithClause(ttl);
 }
 
 /** Generates the CREATE TABLE DDL. */
 export function generateCreateTableYql(expected: ExpectedTableSchema): string {
-  const optional = new Set(expected.optionalColumns ?? []);
-  const columnDefs = Object.entries(expected.columns).map(
-    ([name, type]) =>
-      `${quoteIdentifier(name)} ${type}${optional.has(name) ? '?' : ''}`,
-  );
-  const indexDefs = (expected.indexes ?? []).map(
-    (idx) =>
-      `${idx.unique ? 'UNIQUE ' : ''}INDEX ${quoteIdentifier(idx.name)} GLOBAL SYNC ON ` +
-      `(${idx.columns.map(quoteIdentifier).join(', ')})`,
-  );
-  const pk = expected.primaryKey.map(quoteIdentifier).join(', ');
-  const parts = [...columnDefs, ...indexDefs, `PRIMARY KEY (${pk})`];
-  const body = parts.join(',\n  ');
-  let yql =
-    `CREATE TABLE ${quoteIdentifier(expected.tableName)} (\n  ` + `${body}\n)`;
-  if (expected.ttl) {
-    yql += `\n${generateTtlWithClause(expected.ttl)}`;
-  }
-  return yql;
+  return formatCreateTableYql(expected);
 }
 
 /** Generates DDL to add missing columns (one ALTER per table). */
@@ -566,12 +566,11 @@ export function generateAddColumnsYql(
   columns: [string, YdbPrimitive][],
   optionalColumns: readonly string[] = [],
 ): string {
-  const optional = new Set(optionalColumns);
-  const clauses = columns.map(
-    ([name, type]) =>
-      `ADD COLUMN ${quoteIdentifier(name)} ${type}${optional.has(name) ? '?' : ''}`,
+  return formatAddColumnsYql(
+    tableName,
+    columns.map(([name, type]) => ({ name, type })),
+    optionalColumns,
   );
-  return `ALTER TABLE ${quoteIdentifier(tableName)} ${clauses.join(', ')}`;
 }
 
 /** Generates DDL to add an index via ALTER TABLE. */
@@ -579,12 +578,7 @@ export function generateAddIndexYql(
   tableName: string,
   index: ExpectedIndex,
 ): string {
-  const uniquePart = index.unique ? 'UNIQUE ' : '';
-  return (
-    `ALTER TABLE ${quoteIdentifier(tableName)} ` +
-    `ADD ${uniquePart}INDEX ${quoteIdentifier(index.name)} GLOBAL SYNC ON ` +
-    `(${index.columns.map(quoteIdentifier).join(', ')})`
-  );
+  return formatAddIndexYql(tableName, index);
 }
 
 /** Generates DDL to drop an index via ALTER TABLE. */
@@ -592,43 +586,24 @@ export function generateDropIndexYql(
   tableName: string,
   indexName: string,
 ): string {
-  return (
-    `ALTER TABLE ${quoteIdentifier(tableName)} ` +
-    `DROP INDEX ${quoteIdentifier(indexName)}`
-  );
+  return formatDropIndexYql(tableName, indexName);
 }
 
 /**
  * Generates DDL to set/replace TTL via ALTER TABLE.
  * The TTL expression matches the WITH clause of CREATE TABLE (#81):
- *   ALTER TABLE `t` SET (TTL = Interval("PT2H") ON `col` [AS SECONDS])
+ *   ALTER TABLE t SET (TTL = Interval("PT2H") ON col [AS SECONDS])
  */
 export function generateSetTtlYql(
   tableName: string,
   ttl: YdbTtlMetadata,
 ): string {
-  return `ALTER TABLE ${quoteIdentifier(tableName)} SET (${ttlExpression(ttl)})`;
+  return formatSetTtlYql(tableName, ttl);
 }
 
-/** Generates DDL to reset TTL: ALTER TABLE `t` RESET (TTL). */
+/** Generates DDL to reset TTL: ALTER TABLE t RESET (TTL). */
 export function generateResetTtlYql(tableName: string): string {
-  return `ALTER TABLE ${quoteIdentifier(tableName)} RESET (TTL)`;
-}
-
-/** The `TTL = Interval(...) ON col [AS unit]` expression, shared by CREATE/ALTER. */
-function ttlExpression(ttl: YdbTtlMetadata): string {
-  // Defense-in-depth (#236): the interval is embedded inside a `"..."` string
-  // literal, so it must be an exact ISO duration. If metadata were ever
-  // assembled bypassing @YdbTtl, a crafted interval containing `"` or `;`
-  // would otherwise break out of the literal into arbitrary DDL.
-  if (isoDurationToMicrosecondsExact(ttl.interval) === null) {
-    throw new Error(
-      `@YdbTtl interval "${ttl.interval}" is not a fixed ISO 8601 duration ` +
-        `representable in YDB Interval (microsecond precision) — refusing DDL (#236)`,
-    );
-  }
-  const unitPart = ttl.unit ? ` AS ${ttl.unit.toUpperCase()}` : '';
-  return `TTL = Interval("${ttl.interval}") ON ${quoteIdentifier(ttl.column)}${unitPart}`;
+  return formatResetTtlYql(tableName);
 }
 
 /** Human-readable representation of the expected TTL (for issues/warnings). */
@@ -1430,6 +1405,7 @@ export class YdbSchemaSyncer {
         name: idx.name,
         columns: [...idx.indexColumns],
         unique: idx.type.case === 'globalUniqueIndex',
+        ...(idx.dataColumns.length ? { cover: [...idx.dataColumns] } : {}),
       }));
 
       return {

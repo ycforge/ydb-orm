@@ -81,12 +81,12 @@ describe('NestJS: relation-owned shadow foreign keys', () => {
     await module.init();
 
     const ddl = mock.queries.find((query) =>
-      query.sql.startsWith('CREATE TABLE `nest_shadow_orders`'),
+      query.sql.startsWith('CREATE TABLE nest_shadow_orders'),
     );
     expect(ddl).toBeDefined();
-    expect(ddl!.sql).toContain('`organizationId` Uuid');
-    expect(ddl!.sql).toContain('`organizationRegionId` Utf8');
-    expect(ddl!.sql).toContain('PRIMARY KEY (`id`)');
+    expect(ddl!.sql).toContain('organizationId Uuid');
+    expect(ddl!.sql).toContain('organizationRegionId Utf8');
+    expect(ddl!.sql).toContain('PRIMARY KEY (id)');
     await module.close();
   });
 
@@ -125,11 +125,11 @@ describe('NestJS: relation-owned shadow foreign keys', () => {
     } as NestOrganization;
     await NestOrder.insertMany([order]);
 
-    expect(mock.queries[0].sql).toContain('`organizationId`');
-    expect(mock.queries[0].sql).toContain('`organizationRegionId`');
+    expect(mock.queries[0].sql).toContain('organizationId');
+    expect(mock.queries[0].sql).toContain('organizationRegionId');
 
     const [loaded] = await NestOrder.findAll({});
-    expect(mock.queries[1].sql).toContain('`organizationId`');
+    expect(mock.queries[1].sql).toContain('organizationId');
     expect(Object.keys(loaded)).not.toContain('organizationId');
     await module.close();
   });

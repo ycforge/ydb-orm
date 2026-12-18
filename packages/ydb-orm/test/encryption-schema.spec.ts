@@ -123,9 +123,9 @@ describe('buildEncryptionExpectedSchemas (contract E)', () => {
       ]),
     );
     const ddl = generateCreateTableYql(org);
-    expect(ddl).toContain('`wrapped_key` Bytes?');
-    expect(ddl).toContain('`current_version` Int64?');
-    expect(ddl).toContain('PRIMARY KEY (`id`, `key_version`)');
+    expect(ddl).toContain('  wrapped_key Bytes?,');
+    expect(ddl).toContain('  current_version Int64?,');
+    expect(ddl).toContain('  PRIMARY KEY (id, key_version)');
 
     expect(region.tableName).toBe('region_tenant_keys');
     expect(region.primaryKey).toEqual(['id', 'zone', 'key_version']);
@@ -193,8 +193,9 @@ describe('buildEncryptionExpectedSchemas (contract E)', () => {
       expected.optionalColumns ?? [],
     );
     expect(ddl).toBe(
-      'ALTER TABLE `ydb_encryption_jobs` ADD COLUMN `rows_processed` Int64?, ' +
-        'ADD COLUMN `batches_processed` Int64?',
+      'ALTER TABLE ydb_encryption_jobs\n' +
+        '  ADD COLUMN rows_processed Int64?,\n' +
+        '  ADD COLUMN batches_processed Int64?',
     );
   });
 
@@ -256,8 +257,8 @@ describe('entity enrollment (contract E.4 / AD-4)', () => {
       expect.arrayContaining([ENVELOPE_SCHEME_COLUMN, ENVELOPE_COLUMN]),
     );
     const ddl = generateCreateTableYql(connectionEnrolled);
-    expect(ddl).toContain('`_ydb_enc_scheme` Utf8?');
-    expect(ddl).toContain('`_ydb_envelope` Bytes?');
+    expect(ddl).toContain('  _ydb_enc_scheme Utf8?,');
+    expect(ddl).toContain('  _ydb_envelope Bytes?,');
 
     const decorated = enrolled.find(
       (s) => s.tableName === 'enc_schema_enrolled',
@@ -333,7 +334,7 @@ describe('ensureTable (describe → create → re-describe)', () => {
   it('creates a missing table once', async () => {
     const db = createScriptedExecutor();
     const { driver } = tableServiceDriver([tableNotFoundResponse('t')]);
-    db.expect(/CREATE TABLE `created_table`/).returns([]);
+    db.expect(/CREATE TABLE created_table/).returns([]);
     await ensureTable(new YdbSchemaSyncer(driver, db.executor), expected);
     db.assertComplete();
     expect(db.calls).toHaveLength(1);
@@ -348,7 +349,7 @@ describe('ensureTable (describe → create → re-describe)', () => {
         primaryKey: ['id'],
       }),
     ]);
-    db.expect(/CREATE TABLE `created_table`/).throws(
+    db.expect(/CREATE TABLE created_table/).throws(
       schemeError('path already exists'),
     );
     await ensureTable(new YdbSchemaSyncer(driver, db.executor), expected);
@@ -393,14 +394,14 @@ describe('migration plan for encryption schema (contract M.2)', () => {
     ];
     const plan = planMigration(expected, existing);
     const statement = plan.up.join('\n');
-    expect(statement).toContain('ALTER TABLE `enc_schema_plain`');
-    expect(statement).toContain('ADD COLUMN `_ydb_enc_scheme` Utf8?');
-    expect(statement).toContain('ADD COLUMN `_ydb_envelope` Bytes?');
-    expect(statement).toContain('CREATE TABLE `enc_schema_enrolled`');
-    expect(statement).toContain('CREATE TABLE `org_tenant_keys`');
-    expect(statement).toContain('CREATE TABLE `region_tenant_keys`');
-    expect(statement).toContain('CREATE TABLE `ydb_encryption_jobs`');
-    expect(statement).toContain('CREATE TABLE `ydb_encryption_audit`');
+    expect(statement).toContain('ALTER TABLE enc_schema_plain');
+    expect(statement).toContain('ADD COLUMN _ydb_enc_scheme Utf8?');
+    expect(statement).toContain('ADD COLUMN _ydb_envelope Bytes?');
+    expect(statement).toContain('CREATE TABLE enc_schema_enrolled');
+    expect(statement).toContain('CREATE TABLE org_tenant_keys');
+    expect(statement).toContain('CREATE TABLE region_tenant_keys');
+    expect(statement).toContain('CREATE TABLE ydb_encryption_jobs');
+    expect(statement).toContain('CREATE TABLE ydb_encryption_audit');
   });
 
   it('upgrades an existing job table with a nullable verification_state column', () => {
@@ -425,10 +426,10 @@ describe('migration plan for encryption schema (contract M.2)', () => {
     );
 
     expect(plan.up).toEqual([
-      'ALTER TABLE `ydb_encryption_jobs` ADD COLUMN `verification_state` Utf8?',
+      'ALTER TABLE ydb_encryption_jobs ADD COLUMN verification_state Utf8?',
     ]);
     expect(plan.down).toEqual([
-      'ALTER TABLE `ydb_encryption_jobs` DROP COLUMN `verification_state`',
+      'ALTER TABLE ydb_encryption_jobs DROP COLUMN verification_state',
     ]);
     expect(plan.warnings).toEqual([]);
   });

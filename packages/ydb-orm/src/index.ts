@@ -551,6 +551,18 @@ export {
   getRegisteredYdbEntities,
 } from './metadata/entity-registry.js';
 
+// YQL identifier formatting and structured DDL rendering.
+export {
+  formatYqlIdentifier,
+  quoteYqlIdentifier,
+} from './core/yql-identifiers.js';
+export {
+  formatDdlStatement,
+  formatDropTableYql,
+  formatTtlWithClause,
+  type YqlDdlStatement,
+} from './schema/yql-ddl.js';
+
 // Schema sync
 export {
   YdbSchemaSyncer,
@@ -652,6 +664,7 @@ export {
   planMigration,
   renderMigrationFile,
   renderStepMigrationFile,
+  renderMigrationModule,
   escapeTemplateLiteral,
 } from './migrations/migration-generator.js';
 export type {
@@ -687,6 +700,7 @@ export type {
   CreatedFile,
 } from './cli/generators.js';
 export {
+  createMigrationFile,
   createEntityFile,
   createEntityFileFromSpec,
   validateEntitySpec,

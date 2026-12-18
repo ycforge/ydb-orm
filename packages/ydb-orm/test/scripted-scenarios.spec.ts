@@ -109,17 +109,17 @@ describe('#109: schema sync по сценарию с программным мо
     ]);
     const syncer = new YdbSchemaSyncer(driver, db.executor);
 
-    db.expect('CREATE TABLE `fixture_ttl_docs`').returns([]);
+    db.expect('CREATE TABLE fixture_ttl_docs').returns([]);
 
     await syncer.sync([TtlDocumentEntity]);
 
     // Строгий матч шага уже гарантирует CREATE TABLE нужной таблицы;
     // здесь проверяем содержимое DDL: колонки, PK и TTL-секция в WITH.
     expect(db.calls).toHaveLength(1);
-    expect(db.calls[0].sql).toContain('`uuid` Uuid');
-    expect(db.calls[0].sql).toContain('PRIMARY KEY (`uuid`)');
+    expect(db.calls[0].sql).toContain('  uuid Uuid,');
+    expect(db.calls[0].sql).toContain('PRIMARY KEY (uuid)');
     expect(db.calls[0].sql).toContain(
-      'WITH (\n  TTL = Interval("P7D") ON `expires_at`\n)',
+      'WITH (\n  TTL = Interval("P7D") ON expires_at\n)',
     );
     // Тело таблицы закрыто до WITH
     expect(db.calls[0].sql.indexOf('\n)')).toBeLessThan(
@@ -165,13 +165,13 @@ describe('#109: schema sync по сценарию с программным мо
     ]);
     const syncer = new YdbSchemaSyncer(driver, db.executor);
 
-    db.expect('ALTER TABLE `fixture_ttl_docs` SET (').returns([]);
+    db.expect('ALTER TABLE fixture_ttl_docs SET (').returns([]);
 
     await syncer.sync([TtlDocumentEntity]);
 
     expect(db.calls).toHaveLength(1);
     expect(db.calls[0].sql).toBe(
-      'ALTER TABLE `fixture_ttl_docs` SET (TTL = Interval("P7D") ON `expires_at`)',
+      'ALTER TABLE fixture_ttl_docs SET (TTL = Interval("P7D") ON expires_at)',
     );
     db.assertComplete();
   });
@@ -199,16 +199,16 @@ describe('#109: schema sync по сценарию с программным мо
     ]);
     const syncer = new YdbSchemaSyncer(driver, db.executor);
 
-    db.expect('CREATE TABLE `fixture_articles`').returns([]);
+    db.expect('CREATE TABLE fixture_articles').returns([]);
 
     await syncer.sync([IndexedArticleEntity]);
 
     // Автоимя по таблице и колонке + явно заданное имя составного индекса
     expect(db.calls[0].sql).toContain(
-      'INDEX `fixture_articles__slug` GLOBAL SYNC ON (`slug`)',
+      'INDEX fixture_articles__slug GLOBAL SYNC ON (slug)',
     );
     expect(db.calls[0].sql).toContain(
-      'INDEX `fixture_articles__author_date` GLOBAL SYNC ON (`author`, `created_at`)',
+      'INDEX fixture_articles__author_date GLOBAL SYNC ON (author, created_at)',
     );
     db.assertComplete();
   });
@@ -373,9 +373,9 @@ describe('#109: schema sync c encryption schema options', () => {
       tableNotFoundResponse('ydb_encryption_audit'),
     ]);
     const syncer = new YdbSchemaSyncer(driver, db.executor);
-    db.expect(/CREATE TABLE `fixture_enrolled_entity`/).outsideTransaction();
-    db.expect(/CREATE TABLE `ydb_encryption_jobs`/).outsideTransaction();
-    db.expect(/CREATE TABLE `ydb_encryption_audit`/).outsideTransaction();
+    db.expect(/CREATE TABLE fixture_enrolled_entity/).outsideTransaction();
+    db.expect(/CREATE TABLE ydb_encryption_jobs/).outsideTransaction();
+    db.expect(/CREATE TABLE ydb_encryption_audit/).outsideTransaction();
 
     await syncer.sync([EnrolledScenarioEntity], {
       encryption: { mode: 'per-entity', tenantDescriptors: [] },
@@ -383,9 +383,9 @@ describe('#109: schema sync c encryption schema options', () => {
 
     db.assertComplete();
     const entityDdl = db.calls[0].sql;
-    expect(entityDdl).toContain('`_ydb_enc_scheme` Utf8?');
-    expect(entityDdl).toContain('`_ydb_envelope` Bytes?');
-    expect(db.calls[1].sql).toContain('PRIMARY KEY (`job_id`)');
-    expect(db.calls[2].sql).toContain('PRIMARY KEY (`audit_id`)');
+    expect(entityDdl).toContain('_ydb_enc_scheme Utf8?');
+    expect(entityDdl).toContain('_ydb_envelope Bytes?');
+    expect(db.calls[1].sql).toContain('PRIMARY KEY (job_id)');
+    expect(db.calls[2].sql).toContain('PRIMARY KEY (audit_id)');
   });
 });

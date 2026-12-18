@@ -113,10 +113,10 @@ describe('schema sync: relation-owned shadow columns', () => {
     const yql = generateCreateTableYql(
       buildExpectedTableSchema(getYdbEntityMetadata(RsLine)!),
     );
-    expect(yql).toContain('`organizationId` Uuid');
-    expect(yql).toContain('`organizationRegionId` Utf8');
+    expect(yql).toContain('organizationId Uuid');
+    expect(yql).toContain('organizationRegionId Utf8');
     expect(yql).toContain(
-      'PRIMARY KEY (`line_id`, `organizationId`, `organizationRegionId`)',
+      'PRIMARY KEY (line_id, organizationId, organizationRegionId)',
     );
   });
 
@@ -247,9 +247,9 @@ describe('schema sync: relation-owned shadow columns', () => {
 
     const plan = planMigration([expected], [current]);
     expect((plan.suggestions ?? []).join('\n')).toContain(
-      'RENAME COLUMN `legacy_title` TO `title`',
+      'RENAME COLUMN legacy_title TO title',
     );
-    expect(plan.up.join('\n')).not.toContain('ADD COLUMN `title`');
+    expect(plan.up.join('\n')).not.toContain('ADD COLUMN title');
   });
 
   it('suppresses rename hints for metadata tables with generated columns', () => {

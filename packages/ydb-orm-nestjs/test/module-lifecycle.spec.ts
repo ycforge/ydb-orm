@@ -217,12 +217,8 @@ describe('NestJS integration: жизненный цикл YdbCoreModule (#93)', 
     await module.init();
 
     const ddl = mock.queries.map((q) => q.sql);
-    expect(ddl.some((sql) => sql.startsWith('CREATE TABLE `users`'))).toBe(
-      true,
-    );
-    expect(ddl.some((sql) => sql.startsWith('CREATE TABLE `photos`'))).toBe(
-      true,
-    );
+    expect(ddl.some((sql) => sql.startsWith('CREATE TABLE users'))).toBe(true);
+    expect(ddl.some((sql) => sql.startsWith('CREATE TABLE photos'))).toBe(true);
 
     // Entities received an executor and work after schema sync
     const count = await UserEntity.count({});
@@ -556,7 +552,7 @@ describe('NestJS integration: жизненный цикл YdbCoreModule (#93)', 
       const ddl = await bootstrappSyncedApp([
         YdbOrmModule.forFeature([UserEntity]),
       ]);
-      expect(ddl.some((sql) => sql.startsWith('CREATE TABLE `users`'))).toBe(
+      expect(ddl.some((sql) => sql.startsWith('CREATE TABLE users'))).toBe(
         true,
       );
       await closeOpenModules();
@@ -617,7 +613,7 @@ describe('NestJS integration: жизненный цикл YdbCoreModule (#93)', 
         YdbOrmModule.forFeature([EntityB]),
       ]);
       expect(
-        ddl.some((sql) => sql.startsWith('CREATE TABLE `scoped_foreign_b`')),
+        ddl.some((sql) => sql.startsWith('CREATE TABLE scoped_foreign_b')),
       ).toBe(true);
       await closeOpenModules();
     });
@@ -644,10 +640,10 @@ describe('NestJS integration: жизненный цикл YdbCoreModule (#93)', 
         YdbOrmModule.forFeature([ScopedB]),
       ]);
       expect(
-        ddl.some((sql) => sql.startsWith('CREATE TABLE `scoped_b_only`')),
+        ddl.some((sql) => sql.startsWith('CREATE TABLE scoped_b_only')),
       ).toBe(true);
       expect(ddl.some((sql) => sql.includes('scoped_a_only'))).toBe(false);
-      expect(ddl.some((sql) => sql.startsWith('CREATE TABLE `users`'))).toBe(
+      expect(ddl.some((sql) => sql.startsWith('CREATE TABLE users'))).toBe(
         false,
       );
       await closeOpenModules();
@@ -720,7 +716,7 @@ describe('NestJS integration: жизненный цикл YdbCoreModule (#93)', 
         YdbOrmModule.forFeature([ScopedAfterFail]),
       ]);
       expect(
-        ddl.some((sql) => sql.startsWith('CREATE TABLE `scoped_after_fail`')),
+        ddl.some((sql) => sql.startsWith('CREATE TABLE scoped_after_fail')),
       ).toBe(true);
       expect(ddl.some((sql) => sql.includes('scoped_fail'))).toBe(false);
 
@@ -755,10 +751,10 @@ describe('NestJS integration: жизненный цикл YdbCoreModule (#93)', 
         FeatureTwoModule,
       ]);
       expect(
-        ddl.some((sql) => sql.startsWith('CREATE TABLE `scoped_feat_one`')),
+        ddl.some((sql) => sql.startsWith('CREATE TABLE scoped_feat_one')),
       ).toBe(true);
       expect(
-        ddl.some((sql) => sql.startsWith('CREATE TABLE `scoped_feat_two`')),
+        ddl.some((sql) => sql.startsWith('CREATE TABLE scoped_feat_two')),
       ).toBe(true);
 
       await closeOpenModules();

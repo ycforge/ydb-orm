@@ -206,7 +206,7 @@ describeE2e()('relation-owned shadow foreign keys e2e', () => {
     const plan = planMigration([expected], [existing]);
     expect(plan.warnings).toEqual([]);
     expect(plan.up.join('\n')).toContain(
-      'ADD COLUMN `organizationRegionId` Utf8',
+      'ADD COLUMN organizationRegionId Utf8',
     );
     for (const statement of plan.up) {
       await ctx.executor([statement] as unknown as TemplateStringsArray);

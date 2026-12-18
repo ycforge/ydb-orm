@@ -341,9 +341,7 @@ describe('generateCreateTableYql with TTL', () => {
     expect(bodyEnd).toBeGreaterThan(0);
     expect(ttlIndex).toBeGreaterThan(bodyEnd);
 
-    expect(yql).toContain(
-      'WITH (\n  TTL = Interval("PT2H") ON `expires_at`\n)',
-    );
+    expect(yql).toContain('WITH (\n  TTL = Interval("PT2H") ON expires_at\n)');
   });
 
   it('puts TTL with AS unit into WITH clause for numeric column', () => {
@@ -358,13 +356,14 @@ describe('generateCreateTableYql with TTL', () => {
     const yql = generateCreateTableYql(schema);
 
     expect(yql).toBe(
-      'CREATE TABLE `ttl_numeric` (\n' +
-        '  `id` Utf8,\n' +
-        '  `expires_at` Uint64,\n' +
-        '  PRIMARY KEY (`id`)\n' +
+      'CREATE TABLE ttl_numeric (\n' +
+        '  id Utf8,\n' +
+        '  expires_at Uint64,\n' +
+        '\n' +
+        '  PRIMARY KEY (id)\n' +
         ')\n' +
         'WITH (\n' +
-        '  TTL = Interval("P30D") ON `expires_at` AS SECONDS\n' +
+        '  TTL = Interval("P30D") ON expires_at AS SECONDS\n' +
         ')',
     );
   });
@@ -382,14 +381,15 @@ describe('generateCreateTableYql with TTL', () => {
     const yql = generateCreateTableYql(schema);
 
     expect(yql).toBe(
-      'CREATE TABLE `ttl_sessions` (\n' +
-        '  `uuid` Uuid,\n' +
-        '  `token` Utf8,\n' +
-        '  `expires_at` Datetime,\n' +
-        '  PRIMARY KEY (`uuid`)\n' +
+      'CREATE TABLE ttl_sessions (\n' +
+        '  uuid Uuid,\n' +
+        '  token Utf8,\n' +
+        '  expires_at Datetime,\n' +
+        '\n' +
+        '  PRIMARY KEY (uuid)\n' +
         ')\n' +
         'WITH (\n' +
-        '  TTL = Interval("PT2H") ON `expires_at`\n' +
+        '  TTL = Interval("PT2H") ON expires_at\n' +
         ')',
     );
   });
@@ -397,16 +397,14 @@ describe('generateCreateTableYql with TTL', () => {
   it('generates TTL clause via generateTtlWithClause helper', () => {
     expect(
       generateTtlWithClause({ interval: 'PT2H', column: 'expires_at' }),
-    ).toBe('WITH (\n  TTL = Interval("PT2H") ON `expires_at`\n)');
+    ).toBe('WITH (\n  TTL = Interval("PT2H") ON expires_at\n)');
     expect(
       generateTtlWithClause({
         interval: 'P30D',
         column: 'expires_at',
         unit: 'milliseconds',
       }),
-    ).toBe(
-      'WITH (\n  TTL = Interval("P30D") ON `expires_at` AS MILLISECONDS\n)',
-    );
+    ).toBe('WITH (\n  TTL = Interval("P30D") ON expires_at AS MILLISECONDS\n)');
   });
 });
 
@@ -592,7 +590,7 @@ describe('TTL DDL units for numeric columns (#88)', () => {
           unit,
         }),
       ).toBe(
-        `ALTER TABLE \`events\` SET (TTL = Interval("P1D") ON \`created_at\` AS ${sqlUnit})`,
+        `ALTER TABLE events SET (TTL = Interval("P1D") ON created_at AS ${sqlUnit})`,
       );
     },
   );
@@ -609,12 +607,13 @@ describe('TTL DDL units for numeric columns (#88)', () => {
       };
 
       expect(generateCreateTableYql(schema)).toBe(
-        'CREATE TABLE `ttl_events` (\n' +
-          '  `id` Utf8,\n' +
-          '  `created_at` Uint32,\n' +
-          '  PRIMARY KEY (`id`)\n' +
+        'CREATE TABLE ttl_events (\n' +
+          '  id Utf8,\n' +
+          '  created_at Uint32,\n' +
+          '\n' +
+          '  PRIMARY KEY (id)\n' +
           ')\n' +
-          `WITH (\n  TTL = Interval("P7D") ON \`created_at\` AS ${sqlUnit}\n)`,
+          `WITH (\n  TTL = Interval("P7D") ON created_at AS ${sqlUnit}\n)`,
       );
     },
   );
