@@ -146,10 +146,10 @@ describeE2e()('relation shadow FK: CLI migration flow', () => {
       path.join(migrationsDir, files[0]),
       'utf8',
     );
-    // #313: generated step migrations use ddl(`…`) template literals, so
-    // backticks identifiers are TS-escaped in the source text.
-    expect(migration).toContain('\\`organizationId\\` Uuid');
-    expect(migration).toContain('\\`organizationRegionId\\` Utf8');
+    // Generated step migrations format YQL and quote identifiers minimally:
+    // safe column names are emitted without backticks.
+    expect(migration).toContain('organizationId Uuid');
+    expect(migration).toContain('organizationRegionId Utf8');
 
     await execAsync(`node ${cliBin} migration:run --dir ${migrationsDir}`, {
       cwd: tmpDir,
