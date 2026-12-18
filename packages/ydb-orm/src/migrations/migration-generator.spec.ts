@@ -1446,10 +1446,7 @@ describe('generated module safety (#319)', () => {
     expect(mod.default.steps[0].name).toBe("it's \\ `x`");
   });
 
-  it('rejects class names that are not safe JavaScript identifiers', () => {
-    const plan = planFor([
-      { name: 'x', up: 'DROP TABLE `a`', down: 'DROP TABLE `a`' },
-    ]);
+  it('rejects class names that are not safe JavaScript identifiers (legacy)', () => {
     const legacy: PlannedMigration = { up: [], down: [], warnings: [] };
     for (const className of [
       '',
@@ -1461,17 +1458,84 @@ describe('generated module safety (#319)', () => {
       `A${INJECTED_CODE}`,
       'A*/B',
       'A\nB',
+      'A\u2028B',
+      'A\u200BB',
     ]) {
       expect(() => renderMigrationFile(className, '0001-x', legacy)).toThrow(
         TypeError,
       );
-      expect(() => renderStepMigrationFile(className, '0001-x', plan)).toThrow(
-        TypeError,
-      );
-      expect(() => renderMigrationModule(className, '0001-x', plan)).toThrow(
-        TypeError,
-      );
     }
+  });
+
+  it('accepts valid Unicode ECMAScript identifiers in the legacy renderer', async () => {
+    const legacy: PlannedMigration = {
+      up: ['CREATE TABLE `t` (`id` Int32, PRIMARY KEY (`id`))'],
+      down: ['DROP TABLE `t`'],
+      warnings: [],
+    };
+    for (const className of [
+      'Évolution',
+      '$Evo',
+      '_Evo',
+      'Миграция1',
+      'A\u200CB',
+    ]) {
+      const content = renderMigrationFile(className, '0001-unicode', legacy);
+      assertParsesAsModule(content);
+      const mod = await loadGeneratedModule(content);
+      expect(typeof mod[className]).toBe('function');
+      const instance = new mod[className]();
+      const executor = { calls: [] as string[] };
+      await instance.up(executor);
+      expect(executor.calls).toEqual(legacy.up);
+    }
+  });
+
+  it('ignores className in the step renderer, including renderMigrationModule', async () => {
+    const plan = planFor([
+      { name: 'x', up: 'DROP TABLE `a`', down: 'DROP TABLE `a`' },
+    ]);
+    const reference = renderStepMigrationFile('Ok0001', '0001-x', plan);
+    for (const className of ['', 'Bad Name', 'class', 'A*/B', 'A\nB']) {
+      expect(renderStepMigrationFile(className, '0001-x', plan)).toBe(
+        reference,
+      );
+      expect(renderMigrationModule(className, '0001-x', plan)).toBe(reference);
+    }
+    const content = renderMigrationModule('Évolution', '0001-x', plan);
+    assertParsesAsModule(content);
+    const mod = await loadGeneratedModule(content);
+    expect(mod.default.name).toBe('0001-x');
+  });
+
+  it('keeps safe legacy diagnostics byte-identical, including trailing spaces', () => {
+    const plan: PlannedMigration = {
+      up: ['DROP TABLE `a`'],
+      down: ['DROP TABLE `a`'],
+      warnings: ['Table "a": trailing space ', 'Table "a": empty  '],
+    };
+    const content = renderMigrationFile('Spaces0001', '0001-spaces ', plan);
+    expect(content).toContain(
+      '/**\n * Migration: 0001-spaces \n * WARNING: Table "a": trailing space \n * WARNING: Table "a": empty  \n */',
+    );
+  });
+
+  it('still escapes hostile legacy diagnostics line by line', async () => {
+    const plan: PlannedMigration = {
+      up: ['DROP TABLE `a`'],
+      down: ['DROP TABLE `a`'],
+      warnings: [`keep  \n${INJECTED_CODE} */ ${INJECTED_CODE}`],
+    };
+    const content = renderMigrationFile('Hostile0002', '0002-x', plan);
+    assertParsesAsModule(content);
+    expect(content).toContain(
+      ' * WARNING: keep  \n * globalThis.__ydbOrmMigrationInjected = true; *\\/ globalThis.__ydbOrmMigrationInjected = true;\n */',
+    );
+    const mod = await loadGeneratedModule(content);
+    expect(mod.Hostile0002).toBeDefined();
+    expect(
+      (globalThis as Record<string, unknown>)[INJECTED_FLAG],
+    ).toBeUndefined();
   });
 
   it('rejects migration names with line terminators or control characters', () => {

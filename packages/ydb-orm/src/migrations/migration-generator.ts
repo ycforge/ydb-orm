@@ -384,7 +384,8 @@ const JS_RESERVED_CLASS_NAMES = new Set([
   'YdbMigration',
 ]);
 
-const CLASS_NAME_PATTERN = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+/** ECMAScript IdentifierName start/continue rules (Unicode ID_Start/ID_Continue). */
+const CLASS_NAME_PATTERN = /^[\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*$/u;
 
 /** Splits diagnostic text on every JavaScript line terminator (#319). */
 function physicalLines(text: string): string[] {
@@ -394,20 +395,25 @@ function physicalLines(text: string): string[] {
 /**
  * Renders diagnostic text as `//` comments: every physical line gets its own
  * prefix, so a line terminator in the text cannot end the comment early.
+ * Safe text is emitted byte-for-byte; empty lines get no trailing space.
  */
 function renderLineComments(text: string, indent: string): string {
   return physicalLines(text)
-    .map((line) => `${indent}// ${line}`.trimEnd())
+    .map((line) => (line === '' ? `${indent}//` : `${indent}// ${line}`))
     .join('\n');
 }
 
 /**
  * Renders diagnostic text as JSDoc lines. Every physical line is prefixed and
- * `*\/` is escaped, so the text cannot close the block comment.
+ * `*\/` is escaped, so the text cannot close the block comment. Safe text is
+ * emitted byte-for-byte, including trailing spaces.
  */
 function renderDocLines(text: string): string {
   return physicalLines(text)
-    .map((line) => ` * ${line.replace(/\*\//g, '*\\/')}`.trimEnd())
+    .map((line) => {
+      if (line === '') return ' *';
+      return ` * ${line.replace(/\*\//g, '*\\/')}`;
+    })
     .join('\n');
 }
 
@@ -616,7 +622,6 @@ export function renderStepMigrationFile(
   migrationName: string,
   plan: PlannedMigration,
 ): string {
-  assertClassName(className);
   assertMigrationName(migrationName);
   const operations = plan.operations ?? [];
   if (operations.length === 0) {
