@@ -2728,3 +2728,130 @@ describe('encryption schema integration (contract E/M)', () => {
     expect(ddl).toContain('  scheme Utf8?,');
   });
 });
+
+describe('COVER drift detection (#319)', () => {
+  const coverExpected = (cover?: string[]): ExpectedTableSchema => ({
+    tableName: 'cover_items',
+    columns: { uuid: 'Uuid', title: 'Utf8', width: 'Int32' },
+    primaryKey: ['uuid'],
+    indexes: [
+      {
+        name: 'cover_items__title',
+        columns: ['title'],
+        unique: false,
+        ...(cover === undefined ? {} : { cover }),
+      },
+    ],
+  });
+
+  const coverDescription = (cover?: string[]): YdbTableDescription => ({
+    columns: new Map([
+      ['uuid', Type_PrimitiveTypeId.UUID],
+      ['title', Type_PrimitiveTypeId.UTF8],
+      ['width', Type_PrimitiveTypeId.INT32],
+    ]),
+    primaryKey: ['uuid'],
+    indexes: [
+      {
+        name: 'cover_items__title',
+        columns: ['title'],
+        unique: false,
+        ...(cover === undefined ? {} : { cover }),
+      },
+    ],
+  });
+
+  it('reports COVER membership drift without any structural change', () => {
+    const check = checkTableSchema(
+      coverExpected(['width']),
+      coverDescription([]),
+    );
+
+    expect(check.coverMismatches).toEqual([
+      { name: 'cover_items__title', expected: ['width'], actual: [] },
+    ]);
+    expect(check.missingIndexes).toEqual([]);
+    expect(check.extraIndexes).toEqual([]);
+    expect(check.uniqueMismatches).toEqual([]);
+    expect(check.indexColumnsMismatches).toEqual([]);
+  });
+
+  it('reports extra COVER columns present in the DB only', () => {
+    const check = checkTableSchema(
+      coverExpected(['width']),
+      coverDescription(['width', 'uuid']),
+    );
+
+    expect(check.coverMismatches).toEqual([
+      {
+        name: 'cover_items__title',
+        expected: ['width'],
+        actual: ['width', 'uuid'],
+      },
+    ]);
+  });
+
+  it('compares COVER as a set: order and duplicates do not matter', () => {
+    const check = checkTableSchema(
+      coverExpected(['width', 'uuid']),
+      coverDescription(['uuid', 'width', 'uuid']),
+    );
+
+    expect(check.coverMismatches).toEqual([]);
+  });
+
+  it('treats absent and empty COVER as equivalent in both directions', () => {
+    expect(
+      checkTableSchema(coverExpected(undefined), coverDescription([]))
+        .coverMismatches,
+    ).toEqual([]);
+    expect(
+      checkTableSchema(coverExpected([]), coverDescription(undefined))
+        .coverMismatches,
+    ).toEqual([]);
+    expect(
+      checkTableSchema(coverExpected(undefined), coverDescription(undefined))
+        .coverMismatches,
+    ).toEqual([]);
+  });
+
+  it('reports COVER present in the DB when metadata declares none', () => {
+    const check = checkTableSchema(
+      coverExpected(undefined),
+      coverDescription(['width']),
+    );
+
+    expect(check.coverMismatches).toEqual([
+      { name: 'cover_items__title', expected: [], actual: ['width'] },
+    ]);
+  });
+
+  it('surfaces COVER drift as a cover-mismatch verify issue', () => {
+    const check = checkTableSchema(
+      coverExpected(['width']),
+      coverDescription([]),
+    );
+    const issues = checkToIssues(check);
+
+    expect(issues).toEqual([
+      {
+        tableName: 'cover_items',
+        kind: 'cover-mismatch',
+        message:
+          'Table "cover_items" index "cover_items__title" cover mismatch: ' +
+          'expected [width], actual []',
+      },
+    ]);
+    expect(
+      diffSchemas([coverExpected(['width'])], [coverDescription([])]).map(
+        (issue) => issue.kind,
+      ),
+    ).toEqual(['cover-mismatch']);
+  });
+
+  it('reports nothing for matching COVER in diffSchemas', () => {
+    expect(
+      diffSchemas([coverExpected(['width'])], [coverDescription(['width'])]),
+    ).toEqual([]);
+  });
+});

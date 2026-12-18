@@ -601,9 +601,7 @@ describe('createMigrationFile', () => {
     expect(content).not.toContain('executeSql');
     expect(content).not.toContain('force');
     expect(content).toContain(
-      '      up: ddl(`\n' +
-        '        ALTER TABLE \\`users\\` ADD COLUMN \\`display_name\\` Utf8\n' +
-        '      `),',
+      '      up: ddl(`ALTER TABLE \\`users\\` ADD COLUMN \\`display_name\\` Utf8`),',
     );
   });
 

@@ -194,6 +194,15 @@ export interface SchemaCheckResult {
     expected: string[];
     actual: string[];
   }[];
+  /**
+   * Indexes with the same name but different COVER membership. Compared as
+   * sets: order and duplicates are ignored, absent and empty are equal.
+   */
+  coverMismatches: {
+    name: string;
+    expected: string[];
+    actual: string[];
+  }[];
   /** TTL declared by the entity but not set in the DB. */
   missingTtl: { expected: YdbTtlMetadata }[];
   /** TTL set both in the DB and metadata, but column/unit/interval differ. */
@@ -216,6 +225,7 @@ export interface YdbSchemaIssue {
     | 'extra-index'
     | 'index-columns-mismatch'
     | 'unique-mismatch'
+    | 'cover-mismatch'
     | 'ttl-missing'
     | 'ttl-mismatch'
     | 'ttl-extra';
@@ -746,6 +756,19 @@ function detectLikelyRenames(
 }
 
 /**
+ * COVER columns are compared by membership: order and duplicates do not
+ * matter, and an absent list is equivalent to an empty one.
+ */
+function sameCoverMembership(expected?: string[], actual?: string[]): boolean {
+  const expectedSet = new Set(expected ?? []);
+  const actualSet = new Set(actual ?? []);
+  return (
+    expectedSet.size === actualSet.size &&
+    [...expectedSet].every((column) => actualSet.has(column))
+  );
+}
+
+/**
  * Pure check: compares the expected schema with the DB table description.
  * Makes no network calls and changes nothing.
  */
@@ -837,6 +860,7 @@ export function checkTableSchema(
   const uniqueMismatches: SchemaCheckResult['uniqueMismatches'] = [];
   const indexColumnsMismatches: SchemaCheckResult['indexColumnsMismatches'] =
     [];
+  const coverMismatches: SchemaCheckResult['coverMismatches'] = [];
   for (const idx of expected.indexes ?? []) {
     const existingIdx = existingIndexMap.get(idx.name);
     if (!existingIdx) continue;
@@ -858,6 +882,13 @@ export function checkTableSchema(
         name: idx.name,
         expected: [...idx.columns],
         actual: [...existingIdx.columns],
+      });
+    }
+    if (!sameCoverMembership(idx.cover, existingIdx.cover)) {
+      coverMismatches.push({
+        name: idx.name,
+        expected: [...(idx.cover ?? [])],
+        actual: [...(existingIdx.cover ?? [])],
       });
     }
   }
@@ -901,6 +932,7 @@ export function checkTableSchema(
     extraIndexes,
     uniqueMismatches,
     indexColumnsMismatches,
+    coverMismatches,
     missingTtl,
     ttlMismatches,
     extraTtl,
@@ -1012,6 +1044,15 @@ export function checkToIssues(check: SchemaCheckResult): YdbSchemaIssue[] {
       message:
         `Table "${check.tableName}" index "${m.name}" unique flag mismatch: ` +
         `expected ${m.expected}, actual ${m.actual}`,
+    });
+  }
+  for (const m of check.coverMismatches) {
+    issues.push({
+      tableName: check.tableName,
+      kind: 'cover-mismatch',
+      message:
+        `Table "${check.tableName}" index "${m.name}" cover mismatch: ` +
+        `expected [${m.expected.join(', ')}], actual [${m.actual.join(', ')}]`,
     });
   }
   for (const m of check.missingTtl) {
@@ -1251,6 +1292,14 @@ export class YdbSchemaSyncer {
         this.logger.warn(
           `Table "${expected.tableName}" index "${m.name}" unique flag mismatch: ` +
             `expected ${m.expected}, actual ${m.actual} — recreate index manually if needed`,
+        );
+      }
+
+      for (const m of check.coverMismatches) {
+        this.logger.warn(
+          `Table "${expected.tableName}" index "${m.name}" cover mismatch: ` +
+            `expected [${m.expected.join(', ')}], actual [${m.actual.join(', ')}] — ` +
+            `recreate index manually if needed`,
         );
       }
 
