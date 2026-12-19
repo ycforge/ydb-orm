@@ -174,6 +174,10 @@ export type { LifecycleHooks } from './decorators/lifecycle.decorator.js';
 export { now, interval, add, inc, setNull } from './query/expression.js';
 export type { YdbWriteInput } from './persistence/write-expressions.js';
 
+// WHERE/SELECT expressions (#327)
+export { cast, coalesce, lte, gte, eq, cmp } from './query/expression.js';
+export type { CompareOp } from './query/expression.js';
+
 // Active Record
 export { YdbBaseEntity } from './entity/base-entity.js';
 export { YdbQueryBuilder } from './query/query-builder.js';

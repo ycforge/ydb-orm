@@ -108,6 +108,7 @@ import { resolveReadProjection } from './read-projection.js';
 import {
   buildPhysicalDefaultSelect,
   getPhysicalDbSchema,
+  isEntityEnvelopeEnrolled,
 } from './physical-columns.js';
 import {
   ENVELOPE_COLUMN,
@@ -169,7 +170,11 @@ import { YdbRelationError } from '../core/relation-error.js';
 import { YdbEncryptionError } from '../encryption/errors.js';
 import { isTransientYdbError } from '../core/retry.js';
 import { YdbQueryError, type YdbQueryErrorCode } from '../core/query-error.js';
-import { isYdbExpression, type YdbExpression } from '../query/expression.js';
+import {
+  getExpressionNode,
+  isYdbExpression,
+  type YdbExpression,
+} from '../query/expression.js';
 import {
   createExpressionBinder,
   renderExpression,
@@ -180,6 +185,13 @@ import {
   renderWriteAssignment,
   type YdbWriteInput,
 } from './write-expressions.js';
+import {
+  assertEnvelopePresenceAllowed,
+  isPresenceOperatorObject,
+  readPresenceConditions,
+} from './where-presence.js';
+import type { RawProjectionField } from './raw-projection.js';
+import { decodeRawRows, type RawDecodeOptions } from './raw-query.js';
 
 /**
  * Entity constructor type compatible with YdbBaseEntity.
@@ -388,6 +400,12 @@ async function mapWithConcurrency<IN, OUT>(
  */
 export interface WhereBuildEnv {
   forbidEncrypted: boolean;
+}
+
+/** Internal mode flags of a WHERE build (#322). */
+export interface WhereBuildMode {
+  /** updateWhere single-statement preflight: no lookup SQL, no probes. */
+  singleStatement?: boolean;
 }
 
 /**
@@ -1491,6 +1509,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
   private async resolveBlindIndexSearchPlan(
     where: Record<string, any>,
     options?: QueryOptions,
+    _mode?: WhereBuildMode,
   ): Promise<YdbBlindIndexSearchPlan | undefined> {
     const envelope = this.getEnvelopeAttachment();
     if (!envelope) return undefined;
@@ -1648,6 +1667,36 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
           `Cannot filter related entity ${this.entityClass.name} by encrypted field "${field}": ` +
             `related-column filters support only non-encrypted columns (#17).`,
         );
+      }
+      if (
+        isYdbExpression(value) ||
+        (this.isOperatorObject(value) &&
+          '$eq' in value &&
+          isYdbExpression(value.$eq))
+      ) {
+        throw new YdbQueryError(
+          'EXPRESSION_ENCRYPTED_FIELD',
+          `Encrypted field "${field}" on entity ${this.entityClass.name} cannot be used with expressions`,
+        );
+      }
+      if (isPresenceOperatorObject(value)) {
+        if (isEntityEnvelopeEnrolled(meta)) {
+          throw new YdbQueryError(
+            'EXPRESSION_ENCRYPTED_FIELD',
+            `Presence predicates on encrypted field "${field}" are not supported for envelope-enrolled entity ${this.entityClass.name}`,
+          );
+        }
+        const conditions = readPresenceConditions(
+          field,
+          value,
+          this.entityClass.name,
+        );
+        const quoted = quoteIdentifier(field);
+        const parts = conditions.map(({ operator, expected }) => {
+          const isNull = operator === '$isNull' ? expected : !expected;
+          return `${quoted} ${isNull ? 'IS NULL' : 'IS NOT NULL'}`;
+        });
+        return parts.join(' AND ');
       }
       const isEqOperatorObject =
         this.isOperatorObject(value) &&
@@ -1808,6 +1857,48 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       ctx.dbSchema[name] = type;
       ctx.fields[name] = field;
     };
+
+    const comparisonOps = new Set(['$eq', '$ne', '$gt', '$gte', '$lt', '$lte']);
+    if (isYdbExpression(operand)) {
+      if (!comparisonOps.has(op)) {
+        throw new YdbQueryError(
+          'EXPRESSION_INVALID_OPERATOR',
+          `Operator "${op}" on field "${field}" does not accept an expression operand on entity ${this.entityClass.name}`,
+        );
+      }
+      const rendered = this.renderWhereExpression(
+        operand,
+        field,
+        fieldType,
+        ctx,
+        meta,
+        dbSchema,
+      );
+      const sqlOp =
+        op === '$eq'
+          ? '='
+          : op === '$ne'
+            ? '!='
+            : op === '$gt'
+              ? '>'
+              : op === '$gte'
+                ? '>='
+                : op === '$lt'
+                  ? '<'
+                  : '<=';
+      return `${quotedField} ${sqlOp} ${rendered.sql}`;
+    }
+    if (
+      (Array.isArray(operand) && operand.some(isYdbExpression)) ||
+      (operand !== null &&
+        typeof operand === 'object' &&
+        Object.values(operand).some(isYdbExpression))
+    ) {
+      throw new YdbQueryError(
+        'EXPRESSION_INVALID_OPERATOR',
+        `Operator "${op}" on field "${field}" does not accept nested expression operands on entity ${this.entityClass.name}`,
+      );
+    }
 
     switch (op) {
       case '$and':
@@ -1974,12 +2065,41 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     ctx: WhereBuildContext,
     env: WhereBuildEnv,
     options?: QueryOptions,
+    mode?: WhereBuildMode,
   ): Promise<string | undefined> {
     const parts: string[] = [];
-    const dbSchema = getEntityDbSchema(this.getMeta());
+    const meta = this.getMeta();
+    const dbSchema = getEntityDbSchema(meta);
 
     for (const [key, value] of Object.entries(node)) {
       if (value === undefined) continue;
+
+      if (key === '$expr') {
+        if (!isYdbExpression(value)) {
+          throw new YdbQueryError(
+            'EXPRESSION_CONTEXT',
+            `$expr leaf requires cmp() on entity ${this.entityClass.name}`,
+          );
+        }
+        const nodeKind = getExpressionNode(value).kind;
+        if (nodeKind !== 'compare') {
+          throw new YdbQueryError(
+            'EXPRESSION_CONTEXT',
+            `$expr leaf requires a cmp() comparison on entity ${this.entityClass.name}`,
+          );
+        }
+        const rendered = this.renderWhereExpression(
+          value,
+          undefined,
+          undefined,
+          ctx,
+          meta,
+          dbSchema,
+        );
+        parts.push(rendered.sql);
+        ctx.effectiveConditions++;
+        continue;
+      }
 
       if (this.isLogicalKey(key)) {
         const combiner = key === '$or' ? 'OR' : 'AND';
@@ -2001,6 +2121,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
             ctx,
             env,
             options,
+            mode,
           );
           if (subSql) subs.push(subSql);
         }
@@ -2020,7 +2141,13 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         // conditions: an empty inner predicate (or one consisting only of empty
         // related filters) produces no increment even though the SQL wrapper is
         // non-empty (#237).
-        const sql = await this.buildRelatedCondition(key, value, ctx, options);
+        const sql = await this.buildRelatedCondition(
+          key,
+          value,
+          ctx,
+          options,
+          mode,
+        );
         parts.push(sql);
       } else {
         const sql = await this.buildFieldCondition(key, value, ctx, env);
@@ -2043,6 +2170,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
   async buildWhere(
     where: Record<string, any>,
     options?: QueryOptions,
+    mode?: WhereBuildMode,
   ): Promise<{
     whereClause: string;
     values: Record<string, any>;
@@ -2053,6 +2181,12 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     compositeFilter?: boolean;
   }> {
     const meta = this.getMeta();
+    assertEnvelopePresenceAllowed(
+      meta,
+      where,
+      isEntityEnvelopeEnrolled(meta),
+      this.entityClass.name,
+    );
     const ctx: WhereBuildContext = {
       values: {},
       keys: [],
@@ -2068,6 +2202,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     const blindIndexPlan = await this.resolveBlindIndexSearchPlan(
       where,
       options,
+      mode,
     );
     if (blindIndexPlan !== undefined) ctx.blindIndex = blindIndexPlan;
 
@@ -2076,6 +2211,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       ctx,
       { forbidEncrypted: false },
       options,
+      mode,
     );
 
     if (
@@ -2119,8 +2255,15 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     node: Record<string, any>,
     ctx: WhereBuildContext,
     options?: QueryOptions,
+    mode?: WhereBuildMode,
   ): Promise<string | undefined> {
-    return this.buildWhereNode(node, ctx, { forbidEncrypted: true }, options);
+    return this.buildWhereNode(
+      node,
+      ctx,
+      { forbidEncrypted: true },
+      options,
+      mode,
+    );
   }
 
   /**
@@ -2152,6 +2295,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     predicate: unknown,
     ctx: WhereBuildContext,
     options?: QueryOptions,
+    mode?: WhereBuildMode,
   ): Promise<string> {
     if (
       predicate !== null &&
@@ -2203,6 +2347,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
           predicate as Record<string, any>,
           ctx,
           options,
+          mode,
         );
         innerBuilt = true;
       }
@@ -2394,7 +2539,13 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       return `${quoteIdentifier(sourceColumn)} IN (${inner})`;
     }
 
-    return this.buildEvaluatedCompositeCondition(join, predicate, ctx, options);
+    return this.buildEvaluatedCompositeCondition(
+      join,
+      predicate,
+      ctx,
+      options,
+      mode,
+    );
   }
 
   /** A predicate value usable in a direct identity translation. */
@@ -2663,7 +2814,14 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     predicate: unknown,
     ctx: WhereBuildContext,
     options?: QueryOptions,
+    mode?: WhereBuildMode,
   ): Promise<string> {
+    if (mode?.singleStatement) {
+      throw new YdbQueryError(
+        'UPDATE_WHERE_PREDICATE_REQUIRES_PRE_READ',
+        `Relation "${join.relation.propertyKey}" on ${this.entityClass.name} requires a target probe before updateWhere`,
+      );
+    }
     const Target = join.target;
     const rawTargetMeta = getYdbEntityMetadata(Target);
     if (!rawTargetMeta) {
@@ -4599,6 +4757,27 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         return { rows: cacheRows, result };
       },
     );
+  }
+
+  /** @internal Raw projection execution without hydration/decryption. */
+  async executeRaw(
+    sql: string,
+    values: Record<string, any>,
+    keys: string[],
+    dbSchema: Record<string, YdbPrimitive>,
+    options: QueryOptions | undefined,
+    fields: Record<string, string> | undefined,
+    projection: readonly RawProjectionField[],
+    decodeOptions?: RawDecodeOptions,
+  ): Promise<Record<string, any>[]> {
+    const exec = this.getExecutor(options?.trx);
+    const query = exec([sql] as unknown as TemplateStringsArray);
+    this.bindNormalizedParams(query, values, keys, dbSchema, fields);
+    const rows = await this.executeQuery<Record<string, any>[][]>(
+      query,
+      options,
+    );
+    return decodeRawRows(rows[0] ?? [], projection, decodeOptions);
   }
 
   /** @internal Bridge for YdbQueryBuilder. */

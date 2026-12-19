@@ -21,6 +21,13 @@ import {
   resolveRetrieveLimit,
   resolveRetrieveOffset,
 } from '../core/query-limits.js';
+import { YdbQueryError } from '../core/query-error.js';
+import type { YdbExpression } from './expression.js';
+import { validateAlias } from './expression-sql.js';
+import {
+  buildRawProjection,
+  type RawProjectionPlan,
+} from '../persistence/raw-projection.js';
 
 // The canonical constants live in core/query-limits.ts (single definition point
 // of LIMIT/OFFSET semantics for the builder and persistence); re-export keeps
@@ -53,7 +60,11 @@ type EntityClass<T extends YdbBaseEntity> = {
 function isLogicalNode(node: unknown): boolean {
   if (node === null || typeof node !== 'object') return false;
   const record = node as Record<string, any>;
-  return record.$and !== undefined || record.$or !== undefined;
+  return (
+    record.$and !== undefined ||
+    record.$or !== undefined ||
+    record.$expr !== undefined
+  );
 }
 
 /**
@@ -91,6 +102,7 @@ export class YdbQueryBuilder<T extends YdbBaseEntity> {
   private offsetValue?: number;
   private queryOptions?: QueryOptions;
   private selectColumns?: string[];
+  private selectMap?: Record<string, string | YdbExpression>;
   private cacheOption?: QueryCacheOption;
 
   constructor(private readonly entity: EntityClass<T>) {}
@@ -281,16 +293,50 @@ export class YdbQueryBuilder<T extends YdbBaseEntity> {
    * projection. Omitting `select()` keeps the default projection of all
    * declared columns (#164).
    */
-  select(columns: string[]): this {
-    if (!Array.isArray(columns) || columns.length === 0) {
-      throw new Error(
-        `Invalid select: expected a non-empty array of column names. ` +
-          `Received ${JSON.stringify(columns)}. ` +
-          `To use the default projection, omit select() entirely.`,
-      );
+  select(columns: string[] | Record<string, string | YdbExpression>): this {
+    if (Array.isArray(columns)) {
+      if (columns.length === 0) {
+        throw new Error(
+          `Invalid select: expected a non-empty array of column names. ` +
+            `Received ${JSON.stringify(columns)}. ` +
+            `To use the default projection, omit select() entirely.`,
+        );
+      }
+      this.selectColumns = columns;
+      this.selectMap = undefined;
+      return this;
     }
-    this.selectColumns = columns;
-    return this;
+    if (columns !== null && typeof columns === 'object') {
+      const entries = Object.entries(columns);
+      if (entries.length === 0) {
+        throw new Error(
+          `Invalid select: expected a non-empty alias-to-column/expression map. ` +
+            `To use the default projection, omit select() entirely.`,
+        );
+      }
+      const map: Record<string, string | YdbExpression> = {};
+      for (const [alias, value] of entries) {
+        validateAlias(alias);
+        if (
+          typeof value !== 'string' &&
+          !(value !== null && typeof value === 'object')
+        ) {
+          throw new YdbQueryError(
+            'EXPRESSION_TYPE_MISMATCH',
+            `Invalid select entry for alias "${alias}": expected a column name or expression`,
+          );
+        }
+        map[alias] = value;
+      }
+      this.selectMap = map;
+      this.selectColumns = undefined;
+      return this;
+    }
+    throw new Error(
+      `Invalid select: expected a non-empty array of column names. ` +
+        `Received ${JSON.stringify(columns)}. ` +
+        `To use the default projection, omit select() entirely.`,
+    );
   }
 
   /**
@@ -367,12 +413,22 @@ export class YdbQueryBuilder<T extends YdbBaseEntity> {
 
   /** Assembles the SQL and parameter values without executing. */
   async toYql(): Promise<BuiltQuery> {
+    if (this.selectMap) {
+      const { sql, values } = await this.buildRawSql();
+      return { sql, values };
+    }
     const { sql, values } = await this.build();
     return { sql, values };
   }
 
   /** Executes the query and returns entities (with eager relations). */
   async getMany(): Promise<T[]> {
+    if (this.selectMap) {
+      throw new YdbQueryError(
+        'EXPRESSION_CONTEXT',
+        `Aliased or expression projections on entity ${this.entity.name} require getRawMany()/getRawOne()`,
+      );
+    }
     const { sql, values, keys, dbSchema, fields } = await this.build();
     const rows = await this.entity._executeSelect(
       sql,
@@ -422,6 +478,98 @@ export class YdbQueryBuilder<T extends YdbBaseEntity> {
     );
   }
 
+  /**
+   * Executes a raw projection: columns or aliased expressions selected by
+   * select(). Requires an explicit projection; rows are not hydrated.
+   */
+  async getRawMany<R = Record<string, any>>(): Promise<R[]> {
+    const rawPlan = this.createRawProjection();
+    const meta = this.getMeta();
+    const {
+      whereClause,
+      values: whereValues,
+      keys: whereKeys,
+      dbSchema: whereDbSchema,
+      fields: whereFields,
+    } = await this.entity._buildWhereClause(
+      this.materialize() ?? {},
+      this.effectiveOptions(),
+    );
+    this.validateOrderFields(whereDbSchema);
+    const orderClause = this.orderClauses.length
+      ? ' ORDER BY ' +
+        this.orderClauses
+          .map((o) => `${quoteIdentifier(o.field)} ${o.direction}`)
+          .join(', ')
+      : '';
+    const sql =
+      `SELECT ${rawPlan.sql} FROM ${quoteIdentifier(meta.tableName)}` +
+      `${whereClause ? ` ${whereClause}` : ''}${orderClause}` +
+      ` LIMIT ${this.resolveLimit()} OFFSET ${this.resolveOffset()}`;
+    const values: Record<string, any> = {
+      ...whereValues,
+      ...rawPlan.values,
+    };
+    const keys = [...whereKeys, ...rawPlan.keys];
+    const dbSchema = { ...whereDbSchema, ...rawPlan.dbSchema };
+    const fields = { ...whereFields, ...rawPlan.paramFields };
+    const rows = await this.entity._executeRaw(
+      sql,
+      values,
+      keys,
+      dbSchema,
+      this.effectiveOptions(),
+      fields,
+      rawPlan.fields,
+    );
+    return rows as R[];
+  }
+
+  /** Returns the first raw row or null when the result is empty. */
+  async getRawOne<R = Record<string, any>>(): Promise<R | null> {
+    const rows = await this.clone().limit(1).getRawMany<R>();
+    return rows[0] ?? null;
+  }
+
+  private createRawProjection(): RawProjectionPlan {
+    if (!this.selectMap && !this.selectColumns?.length) {
+      throw new YdbQueryError(
+        'RAW_PROJECTION_REQUIRED',
+        `Raw getters require an explicit projection via select() on entity ${this.entity.name}`,
+      );
+    }
+    const meta = this.getMeta();
+    const input = this.selectMap ?? this.selectColumns;
+    return buildRawProjection(meta, this.entity.name, input!);
+  }
+
+  private async buildRawSql(): Promise<BuiltQuery> {
+    const rawPlan = this.createRawProjection();
+    const meta = this.getMeta();
+    const {
+      whereClause,
+      values: whereValues,
+      dbSchema: whereDbSchema,
+    } = await this.entity._buildWhereClause(
+      this.materialize() ?? {},
+      this.effectiveOptions(),
+    );
+    this.validateOrderFields(whereDbSchema);
+    const orderClause = this.orderClauses.length
+      ? ' ORDER BY ' +
+        this.orderClauses
+          .map((o) => `${quoteIdentifier(o.field)} ${o.direction}`)
+          .join(', ')
+      : '';
+    return {
+      sql:
+        `SELECT ${rawPlan.sql} FROM ${quoteIdentifier(meta.tableName)}` +
+        `${whereClause ? ` ${whereClause}` : ''}${orderClause}` +
+        ` LIMIT ${this.resolveLimit()} OFFSET ${this.resolveOffset()}`,
+      values: { ...whereValues, ...rawPlan.values },
+    };
+  }
+
   private effectiveOptions(): QueryOptions | undefined {
     if (this.cacheOption === undefined) return this.queryOptions;
     return { ...this.queryOptions, cache: this.cacheOption };
@@ -437,6 +585,7 @@ export class YdbQueryBuilder<T extends YdbBaseEntity> {
     copy.selectColumns = this.selectColumns
       ? [...this.selectColumns]
       : undefined;
+    copy.selectMap = this.selectMap ? { ...this.selectMap } : undefined;
     copy.queryOptions = this.queryOptions;
     copy.cacheOption =
       this.cacheOption === undefined || this.cacheOption === false
@@ -446,6 +595,12 @@ export class YdbQueryBuilder<T extends YdbBaseEntity> {
   }
 
   private async build(): Promise<CompiledQuery> {
+    if (this.selectMap) {
+      throw new YdbQueryError(
+        'EXPRESSION_CONTEXT',
+        `Aliased or expression projections on entity ${this.entity.name} require getRawMany()/getRawOne()`,
+      );
+    }
     const meta = this.getMeta();
     const { whereClause, values, keys, dbSchema, fields } =
       await this.entity._buildWhereClause(

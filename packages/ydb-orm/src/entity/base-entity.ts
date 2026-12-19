@@ -377,6 +377,30 @@ export class YdbBaseEntity {
   }
 
   /**
+   * @internal Bridge for YdbQueryBuilder: execute a raw projection query.
+   */
+  static async _executeRaw(
+    this: typeof YdbBaseEntity,
+    sql: string,
+    values: Record<string, any>,
+    keys: string[],
+    dbSchema: Record<string, YdbPrimitive>,
+    options: QueryOptions | undefined,
+    fields: Record<string, string> | undefined,
+    projection: readonly import('../persistence/raw-projection.js').RawProjectionField[],
+  ): Promise<Record<string, any>[]> {
+    return getOrCreateRepository(this).persistence.executeRaw(
+      sql,
+      values,
+      keys,
+      dbSchema,
+      options,
+      fields,
+      projection,
+    );
+  }
+
+  /**
    * @internal Bridge for YdbQueryBuilder: execute COUNT query.
    */
   static async _executeCount(

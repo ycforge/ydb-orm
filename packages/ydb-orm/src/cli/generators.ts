@@ -225,6 +225,7 @@ const RESERVED_PROPERTY_NAMES: ReadonlySet<string> = new Set([
   '_buildWhereClause',
   '_executeSelect',
   '_executeCount',
+  '_executeRaw',
   'decryptField',
   'decryptLazyFields',
   'loadRelations',
