@@ -6,6 +6,7 @@ import type {
   YdbEntityConstructor,
 } from '../persistence/entity-persistence.js';
 import type { YdbEntityRelations } from '../relations/entity-relations.js';
+import type { YdbWriteInput } from '../persistence/write-expressions.js';
 
 export type { YdbEntityConstructor };
 
@@ -75,11 +76,21 @@ export class YdbRepository<T extends YdbBaseEntity> {
     return this.persistence.query();
   }
 
-  insertMany(entities: T[], options?: QueryOptions): Promise<T[]> {
+  insertMany(entities: T[], options?: QueryOptions): Promise<T[]>;
+  insertMany(
+    entities: YdbWriteInput<T>[],
+    options?: QueryOptions,
+  ): Promise<T[]>;
+  insertMany(
+    entities: T[] | YdbWriteInput<T>[],
+    options?: QueryOptions,
+  ): Promise<T[]> {
     return this.persistence.insertMany(entities, options);
   }
 
-  save(entity: T, options?: QueryOptions): Promise<T> {
+  save(entity: T, options?: QueryOptions): Promise<T>;
+  save(entity: YdbWriteInput<T>, options?: QueryOptions): Promise<T>;
+  save(entity: T | YdbWriteInput<T>, options?: QueryOptions): Promise<T> {
     return this.persistence.save(entity, options);
   }
 

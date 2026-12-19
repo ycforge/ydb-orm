@@ -3,6 +3,7 @@ import type {
   YdbValidationProvider,
   YdbValidationOptions,
   YdbValidationErrorItem,
+  YdbValidationContext,
 } from './ydb-validate.interface.js';
 
 /**
@@ -28,6 +29,7 @@ interface ClassValidatorErrorLike {
  * the structured `YdbValidationErrorItem[]` format.
  */
 export class ClassValidatorProvider implements YdbValidationProvider {
+  readonly supportsSelectiveValidation = true;
   private readonly groups?: string[];
   private readonly skipMissingProperties: boolean;
 
@@ -37,7 +39,10 @@ export class ClassValidatorProvider implements YdbValidationProvider {
       options?.skipMissingProperties ?? DEFAULT_SKIP_MISSING_PROPERTIES;
   }
 
-  async validate(entity: any): Promise<YdbValidationErrorItem[]> {
+  async validate(
+    entity: any,
+    context?: YdbValidationContext,
+  ): Promise<YdbValidationErrorItem[]> {
     // class-validator is an optional peer dependency
     const mod = await loadOptionalPeer<{
       validate: (
@@ -47,7 +52,15 @@ export class ClassValidatorProvider implements YdbValidationProvider {
     }>('class-validator', 'ClassValidatorProvider');
     const validateFn = mod.validate;
 
-    const errors = await validateFn(entity, {
+    const excluded = new Set(context?.excludeProperties ?? []);
+    // Per-property exclusion keeps class-validator metadata intact by passing
+    // a same-prototype copy without the expression-bearing properties, then
+    // filtering only errors that belong to those properties.
+    const target: object =
+      excluded.size > 0
+        ? copyWithoutProperties(entity as object, excluded)
+        : (entity as object);
+    const errors = await validateFn(target, {
       groups: this.groups,
       skipMissingProperties: this.skipMissingProperties,
     });
@@ -56,8 +69,40 @@ export class ClassValidatorProvider implements YdbValidationProvider {
 
     const issues: YdbValidationErrorItem[] = [];
     collectIssues(errors, '', issues);
-    return issues;
+    if (!excluded.size) return issues;
+    return issues.filter((issue) => {
+      const root = issue.property.split('.')[0];
+      return !excluded.has(root);
+    });
   }
+}
+
+function copyWithoutProperties(
+  entity: any,
+  excluded: ReadonlySet<string>,
+): object {
+  if (entity === null || typeof entity !== 'object') return entity as object;
+  const prototype: object | null =
+    typeof Object.getPrototypeOf === 'function'
+      ? (Object.getPrototypeOf(entity) as object | null)
+      : null;
+  const copy = Object.create(prototype) as Record<string, unknown>;
+  for (const key of Object.getOwnPropertyNames(entity)) {
+    if (key === 'constructor' || excluded.has(key)) continue;
+    const descriptor = Object.getOwnPropertyDescriptor(entity, key);
+    if (!descriptor) continue;
+    if ('value' in descriptor) {
+      Object.defineProperty(copy, key, {
+        value: descriptor.value,
+        enumerable: descriptor.enumerable,
+        configurable: true,
+        writable: true,
+      });
+    } else {
+      Object.defineProperty(copy, key, { ...descriptor, configurable: true });
+    }
+  }
+  return copy;
 }
 
 /**

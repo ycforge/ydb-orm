@@ -168,6 +168,18 @@ import {
 import { YdbRelationError } from '../core/relation-error.js';
 import { YdbEncryptionError } from '../encryption/errors.js';
 import { isTransientYdbError } from '../core/retry.js';
+import { YdbQueryError, type YdbQueryErrorCode } from '../core/query-error.js';
+import { isYdbExpression, type YdbExpression } from '../query/expression.js';
+import {
+  createExpressionBinder,
+  renderExpression,
+  type ExpressionParamSink,
+} from '../query/expression-sql.js';
+import {
+  collectWriteExpressionFields,
+  renderWriteAssignment,
+  type YdbWriteInput,
+} from './write-expressions.js';
 
 /**
  * Entity constructor type compatible with YdbBaseEntity.
@@ -383,6 +395,12 @@ export interface WhereBuildEnv {
  * lifecycle hooks, enum conversion, and timestamp auto-fill.
  */
 export class YdbEntityPersistence<T extends YdbBaseEntity> {
+  /** Per-native-transaction pending eviction state for expression writes. */
+  private readonly expressionEvictionStates = new WeakMap<
+    object,
+    { pending: boolean; registered: boolean; discarded: boolean }
+  >();
+
   constructor(
     public readonly entityClass: YdbEntityConstructor<T>,
     private executor: YdbExecutor | undefined,
@@ -1674,6 +1692,18 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
 
     const quotedField = quoteIdentifier(field);
 
+    if (isYdbExpression(value)) {
+      const rendered = this.renderWhereExpression(
+        value,
+        field,
+        fieldType,
+        ctx,
+        meta,
+        dbSchema,
+      );
+      return `${quotedField} = ${rendered.sql}`;
+    }
+
     if (this.isOperatorObject(value)) {
       const opEntries = Object.entries(value).filter(([k]) =>
         k.startsWith('$'),
@@ -1704,6 +1734,41 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     ctx.dbSchema[paramName] = fieldType;
     ctx.fields[paramName] = field;
     return `${quotedField} = $${paramName}`;
+  }
+
+  private renderWhereExpression(
+    expression: YdbExpression,
+    field: string | undefined,
+    expectedType: YdbPrimitive | undefined,
+    ctx: WhereBuildContext,
+    meta: YdbEntityMetadata,
+    dbSchema: Record<string, YdbPrimitive>,
+  ): { sql: string; type: string } {
+    const sink: ExpressionParamSink = {
+      values: ctx.values,
+      keys: ctx.keys,
+      dbSchema: ctx.dbSchema,
+      fields: ctx.fields,
+      nextParam: ctx.nextParam,
+    };
+    const binder = createExpressionBinder(sink);
+    const rendered = renderExpression(expression, {
+      target: 'where',
+      entityName: this.entityClass.name,
+      schema: dbSchema,
+      encryptedFields: new Set(meta.encryptedFields.map((f) => f.propertyKey)),
+      checkColumn: this.expressionColumnPolicy(meta),
+      bind: binder,
+      normalizeLiteral: (value, _type, column) =>
+        column ? this.normalizeWhereValue(column, value) : value,
+    });
+    if (expectedType && rendered.type !== expectedType) {
+      throw new YdbQueryError(
+        'EXPRESSION_TYPE_MISMATCH',
+        `Expression type ${rendered.type} cannot be compared with ${field ? `field "${field}" type` : 'type'} ${expectedType} on entity ${this.entityClass.name}`,
+      );
+    }
+    return rendered;
   }
 
   /**
@@ -4016,12 +4081,254 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     return result;
   }
 
-  private async runValidation(entity: Record<string, any>): Promise<void> {
+  private async runValidation(
+    entity: Record<string, any>,
+    excludedProperties?: ReadonlySet<string>,
+  ): Promise<void> {
     const provider = this.getValidationProvider();
     if (!provider) return;
+    if (excludedProperties && excludedProperties.size > 0) {
+      const supportsSelective =
+        provider.supportsSelectiveValidation === true ||
+        provider.validate.length >= 2;
+      if (!supportsSelective) {
+        throw new YdbQueryError(
+          'EXPRESSION_VALIDATION_UNSUPPORTED',
+          `Validation provider does not support selective expression validation on entity ${this.entityClass.name}`,
+        );
+      }
+      const errors = await provider.validate(entity, {
+        excludeProperties: [...excludedProperties],
+      });
+      if (errors.length) {
+        throw new YdbEntityValidationError(this.entityClass.name, errors);
+      }
+      return;
+    }
     const errors = await provider.validate(entity);
     if (errors.length) {
       throw new YdbEntityValidationError(this.entityClass.name, errors);
+    }
+  }
+
+  private getTenantBindingColumns(): Set<string> {
+    const columns = new Set<string>();
+    const attached = this.getEnvelopeAttachment();
+    let binding = attached?.config.tenantBinding;
+    if (!binding) {
+      try {
+        binding = resolveTenantBinding(this.entityClass);
+      } catch {
+        binding = undefined;
+      }
+    }
+    for (const column of binding?.columns ?? []) {
+      columns.add(column.column);
+    }
+    return columns;
+  }
+
+  private expressionColumnPolicy(
+    meta: YdbEntityMetadata,
+  ): (column: string, type: YdbPrimitive) => void {
+    const encrypted = new Set(meta.encryptedFields.map((f) => f.propertyKey));
+    return (column) => {
+      if (
+        isReservedEncryptionColumn(column) ||
+        isSyntheticColumn(meta, column)
+      ) {
+        throw new YdbQueryError(
+          'EXPRESSION_CONTEXT',
+          `Managed column "${column}" cannot be referenced by an expression on entity ${this.entityClass.name}`,
+        );
+      }
+      if (encrypted.has(column)) {
+        throw new YdbQueryError(
+          'EXPRESSION_ENCRYPTED_FIELD',
+          `Encrypted field "${column}" cannot be used in an expression on entity ${this.entityClass.name}`,
+        );
+      }
+    };
+  }
+
+  private assertWriteExpressionTarget(
+    field: string,
+    meta: YdbEntityMetadata,
+    action: string,
+  ): void {
+    const encrypted = meta.encryptedFields.some(
+      (item) => item.propertyKey === field,
+    );
+    if (encrypted) {
+      throw new YdbQueryError(
+        'EXPRESSION_ENCRYPTED_FIELD',
+        `Cannot assign an expression to encrypted field "${field}" via ${action} on ${this.entityClass.name}`,
+      );
+    }
+    const managed =
+      isReservedEncryptionColumn(field) || isSyntheticColumn(meta, field);
+    if (managed) {
+      throw new YdbQueryError(
+        'EXPRESSION_CONTEXT',
+        `Cannot assign an expression to managed column "${field}" via ${action} on ${this.entityClass.name}`,
+      );
+    }
+    if (this.getPkFields(meta).includes(field)) {
+      throw new YdbQueryError(
+        'EXPRESSION_CONTEXT',
+        `Cannot assign an expression to primary key column "${field}" via ${action} on ${this.entityClass.name}`,
+      );
+    }
+    if (meta.aadFields.includes(field)) {
+      throw new YdbQueryError(
+        'EXPRESSION_CONTEXT',
+        `Cannot assign an expression to AAD column "${field}" via ${action} on ${this.entityClass.name}`,
+      );
+    }
+    if (this.getTenantBindingColumns().has(field)) {
+      throw new YdbQueryError(
+        'EXPRESSION_CONTEXT',
+        `Cannot assign an expression to tenant-binding column "${field}" via ${action} on ${this.entityClass.name}`,
+      );
+    }
+  }
+
+  private assertWriteExpressionsAllowed(
+    source: Record<string, any>,
+    meta: YdbEntityMetadata,
+    action: string,
+  ): Set<string> {
+    const allowed = new Set<string>();
+    for (const key of collectWriteExpressionFields(source)) {
+      this.assertWriteExpressionTarget(key, meta, action);
+      allowed.add(key);
+    }
+    for (const relation of getYdbRelationsMetadata(this.entityClass)) {
+      if (isYdbExpression(source[relation.propertyKey])) {
+        throw new YdbQueryError(
+          'EXPRESSION_CONTEXT',
+          `Cannot assign an expression to relation "${relation.propertyKey}" via ${action} on ${this.entityClass.name}`,
+        );
+      }
+      let join: ResolvedRelationJoin;
+      try {
+        join = resolveRelationJoin(this.entityClass, relation);
+      } catch {
+        continue;
+      }
+      const nav = source[relation.propertyKey];
+      for (const column of join.columns) {
+        if (column.sourceProperty !== undefined) {
+          if (isYdbExpression(source[column.sourceProperty])) {
+            throw new YdbQueryError(
+              'EXPRESSION_CONTEXT',
+              `Cannot assign an expression to relation column "${column.databaseName}" via ${action} on ${this.entityClass.name}`,
+            );
+          }
+        }
+        if (
+          nav !== null &&
+          typeof nav === 'object' &&
+          !Array.isArray(nav) &&
+          isYdbExpression(
+            (nav as Record<string, any>)[column.referencedProperty],
+          )
+        ) {
+          throw new YdbQueryError(
+            'EXPRESSION_CONTEXT',
+            `Cannot assign an expression to relation column "${column.databaseName}" via ${action} on ${this.entityClass.name}`,
+          );
+        }
+      }
+    }
+    return allowed;
+  }
+
+  private assertEffectiveWriteExpressionsAllowed(
+    data: Record<string, any>,
+    effectiveKeys: readonly string[],
+    meta: YdbEntityMetadata,
+    action: string,
+  ): boolean {
+    let hasExpression = false;
+    for (const key of effectiveKeys) {
+      if (!isYdbExpression(data[key])) continue;
+      hasExpression = true;
+      this.assertWriteExpressionTarget(key, meta, action);
+    }
+    return hasExpression;
+  }
+
+  private getExpressionEvictionNative(
+    exec: YdbExecutor,
+    code: YdbQueryErrorCode,
+  ): NonNullable<ReturnType<typeof getNativeTransaction>> {
+    try {
+      return getNativeTransaction(exec);
+    } catch {
+      throw new YdbQueryError(
+        code,
+        `Cannot coordinate cache eviction for ${this.entityClass.name}: the transaction executor does not expose native commit/rollback hooks`,
+      );
+    }
+  }
+
+  private assertExpressionEvictionObservable(
+    exec: YdbExecutor,
+    options: QueryOptions | undefined,
+    code: YdbQueryErrorCode,
+  ): void {
+    if (!this.getCacheProvider()) return;
+    if (!this.executorInCallerTransaction(exec, options)) return;
+    this.getExpressionEvictionNative(exec, code);
+  }
+
+  private async scheduleExpressionTableEviction(
+    exec: YdbExecutor,
+    inTransaction: boolean,
+    code: YdbQueryErrorCode,
+  ): Promise<void> {
+    const provider = this.getCacheProvider();
+    if (!provider) return;
+    const tableTag = this.tableTag();
+    const task = (): Promise<void> => provider.delByTags([tableTag]);
+    if (!inTransaction) {
+      await task();
+      return;
+    }
+    const native = this.getExpressionEvictionNative(exec, code);
+    let state = this.expressionEvictionStates.get(native);
+    if (!state) {
+      state = { pending: false, registered: false, discarded: false };
+      this.expressionEvictionStates.set(native, state);
+    }
+    if (state.discarded) return;
+    state.pending = true;
+    if (state.registered) return;
+    state.registered = true;
+    const current = state;
+    native.onCommit(async () => {
+      if (!current.pending || current.discarded) return;
+      current.pending = false;
+      await task();
+    });
+    native.onRollback(() => {
+      current.pending = false;
+      current.discarded = true;
+    });
+  }
+
+  private applyServerExpressionValues(
+    target: Record<string, any>,
+    raw: Record<string, any> | null,
+    expressionKeys: ReadonlySet<string>,
+  ): void {
+    for (const key of expressionKeys) {
+      if (raw && Object.hasOwn(raw, key)) {
+        target[key] = this.normalizeStoredValue(key, raw[key]);
+      } else {
+        delete target[key];
+      }
     }
   }
 
@@ -4330,8 +4637,17 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
    * @param options query options.
    * @returns the persisted entity.
    */
-  async save(entity: T, options?: QueryOptions): Promise<T> {
+  async save(entity: T | YdbWriteInput<T>, options?: QueryOptions): Promise<T> {
     const meta = this.getMeta();
+    const source = entity as Record<string, any>;
+    for (const field of this.getPkFields(meta)) {
+      if (isYdbExpression(source[field])) {
+        throw new YdbQueryError(
+          'EXPRESSION_CONTEXT',
+          `Cannot assign an expression to primary key column "${field}" via save on ${this.entityClass.name}`,
+        );
+      }
+    }
     const storedKey = getStoredPhysicalKey(entity);
     const components = readPhysicalKeyComponents(
       this.entityClass,
@@ -4350,9 +4666,9 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
             component.value !== null,
         ));
     if (hasPk) {
-      return this.update(entity, options);
+      return this.update(entity as T, options);
     }
-    return this.insert(entity, options);
+    return this.insert(entity as T, options);
   }
 
   /**
@@ -4413,7 +4729,25 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
 
     // Pipeline order (contract §3): validation may mutate the entity, so it
     // runs before plans/keys are prepared.
-    await this.runValidation(entity as Record<string, any>);
+    const validationExpressionFields = collectWriteExpressionFields(
+      entity as Record<string, any>,
+    );
+    await this.runValidation(
+      entity as Record<string, any>,
+      validationExpressionFields,
+    );
+    const allowedExpressionFields = this.assertWriteExpressionsAllowed(
+      entity as Record<string, any>,
+      meta,
+      'insert',
+    );
+    if (allowedExpressionFields.size > 0) {
+      this.assertExpressionEvictionObservable(
+        exec,
+        options,
+        'SAVE_CACHE_COMMIT_UNSUPPORTED',
+      );
+    }
 
     const relationPlans = buildRelationWritePlan(
       this.entityClass,
@@ -4465,6 +4799,8 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         aadValues,
         this.lazyPendingFields(entity),
       ));
+    let insertExpressionKeys =
+      envelopeInsert?.expressionKeys ?? new Set<string>();
     if (!envelopeInsert) {
       const keys = this.orderColumns([
         ...Object.keys(data).filter(
@@ -4475,15 +4811,86 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         ),
         ...relationValues.keys(),
       ]);
+      insertExpressionKeys = new Set(
+        keys.filter((k) => !relationValues.has(k) && isYdbExpression(data[k])),
+      );
+      const hasWriteExpression = insertExpressionKeys.size > 0;
+      if (hasWriteExpression) {
+        this.assertExpressionEvictionObservable(
+          exec,
+          options,
+          'SAVE_CACHE_COMMIT_UNSUPPORTED',
+        );
+      }
       const columns = keys.map(quoteIdentifier).join(', ');
-      const values = keys.map((k) => `$${k}`).join(', ');
+      const usedNames = new Set(keys);
+      const sink: ExpressionParamSink = {
+        values: {},
+        keys: [],
+        dbSchema: {},
+        fields: {},
+        nextParam: createParamAllocator('e'),
+      };
+      const binder = createExpressionBinder(sink, { usedNames });
+      const columnPolicy = this.expressionColumnPolicy(meta);
+      const values = keys
+        .map((k) => {
+          if (!insertExpressionKeys.has(k)) return `$${k}`;
+          return renderWriteAssignment({
+            expression: data[k] as YdbExpression,
+            target: 'values',
+            column: k,
+            entityName: this.entityClass.name,
+            schema: dbSchema,
+            encryptedFields: new Set(
+              meta.encryptedFields.map((f) => f.propertyKey),
+            ),
+            checkColumn: columnPolicy,
+            bind: binder,
+            normalizeLiteral: (value, _type, column) =>
+              column ? this.normalizeWhereValue(column, value) : value,
+          }).sql;
+        })
+        .join(', ');
 
-      const sql = `UPSERT INTO ${quoteIdentifier(tableName)} (${columns}) VALUES (${values})`;
+      const sql =
+        `UPSERT INTO ${quoteIdentifier(tableName)} (${columns}) VALUES (${values})` +
+        (hasWriteExpression ? ' RETURNING *' : '');
 
       const query = exec([sql] as unknown as TemplateStringsArray);
-      this.bindWriteParams(query, data, keys, relationValues, dbSchema);
+      this.bindWriteParams(
+        query,
+        data,
+        keys.filter((k) => !insertExpressionKeys.has(k)),
+        relationValues,
+        dbSchema,
+      );
+      if (hasWriteExpression) {
+        this.bindNormalizedParams(
+          query,
+          sink.values,
+          sink.keys,
+          sink.dbSchema,
+          sink.fields,
+        );
+      }
 
-      await this.executeQuery(query, options);
+      const rows = await this.executeQuery<Record<string, any>[][]>(
+        query,
+        options,
+      );
+      if (hasWriteExpression) {
+        await this.scheduleExpressionTableEviction(
+          exec,
+          this.executorInCallerTransaction(exec, options),
+          'SAVE_CACHE_COMMIT_UNSUPPORTED',
+        );
+        this.applyServerExpressionValues(
+          entity as Record<string, any>,
+          rows?.[0]?.[0] ?? null,
+          insertExpressionKeys,
+        );
+      }
     }
 
     this.applyShadowPlan(entity, relationValues);
@@ -4495,7 +4902,9 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       preparedRefs,
     );
     await this.callHooks('afterInsert', entity);
-    await this.evictAfterWrite(undefined, options, pkFilter);
+    if (insertExpressionKeys.size === 0) {
+      await this.evictAfterWrite(undefined, options, pkFilter);
+    }
 
     return entity;
   }
@@ -4515,7 +4924,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     tableName: string,
     exec: YdbExecutor,
     options?: QueryOptions,
-  ): Promise<{ data: Record<string, any> }> {
+  ): Promise<{ data: Record<string, any>; expressionKeys: Set<string> }> {
     const meta = this.getMeta();
     const entityPkValue = this.pkValueForContext(meta, entityValues, pkFilter);
     if (!entityPkValue) {
@@ -4524,6 +4933,55 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         `insert of ${this.entityClass.name} requires the complete entity primary key`,
         { entity: this.entityClass.name },
       );
+    }
+    const expressionKeys = new Set(
+      Object.keys(entityValues).filter(
+        (k) =>
+          Object.hasOwn(dbSchema, k) &&
+          !relationValues.has(k) &&
+          isYdbExpression(entityValues[k]),
+      ),
+    );
+    const hasExpression = expressionKeys.size > 0;
+    const expressionFragments = new Map<string, string>();
+    let expressionSink: ExpressionParamSink | undefined;
+    if (hasExpression) {
+      this.assertExpressionEvictionObservable(
+        exec,
+        options,
+        'SAVE_CACHE_COMMIT_UNSUPPORTED',
+      );
+      expressionSink = {
+        values: {},
+        keys: [],
+        dbSchema: {},
+        fields: {},
+        nextParam: createParamAllocator('e'),
+      };
+      const usedNames = new Set([
+        ...Object.keys(dbSchema),
+        ...relationValues.keys(),
+      ]);
+      const binder = createExpressionBinder(expressionSink, { usedNames });
+      const columnPolicy = this.expressionColumnPolicy(meta);
+      const encryptedSet = new Set(
+        meta.encryptedFields.map((f) => f.propertyKey),
+      );
+      for (const key of expressionKeys) {
+        const rendered = renderWriteAssignment({
+          expression: entityValues[key] as YdbExpression,
+          target: 'values',
+          column: key,
+          entityName: this.entityClass.name,
+          schema: dbSchema,
+          encryptedFields: encryptedSet,
+          checkColumn: columnPolicy,
+          bind: binder,
+          normalizeLiteral: (value, _type, column) =>
+            column ? this.normalizeWhereValue(column, value) : value,
+        });
+        expressionFragments.set(key, rendered.sql);
+      }
     }
 
     let writer = this.createEnvelopeWriter(exec);
@@ -4551,11 +5009,34 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         ...relationValues.keys(),
       ]);
       const columns = keys.map(quoteIdentifier).join(', ');
-      const values = keys.map((k) => `$${k}`).join(', ');
-      const sql = `INSERT INTO ${quoteIdentifier(tableName)} (${columns}) VALUES (${values})`;
+      const values = keys
+        .map((k) =>
+          expressionKeys.has(k)
+            ? (expressionFragments.get(k) as string)
+            : `$${k}`,
+        )
+        .join(', ');
+      const sql =
+        `INSERT INTO ${quoteIdentifier(tableName)} (${columns}) VALUES (${values})` +
+        (hasExpression ? ' RETURNING *' : '');
       const buildQuery = (db: YdbExecutor): YdbQuery => {
         const query = db([sql] as unknown as TemplateStringsArray);
-        this.bindWriteParams(query, data, keys, relationValues, dbSchema);
+        this.bindWriteParams(
+          query,
+          data,
+          keys.filter((k) => !expressionKeys.has(k)),
+          relationValues,
+          dbSchema,
+        );
+        if (hasExpression && expressionSink) {
+          this.bindNormalizedParams(
+            query,
+            expressionSink.values,
+            expressionSink.keys,
+            expressionSink.dbSchema,
+            expressionSink.fields,
+          );
+        }
         return query;
       };
 
@@ -4590,9 +5071,21 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
           );
         }
       }
+      let raw: Record<string, any> | null = null;
       try {
         if (!pending) {
-          await this.executeQuery(buildQuery(exec), options);
+          const rows = await this.executeQuery<Record<string, any>[][]>(
+            buildQuery(exec),
+            options,
+          );
+          if (hasExpression) {
+            await this.scheduleExpressionTableEviction(
+              exec,
+              this.executorInCallerTransaction(exec, options),
+              'SAVE_CACHE_COMMIT_UNSUPPORTED',
+            );
+            raw = rows?.[0]?.[0] ?? null;
+          }
         } else if (callerOwned) {
           // Bind the data parameters BEFORE the first mutation: a binding
           // failure must not leave committed TEK rows in a caller transaction
@@ -4601,15 +5094,38 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
           options?.signal?.throwIfAborted();
           await writer.insertPendingKeyFamily(plan, exec);
           keyRowsWritten = true;
-          await this.executeQuery(query, options);
+          const rows = await this.executeQuery<Record<string, any>[][]>(
+            query,
+            options,
+          );
+          if (hasExpression) {
+            await this.scheduleExpressionTableEviction(
+              exec,
+              true,
+              'SAVE_CACHE_COMMIT_UNSUPPORTED',
+            );
+            raw = rows?.[0]?.[0] ?? null;
+          }
         } else {
-          await exec
+          const rows = await exec
             .transaction({ isolation: 'serializableReadWrite' })
             .execute(async (trx) => {
               options?.signal?.throwIfAborted();
               await writer.insertPendingKeyFamily(plan, trx);
-              await this.executeQuery(buildQuery(trx), options);
+              const result = await this.executeQuery<Record<string, any>[][]>(
+                buildQuery(trx),
+                options,
+              );
+              if (hasExpression) {
+                await this.scheduleExpressionTableEviction(
+                  trx,
+                  true,
+                  'SAVE_CACHE_COMMIT_UNSUPPORTED',
+                );
+              }
+              return result;
             });
+          if (hasExpression) raw = rows?.[0]?.[0] ?? null;
         }
       } catch (error) {
         if (pending && callerOwned && keyRowsWritten) {
@@ -4634,7 +5150,10 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
 
       writer.afterWrite(entitySource, plan);
       writer.release(plan);
-      return { data };
+      if (hasExpression) {
+        this.applyServerExpressionValues(entitySource, raw, expressionKeys);
+      }
+      return { data, expressionKeys };
     }
   }
 
@@ -4647,17 +5166,31 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     const envelopeUpdate =
       this.isEnvelopeEntity() && meta.encryptedFields.length > 0;
 
+    const entityRecord = entity as Record<string, any>;
     const updateDateCol = this.getUpdateDateColumn();
-    if (updateDateCol) {
-      (entity as any)[updateDateCol] = new Date();
+    if (updateDateCol && !isYdbExpression(entityRecord[updateDateCol])) {
+      entityRecord[updateDateCol] = new Date();
     }
 
     await this.callHooks('beforeUpdate', entity);
 
     // Pipeline order (contract §3): validate before preparing the write.
-    await this.runValidation(entity as Record<string, any>);
+    const validationExpressionFields =
+      collectWriteExpressionFields(entityRecord);
+    await this.runValidation(entityRecord, validationExpressionFields);
+    const allowedExpressionFields = this.assertWriteExpressionsAllowed(
+      entityRecord,
+      meta,
+      'update',
+    );
+    if (allowedExpressionFields.size > 0) {
+      this.assertExpressionEvictionObservable(
+        exec,
+        options,
+        'SAVE_CACHE_COMMIT_UNSUPPORTED',
+      );
+    }
 
-    const entityRecord = entity as Record<string, any>;
     const storedState = getStoredPhysicalKey(entity);
     const storedRefs = getStoredPhysicalKeyRefs(entity);
     const lazyFields = this.lazyPendingFields(entity);
@@ -4771,12 +5304,56 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       ),
       ...[...relationValues.keys()].filter((k) => !pkFields.includes(k)),
     ]);
+    const updateExpressionKeys = new Set(
+      keys.filter((k) => !relationValues.has(k) && isYdbExpression(data[k])),
+    );
+    const hasWriteExpression = updateExpressionKeys.size > 0;
+    if (hasWriteExpression) {
+      this.assertEffectiveWriteExpressionsAllowed(data, keys, meta, 'update');
+    }
+    const usedNames = new Set([...keys, ...pkFields]);
+    const sink: ExpressionParamSink = {
+      values: {},
+      keys: [],
+      dbSchema: {},
+      fields: {},
+      nextParam: createParamAllocator('e'),
+    };
+    const binder = createExpressionBinder(sink, { usedNames });
+    const columnPolicy = this.expressionColumnPolicy(meta);
     const setClause = keys
-      .map((k) => `${quoteIdentifier(k)} = $${k}`)
+      .map((k) => {
+        if (!updateExpressionKeys.has(k)) {
+          return `${quoteIdentifier(k)} = $${k}`;
+        }
+        const rendered = renderWriteAssignment({
+          expression: data[k] as YdbExpression,
+          target: 'set',
+          column: k,
+          entityName: this.entityClass.name,
+          schema: dbSchema,
+          encryptedFields: new Set(
+            meta.encryptedFields.map((f) => f.propertyKey),
+          ),
+          checkColumn: columnPolicy,
+          bind: binder,
+          normalizeLiteral: (value, _type, column) =>
+            column ? this.normalizeWhereValue(column, value) : value,
+        });
+        return `${quoteIdentifier(k)} = ${rendered.sql}`;
+      })
       .join(', ');
     const whereClause = pkFields
       .map((f) => `${quoteIdentifier(f)} = $${f}`)
       .join(' AND ');
+
+    if (hasWriteExpression) {
+      this.assertExpressionEvictionObservable(
+        exec,
+        options,
+        'SAVE_CACHE_COMMIT_UNSUPPORTED',
+      );
+    }
 
     const sql = `
       UPDATE ${quoteIdentifier(tableName)}
@@ -4785,13 +5362,35 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       RETURNING *
     `;
     const query = exec([sql] as unknown as TemplateStringsArray);
-    this.bindWriteParams(query, data, keys, relationValues, dbSchema);
+    this.bindWriteParams(
+      query,
+      data,
+      keys.filter((k) => !updateExpressionKeys.has(k)),
+      relationValues,
+      dbSchema,
+    );
     this.bindNormalizedParams(query, pkFilter, pkFields, dbSchema);
+    if (hasWriteExpression) {
+      this.bindNormalizedParams(
+        query,
+        sink.values,
+        sink.keys,
+        sink.dbSchema,
+        sink.fields,
+      );
+    }
 
     const rows = await this.executeQuery<Record<string, any>[][]>(
       query,
       options,
     );
+    if (hasWriteExpression) {
+      await this.scheduleExpressionTableEviction(
+        exec,
+        this.executorInCallerTransaction(exec, options),
+        'SAVE_CACHE_COMMIT_UNSUPPORTED',
+      );
+    }
     const raw = rows[0]?.[0] ?? null;
     if (!raw) {
       const pkDescription = pkFields
@@ -4802,8 +5401,13 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       );
     }
     await this.decryptResult(raw);
+    if (hasWriteExpression) {
+      this.applyServerExpressionValues(entityRecord, raw, updateExpressionKeys);
+    }
     this.refreshAfterWrite(entity, raw, preparedRefs);
-    await this.evictAfterWrite(undefined, options, pkFilter);
+    if (!hasWriteExpression) {
+      await this.evictAfterWrite(undefined, options, pkFilter);
+    }
     return this.instantiate(raw);
   }
 
@@ -4883,9 +5487,23 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       raw = reloaded;
     }
 
+    const updateExpressionKeys = new Set(
+      Object.keys(args.entityValues).filter((key) =>
+        isYdbExpression(args.entityValues[key]),
+      ),
+    );
     await this.decryptResult(raw);
+    if (updateExpressionKeys.size > 0) {
+      this.applyServerExpressionValues(
+        args.entitySource,
+        raw,
+        updateExpressionKeys,
+      );
+    }
     this.refreshAfterWrite(args.entitySource, raw, args.preparedRefs);
-    await this.evictAfterWrite(undefined, args.options, args.pkFilter);
+    if (updateExpressionKeys.size === 0) {
+      await this.evictAfterWrite(undefined, args.options, args.pkFilter);
+    }
     return this.instantiate(raw);
   }
 
@@ -5089,6 +5707,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         ...(guard !== undefined ? { guard } : {}),
         sourceRow: row,
         ...(callerGuard !== undefined ? { callerTxGuard: callerGuard } : {}),
+        transactionalExecutor: true,
       });
     } catch (error) {
       callerGuard?.doom(error);
@@ -5170,6 +5789,8 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     sourceRow?: Record<string, any>;
     /** Doom guard registered before the first write of a caller transaction. */
     callerTxGuard?: YdbCallerTransactionGuard;
+    /** True when `db` is a transaction executor owned by the ORM or caller. */
+    transactionalExecutor?: boolean;
   }): Promise<Record<string, any>> {
     const meta = this.getMeta();
     const pkFields = this.getPkFields(meta);
@@ -5213,8 +5834,57 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     // name can collide because SET binds by index, not by column name.
     const setNames = keys.map((_key, index) => `s${index}`);
     const pkNames = pkFields.map((_field, index) => `k${index}`);
+    const expressionKeys = new Set(
+      keys.filter(
+        (key) => !args.relationValues.has(key) && isYdbExpression(data[key]),
+      ),
+    );
+    const hasExpression = expressionKeys.size > 0;
+    const transactional =
+      input.transactionalExecutor ??
+      this.executorInCallerTransaction(db, args.options);
+    const expressionFragments = new Map<string, string>();
+    let expressionSink: ExpressionParamSink | undefined;
+    if (hasExpression) {
+      if (this.getCacheProvider() && transactional) {
+        this.getExpressionEvictionNative(db, 'SAVE_CACHE_COMMIT_UNSUPPORTED');
+      }
+      expressionSink = {
+        values: {},
+        keys: [],
+        dbSchema: {},
+        fields: {},
+        nextParam: createParamAllocator('e'),
+      };
+      const binder = createExpressionBinder(expressionSink, {
+        usedNames: new Set(setNames),
+      });
+      const columnPolicy = this.expressionColumnPolicy(meta);
+      const encryptedSet = new Set(
+        meta.encryptedFields.map((f) => f.propertyKey),
+      );
+      for (const key of expressionKeys) {
+        const rendered = renderWriteAssignment({
+          expression: data[key] as YdbExpression,
+          target: 'set',
+          column: key,
+          entityName: this.entityClass.name,
+          schema: args.dbSchema,
+          encryptedFields: encryptedSet,
+          checkColumn: columnPolicy,
+          bind: binder,
+          normalizeLiteral: (value, _type, column) =>
+            column ? this.normalizeWhereValue(column, value) : value,
+        });
+        expressionFragments.set(key, rendered.sql);
+      }
+    }
     const setClause = keys
-      .map((key, index) => `${quoteIdentifier(key)} = $${setNames[index]}`)
+      .map((key, index) =>
+        expressionKeys.has(key)
+          ? `${quoteIdentifier(key)} = ${expressionFragments.get(key) as string}`
+          : `${quoteIdentifier(key)} = $${setNames[index]}`,
+      )
       .join(', ');
     const whereClause = pkFields
       .map((field, index) => `${quoteIdentifier(field)} = $${pkNames[index]}`)
@@ -5278,6 +5948,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     const query = db([sql] as unknown as TemplateStringsArray);
     const enums = getYdbEnumMetadata(this.entityClass);
     keys.forEach((key, index) => {
+      if (expressionKeys.has(key)) return;
       let value: unknown;
       if (args.relationValues.has(key)) {
         value = args.relationValues.get(key);
@@ -5312,10 +5983,26 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         mapToYdb('Bytes', input.casOldEnvelope, ENVELOPE_COLUMN),
       );
     }
+    if (hasExpression && expressionSink) {
+      this.bindNormalizedParams(
+        query,
+        expressionSink.values,
+        expressionSink.keys,
+        expressionSink.dbSchema,
+        expressionSink.fields,
+      );
+    }
     const rows = await this.executeQuery<Record<string, any>[][]>(
       query,
       args.options,
     );
+    if (hasExpression) {
+      await this.scheduleExpressionTableEviction(
+        db,
+        transactional,
+        'SAVE_CACHE_COMMIT_UNSUPPORTED',
+      );
+    }
     const raw = rows[0]?.[0] ?? null;
     if (!raw) {
       if (input.casOldEnvelope !== undefined) {
@@ -5505,8 +6192,12 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
    * @param options query options.
    * @returns the inserted entities (mutated by uuid/timestamp fill).
    */
-  async insertMany(entities: T[], options?: QueryOptions): Promise<T[]> {
+  async insertMany(
+    entities: T[] | YdbWriteInput<T>[],
+    options?: QueryOptions,
+  ): Promise<T[]> {
     if (!entities.length) return [];
+    const inputs = entities as Array<T | YdbWriteInput<T>>;
 
     const exec = this.getExecutor(options?.trx);
     const meta = this.getMeta();
@@ -5516,7 +6207,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       this.isEnvelopeEntity() && meta.encryptedFields.length > 0;
 
     if (meta.schema['uuid']) {
-      for (const e of entities) {
+      for (const e of inputs) {
         if (!(e as any).uuid) (e as any).uuid = this.generateUuid();
       }
     }
@@ -5524,7 +6215,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     const createDateCol = this.getCreateDateColumn();
     const updateDateCol = this.getUpdateDateColumn();
     if (createDateCol || updateDateCol) {
-      for (const e of entities) {
+      for (const e of inputs) {
         if (createDateCol && (e as any)[createDateCol] === undefined) {
           (e as any)[createDateCol] = new Date();
         }
@@ -5536,20 +6227,27 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
 
     // beforeInsert: as in insert() — before validation, encryption and
     // parameter building; field mutations from the hooks reach the DB.
-    for (const e of entities) {
+    for (const e of inputs) {
       await this.callHooks('beforeInsert', e);
     }
 
     // Validation may mutate the entity: run it before any key/plan is
     // prepared so SQL, encryption and stored state share one key (I1).
-    const provider = this.getValidationProvider();
-    if (provider) {
-      for (const e of entities) {
-        const errors = await provider.validate(e);
-        if (errors.length) {
-          throw new YdbEntityValidationError(this.entityClass.name, errors);
-        }
-      }
+    const validationExpressionFields = inputs.map((e) =>
+      collectWriteExpressionFields(e as Record<string, any>),
+    );
+    for (let index = 0; index < inputs.length; index += 1) {
+      await this.runValidation(
+        inputs[index] as Record<string, any>,
+        validationExpressionFields[index],
+      );
+    }
+    for (const e of inputs) {
+      this.assertWriteExpressionsAllowed(
+        e as Record<string, any>,
+        meta,
+        'insertMany',
+      );
     }
 
     // The whole batch is prepared BEFORE any SQL: relation plans, normalized
@@ -5557,7 +6255,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     // snapshotted per row, so a mutation during the first statement can never
     // change a later bind, ciphertext input or captured key (I1/§3). A
     // conflict or incomplete tuple still fails the batch without partial SQL.
-    const prepared = entities.map((entity) => {
+    const prepared = inputs.map((entity) => {
       const plans = buildRelationWritePlan(
         this.entityClass,
         entity as Record<string, any>,
@@ -5592,52 +6290,110 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     const planValues = prepared.map((row) => row.relationValues);
     const pkFilters = prepared.map((row) => row.pkFilter);
 
+    // Preflight all expression assignments before encryption or any write: a
+    // late invalid row must leave no writes. Expression params are rendered
+    // once per row and reused by the single-row statements.
+    const preflightExpressions = prepared.map((row, index) => {
+      const relationValues = planValues[index];
+      const expressionKeys = new Set(
+        Object.keys(row.entityValues).filter(
+          (k) =>
+            Object.hasOwn(dbSchema, k) &&
+            !relationValues.has(k) &&
+            isYdbExpression(row.entityValues[k]),
+        ),
+      );
+      if (expressionKeys.size === 0) {
+        return {
+          expressionKeys,
+          fragments: new Map<string, string>(),
+          sink: undefined as ExpressionParamSink | undefined,
+        };
+      }
+      const sink: ExpressionParamSink = {
+        values: {},
+        keys: [],
+        dbSchema: {},
+        fields: {},
+        nextParam: createParamAllocator('e'),
+      };
+      const usedNames = new Set([
+        ...Object.keys(dbSchema),
+        ...relationValues.keys(),
+      ]);
+      const binder = createExpressionBinder(sink, { usedNames });
+      const columnPolicy = this.expressionColumnPolicy(meta);
+      const fragments = new Map<string, string>();
+      for (const key of expressionKeys) {
+        const rendered = renderWriteAssignment({
+          expression: row.entityValues[key] as YdbExpression,
+          target: 'values',
+          column: key,
+          entityName: this.entityClass.name,
+          schema: dbSchema,
+          encryptedFields: new Set(
+            meta.encryptedFields.map((f) => f.propertyKey),
+          ),
+          checkColumn: columnPolicy,
+          bind: binder,
+          normalizeLiteral: (value, _type, column) =>
+            column ? this.normalizeWhereValue(column, value) : value,
+        });
+        fragments.set(key, rendered.sql);
+      }
+      return { expressionKeys, fragments, sink };
+    });
+    const batchHasExpression = preflightExpressions.some(
+      (item) => item.expressionKeys.size > 0,
+    );
+    if (batchHasExpression) {
+      this.assertExpressionEvictionObservable(
+        exec,
+        options,
+        'INSERT_MANY_CACHE_COMMIT_UNSUPPORTED',
+      );
+    }
+
     const BATCH_SIZE = 100;
     const enums = getYdbEnumMetadata(this.entityClass);
 
-    // Preprocessing follows SQL batches (#234): only the current batch is
-    // encrypted and retained, not the whole input. An error in a batch breaks
-    // the loop, so later batches are never preprocessed. Every row is
-    // encrypted from its pre-statement snapshot, never from the live entity.
-    for (let start = 0; start < entities.length; start += BATCH_SIZE) {
-      const batchEntities = entities.slice(start, start + BATCH_SIZE);
-      const preparedBatch = prepared.slice(start, start + BATCH_SIZE);
-      if (envelopeInsertMany) {
-        await this.runEnvelopeInsertManyBatch(
-          batchEntities,
-          preparedBatch,
-          dbSchema,
-          tableName,
-          exec,
-          options,
-        );
-        continue;
-      }
-      const dataList = await mapWithConcurrency(
-        batchEntities,
-        INSERT_MANY_ENCRYPTION_CONCURRENCY,
-        (e, index) =>
-          this.encryptEntity(
-            prepared[start + index].entityValues,
-            e,
-            pkFilters[start + index],
-            prepared[start + index].aadValues,
-            prepared[start + index].lazyFields,
-          ),
-      );
-      const groups = new Map<
-        string,
-        {
-          keys: string[];
-          rows: Array<{
-            data: Record<string, any>;
-            relationValues: Map<string, unknown>;
-          }>;
+    if (batchHasExpression) {
+      // Expression batches run row by row in input order. Each expression
+      // row returns its own server-evaluated fields directly to its original
+      // input instance; eviction is scheduled after every successful mutation.
+      const inTransaction = this.executorInCallerTransaction(exec, options);
+      for (let index = 0; index < inputs.length; index += 1) {
+        const entity = inputs[index];
+        const row = prepared[index];
+        const relationValues = planValues[index];
+        if (envelopeInsertMany) {
+          await this.runEnvelopeInsert(
+            entity as Record<string, any>,
+            row.entityValues,
+            row.aadValues,
+            pkFilters[index],
+            relationValues,
+            dbSchema,
+            tableName,
+            exec,
+            options,
+          );
+          if (preflightExpressions[index].expressionKeys.size === 0) {
+            await this.scheduleExpressionTableEviction(
+              exec,
+              this.executorInCallerTransaction(exec, options),
+              'INSERT_MANY_CACHE_COMMIT_UNSUPPORTED',
+            );
+          }
+          continue;
         }
-      >();
-
-      dataList.forEach((data, index) => {
-        const relationValues = planValues[start + index];
+        const data = await this.encryptEntity(
+          row.entityValues,
+          entity,
+          pkFilters[index],
+          row.aadValues,
+          row.lazyFields,
+        );
         const keys = this.orderColumns([
           ...Object.keys(data).filter(
             (k) =>
@@ -5647,49 +6403,161 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
           ),
           ...relationValues.keys(),
         ]);
-        const signature = keys.join(' ');
-        const group = groups.get(signature);
-        if (group) {
-          group.rows.push({ data, relationValues });
-        } else {
-          groups.set(signature, {
-            keys,
-            rows: [{ data, relationValues }],
-          });
-        }
-      });
-
-      for (const { keys, rows } of groups.values()) {
-        const columns = keys.map(quoteIdentifier).join(', ');
-        const valueRows = rows.map(
-          (_, i) => `(${keys.map((k) => `$${k}_${i}`).join(', ')})`,
+        const preflight = preflightExpressions[index];
+        const expressionKeys = new Set(
+          keys.filter(
+            (k) =>
+              !relationValues.has(k) &&
+              isYdbExpression(data[k]) &&
+              preflight.expressionKeys.has(k),
+          ),
         );
-
-        const sql = `UPSERT INTO ${quoteIdentifier(tableName)} (${columns}) VALUES ${valueRows.join(', ')}`;
-
+        const rowHasExpression = expressionKeys.size > 0;
+        const columns = keys.map(quoteIdentifier).join(', ');
+        const values = keys
+          .map((k) =>
+            expressionKeys.has(k)
+              ? (preflight.fragments.get(k) as string)
+              : `$${k}`,
+          )
+          .join(', ');
+        const sql =
+          `UPSERT INTO ${quoteIdentifier(tableName)} (${columns}) VALUES (${values})` +
+          (rowHasExpression ? ' RETURNING *' : '');
         const query = exec([sql] as unknown as TemplateStringsArray);
+        this.bindWriteParams(
+          query,
+          data,
+          keys.filter((k) => !expressionKeys.has(k)),
+          relationValues,
+          dbSchema,
+        );
+        if (rowHasExpression && preflight.sink) {
+          this.bindNormalizedParams(
+            query,
+            preflight.sink.values,
+            preflight.sink.keys,
+            preflight.sink.dbSchema,
+            preflight.sink.fields,
+          );
+        }
+        const rows = await this.executeQuery<Record<string, any>[][]>(
+          query,
+          options,
+        );
+        await this.scheduleExpressionTableEviction(
+          exec,
+          inTransaction,
+          'INSERT_MANY_CACHE_COMMIT_UNSUPPORTED',
+        );
+        if (rowHasExpression) {
+          this.applyServerExpressionValues(
+            entity as Record<string, any>,
+            rows?.[0]?.[0] ?? null,
+            expressionKeys,
+          );
+        }
+      }
+    } else {
+      // Preprocessing follows SQL batches (#234): only the current batch is
+      // encrypted and retained, not the whole input. An error in a batch breaks
+      // the loop, so later batches are never preprocessed. Every row is
+      // encrypted from its pre-statement snapshot, never from the live entity.
+      for (let start = 0; start < entities.length; start += BATCH_SIZE) {
+        const batchEntities = (entities as T[]).slice(
+          start,
+          start + BATCH_SIZE,
+        );
+        const preparedBatch = prepared.slice(start, start + BATCH_SIZE);
+        if (envelopeInsertMany) {
+          await this.runEnvelopeInsertManyBatch(
+            batchEntities,
+            preparedBatch,
+            dbSchema,
+            tableName,
+            exec,
+            options,
+          );
+          continue;
+        }
+        const dataList = await mapWithConcurrency(
+          batchEntities,
+          INSERT_MANY_ENCRYPTION_CONCURRENCY,
+          (e, index) =>
+            this.encryptEntity(
+              prepared[start + index].entityValues,
+              e,
+              pkFilters[start + index],
+              prepared[start + index].aadValues,
+              prepared[start + index].lazyFields,
+            ),
+        );
+        const groups = new Map<
+          string,
+          {
+            keys: string[];
+            rows: Array<{
+              data: Record<string, any>;
+              relationValues: Map<string, unknown>;
+            }>;
+          }
+        >();
 
-        rows.forEach((row, i) => {
-          for (const k of keys) {
-            if (row.relationValues.has(k)) {
-              query.parameter(
-                `${k}_${i}`,
-                mapToYdb(dbSchema[k], row.relationValues.get(k), k),
-              );
-              continue;
-            }
-            const enumMeta = enums.find((e) => e.propertyKey === k);
-            let value = this.convertEnumOut(row.data[k], enumMeta);
-            value = this.convertJsonOut(k, value);
-            query.parameter(`${k}_${i}`, mapToYdb(dbSchema[k], value, k));
+        dataList.forEach((data, index) => {
+          const relationValues = planValues[start + index];
+          const keys = this.orderColumns([
+            ...Object.keys(data).filter(
+              (k) =>
+                data[k] !== undefined &&
+                Object.hasOwn(dbSchema, k) &&
+                !relationValues.has(k),
+            ),
+            ...relationValues.keys(),
+          ]);
+          const signature = keys.join(' ');
+          const group = groups.get(signature);
+          if (group) {
+            group.rows.push({ data, relationValues });
+          } else {
+            groups.set(signature, {
+              keys,
+              rows: [{ data, relationValues }],
+            });
           }
         });
 
-        await this.executeQuery(query, options);
+        for (const { keys, rows } of groups.values()) {
+          const columns = keys.map(quoteIdentifier).join(', ');
+          const valueRows = rows.map(
+            (_, i) => `(${keys.map((k) => `$${k}_${i}`).join(', ')})`,
+          );
+
+          const sql = `UPSERT INTO ${quoteIdentifier(tableName)} (${columns}) VALUES ${valueRows.join(', ')}`;
+
+          const query = exec([sql] as unknown as TemplateStringsArray);
+
+          rows.forEach((row, i) => {
+            for (const k of keys) {
+              if (row.relationValues.has(k)) {
+                query.parameter(
+                  `${k}_${i}`,
+                  mapToYdb(dbSchema[k], row.relationValues.get(k), k),
+                );
+                continue;
+              }
+              const enumMeta = enums.find((e) => e.propertyKey === k);
+              let value = this.convertEnumOut(row.data[k], enumMeta);
+              value = this.convertJsonOut(k, value);
+              query.parameter(`${k}_${i}`, mapToYdb(dbSchema[k], value, k));
+            }
+          });
+
+          await this.executeQuery(query, options);
+        }
       }
     }
 
-    entities.forEach((entity, index) => {
+    inputs.forEach((entity, index) => {
       this.applyShadowPlan(entity, planValues[index]);
       this.applyStoredPlan(
         entity,
@@ -5701,12 +6569,14 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     });
 
     // afterInsert: only after all write batches have completed successfully.
-    for (const e of entities) {
+    for (const e of inputs) {
       await this.callHooks('afterInsert', e);
     }
-    await this.evictAfterWrite(undefined, options);
+    if (!batchHasExpression) {
+      await this.evictAfterWrite(undefined, options);
+    }
 
-    return entities;
+    return inputs as T[];
   }
 
   /**
@@ -5977,6 +6847,21 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     // caller's objects during an await cannot split them (I1/I4).
     const whereSnapshot = this.cloneRecord(where);
     const patchSnapshot = this.cloneRecord(patch);
+    const allowedExpressionFields = this.assertWriteExpressionsAllowed(
+      patchSnapshot,
+      meta,
+      'updateBy',
+    );
+    const expressionCandidates = [...allowedExpressionFields].filter(
+      (key) => Object.hasOwn(dbSchema, key) && patchSnapshot[key] !== undefined,
+    );
+    if (expressionCandidates.length > 0) {
+      this.assertExpressionEvictionObservable(
+        exec,
+        options,
+        'UPDATE_BY_CACHE_COMMIT_UNSUPPORTED',
+      );
+    }
 
     const updateDateCol = this.getUpdateDateColumn();
     const relationPlans = buildRelationWritePlan(
@@ -6004,6 +6889,30 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     }
 
     if (this.isEnvelopeEntity() && meta.encryptedFields.length > 0) {
+      if (expressionCandidates.length > 0) {
+        const encryptedPatchTouched = meta.encryptedFields.some((field) =>
+          Object.hasOwn(data, field.propertyKey),
+        );
+        const attached = this.getEnvelopeAttachment();
+        const binding = attached?.config.tenantBinding;
+        let tenantTouched = false;
+        if (binding) {
+          tenantTouched =
+            (binding.relationProperty !== undefined &&
+              Object.hasOwn(patchSnapshot, binding.relationProperty)) ||
+            binding.columns.some(
+              (column) =>
+                Object.hasOwn(data, column.column) ||
+                relationValues.has(column.column),
+            );
+        }
+        if (encryptedPatchTouched || tenantTouched) {
+          throw new YdbQueryError(
+            'EXPRESSION_CONTEXT',
+            `Cannot combine an expression with an encrypted-field or tenant update via updateBy on ${this.entityClass.name}`,
+          );
+        }
+      }
       const outcome = await this.applyEnvelopeUpdateBy({
         where: whereSnapshot,
         data,
@@ -6147,9 +7056,50 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     // The effective SET list decides what actually changes — including adopted
     // FK columns supplied through a navigation object (I4). AAD/PK changes
     // would invalidate existing ciphertext, so they stay forbidden.
+    this.assertEffectiveWriteExpressionsAllowed(
+      data,
+      setKeys,
+      meta,
+      'updateBy',
+    );
     this.assertUpdateByBindingUnchanged(meta, setKeys);
     const pkFields = this.getPkFields(meta);
     const pkChanged = setKeys.filter((key) => pkFields.includes(key));
+    const expressionSetKeys = setKeys.filter((key) =>
+      isYdbExpression(data[key]),
+    );
+    const hasExpressions = expressionSetKeys.length > 0;
+    const expressionFragments = new Map<string, string>();
+    let expressionSink: ExpressionParamSink | undefined;
+    if (hasExpressions) {
+      expressionSink = {
+        values: {},
+        keys: [],
+        dbSchema: {},
+        fields: {},
+        nextParam: createParamAllocator('e'),
+      };
+      const binder = createExpressionBinder(expressionSink);
+      const columnPolicy = this.expressionColumnPolicy(meta);
+      const encryptedSet = new Set(
+        meta.encryptedFields.map((f) => f.propertyKey),
+      );
+      for (const key of expressionSetKeys) {
+        const rendered = renderWriteAssignment({
+          expression: data[key] as YdbExpression,
+          target: 'set',
+          column: key,
+          entityName: this.entityClass.name,
+          schema: dbSchema,
+          encryptedFields: encryptedSet,
+          checkColumn: columnPolicy,
+          bind: binder,
+          normalizeLiteral: (value, _type, column) =>
+            column ? this.normalizeWhereValue(column, value) : value,
+        });
+        expressionFragments.set(key, rendered.sql);
+      }
+    }
 
     const {
       whereClause,
@@ -6177,6 +7127,12 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     const allFields: Record<string, string> = { ...whereFields };
     const preparedSetValues = new Map<string, unknown>();
     for (const k of setKeys) {
+      if (expressionFragments.has(k)) {
+        setFragments.push(
+          `${quoteIdentifier(k)} = ${expressionFragments.get(k) as string}`,
+        );
+        continue;
+      }
       const paramName = nextSetParam();
       setFragments.push(`${quoteIdentifier(k)} = $${paramName}`);
       const preparedValue = relationValues.has(k)
@@ -6187,6 +7143,14 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       allKeys.push(paramName);
       allDbSchema[paramName] = dbSchema[k];
       allFields[paramName] = k;
+    }
+    if (expressionSink) {
+      for (const name of expressionSink.keys) {
+        allValues[name] = expressionSink.values[name];
+        allKeys.push(name);
+        allDbSchema[name] = expressionSink.dbSchema[name];
+        allFields[name] = expressionSink.fields[name] ?? '';
+      }
     }
     const setClause = setFragments.join(', ');
     if (compositeFilter === true && allKeys.length > MAX_IN_CLAUSE_VALUES) {
@@ -6223,7 +7187,15 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       query,
       options,
     );
-    await this.evictTags(evictionTags, options);
+    if (hasExpressions) {
+      await this.scheduleExpressionTableEviction(
+        exec,
+        this.executorInCallerTransaction(exec, options),
+        'UPDATE_BY_CACHE_COMMIT_UNSUPPORTED',
+      );
+    } else {
+      await this.evictTags(evictionTags, options);
+    }
     return rows[0]?.length ?? 0;
   }
 
@@ -6789,6 +7761,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
           previousTenantPk: tenant,
           guard,
           ...(callerGuard !== undefined ? { callerTxGuard: callerGuard } : {}),
+          transactionalExecutor: true,
         });
       } catch (error) {
         callerGuard?.doom(error);

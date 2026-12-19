@@ -170,6 +170,10 @@ export {
 } from './decorators/lifecycle.decorator.js';
 export type { LifecycleHooks } from './decorators/lifecycle.decorator.js';
 
+// Write expressions (#320)
+export { now, interval, add, inc, setNull } from './query/expression.js';
+export type { YdbWriteInput } from './persistence/write-expressions.js';
+
 // Active Record
 export { YdbBaseEntity } from './entity/base-entity.js';
 export { YdbQueryBuilder } from './query/query-builder.js';
@@ -520,6 +524,7 @@ export type {
 export type {
   YdbValidationProvider,
   YdbValidationOptions,
+  YdbValidationContext,
   YdbValidationIssue,
   YdbValidationErrorItem,
 } from './validation/ydb-validate.interface.js';

@@ -12,6 +12,7 @@ import type { YdbValidationProvider } from '../validation/ydb-validate.interface
 import type { AadFormat } from '../encryption/aad.js';
 import { YdbQueryBuilder } from '../query/query-builder.js';
 import { getOrCreateRepository } from '../repository/repository-resolver.js';
+import type { YdbWriteInput } from '../persistence/write-expressions.js';
 import {
   getEntityDbSchema,
   hasLazyPendingCiphertext,
@@ -233,10 +234,23 @@ export class YdbBaseEntity {
    */
   static async save<T extends YdbBaseEntity>(
     this: { new (): T } & typeof YdbBaseEntity,
+    entity: NoInfer<YdbWriteInput<T>>,
+    options?: QueryOptions,
+  ): Promise<T>;
+  static async save<T extends YdbBaseEntity>(
+    this: { new (): T } & typeof YdbBaseEntity,
     entity: T,
     options?: QueryOptions,
+  ): Promise<T>;
+  static async save<T extends YdbBaseEntity>(
+    this: { new (): T } & typeof YdbBaseEntity,
+    entity: T | YdbWriteInput<T>,
+    options?: QueryOptions,
   ): Promise<T> {
-    return getOrCreateRepository<T>(this).save(entity, options);
+    return getOrCreateRepository<T>(this).save(
+      entity as YdbWriteInput<T>,
+      options,
+    );
   }
 
   /**
@@ -247,10 +261,23 @@ export class YdbBaseEntity {
    */
   static async insertMany<T extends YdbBaseEntity>(
     this: { new (): T } & typeof YdbBaseEntity,
+    entities: NoInfer<YdbWriteInput<T>[]>,
+    options?: QueryOptions,
+  ): Promise<T[]>;
+  static async insertMany<T extends YdbBaseEntity>(
+    this: { new (): T } & typeof YdbBaseEntity,
     entities: T[],
     options?: QueryOptions,
+  ): Promise<T[]>;
+  static async insertMany<T extends YdbBaseEntity>(
+    this: { new (): T } & typeof YdbBaseEntity,
+    entities: T[] | YdbWriteInput<T>[],
+    options?: QueryOptions,
   ): Promise<T[]> {
-    return getOrCreateRepository<T>(this).insertMany(entities, options);
+    return getOrCreateRepository<T>(this).insertMany(
+      entities as YdbWriteInput<T>[],
+      options,
+    );
   }
 
   /**
