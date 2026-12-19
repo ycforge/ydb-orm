@@ -70,6 +70,8 @@ export interface CliArgs {
   config?: string;
   dir?: string;
   output?: string;
+  /** Explicit own-table prefix override for schema:verify/migration:generate (#324). */
+  prefix?: string;
   json?: boolean;
   asApplied?: boolean;
   asReverted?: boolean;
@@ -102,6 +104,7 @@ const VALUE_FLAGS = new Set<string>([
   '--config',
   '--dir',
   '--output',
+  '--prefix',
   '--keyspace',
   '--tenant',
   '--tenants-file',
@@ -351,6 +354,9 @@ function assignValueFlag(result: CliArgs, flag: string, raw: string): void {
     case '--output':
       result.output = requireValue(flag, raw);
       return;
+    case '--prefix':
+      result.prefix = requireValue(flag, raw);
+      return;
     case '--keyspace':
       result.keyspace = requireValue(flag, raw);
       return;
@@ -409,6 +415,7 @@ const ARG_FLAG_ENTRIES: readonly (readonly [keyof CliArgs, string])[] = [
   ['config', '--config'],
   ['dir', '--dir'],
   ['output', '--output'],
+  ['prefix', '--prefix'],
   ['json', '--json'],
   ['asApplied', '--as-applied'],
   ['asReverted', '--as-reverted'],

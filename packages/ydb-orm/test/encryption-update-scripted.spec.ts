@@ -15,6 +15,7 @@ import {
   YdbTenantKey,
   configureEntities,
   decodeEnvelope,
+  inc,
   resolveTenantBinding,
   type Utf8,
   type Uuid,
@@ -101,6 +102,35 @@ class UeCompositeOrder extends YdbBaseEntity {
   declare regionZone: Utf8;
 
   @YdbEncrypted()
+  declare secret: string;
+}
+
+@YdbExtendedTenant('ue-bytes-tenant', { keysTable: 'ue_bytes_tenant_keys' })
+class UeBytesTenant {
+  @YdbExtendedTenantPK('Bytes')
+  declare id: Uint8Array;
+}
+
+@YdbEntity('ue_rekey_orders')
+class UeRekeyOrder extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  declare uuid: Uuid;
+
+  @YdbPrimaryColumn('Bytes')
+  @YdbSecurityAAD()
+  @YdbTenantKey(() => UeBytesTenant, (tenant) => tenant.id)
+  declare tenantBytes: Uint8Array;
+
+  @YdbColumn('Utf8')
+  declare name: Utf8;
+
+  @YdbColumn('Int64')
+  declare attempts: number;
+
+  @YdbColumn('Timestamp')
+  declare next_attempt_at: Date | null;
+
+  @YdbEncrypted({ blindIndex: true })
   declare secret: string;
 }
 
@@ -334,7 +364,9 @@ async function rotateTek(
         ? await UeTenantOrder.find(where as any)
         : table === 'ue_entity_orders'
           ? await UeEntityOrder.find(where as any)
-          : await UeCompositeOrder.find(where as any);
+          : table === 'ue_rekey_orders'
+            ? await UeRekeyOrder.find(where as any)
+            : await UeCompositeOrder.find(where as any);
   db.assertComplete();
   return found;
 }
@@ -1048,5 +1080,125 @@ describe('WS3b1 scripted save/update', () => {
     ).rejects.toThrow(/complete primary key/);
     db.assertComplete();
     expect(db.calls).toHaveLength(0);
+  });
+
+  it('renders write expressions on a PK-resident tenant rekey and returns server values', async () => {
+    const db = createScriptedExecutor();
+    configure(db, 'full', [UeRekeyOrder]);
+    db.expect(STATE_SELECT).returnsRows();
+    db.expect(/INSERT INTO `ue_bytes_tenant_keys`/)
+      .inTransaction()
+      .returnsRows();
+    db.expect(/INSERT INTO `ue_rekey_orders`/)
+      .inTransaction()
+      .returnsRows();
+    const oldTenant = new Uint8Array([1, 2, 3, 4]);
+    const newTenant = new Uint8Array([5, 6, 7, 8]);
+    const order = new UeRekeyOrder();
+    order.tenantBytes = new Uint8Array(oldTenant);
+    order.name = 'rekey-expr';
+    order.attempts = 0;
+    order.next_attempt_at = null;
+    order.secret = 'rekey-secret';
+    await UeRekeyOrder.save(order);
+    db.assertComplete();
+    const keyInsert = db.calls.find((call) =>
+      call.sql.includes('INSERT INTO `ue_bytes_tenant_keys`'),
+    )!;
+    const dataInsert = db.calls.find((call) =>
+      call.sql.includes('INSERT INTO `ue_rekey_orders`'),
+    )!;
+    const seededRow: Record<string, any> = {
+      ...rowFromCall(dataInsert),
+      uuid: order.uuid,
+      tenantBytes: new Uint8Array(oldTenant),
+      attempts: 0,
+    };
+    const version = versionRowFromKeyInsert(keyInsert);
+    const baselineEvents = db.transactionEvents.length;
+
+    // In-place mutation of the mutable tenant PK component keeps the captured
+    // stored-key reference (legacy in-place update semantics) while changing
+    // the effective tenant tuple, so save() enters the envelope reload/rekey.
+    order.tenantBytes[0] = 5;
+    order.tenantBytes[1] = 6;
+    order.tenantBytes[2] = 7;
+    order.tenantBytes[3] = 8;
+    (order as any).attempts = inc(1);
+    db.expect(/SELECT .* FROM `ue_rekey_orders`/)
+      .inTransaction()
+      .returnsRows({ ...seededRow });
+    db.expect(VERSION_SELECT).inTransaction().returnsRows(version);
+    db.expect(STATE_SELECT).inTransaction().returnsRows();
+    db.expect(/INSERT INTO `ue_bytes_tenant_keys`/)
+      .inTransaction()
+      .returnsRows();
+    db.expect(/SELECT `uuid`, `tenantBytes` FROM `ue_rekey_orders`/)
+      .inTransaction()
+      .returnsRows();
+    const insertStep = db
+      .expect(/INSERT INTO `ue_rekey_orders`/)
+      .inTransaction()
+      .returnsRows();
+    db.expect(/DELETE FROM `ue_rekey_orders`/)
+      .inTransaction()
+      .returnsRows({ uuid: seededRow.uuid, tenantBytes: oldTenant });
+    // The scripted destination read cannot see the live INSERT row, so reuse
+    // the seeded envelope (which decrypts) while returning the server-evaluated
+    // attempts value; the INSERT itself is asserted to bind the new tenant.
+    const movedRow = {
+      ...seededRow,
+      tenantBytes: new Uint8Array(oldTenant),
+      attempts: 7n,
+    };
+    db.expect(/SELECT .* FROM `ue_rekey_orders`/)
+      .inTransaction()
+      .returnsRows({ ...movedRow });
+    db.expect(VERSION_SELECT).returnsRows(version);
+
+    const saved = await UeRekeyOrder.save(order);
+    db.assertComplete();
+
+    const insertCall = db.calls.find(
+      (call) =>
+        call.sql.includes('INSERT INTO `ue_rekey_orders`') &&
+        call.sql.includes('CAST(0 AS Int64)'),
+    );
+    expect(insertCall).toBeDefined();
+    const valuesPart = insertCall!.sql.split(' VALUES (')[1] ?? '';
+    // The INSERT VALUES list cannot reference table columns in YDB, so inc()
+    // references the source row value through a bound parameter.
+    expect(valuesPart).not.toContain('`attempts`');
+    expect(valuesPart).toMatch(
+      /COALESCE\(\$e\d+, CAST\(0 AS Int64\)\) \+ \$e\d+/,
+    );
+    const columnsMatch =
+      /^INSERT INTO `ue_rekey_orders` \(([^)]+)\) VALUES/.exec(insertCall!.sql);
+    const columns = columnsMatch![1]
+      .split(', ')
+      .map((column) => column.replace(/`/g, ''));
+    const attemptsIndex = columns.indexOf('attempts');
+    const tenantIndex = columns.indexOf('tenantBytes');
+    expect(attemptsIndex).toBeGreaterThanOrEqual(0);
+    expect(tenantIndex).toBeGreaterThanOrEqual(0);
+    // The expression column is rendered inline (no positional bind), while
+    // its expression parameters (current value + increment) are bound.
+    expect(insertCall!.params[`i${attemptsIndex}`]).toBeUndefined();
+    expect(
+      Object.keys(insertCall!.params).some((name) => name.startsWith('e')),
+    ).toBe(true);
+    const tenantParam = insertCall!.params[`i${tenantIndex}`] as
+      { value?: unknown } | Uint8Array;
+    const insertedTenant =
+      tenantParam instanceof Uint8Array
+        ? tenantParam
+        : (tenantParam?.value as Uint8Array);
+    expect(Array.from(insertedTenant)).toEqual(Array.from(newTenant));
+    expect(insertStep).toBeDefined();
+    expect(order.attempts).toBe(7n);
+    expect(saved.attempts).toBe(7n);
+    expect(
+      db.transactionEvents.slice(baselineEvents).map((event) => event.type),
+    ).toEqual(['begin', 'commit']);
   });
 });

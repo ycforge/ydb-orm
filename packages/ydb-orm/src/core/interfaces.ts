@@ -262,11 +262,39 @@ export interface YdbTransactionHandle {
   ): Promise<T>;
 }
 
+/** Transaction handle whose callback receives a server-time-capable executor. */
+export interface YdbServerTimeTransactionHandle {
+  execute<T>(
+    fn: (trx: YdbServerTimeExecutor, signal?: AbortSignal) => Promise<T>,
+  ): Promise<T>;
+}
+
+/**
+ * Internal capability marker of ORM-created executors. It is intentionally
+ * not part of the public API: third-party executors keep the optional
+ * `serverTime?()` contract of {@link YdbExecutor}.
+ */
+export const SERVER_TIME_CAPABILITY: unique symbol =
+  Symbol('ydb-orm.serverTime');
+
 /**
  * YDB query executor: callable as a tagged-template query builder,
- * exposing `transaction()` to execute inside a transaction.
+ * exposing `transaction()` to execute inside a transaction. `serverTime` is
+ * optional to preserve third-party implementations; ORM executors implement
+ * it and narrow their transaction callback to {@link YdbServerTimeExecutor}.
  */
 export interface YdbExecutor {
   (strings: TemplateStringsArray, ...args: any[]): YdbQuery;
   transaction(options?: YdbTransactionOptions): YdbTransactionHandle;
+  serverTime?(): Promise<Date>;
+}
+
+/**
+ * Executor produced by the ORM: `serverTime()` is required and transaction
+ * callbacks receive the same capable executor type.
+ */
+export interface YdbServerTimeExecutor extends YdbExecutor {
+  readonly [SERVER_TIME_CAPABILITY]: true;
+  serverTime(): Promise<Date>;
+  transaction(options?: YdbTransactionOptions): YdbServerTimeTransactionHandle;
 }

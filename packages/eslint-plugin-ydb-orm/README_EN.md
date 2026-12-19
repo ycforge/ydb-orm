@@ -32,6 +32,24 @@ export default [
 
 `configs.recommended` is a single flat-config object that registers the plugin under the `@ycforge/ydb-orm` namespace and enables 12 rules with severity `error`. The namespace can be changed manually (`plugins: { 'ydb-orm': ydbOrm }`); rule ids then become `ydb-orm/<rule>`.
 
+The opt-in `no-raw-sql-outside-repository` rule is not part of `configs.recommended` (the recommended count stays 12); enable it explicitly:
+
+```js
+// eslint.config.mjs
+import ydbOrm from '@ycforge/eslint-plugin-ydb-orm';
+
+export default [
+  {
+    files: ['src/**/*.ts'],
+    ...ydbOrm.configs.recommended,
+    rules: {
+      ...ydbOrm.configs.recommended.rules,
+      '@ycforge/ydb-orm/no-raw-sql-outside-repository': 'error',
+    },
+  },
+];
+```
+
 The package exports the plugin default object and named `meta`, `rules`, `configs`:
 
 ```js
@@ -56,6 +74,7 @@ import plugin, { meta, rules, configs } from '@ycforge/eslint-plugin-ydb-orm';
 | `require-topic-handler` | yes | none |
 | `valid-join-table-pairing` | yes | none |
 | `valid-encrypted-options` | yes | none |
+| `no-raw-sql-outside-repository` | no (opt-in) | `{ include?: string[]; executorNames?: string[]; allow?: { files?: string[]; tags?: string[] } }` |
 
 No rule provides autofix. All messages are deterministic and `meta.type` is `problem`.
 
@@ -366,6 +385,40 @@ secret!: string;
 @YdbEncrypted({ blindIndex: true })
 text!: string;
 ```
+
+### `no-raw-sql-outside-repository`
+
+Opt-in rule (not part of `configs.recommended`) that disallows raw SQL in application code outside repository and persistence modules. Flagged constructs:
+
+- tagged templates whose tag is a `tableQuery(...)` call (a direct `tableQuery` tag is also flagged);
+- tagged templates whose tag is an executor name — by default `executor`, `trx`, `db` (rule-local default, not shared with `no-sql-value-interpolation`; `executorNames` replaces the list). Imported references from `@ycforge/ydb-orm` are resolved through aliases and namespace imports; member tags such as `ctx.executor\`...\`` match by property name;
+- `executeSql(...)` calls, including aliases and namespace imports from `@ycforge/ydb-orm`, and unresolved bare `executeSql(...)` calls (locally declared or shadowed bindings and imports from other modules are ignored).
+
+File scope: the rule runs only on files matching `include` (default `['**/src/**']`), excluding files matching `allow.files` (default `['**/*repository.ts', '**/*-repo.ts', '**/*persistence*.ts']`). Options replace the corresponding defaults. Glob patterns support `**`, `*` and `?`; relative patterns match a path suffix, absolute patterns (leading `/`) match from the root.
+
+```ts
+// bad (in src/service.ts)
+await executor`SELECT * FROM users`;
+await db`DELETE FROM users`;
+await tableQuery('users')`SELECT * FROM users`;
+await executeSql(executor, 'SELECT 1');
+
+// good (in src/user.repository.ts, or with an explicit reason)
+// ydb-orm-raw-sql: bootstrap health probe
+await executor`SELECT 1`;
+
+// good: server time helper exemption, prefer trx.serverTime()
+await trx`SELECT CurrentUtcTimestamp() AS ts;`;
+```
+
+Exemptions:
+
+- a line comment on the line immediately above the flagged expression: `// ydb-orm-raw-sql: <reason>`. A non-empty reason allows the raw SQL. An empty reason (`// ydb-orm-raw-sql:` or whitespace only) reports `missingReason`;
+- a tagged template without interpolations whose static text is exactly `SELECT CurrentUtcTimestamp()` with an optional alias (`AS alias` or `alias`) and optional trailing `;` (surrounding whitespace is allowed) is allowed; use `trx.serverTime()` instead;
+- `allow.tags: string[]` lists tag/API names (`tableQuery`, `executor`, `trx`, `db`, `executeSql`) that are allowed without a reason comment;
+- `allow.files: string[]` exempts files by glob pattern.
+
+Options: `{ include?: string[]; executorNames?: string[]; allow?: { files?: string[]; tags?: string[] } }`.
 
 ## Import recognition
 

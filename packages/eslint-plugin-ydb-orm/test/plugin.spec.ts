@@ -150,14 +150,19 @@ describe('plugin surface and static tables', () => {
     expect(plugin.rules).toBe(rules);
     expect(plugin.configs).toBe(configs);
     expect(rules['valid-encrypted-options']).toBeDefined();
+    expect(rules['no-raw-sql-outside-repository']).toBeDefined();
+    expect(Object.keys(rules)).toHaveLength(13);
     expect(rules['require-encrypted-blind-index']).toBeUndefined();
     expect(rules['decorators-only-in-entity-files']).toBeUndefined();
   });
 
-  it('recommended config enables 12 rules with error severity', () => {
+  it('recommended config enables 12 rules with error severity and excludes the opt-in raw SQL rule', () => {
     const recommended = configs.recommended;
     expect(recommended.plugins?.['@ycforge/ydb-orm']).toBe(plugin);
     expect(Object.keys(recommended.rules ?? {})).toHaveLength(12);
+    expect(
+      recommended.rules?.['@ycforge/ydb-orm/no-raw-sql-outside-repository'],
+    ).toBeUndefined();
     for (const [ruleId, severity] of Object.entries(recommended.rules ?? {})) {
       expect(ruleId.startsWith('@ycforge/ydb-orm/')).toBe(true);
       expect(rules[ruleId.slice('@ycforge/ydb-orm/'.length)]).toBeDefined();
@@ -166,14 +171,22 @@ describe('plugin surface and static tables', () => {
   });
 
   it('every rule has type/problem, messages and schema', () => {
+    const recommendedNames = new Set(
+      Object.keys(configs.recommended.rules ?? {}).map((ruleId) =>
+        ruleId.slice('@ycforge/ydb-orm/'.length),
+      ),
+    );
     for (const [name, rule] of Object.entries(rules)) {
       expect(rule.meta?.type).toBe('problem');
-      expect(rule.meta?.docs?.recommended).toBe(true);
+      expect(rule.meta?.docs?.recommended).toBe(recommendedNames.has(name));
       expect(
         rule.meta?.messages && Object.keys(rule.meta.messages).length > 0,
       ).toBe(true);
       expect(Array.isArray(rule.meta?.schema)).toBe(true);
       expect(name).not.toBe('');
     }
+    expect(rules['no-raw-sql-outside-repository'].meta?.docs?.recommended).toBe(
+      false,
+    );
   });
 });

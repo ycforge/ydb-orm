@@ -1,3 +1,4 @@
+import 'reflect-metadata';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,11 +10,96 @@ import {
   it,
   jest,
 } from '@jest/globals';
-import { loadCliConfig } from './config.js';
+import { loadCliConfig, type YdbCliConfig } from './config.js';
 import { runMigrationVerification } from './migration-verify.js';
-import { INVALID_TABLE_PREFIX } from '../core/table-names.js';
+import {
+  schemaTableOptions,
+  validatePrefixedConfigTables,
+} from './schema-preflight.js';
+import {
+  INVALID_TABLE_PREFIX,
+  PREFIX_UNSUPPORTED,
+} from '../core/table-names.js';
+import {
+  JoinTable,
+  ManyToMany,
+  YdbBaseEntity,
+  YdbColumn,
+  YdbEncrypted,
+  YdbEncryption,
+  YdbEntity,
+  YdbPrimaryColumn,
+  YdbTenantEntity,
+  YdbTenantKey,
+} from '../index.js';
 import type { Driver } from '@ydbjs/core';
 import type { YdbExecutor } from '../core/interfaces.js';
+
+const LONG_TABLE = `l_${'x'.repeat(250)}`;
+
+@YdbEntity(LONG_TABLE)
+class CliLongEntity extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  uuid!: string;
+}
+
+@YdbEntity('cli_ok_entities')
+class CliOkEntity extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  uuid!: string;
+}
+
+@YdbEncryption({ mode: 'per-entity' })
+@YdbEntity('cli_envelope_entities')
+class CliEnvelopeEntity extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  uuid!: string;
+  @YdbEncrypted({ blindIndex: false })
+  secret!: string;
+}
+
+@YdbTenantEntity({ name: 'cli-tenant' })
+@YdbEntity('cli_tenant_entities')
+class CliTenantEntity extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  uuid!: string;
+}
+
+@YdbEntity('cli_bound_entities')
+class CliBoundEntity extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  uuid!: string;
+  @YdbColumn('Uuid')
+  @YdbTenantKey(() => CliTenantEntity, (tenant) => tenant.uuid)
+  tenant_id!: string;
+}
+
+@YdbEntity('cli_m2m_parents')
+class CliM2MParent extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  uuid!: string;
+  @ManyToMany(() => CliM2MChild, (child) => child.parents)
+  @JoinTable('cli_m2m_join')
+  children?: any[];
+}
+
+@YdbEntity('cli_m2m_children')
+class CliM2MChild extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  uuid!: string;
+  @ManyToMany(() => CliM2MParent, (parent) => parent.children)
+  parents?: any[];
+}
+
+function expectCode(fn: () => unknown, code: string): void {
+  try {
+    fn();
+  } catch (error) {
+    expect((error as { code?: string }).code).toBe(code);
+    return;
+  }
+  throw new Error(`expected error code ${code}`);
+}
 
 let dir: string;
 
@@ -98,6 +184,87 @@ describe('CLI config prefix validation (#315)', () => {
     });
     // No entities → schema verification is not invoked.
     expect(verifySchema).not.toHaveBeenCalled();
+  });
+
+  it('resolves the --prefix preflight override without touching the configured prefix', () => {
+    const overlongConfig = {
+      endpoint: 'grpc://cfg:2136/local',
+      prefix: 'billing_',
+      entities: [CliLongEntity],
+    };
+    expectCode(
+      () => validatePrefixedConfigTables(overlongConfig),
+      INVALID_TABLE_PREFIX,
+    );
+    expect(() =>
+      validatePrefixedConfigTables(overlongConfig, 's_'),
+    ).not.toThrow();
+    expect(schemaTableOptions(overlongConfig, 's_')).toEqual({
+      prefix: 'billing_',
+      ownTablePrefixOverride: 's_',
+    });
+
+    const plainConfig = {
+      endpoint: 'grpc://cfg:2136/local',
+      entities: [CliOkEntity],
+    };
+    expect(() =>
+      validatePrefixedConfigTables(plainConfig, 'svc_'),
+    ).not.toThrow();
+    expect(schemaTableOptions(plainConfig, 'svc_')).toEqual({
+      ownTablePrefixOverride: 'svc_',
+    });
+    expectCode(
+      () => validatePrefixedConfigTables(plainConfig, 'bad prefix'),
+      INVALID_TABLE_PREFIX,
+    );
+    expectCode(
+      () => validatePrefixedConfigTables(plainConfig, ''),
+      INVALID_TABLE_PREFIX,
+    );
+  });
+
+  it('does not let a valid --prefix hide a configured internal-name error', () => {
+    const config = {
+      endpoint: 'grpc://cfg:2136/local',
+      prefix: 'billing_',
+      entities: [CliOkEntity],
+      encryption: {
+        mode: 'legacy',
+        jobs: { tableName: 'ydb_migrations' },
+      },
+    };
+    expect(() =>
+      validatePrefixedConfigTables(config as unknown as YdbCliConfig, 'short_'),
+    ).toThrow(/reserved migration table|Duplicate table name/);
+  });
+
+  it('rejects mixed eligible/ineligible lists for each restriction in CLI preflight', () => {
+    const override = 'svc_';
+    for (const entity of [
+      CliEnvelopeEntity,
+      CliTenantEntity,
+      CliBoundEntity,
+      CliM2MParent,
+      CliM2MChild,
+    ]) {
+      const config = {
+        endpoint: 'grpc://cfg:2136/local',
+        entities: [CliOkEntity, entity],
+      };
+      expectCode(
+        () => validatePrefixedConfigTables(config, override),
+        PREFIX_UNSUPPORTED,
+      );
+    }
+    // Without the override flag the configured prefix keeps supporting them.
+    expect(() =>
+      validatePrefixedConfigTables({
+        endpoint: 'grpc://cfg:2136/local',
+        prefix: 'billing_',
+        entities: [CliEnvelopeEntity],
+      }),
+    ).not.toThrow();
   });
 
   it('renders the prefixed bookkeeping table name when it is missing', async () => {

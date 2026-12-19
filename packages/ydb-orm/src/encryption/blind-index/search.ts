@@ -12,6 +12,7 @@ import {
   encodeEntityDomainPreimage,
   encodeTenantDomainPreimage,
 } from './domain.js';
+import { isPresenceOnlyValue } from '../../persistence/where-presence.js';
 
 /**
  * Blind-index search resolution (spec §13.2/§13.3, contract H.3/H.4).
@@ -198,7 +199,7 @@ function collectLeaves(
 
   for (const [key, value] of Object.entries(node)) {
     if (value === undefined) continue;
-    if (blindIndexFields.has(key)) {
+    if (blindIndexFields.has(key) && !isPresenceOnlyValue(value)) {
       leaves.push({ field: key, constraints: new Map(constraints) });
     }
   }

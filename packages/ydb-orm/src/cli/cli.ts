@@ -8,9 +8,6 @@ import {
   buildExpectedSchemas,
   diffSchemas,
 } from '../schema/schema-sync.js';
-import { getReferencedTenantDescriptors } from '../encryption/metadata/tenant-metadata.js';
-import type { YdbEncryptionSchemaOptions } from '../encryption/schema/encryption-schema.js';
-import type { YdbCliConfig } from './config.js';
 import { migrationStateExitCode } from '../migrations/migration-check.js';
 import {
   runMigrationVerification,
@@ -42,49 +39,12 @@ import {
 import { getEncryptionManager } from '../encryption/runtime/ydb-encryption-manager.js';
 import { getAttachedEncryptionRuntime } from '../encryption/runtime/encryption-runtime.js';
 import { resolveEncryptionTableNames } from '../encryption/resolved-table-names.js';
-import { validateEncryptionNamespaces } from '../encryption/config/bootstrap.js';
-
-/** Encryption schema options from a CLI config, when `encryption` is present. */
-function encryptionSchemaOptions(
-  config: YdbCliConfig,
-): YdbEncryptionSchemaOptions | undefined {
-  if (!config.encryption || !config.entities?.length) return undefined;
-  return {
-    mode: config.encryption.mode,
-    tenantDescriptors: getReferencedTenantDescriptors(config.entities),
-    ...(config.encryption.jobs?.tableName !== undefined
-      ? { jobTableName: config.encryption.jobs.tableName }
-      : {}),
-    ...(config.encryption.audit?.tableName !== undefined
-      ? { auditTableName: config.encryption.audit.tableName }
-      : {}),
-  };
-}
-
-function tableOptions(config: YdbCliConfig): { prefix?: string } | undefined {
-  return config.prefix !== undefined ? { prefix: config.prefix } : undefined;
-}
-
-/**
- * Validates the prefixed table namespace of configured entities before any
- * connection is opened (#315).
- */
-function validatePrefixedConfigTables(config: YdbCliConfig): void {
-  if (config.prefix === undefined || !config.entities?.length) return;
-  for (const entity of config.entities) {
-    requireEntityMeta(entity);
-  }
-  validateEncryptionNamespaces(
-    config.entities as unknown as (typeof YdbBaseEntity)[],
-    config.encryption,
-    config.prefix,
-  );
-  const encryption = encryptionSchemaOptions(config);
-  buildExpectedSchemas(config.entities, {
-    ...(encryption ? { encryption } : {}),
-    prefix: config.prefix,
-  });
-}
+import {
+  encryptionSchemaOptions,
+  schemaTableOptions,
+  tableOptions,
+  validatePrefixedConfigTables,
+} from './schema-preflight.js';
 
 const HELP = `ydb-orm — CLI для миграций и генерации кода
 
@@ -117,6 +77,10 @@ const HELP = `ydb-orm — CLI для миграций и генерации ко
                     или сущностей для entity:create (по умолчанию ./src)
   --output <file>   Файл вывода для entity:diagram (существующий файл —
                     ошибка, перезапись запрещена); без флага — stdout
+  --prefix <p>      Префикс собственной таблицы сущностей для schema:verify
+                    и migration:generate (#324): заменяет настроенный prefix
+                    и игнорирует ignoreGlobalPrefix; внутренние таблицы и
+                    связующие таблицы сохраняют настроенный prefix
   --json            JSON-вывод (для migration:show/status/check) — весь отчёт в stdout
   --verbose         Полный стек ошибки и цепочка cause при сбое
   -h, --help        Эта справка
@@ -219,7 +183,11 @@ async function runCommand(args: CliArgs): Promise<void> {
   }
 
   const config = await loadCliConfig(args.config);
-  validatePrefixedConfigTables(config);
+  const schemaPrefixOverride =
+    command === 'schema:verify' || command === 'migration:generate'
+      ? args.prefix
+      : undefined;
+  validatePrefixedConfigTables(config, schemaPrefixOverride);
   const migrationsDir = args.dir ?? config.migrationsDir ?? './migrations';
 
   if (command === 'migration:generate') {
@@ -235,7 +203,7 @@ async function runCommand(args: CliArgs): Promise<void> {
       for (const entity of config.entities) {
         requireEntityMeta(entity);
       }
-      const prefixOptions = tableOptions(config);
+      const prefixOptions = schemaTableOptions(config, args.prefix);
       const syncer = new YdbSchemaSyncer(driver, executor, prefixOptions);
       const encryption = encryptionSchemaOptions(config);
       const expected = buildExpectedSchemas(config.entities, {
@@ -288,7 +256,7 @@ async function runCommand(args: CliArgs): Promise<void> {
       const syncer = new YdbSchemaSyncer(
         driver,
         executor,
-        tableOptions(config),
+        schemaTableOptions(config, args.prefix),
       );
       const encryption = encryptionSchemaOptions(config);
       const issues = await syncer.verify(

@@ -46,6 +46,7 @@ const TS = Date.now().toString(36);
 const PREFIX_A = `p315a_${TS}_`;
 const PREFIX_B = `p315b_${TS}_`;
 const PREFIX_C = `p315c_${TS}_`;
+const PREFIX_OWN = `p324own_${TS}_`;
 
 const U1 = '11111111-1111-4111-8111-111111111111';
 const T1 = '33333333-3333-4333-8333-333333333333';
@@ -137,6 +138,14 @@ class PfxSecretB extends YdbBaseEntity {
   declare uuid: Uuid;
   @YdbEncrypted({ blindIndex: false })
   declare secret: string;
+}
+
+@YdbEntity('e2e_pfx_own_plain')
+class PfxOwnPlain extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  declare uuid: Uuid;
+  @YdbColumn('Utf8')
+  declare name: string;
 }
 
 const ENTITIES_B = [PfxUserB, PfxTagB];
@@ -562,6 +571,43 @@ export default {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   }, 240000);
+
+  it('isolates own-table withPrefix repositories from the configured table (#324)', async () => {
+    if (!ctx) return;
+    const baseTable = `${PREFIX_A}e2e_pfx_own_plain`;
+    const overrideTable = `${PREFIX_OWN}e2e_pfx_own_plain`;
+    for (const tableName of [baseTable, overrideTable]) {
+      const sql = `CREATE TABLE \`${tableName}\` (\`uuid\` Uuid, \`name\` Utf8, PRIMARY KEY (\`uuid\`))`;
+      await ctx.executor([sql] as unknown as TemplateStringsArray);
+    }
+    cleanupTables.push(baseTable, overrideTable);
+
+    const scope = createOrmScope('e2e-own-prefix', { prefix: PREFIX_A });
+    scopes.push(scope);
+    configureEntities([PfxOwnPlain], {
+      executor: ctx.executor,
+      scope,
+    });
+
+    const ROW_A = '77777777-7777-4777-8777-777777777777';
+    const ROW_B = '88888888-8888-4888-8888-888888888888';
+    await PfxOwnPlain.insertMany([
+      Object.assign(new PfxOwnPlain(), { uuid: ROW_A, name: 'base' }),
+    ]);
+    const override = PfxOwnPlain.withPrefix(PREFIX_OWN);
+    await override.insertMany([
+      Object.assign(new PfxOwnPlain(), { uuid: ROW_B, name: 'override' }),
+    ]);
+
+    expect((await PfxOwnPlain.find({ uuid: ROW_A }))?.name).toBe('base');
+    expect(await PfxOwnPlain.find({ uuid: ROW_B })).toBeNull();
+    expect((await override.find({ uuid: ROW_B }))?.name).toBe('override');
+    expect(await override.find({ uuid: ROW_A })).toBeNull();
+
+    await override.updateBy({ uuid: ROW_B }, { name: 'updated' });
+    expect((await override.find({ uuid: ROW_B }))?.name).toBe('updated');
+    expect((await PfxOwnPlain.find({ uuid: ROW_A }))?.name).toBe('base');
+  }, 60000);
 
   it('creates envelope keys/jobs/audit per prefix and encrypts/reads rows in its own configuration', async () => {
     if (!ctx) return;

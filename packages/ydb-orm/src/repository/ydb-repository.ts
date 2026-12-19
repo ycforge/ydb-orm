@@ -1,4 +1,4 @@
-import type { QueryOptions } from '../core/query-options.js';
+import type { FindOptions, QueryOptions } from '../core/query-options.js';
 import type { YdbBaseEntity } from '../entity/base-entity.js';
 import type { YdbQueryBuilder } from '../query/query-builder.js';
 import type {
@@ -6,6 +6,13 @@ import type {
   YdbEntityConstructor,
 } from '../persistence/entity-persistence.js';
 import type { YdbEntityRelations } from '../relations/entity-relations.js';
+import type { YdbWriteInput } from '../persistence/write-expressions.js';
+import type { YdbUpdateBuilder } from '../persistence/update-where.js';
+import type { KeysetOptions, KeysetPage } from '../query/keyset.js';
+import type {
+  InsertManyConflictOptions,
+  InsertManyConflictResult,
+} from '../persistence/insert-conflict.js';
 
 export type { YdbEntityConstructor };
 
@@ -38,6 +45,19 @@ export class YdbRepository<T extends YdbBaseEntity> {
     public readonly relations: YdbEntityRelations<T>,
   ) {}
 
+  /**
+   * Returns a fresh repository targeting this entity's own table with the
+   * given prefix override (#324), without mutating metadata or the shared
+   * runtime repository.
+   */
+  withPrefix(prefix: string): YdbRepository<T> {
+    return new YdbRepository(
+      this.entityClass,
+      this.persistence.withOwnTablePrefix(prefix),
+      this.relations,
+    );
+  }
+
   find(where: Record<string, any>, options?: QueryOptions): Promise<T | null> {
     return this.persistence.find(where, options);
   }
@@ -59,11 +79,11 @@ export class YdbRepository<T extends YdbBaseEntity> {
     return this.persistence.findAllPaged(where ?? {}, options);
   }
 
-  findAll(where?: Record<string, any>, options?: QueryOptions): Promise<T[]> {
+  findAll(where?: Record<string, any>, options?: FindOptions): Promise<T[]> {
     return this.persistence.findAll(where ?? {}, options);
   }
 
-  findBy(where: Record<string, any>, options?: QueryOptions): Promise<T[]> {
+  findBy(where: Record<string, any>, options?: FindOptions): Promise<T[]> {
     return this.persistence.findBy(where, options);
   }
 
@@ -75,11 +95,40 @@ export class YdbRepository<T extends YdbBaseEntity> {
     return this.persistence.query();
   }
 
-  insertMany(entities: T[], options?: QueryOptions): Promise<T[]> {
+  keyset(options: KeysetOptions): Promise<KeysetPage<T>> {
+    return this.persistence.keyset(options);
+  }
+
+  insertMany(entities: T[], options?: QueryOptions): Promise<T[]>;
+  insertMany(
+    entities: YdbWriteInput<T>[],
+    options?: QueryOptions,
+  ): Promise<T[]>;
+  insertMany(
+    entities: T[] | YdbWriteInput<T>[],
+    options?: QueryOptions,
+  ): Promise<T[]> {
     return this.persistence.insertMany(entities, options);
   }
 
-  save(entity: T, options?: QueryOptions): Promise<T> {
+  insertManyWithConflict(
+    entities: T[],
+    options: InsertManyConflictOptions,
+  ): Promise<InsertManyConflictResult>;
+  insertManyWithConflict(
+    entities: YdbWriteInput<T>[],
+    options: InsertManyConflictOptions,
+  ): Promise<InsertManyConflictResult>;
+  insertManyWithConflict(
+    entities: T[] | YdbWriteInput<T>[],
+    options: InsertManyConflictOptions,
+  ): Promise<InsertManyConflictResult> {
+    return this.persistence.insertManyWithConflict(entities, options);
+  }
+
+  save(entity: T, options?: QueryOptions): Promise<T>;
+  save(entity: YdbWriteInput<T>, options?: QueryOptions): Promise<T>;
+  save(entity: T | YdbWriteInput<T>, options?: QueryOptions): Promise<T> {
     return this.persistence.save(entity, options);
   }
 
@@ -103,6 +152,10 @@ export class YdbRepository<T extends YdbBaseEntity> {
     options?: QueryOptions,
   ): Promise<number> {
     return this.persistence.updateBy(where, patch, options);
+  }
+
+  updateWhere(where: Record<string, any>): YdbUpdateBuilder<T> {
+    return this.persistence.updateWhere(where);
   }
 
   loadRelations(
