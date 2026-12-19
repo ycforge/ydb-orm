@@ -8120,7 +8120,6 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         }));
       }
 
-      const rawResults = new Map<number, Record<string, any> | null>();
       const buildStatements = (
         db: YdbExecutor,
       ): Array<{
@@ -8205,10 +8204,13 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         inTransaction: boolean,
       ): Promise<void> => {
         for (const statement of statements) {
-          const needsReturning =
-            statement.rowIndex !== undefined &&
-            (statement.expressionKeys?.size ?? 0) > 0;
-          if (needsReturning) {
+          const rowIndex = statement.rowIndex;
+          const expressionKeys = statement.expressionKeys;
+          if (
+            rowIndex !== undefined &&
+            expressionKeys !== undefined &&
+            expressionKeys.size > 0
+          ) {
             const result = await this.executeQuery<Record<string, any>[][]>(
               statement.query,
               options,
@@ -8220,9 +8222,13 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
                 'INSERT_MANY_CACHE_COMMIT_UNSUPPORTED',
               );
             }
-            rawResults.set(
-              statement.rowIndex as number,
+            // Apply each returned row immediately, before a later statement in
+            // the chunk can fail: autocommit rows and caller-owned partial
+            // commits remain persisted even when a subsequent row throws.
+            this.applyServerExpressionValues(
+              batchEntities[rowIndex] as Record<string, any>,
               result?.[0]?.[0] ?? null,
+              expressionKeys,
             );
           } else {
             await this.executeQuery(statement.query, options);
@@ -8315,17 +8321,6 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         throw error;
       }
 
-      if (expressionMode) {
-        for (const row of rows) {
-          if (row.expressionKeys.size === 0) continue;
-          if (!rawResults.has(row.index)) continue;
-          this.applyServerExpressionValues(
-            batchEntities[row.index] as Record<string, any>,
-            rawResults.get(row.index) ?? null,
-            row.expressionKeys,
-          );
-        }
-      }
       plans.forEach((plan, index) => {
         writer.afterWrite(batchEntities[index], plan);
         writer.release(plan);

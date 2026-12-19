@@ -45,7 +45,10 @@ interface ClassValidatorMetadataStorageLike {
     groups?: string[],
   ) => ClassValidatorMetadataLike[];
   addValidationMetadata: (metadata: ClassValidatorMetadataLike) => void;
-  validationMetadatas?: Map<unknown, unknown>;
+  /**
+   * class-validator 0.14 stores a Map; 0.13.x stores a flat metadata array.
+   */
+  validationMetadatas?: Map<unknown, unknown> | unknown[];
 }
 
 interface ClassValidatorModuleLike {
@@ -236,6 +239,19 @@ function removeSelectiveMetadata(
   const metadatas = registration.storage.validationMetadatas;
   if (metadatas instanceof Map) {
     metadatas.delete(registration.target);
+    return;
+  }
+  if (Array.isArray(metadatas)) {
+    for (let index = metadatas.length - 1; index >= 0; index -= 1) {
+      const entry = metadatas[index] as { target?: unknown } | null;
+      if (
+        entry !== null &&
+        typeof entry === 'object' &&
+        entry.target === registration.target
+      ) {
+        metadatas.splice(index, 1);
+      }
+    }
   }
 }
 

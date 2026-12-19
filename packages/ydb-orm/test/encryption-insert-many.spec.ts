@@ -595,6 +595,54 @@ describe('WS3b1 insertMany envelope write expressions (#320)', () => {
     ]);
   });
 
+  it('applies server readback for an autocommit expression row before a later row fails', async () => {
+    const db = createScriptedExecutor();
+    configure(db, 'full', [ImExprOrder]);
+    db.expect(STATE_SELECT).returnsRows();
+    db.expect(/INSERT INTO `im_org_tenant_keys`/)
+      .inTransaction()
+      .returnsRows();
+    db.expect(/INSERT INTO `im_expr_orders`/)
+      .inTransaction()
+      .returnsRows();
+    const seed = new ImExprOrder();
+    seed.organization = { id: ORG_A } as ImOrg;
+    seed.secret = 'seed-secret';
+    seed.attempts = 0;
+    (seed as any).next_attempt_at = null;
+    await ImExprOrder.save(seed);
+    db.assertComplete();
+    const keyInsert = db.calls.find((call) =>
+      call.sql.includes('INSERT INTO `im_org_tenant_keys`'),
+    )!;
+
+    db.expect(STATE_SELECT)
+      .outsideTransaction()
+      .returnsRows(stateRowFromKeyInsert(keyInsert));
+    db.expect(VERSION_SELECT)
+      .outsideTransaction()
+      .returnsRows(versionRowFromKeyInsert(keyInsert));
+    const serverDate = new Date('2026-02-02T00:00:00.000Z');
+    db.expect(/UPSERT INTO `im_expr_orders`/)
+      .outsideTransaction()
+      .returnsRows({
+        uuid: EXPR_UUID_A,
+        attempts: 1n,
+        next_attempt_at: serverDate,
+      });
+    db.expect(/UPSERT INTO `im_expr_orders`/)
+      .outsideTransaction()
+      .throws(new Error('second row failed'));
+
+    const first = makeExprRow(EXPR_UUID_A, now());
+    const second = makeExprRow(EXPR_UUID_B, now());
+    await expect(
+      ImExprOrder.insertMany([first as any, second as any] as any),
+    ).rejects.toThrow('second row failed');
+    db.assertComplete();
+    expect(first.next_attempt_at).toBe(serverDate);
+  });
+
   it('rolls back the ORM-owned batch transaction when a row fails mid-batch', async () => {
     const db = createScriptedExecutor();
     configure(db, 'full', [ImExprOrder]);

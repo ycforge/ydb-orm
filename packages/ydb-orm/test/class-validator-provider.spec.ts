@@ -368,6 +368,60 @@ describe('ClassValidatorProvider (#95)', () => {
     expect(validateCalls).toHaveLength(0);
   });
 
+  it('очищает временные метаданные в array-backed хранилище (class-validator 0.13)', async () => {
+    class ArrayEntity {
+      name = 'ok';
+      email = 'ok@example.com';
+      updated_at: unknown = { expression: true };
+    }
+    const originals: FakeMetadata[] = [
+      { target: ArrayEntity, propertyName: 'name', type: 'isNotEmpty' },
+      { target: ArrayEntity, propertyName: 'email', type: 'isEmail' },
+      {
+        target: ArrayEntity,
+        propertyName: 'updated_at',
+        type: 'customExpression',
+      },
+    ];
+    const validationMetadatas: FakeMetadata[] = [...originals];
+    const storage = {
+      validationMetadatas,
+      addValidationMetadata(metadata: FakeMetadata) {
+        validationMetadatas.push(metadata);
+      },
+      getTargetValidationMetadatas(targetCtor: Constructor) {
+        return validationMetadatas.filter(
+          (metadata) => metadata.target === targetCtor,
+        );
+      },
+    };
+    let seenDuringValidate = -1;
+    peerModule = {
+      validate: (object: object, options?: Record<string, unknown>) => {
+        validateCalls.push({ object, options });
+        seenDuringValidate = validationMetadatas.length;
+        return Promise.resolve([]);
+      },
+      getMetadataStorage: () => storage,
+    };
+    const provider = new ClassValidatorProvider();
+
+    await expect(
+      provider.validate(new ArrayEntity(), {
+        excludeProperties: ['updated_at'],
+      }),
+    ).resolves.toEqual([]);
+
+    // Two cloned metadata entries (name/email) were added for validation.
+    expect(seenDuringValidate).toBe(originals.length + 2);
+    // Cleanup removed every clone, leaving only the original array entries.
+    expect(validationMetadatas).toEqual(originals);
+    expect(validationMetadatas).toHaveLength(originals.length);
+    expect(validationMetadatas[0]).toBe(originals[0]);
+    expect(validationMetadatas[1]).toBe(originals[1]);
+    expect(validationMetadatas[2]).toBe(originals[2]);
+  });
+
   it('падает с EXPRESSION_VALIDATION_UNSUPPORTED без getMetadataStorage', async () => {
     peerModule = { validate: fakeValidate };
     const provider = new ClassValidatorProvider();
