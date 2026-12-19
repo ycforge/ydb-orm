@@ -16,6 +16,10 @@ import type { YdbWriteInput } from '../persistence/write-expressions.js';
 import type { YdbUpdateBuilder } from '../persistence/update-where.js';
 import type { KeysetOptions, KeysetPage } from '../query/keyset.js';
 import type { YdbRepository } from '../repository/ydb-repository.js';
+import type {
+  InsertManyConflictOptions,
+  InsertManyConflictResult,
+} from '../persistence/insert-conflict.js';
 import {
   getEntityDbSchema,
   hasLazyPendingCiphertext,
@@ -278,6 +282,30 @@ export class YdbBaseEntity {
     options?: QueryOptions,
   ): Promise<T[]> {
     return getOrCreateRepository<T>(this).insertMany(
+      entities as YdbWriteInput<T>[],
+      options,
+    );
+  }
+
+  /**
+   * Inserts multiple entities with an explicit conflict mode (#323).
+   */
+  static async insertManyWithConflict<T extends YdbBaseEntity>(
+    this: { new (): T } & typeof YdbBaseEntity,
+    entities: NoInfer<YdbWriteInput<T>[]>,
+    options: InsertManyConflictOptions,
+  ): Promise<InsertManyConflictResult>;
+  static async insertManyWithConflict<T extends YdbBaseEntity>(
+    this: { new (): T } & typeof YdbBaseEntity,
+    entities: T[],
+    options: InsertManyConflictOptions,
+  ): Promise<InsertManyConflictResult>;
+  static async insertManyWithConflict<T extends YdbBaseEntity>(
+    this: { new (): T } & typeof YdbBaseEntity,
+    entities: T[] | YdbWriteInput<T>[],
+    options: InsertManyConflictOptions,
+  ): Promise<InsertManyConflictResult> {
+    return getOrCreateRepository<T>(this).insertManyWithConflict(
       entities as YdbWriteInput<T>[],
       options,
     );

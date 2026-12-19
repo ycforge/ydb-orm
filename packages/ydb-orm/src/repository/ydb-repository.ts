@@ -9,6 +9,10 @@ import type { YdbEntityRelations } from '../relations/entity-relations.js';
 import type { YdbWriteInput } from '../persistence/write-expressions.js';
 import type { YdbUpdateBuilder } from '../persistence/update-where.js';
 import type { KeysetOptions, KeysetPage } from '../query/keyset.js';
+import type {
+  InsertManyConflictOptions,
+  InsertManyConflictResult,
+} from '../persistence/insert-conflict.js';
 
 export type { YdbEntityConstructor };
 
@@ -105,6 +109,21 @@ export class YdbRepository<T extends YdbBaseEntity> {
     options?: QueryOptions,
   ): Promise<T[]> {
     return this.persistence.insertMany(entities, options);
+  }
+
+  insertManyWithConflict(
+    entities: T[],
+    options: InsertManyConflictOptions,
+  ): Promise<InsertManyConflictResult>;
+  insertManyWithConflict(
+    entities: YdbWriteInput<T>[],
+    options: InsertManyConflictOptions,
+  ): Promise<InsertManyConflictResult>;
+  insertManyWithConflict(
+    entities: T[] | YdbWriteInput<T>[],
+    options: InsertManyConflictOptions,
+  ): Promise<InsertManyConflictResult> {
+    return this.persistence.insertManyWithConflict(entities, options);
   }
 
   save(entity: T, options?: QueryOptions): Promise<T>;

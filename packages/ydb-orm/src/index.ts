@@ -191,6 +191,13 @@ export type { KeysetPage, KeysetOptions } from './query/keyset.js';
 export { YdbUpdateBuilder } from './persistence/update-where.js';
 export type { UpdateWhereResult } from './persistence/update-where.js';
 
+// Batch conflicts (#323)
+export type {
+  PkTuple,
+  InsertManyConflictOptions,
+  InsertManyConflictResult,
+} from './persistence/insert-conflict.js';
+
 // Active Record
 export { YdbBaseEntity } from './entity/base-entity.js';
 export { YdbQueryBuilder } from './query/query-builder.js';

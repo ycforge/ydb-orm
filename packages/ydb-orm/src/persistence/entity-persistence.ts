@@ -76,12 +76,23 @@ import {
   UNBOUNDED_RETRIEVE_LIMIT,
 } from '../core/query-limits.js';
 import { executeYdbQuery } from '../core/execute-query.js';
+import {
+  conflictInsertKeyword,
+  validateInsertManyConflictOptions,
+  type InsertManyConflictOptions,
+  type InsertManyConflictResult,
+  type PkTuple,
+} from './insert-conflict.js';
 import { toSafeCount } from '../core/safe-count.js';
 import {
   registerQueryParamFields,
   resolveExecutorLogger,
 } from '../core/query-logger.js';
 import type { YdbPrimitive } from '../core/types.js';
+import {
+  getYdbIndexesMetadata,
+  resolveIndexName,
+} from '../decorators/index.decorator.js';
 import {
   getYdbEnumMetadata,
   type YdbEnumMeta,
@@ -7009,6 +7020,829 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     }
 
     return inputs as T[];
+  }
+
+  /**
+   * Inserts multiple entities with an explicit conflict mode (#323):
+   * fail (INSERT), ignore (INSERT OR IGNORE) or replace (UPSERT).
+   */
+  async insertManyWithConflict(
+    entities: T[] | YdbWriteInput<T>[],
+    options: InsertManyConflictOptions,
+  ): Promise<InsertManyConflictResult> {
+    const mode = validateInsertManyConflictOptions(options);
+    const meta = this.getMeta();
+    if (this.isEnvelopeEntity()) {
+      throw new YdbQueryError(
+        'UNSUPPORTED_ON_ENVELOPE',
+        `insertManyWithConflict() is not supported for envelope-enrolled entity ${this.entityClass.name}`,
+      );
+    }
+    if (!entities.length) {
+      return { created: 0, updated: 0, skipped: 0, keys: [] };
+    }
+    const inputs = entities as Array<T | YdbWriteInput<T>>;
+    const exec = this.getExecutor(options?.trx);
+    const { tableName } = meta;
+    const dbSchema = getEntityDbSchema(meta);
+    const enums = getYdbEnumMetadata(this.entityClass);
+    const keyword = conflictInsertKeyword(mode);
+    const cacheCode = 'INSERT_MANY_CACHE_COMMIT_UNSUPPORTED' as const;
+
+    if (meta.schema['uuid']) {
+      for (const e of inputs) {
+        if (!(e as any).uuid) (e as any).uuid = this.generateUuid();
+      }
+    }
+    const createDateCol = this.getCreateDateColumn();
+    const updateDateCol = this.getUpdateDateColumn();
+    if (createDateCol || updateDateCol) {
+      for (const e of inputs) {
+        if (createDateCol && (e as any)[createDateCol] === undefined) {
+          (e as any)[createDateCol] = new Date();
+        }
+        if (updateDateCol && (e as any)[updateDateCol] === undefined) {
+          (e as any)[updateDateCol] = new Date();
+        }
+      }
+    }
+    for (const e of inputs) {
+      await this.callHooks('beforeInsert', e);
+    }
+    const validationExpressionFields = inputs.map((e) =>
+      collectWriteExpressionFields(e as Record<string, any>),
+    );
+    for (let index = 0; index < inputs.length; index += 1) {
+      await this.runValidation(
+        inputs[index] as Record<string, any>,
+        validationExpressionFields[index],
+      );
+    }
+    for (const e of inputs) {
+      this.assertWriteExpressionsAllowed(
+        e as Record<string, any>,
+        meta,
+        'insertManyWithConflict',
+      );
+    }
+
+    const prepared = inputs.map((entity) => {
+      const plans = buildRelationWritePlan(
+        this.entityClass,
+        entity as Record<string, any>,
+        'insert',
+      );
+      const relationValues = this.collectPlanValues(plans);
+      const entityValues = this.preparedEntity(
+        entity as Record<string, any>,
+        relationValues,
+      );
+      const pkFilter = this.applyPlanPrimaryKey(
+        this.requirePkValues(meta, entity as Record<string, any>, 'insert'),
+        plans,
+      );
+      const aadValues = this.preparedAadValues(
+        entity as Record<string, any>,
+        entityValues,
+        pkFilter,
+      );
+      return {
+        plans,
+        relationValues,
+        entityValues,
+        aadValues,
+        pkFilter,
+        lazyFields: this.lazyPendingFields(entity),
+        preparedRefs: this.capturePreparedPhysicalKeyRefs(
+          entity as Record<string, any>,
+        ),
+      };
+    });
+    const planValues = prepared.map((row) => row.relationValues);
+    const pkFilters = prepared.map((row) => row.pkFilter);
+    const physicalPk = this.getPkFields(meta);
+    const effectiveValue = (
+      row: (typeof prepared)[number],
+      column: string,
+    ): unknown =>
+      row.relationValues.has(column)
+        ? row.relationValues.get(column)
+        : row.entityValues[column];
+
+    const uniqueIndexes = getYdbIndexesMetadata(this.entityClass)
+      .filter((index) => index.unique === true)
+      .map((index) => ({
+        name: index.name ?? resolveIndexName(tableName, index.columns),
+        columns: [...index.columns],
+      }));
+
+    // Reject expressions in effective physical PK or unique-index key
+    // components before any query, transaction or encryption.
+    for (const row of prepared) {
+      for (const field of physicalPk) {
+        if (isYdbExpression(effectiveValue(row, field))) {
+          throw new YdbQueryError(
+            'EXPRESSION_CONTEXT',
+            `Cannot assign an expression to primary key column "${field}" via insertManyWithConflict on ${this.entityClass.name}`,
+          );
+        }
+      }
+      for (const index of uniqueIndexes) {
+        for (const column of index.columns) {
+          if (isYdbExpression(effectiveValue(row, column))) {
+            throw new YdbQueryError(
+              'EXPRESSION_CONTEXT',
+              `Cannot assign an expression to unique-index column "${column}" via insertManyWithConflict on ${this.entityClass.name}`,
+            );
+          }
+        }
+      }
+    }
+
+    const preflightExpressions = prepared.map((row, index) => {
+      const relationValues = planValues[index];
+      const expressionKeys = new Set(
+        Object.keys(row.entityValues).filter(
+          (k) =>
+            Object.hasOwn(dbSchema, k) &&
+            !relationValues.has(k) &&
+            isYdbExpression(row.entityValues[k]),
+        ),
+      );
+      if (expressionKeys.size === 0) {
+        return {
+          expressionKeys,
+          fragments: new Map<string, string>(),
+          sink: undefined as ExpressionParamSink | undefined,
+        };
+      }
+      const sink: ExpressionParamSink = {
+        values: {},
+        keys: [],
+        dbSchema: {},
+        fields: {},
+        nextParam: createParamAllocator('e'),
+      };
+      const usedNames = new Set([
+        ...Object.keys(dbSchema),
+        ...relationValues.keys(),
+      ]);
+      const binder = createExpressionBinder(sink, { usedNames });
+      const columnPolicy = this.expressionColumnPolicy(meta);
+      const fragments = new Map<string, string>();
+      for (const key of expressionKeys) {
+        const rendered = renderWriteAssignment({
+          expression: row.entityValues[key] as YdbExpression,
+          target: 'values',
+          column: key,
+          entityName: this.entityClass.name,
+          schema: dbSchema,
+          encryptedFields: new Set(
+            meta.encryptedFields.map((f) => f.propertyKey),
+          ),
+          checkColumn: columnPolicy,
+          bind: binder,
+          normalizeLiteral: (value, _type, column) =>
+            column ? this.normalizeWhereValue(column, value) : value,
+        });
+        fragments.set(key, rendered.sql);
+      }
+      return { expressionKeys, fragments, sink };
+    });
+
+    const pkFingerprint = (pk: Record<string, any>): string =>
+      JSON.stringify(
+        physicalPk.map((field) => [
+          field,
+          canonicalStoredValue(
+            dbSchema[field],
+            pk[field] === undefined ? null : pk[field],
+          ),
+        ]),
+      );
+    const pkKeys = pkFilters.map((pk) => pkFingerprint(pk));
+    const pkTuples: PkTuple[] = pkFilters.map((pk) =>
+      physicalPk.map((field) =>
+        cloneStoredValue(this.normalizeStoredValue(field, pk[field])),
+      ),
+    );
+
+    const callerOwned = this.executorInCallerTransaction(exec, options);
+    if (this.getCacheProvider() && callerOwned) {
+      this.getExpressionEvictionNative(exec, cacheCode);
+    }
+    const hasTransactionCapability = (executor: YdbExecutor): boolean =>
+      typeof (executor as unknown as { transaction?: unknown }).transaction ===
+      'function';
+
+    const keysForData = (
+      row: (typeof prepared)[number],
+      data: Record<string, any>,
+    ): string[] =>
+      this.orderColumns([
+        ...Object.keys(data).filter(
+          (k) =>
+            data[k] !== undefined &&
+            Object.hasOwn(dbSchema, k) &&
+            !row.relationValues.has(k),
+        ),
+        ...row.relationValues.keys(),
+      ]);
+
+    const expressionKeysFor = (
+      index: number,
+      keys: readonly string[],
+      data: Record<string, any>,
+    ): Set<string> => {
+      const preflight = preflightExpressions[index];
+      return new Set(
+        keys.filter(
+          (k) =>
+            !prepared[index].relationValues.has(k) &&
+            isYdbExpression(data[k]) &&
+            preflight.expressionKeys.has(k),
+        ),
+      );
+    };
+
+    const executePlainRun = async (
+      txExec: YdbExecutor,
+      rows: Array<{ index: number; data: Record<string, any> }>,
+      keys: string[],
+      inTransaction: boolean,
+    ): Promise<void> => {
+      const columns = keys.map(quoteIdentifier).join(', ');
+      const valueRows = rows.map(
+        (_, i) => `(${keys.map((k) => `$${k}_${i}`).join(', ')})`,
+      );
+      const sql = `${keyword} INTO ${quoteIdentifier(tableName)} (${columns}) VALUES ${valueRows.join(', ')}`;
+      const query = txExec([sql] as unknown as TemplateStringsArray);
+      rows.forEach(({ index, data }, i) => {
+        const relationValues = planValues[index];
+        for (const k of keys) {
+          if (relationValues.has(k)) {
+            query.parameter(
+              `${k}_${i}`,
+              mapToYdb(dbSchema[k], relationValues.get(k), k),
+            );
+            continue;
+          }
+          const enumMeta = enums.find((e) => e.propertyKey === k);
+          let value = this.convertEnumOut(data[k], enumMeta);
+          value = this.convertJsonOut(k, value);
+          query.parameter(`${k}_${i}`, mapToYdb(dbSchema[k], value, k));
+        }
+      });
+      await this.executeQuery(query, options);
+      await this.scheduleExpressionTableEviction(
+        txExec,
+        inTransaction,
+        cacheCode,
+      );
+    };
+
+    const executeExpressionRow = async (
+      txExec: YdbExecutor,
+      index: number,
+      data: Record<string, any>,
+      keys: string[],
+      expressionKeys: Set<string>,
+      inTransaction: boolean,
+    ): Promise<void> => {
+      const preflight = preflightExpressions[index];
+      const columns = keys.map(quoteIdentifier).join(', ');
+      const values = keys
+        .map((k) =>
+          expressionKeys.has(k)
+            ? (preflight.fragments.get(k) as string)
+            : `$${k}`,
+        )
+        .join(', ');
+      const sql = `${keyword} INTO ${quoteIdentifier(tableName)} (${columns}) VALUES (${values}) RETURNING *`;
+      const query = txExec([sql] as unknown as TemplateStringsArray);
+      this.bindWriteParams(
+        query,
+        data,
+        keys.filter((k) => !expressionKeys.has(k)),
+        planValues[index],
+        dbSchema,
+      );
+      if (preflight.sink) {
+        this.bindNormalizedParams(
+          query,
+          preflight.sink.values,
+          preflight.sink.keys,
+          preflight.sink.dbSchema,
+          preflight.sink.fields,
+        );
+      }
+      const result = await this.executeQuery<Record<string, any>[][]>(
+        query,
+        options,
+      );
+      await this.scheduleExpressionTableEviction(
+        txExec,
+        inTransaction,
+        cacheCode,
+      );
+      this.applyServerExpressionValues(
+        inputs[index] as Record<string, any>,
+        result?.[0]?.[0] ?? null,
+        expressionKeys,
+      );
+    };
+
+    const finishWritten = async (writtenIndices: readonly number[]) => {
+      for (const index of writtenIndices) {
+        this.applyShadowPlan(inputs[index], planValues[index]);
+        this.applyStoredPlan(
+          inputs[index],
+          prepared[index].plans,
+          pkFilters[index],
+          planValues[index],
+          prepared[index].preparedRefs,
+        );
+      }
+      for (const index of writtenIndices) {
+        await this.callHooks('afterInsert', inputs[index]);
+      }
+    };
+
+    if (mode === 'fail') {
+      const failData = await mapWithConcurrency(
+        inputs,
+        INSERT_MANY_ENCRYPTION_CONCURRENCY,
+        (entity, index) =>
+          this.encryptEntity(
+            prepared[index].entityValues,
+            entity,
+            pkFilters[index],
+            prepared[index].aadValues,
+            prepared[index].lazyFields,
+          ),
+      );
+      const failPlan: Array<{
+        indices: number[];
+        keys: string[];
+        expressionRow: boolean;
+        expressionKeys: Set<string>;
+      }> = [];
+      let runIndices: number[] = [];
+      let runKeys: string[] = [];
+      let runSignature: string | undefined;
+      const flushRun = () => {
+        if (!runIndices.length) return;
+        failPlan.push({
+          indices: runIndices,
+          keys: runKeys,
+          expressionRow: false,
+          expressionKeys: new Set(),
+        });
+        runIndices = [];
+        runKeys = [];
+        runSignature = undefined;
+      };
+      for (let index = 0; index < inputs.length; index += 1) {
+        if (index > 0 && index % 100 === 0) flushRun();
+        const data = failData[index];
+        const keys = keysForData(prepared[index], data);
+        const expressionKeys = expressionKeysFor(index, keys, data);
+        if (expressionKeys.size > 0) {
+          flushRun();
+          failPlan.push({
+            indices: [index],
+            keys,
+            expressionRow: true,
+            expressionKeys,
+          });
+          continue;
+        }
+        const signature = keys.join(' ');
+        if (runIndices.length && signature !== runSignature) flushRun();
+        if (!runIndices.length) {
+          runSignature = signature;
+          runKeys = keys;
+        }
+        runIndices.push(index);
+      }
+      flushRun();
+
+      const runFailPlan = async (
+        txExec: YdbExecutor,
+        inTransaction: boolean,
+      ): Promise<InsertManyConflictResult> => {
+        for (const statement of failPlan) {
+          if (statement.expressionRow) {
+            const index = statement.indices[0];
+            await executeExpressionRow(
+              txExec,
+              index,
+              failData[index],
+              statement.keys,
+              statement.expressionKeys,
+              inTransaction,
+            );
+          } else {
+            await executePlainRun(
+              txExec,
+              statement.indices.map((index) => ({
+                index,
+                data: failData[index],
+              })),
+              statement.keys,
+              inTransaction,
+            );
+          }
+        }
+        await finishWritten(inputs.map((_, index) => index));
+        return {
+          created: inputs.length,
+          updated: 0,
+          skipped: 0,
+          keys: pkTuples.map((tuple) => [...tuple]),
+        };
+      };
+
+      if (callerOwned) {
+        return runFailPlan(exec, true);
+      }
+      if (failPlan.length === 1) {
+        return runFailPlan(exec, false);
+      }
+      if (!hasTransactionCapability(exec)) {
+        throw new YdbQueryError(
+          'INSERT_MANY_TRANSACTION_REQUIRED',
+          `insertManyWithConflict() on ${this.entityClass.name} requires a transaction for ${failPlan.length} statements, but the executor has no transaction() capability`,
+        );
+      }
+      return exec
+        .transaction({ isolation: 'serializableReadWrite' })
+        .execute(async (trx) => {
+          if (this.getCacheProvider()) {
+            this.getExpressionEvictionNative(trx, cacheCode);
+          }
+          return runFailPlan(trx, true);
+        });
+    }
+
+    // ignore / replace: always one caller-owned or ORM-owned transaction.
+    if (!callerOwned && !hasTransactionCapability(exec)) {
+      throw new YdbQueryError(
+        'INSERT_MANY_TRANSACTION_REQUIRED',
+        `insertManyWithConflict() on ${this.entityClass.name} requires a transaction (onConflict="${mode}"), but the executor has no transaction() capability`,
+      );
+    }
+
+    const executeConflictPlan = async (
+      txExec: YdbExecutor,
+    ): Promise<InsertManyConflictResult> => {
+      if (this.getCacheProvider()) {
+        this.getExpressionEvictionNative(txExec, cacheCode);
+      }
+      const uniqueCols = [
+        ...new Set(uniqueIndexes.flatMap((index) => index.columns)),
+      ];
+      const selectCols = this.orderColumns([...physicalPk, ...uniqueCols]);
+      const pkRows = new Map<string, Record<string, any>>();
+      const readPks: Array<{ key: string; pk: Record<string, any> }> = [];
+      const seenPk = new Set<string>();
+      for (let index = 0; index < pkFilters.length; index += 1) {
+        if (seenPk.has(pkKeys[index])) continue;
+        seenPk.add(pkKeys[index]);
+        readPks.push({ key: pkKeys[index], pk: pkFilters[index] });
+      }
+      const chunkSize = 500;
+      for (let start = 0; start < readPks.length; start += chunkSize) {
+        const chunk = readPks.slice(start, start + chunkSize);
+        const params: Array<[string, unknown]> = [];
+        let whereSql: string;
+        if (physicalPk.length === 1) {
+          const field = physicalPk[0];
+          const placeholders = chunk.map((item, idx) => {
+            const name = `pk${idx}`;
+            params.push([
+              name,
+              mapToYdb(dbSchema[field], item.pk[field], field),
+            ]);
+            return `$${name}`;
+          });
+          whereSql = `${quoteIdentifier(field)} IN (${placeholders.join(', ')})`;
+        } else {
+          whereSql = chunk
+            .map((item, idx) => {
+              const terms = physicalPk.map((field, compIdx) => {
+                const name = `pk${idx}_${compIdx}`;
+                params.push([
+                  name,
+                  mapToYdb(dbSchema[field], item.pk[field], field),
+                ]);
+                return `${quoteIdentifier(field)} = $${name}`;
+              });
+              return `(${terms.join(' AND ')})`;
+            })
+            .join(' OR ');
+        }
+        const sql =
+          `SELECT ${selectCols.map(quoteIdentifier).join(', ')} FROM ${quoteIdentifier(tableName)} ` +
+          `WHERE ${whereSql}`;
+        const query = txExec([sql] as unknown as TemplateStringsArray);
+        for (const [name, value] of params) query.parameter(name, value);
+        const result = await this.executeQuery<Record<string, any>[][]>(
+          query,
+          options,
+        );
+        for (const rawRow of result[0] ?? []) {
+          const rowKey = JSON.stringify(
+            physicalPk.map((field) => [
+              field,
+              canonicalStoredValue(
+                dbSchema[field],
+                rawRow[field] === undefined ? null : rawRow[field],
+              ),
+            ]),
+          );
+          pkRows.set(rowKey, rawRow);
+        }
+      }
+
+      const toStoredColumnValue = (col: string, value: unknown): unknown => {
+        if (value === undefined || value === null) return null;
+        const enumMeta = enums.find((e) => e.propertyKey === col);
+        return this.convertJsonOut(col, this.convertEnumOut(value, enumMeta));
+      };
+      const seedRow = (rawRow: Record<string, any>) => {
+        const rowKey = JSON.stringify(
+          physicalPk.map((field) => [
+            field,
+            canonicalStoredValue(
+              dbSchema[field],
+              rawRow[field] === undefined ? null : rawRow[field],
+            ),
+          ]),
+        );
+        pkRows.set(rowKey, rawRow);
+      };
+      const indexCandidates = uniqueIndexes.map(() => {
+        return new Map<string, Array<unknown>>();
+      });
+      uniqueIndexes.forEach((indexDef, pos) => {
+        for (let index = 0; index < prepared.length; index += 1) {
+          const row = prepared[index];
+          const oldRow = pkRows.get(pkKeys[index]);
+          const tuple: unknown[] = indexDef.columns.map((col) => {
+            const supplied = effectiveValue(row, col);
+            if (supplied !== undefined) {
+              return toStoredColumnValue(col, supplied);
+            }
+            if (oldRow && Object.hasOwn(oldRow, col)) {
+              return oldRow[col] === undefined ? null : oldRow[col];
+            }
+            return null;
+          });
+          const tupleKey = JSON.stringify(
+            indexDef.columns.map((col, cidx) => [
+              col,
+              canonicalStoredValue(
+                dbSchema[col],
+                tuple[cidx] === null ? null : tuple[cidx],
+              ),
+            ]),
+          );
+          if (!indexCandidates[pos].has(tupleKey)) {
+            indexCandidates[pos].set(tupleKey, tuple);
+          }
+        }
+      });
+      for (let pos = 0; pos < uniqueIndexes.length; pos += 1) {
+        const indexDef = uniqueIndexes[pos];
+        const candidates = [...indexCandidates[pos].values()];
+        for (let start = 0; start < candidates.length; start += chunkSize) {
+          const chunk = candidates.slice(start, start + chunkSize);
+          const params: Array<[string, unknown]> = [];
+          let whereSql: string;
+          if (indexDef.columns.length === 1) {
+            const col = indexDef.columns[0];
+            const nonNull: unknown[] = [];
+            let hasNull = false;
+            for (const tuple of chunk) {
+              if (tuple[0] === null) hasNull = true;
+              else nonNull.push(tuple[0]);
+            }
+            const terms: string[] = [];
+            if (nonNull.length) {
+              const placeholders = nonNull.map((value, idx) => {
+                const name = `uq${idx}`;
+                params.push([name, mapToYdb(dbSchema[col], value, col)]);
+                return `$${name}`;
+              });
+              terms.push(
+                `${quoteIdentifier(col)} IN (${placeholders.join(', ')})`,
+              );
+            }
+            if (hasNull) terms.push(`${quoteIdentifier(col)} IS NULL`);
+            whereSql = terms.join(' OR ');
+          } else {
+            whereSql = chunk
+              .map((tuple, idx) => {
+                const terms = indexDef.columns.map((col, cidx) => {
+                  const value = tuple[cidx];
+                  if (value === null) {
+                    return `${quoteIdentifier(col)} IS NULL`;
+                  }
+                  const name = `uq${idx}_${cidx}`;
+                  params.push([name, mapToYdb(dbSchema[col], value, col)]);
+                  return `${quoteIdentifier(col)} = $${name}`;
+                });
+                return `(${terms.join(' AND ')})`;
+              })
+              .join(' OR ');
+          }
+          const sql =
+            `SELECT ${selectCols.map(quoteIdentifier).join(', ')} FROM ${quoteIdentifier(tableName)} ` +
+            `WHERE ${whereSql}`;
+          const query = txExec([sql] as unknown as TemplateStringsArray);
+          for (const [name, value] of params) query.parameter(name, value);
+          const result = await this.executeQuery<Record<string, any>[][]>(
+            query,
+            options,
+          );
+          for (const rawRow of result[0] ?? []) seedRow(rawRow);
+        }
+      }
+
+      const rowCanon = new Map<string, Map<string, string>>();
+      for (const [key, rawRow] of pkRows) {
+        const canon = new Map<string, string>();
+        for (const col of uniqueCols) {
+          const rawVal = Object.hasOwn(rawRow, col) ? rawRow[col] : null;
+          canon.set(
+            col,
+            canonicalStoredValue(
+              dbSchema[col],
+              rawVal === undefined ? null : rawVal,
+            ),
+          );
+        }
+        rowCanon.set(key, canon);
+      }
+      const tupleKeyFor = (
+        indexDef: { columns: string[] },
+        canon: ReadonlyMap<string, string>,
+      ): string =>
+        JSON.stringify(
+          indexDef.columns.map((col) => [
+            col,
+            canon.get(col) ?? canonicalStoredValue(dbSchema[col], null),
+          ]),
+        );
+      const occupied = uniqueIndexes.map(() => new Map<string, string>());
+      for (const [key, canon] of rowCanon) {
+        uniqueIndexes.forEach((indexDef, pos) => {
+          occupied[pos].set(tupleKeyFor(indexDef, canon), key);
+        });
+      }
+      const canonForEntity = (col: string, value: unknown): string => {
+        if (value === undefined || value === null) {
+          return canonicalStoredValue(dbSchema[col], null);
+        }
+        const enumMeta = enums.find((e) => e.propertyKey === col);
+        const converted = this.convertJsonOut(
+          col,
+          this.convertEnumOut(value, enumMeta),
+        );
+        return canonicalStoredValue(dbSchema[col], converted);
+      };
+
+      const writtenIndices: number[] = [];
+      let created = 0;
+      let updated = 0;
+      let skipped = 0;
+      const keys: PkTuple[] = [];
+      let pendingRows: Array<{ index: number; data: Record<string, any> }> = [];
+      let pendingKeys: string[] = [];
+      let pendingSig: string | undefined;
+      const flushPending = async () => {
+        if (!pendingRows.length) return;
+        const rows = pendingRows;
+        const cols = pendingKeys;
+        pendingRows = [];
+        pendingKeys = [];
+        pendingSig = undefined;
+        await executePlainRun(txExec, rows, cols, true);
+      };
+
+      for (let index = 0; index < inputs.length; index += 1) {
+        if (index > 0 && index % 100 === 0) await flushPending();
+        const row = prepared[index];
+        const pkKey = pkKeys[index];
+        const existing = rowCanon.has(pkKey);
+        if (mode === 'ignore' && existing) {
+          await flushPending();
+          skipped += 1;
+          continue;
+        }
+        const oldCanon = existing ? rowCanon.get(pkKey) : undefined;
+        const nextCanon = new Map<string, string>();
+        for (const col of uniqueCols) {
+          const supplied = effectiveValue(row, col);
+          if (supplied !== undefined) {
+            nextCanon.set(col, canonForEntity(col, supplied));
+          } else if (oldCanon) {
+            nextCanon.set(
+              col,
+              oldCanon.get(col) ?? canonicalStoredValue(dbSchema[col], null),
+            );
+          } else {
+            nextCanon.set(col, canonicalStoredValue(dbSchema[col], null));
+          }
+        }
+        let conflict: { name: string; columns: string[] } | undefined;
+        for (let pos = 0; pos < uniqueIndexes.length; pos += 1) {
+          const indexDef = uniqueIndexes[pos];
+          const occupant = occupied[pos].get(tupleKeyFor(indexDef, nextCanon));
+          if (occupant !== undefined && occupant !== pkKey) {
+            conflict = indexDef;
+            break;
+          }
+        }
+        if (conflict) {
+          if (mode === 'ignore') {
+            await flushPending();
+            skipped += 1;
+            continue;
+          }
+          await flushPending();
+          throw new YdbQueryError(
+            'UNIQUE_CONFLICT',
+            `Unique index "${conflict.name}" conflict on column(s) ${conflict.columns.join(', ')} for a row in insertManyWithConflict() on ${this.entityClass.name}`,
+          );
+        }
+        if (mode === 'replace' && existing) {
+          const prev = rowCanon.get(pkKey) as Map<string, string>;
+          uniqueIndexes.forEach((indexDef, pos) => {
+            const oldTk = tupleKeyFor(indexDef, prev);
+            if (occupied[pos].get(oldTk) === pkKey) {
+              occupied[pos].delete(oldTk);
+            }
+          });
+          updated += 1;
+        } else {
+          created += 1;
+          keys.push(pkTuples[index].map((value) => cloneStoredValue(value)));
+        }
+        rowCanon.set(pkKey, nextCanon);
+        uniqueIndexes.forEach((indexDef, pos) => {
+          occupied[pos].set(tupleKeyFor(indexDef, nextCanon), pkKey);
+        });
+
+        const data = await this.encryptEntity(
+          row.entityValues,
+          inputs[index],
+          pkFilters[index],
+          row.aadValues,
+          row.lazyFields,
+        );
+        const dataKeys = keysForData(row, data);
+        const expressionKeys = expressionKeysFor(index, dataKeys, data);
+        writtenIndices.push(index);
+        if (expressionKeys.size > 0) {
+          await flushPending();
+          await executeExpressionRow(
+            txExec,
+            index,
+            data,
+            dataKeys,
+            expressionKeys,
+            true,
+          );
+        } else {
+          const signature = dataKeys.join(' ');
+          if (pendingRows.length && signature !== pendingSig) {
+            await flushPending();
+          }
+          if (!pendingRows.length) {
+            pendingKeys = dataKeys;
+            pendingSig = signature;
+          }
+          pendingRows.push({ index, data });
+        }
+      }
+      await flushPending();
+      await finishWritten(writtenIndices);
+      return { created, updated, skipped, keys };
+    };
+
+    if (callerOwned) {
+      return executeConflictPlan(exec);
+    }
+    return exec
+      .transaction({ isolation: 'serializableReadWrite' })
+      .execute(async (trx) => {
+        if (this.getCacheProvider()) {
+          this.getExpressionEvictionNative(trx, cacheCode);
+        }
+        return executeConflictPlan(trx);
+      });
   }
 
   /**
