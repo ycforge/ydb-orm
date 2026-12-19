@@ -1,6 +1,6 @@
 {
   "name": "@ycforge/eslint-plugin-ydb-orm",
-  "version": "2.0.0",
+  "version": "2.0.0-rc.5",
   "description": "ESLint 9 flat-config rules for @ycforge/ydb-orm and @ycforge/ydb-orm-nestjs usage.",
   "keywords": [
     "ydb",
