@@ -310,6 +310,18 @@ export function validateEntityMetadataIssues(
         );
       }
     }
+    for (const col of idx.cover ?? []) {
+      if (!allowedColumns.has(col)) {
+        issues.push(
+          entityIssue(
+            entity,
+            'INDEX_UNKNOWN_COLUMN',
+            `@YdbIndex cover references unknown column "${col}"`,
+            col,
+          ),
+        );
+      }
+    }
   }
 
   for (const jt of joinTables) {

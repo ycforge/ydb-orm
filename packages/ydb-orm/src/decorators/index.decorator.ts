@@ -10,12 +10,15 @@ export interface YdbIndexOptions {
   name?: string;
   /** Unique index. Default false. */
   unique?: boolean;
+  /** Optional COVER columns stored in the index in addition to the key. */
+  cover?: string[];
 }
 
 export interface YdbIndexMetadata {
   columns: string[];
   name?: string;
   unique?: boolean;
+  cover?: string[];
 }
 
 /**

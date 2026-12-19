@@ -25,6 +25,7 @@ const KIND_STYLE: Record<
   'type-mismatch': { marker: '~', color: RED },
   'index-columns-mismatch': { marker: '~', color: RED },
   'unique-mismatch': { marker: '~', color: RED },
+  'cover-mismatch': { marker: '~', color: RED },
   'ttl-mismatch': { marker: '~', color: RED },
   'primary-key-mismatch': { marker: '!', color: RED },
   'rename-suggestion': { marker: '~', color: YELLOW },

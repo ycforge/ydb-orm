@@ -118,7 +118,7 @@ function schemaOf(tableName: string): ExpectedTableSchema {
 }
 
 function createTable(table: string): RegExp {
-  return new RegExp(`^CREATE TABLE \`${table}\``);
+  return new RegExp(`^CREATE TABLE ${table}`);
 }
 
 function cleanVerification(): YdbJobVerificationResult {
@@ -395,7 +395,7 @@ describe('YdbEncryptionManager.init', () => {
       entities: [ManagerDocument],
       schemaInspector: inspector,
     });
-    db.expect(/^ALTER TABLE `ydb_encryption_jobs`/)
+    db.expect(/^ALTER TABLE ydb_encryption_jobs/)
       .outsideTransaction()
       .returnsRows();
 
@@ -465,7 +465,7 @@ describe('YdbEncryptionManager.init', () => {
       entities: [ManagerDocument],
       schemaInspector: inspector,
     });
-    db.expect(/^ALTER TABLE `ydb_encryption_jobs` ADD COLUMN `manifest`/)
+    db.expect(/^ALTER TABLE ydb_encryption_jobs ADD COLUMN manifest/)
       .outsideTransaction()
       .returnsRows();
 

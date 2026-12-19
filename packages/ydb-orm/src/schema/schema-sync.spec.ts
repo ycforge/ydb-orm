@@ -30,6 +30,7 @@ import {
   checkToIssues,
   diffSchemas,
   generateAddColumnsYql,
+  generateAddIndexYql,
   generateCreateTableYql,
   generateResetTtlYql,
   generateSetTtlYql,
@@ -592,10 +593,11 @@ describe('buildExpectedJoinTableSchema DDL compatibility (#90)', () => {
 
     const yql = generateCreateTableYql(jt!);
     expect(yql).toBe(
-      'CREATE TABLE `test_order_sku` (\n' +
-        '  `order_ref` Int64,\n' +
-        '  `sku_code` Utf8,\n' +
-        '  PRIMARY KEY (`order_ref`, `sku_code`)\n' +
+      'CREATE TABLE test_order_sku (\n' +
+        '  order_ref Int64,\n' +
+        '  sku_code Utf8,\n' +
+        '\n' +
+        '  PRIMARY KEY (order_ref, sku_code)\n' +
         ')',
     );
   });
@@ -621,21 +623,23 @@ describe('buildExpectedSchemas', () => {
 });
 
 describe('generateCreateTableYql', () => {
-  it('generates CREATE TABLE with quoted identifiers, INDEX clauses and PRIMARY KEY', () => {
+  it('generates formatted CREATE TABLE with minimal quoting, INDEX clauses and PRIMARY KEY', () => {
     const yql = generateCreateTableYql(
       buildExpectedTableSchema(meta(TestUserEntity)),
     );
 
     expect(yql).toBe(
-      'CREATE TABLE `test_users` (\n' +
-        '  `uuid` Uuid,\n' +
-        '  `name` Utf8,\n' +
+      'CREATE TABLE test_users (\n' +
+        '  uuid Uuid,\n' +
+        '  name Utf8,\n' +
         '  `secret` Bytes,\n' +
-        '  `is_active` Bool,\n' +
-        '  `secret_bi` Utf8,\n' +
-        '  INDEX `test_users__secret_bi` GLOBAL SYNC ON (`secret_bi`),\n' +
-        '  INDEX `test_users__active_name` GLOBAL SYNC ON (`is_active`, `name`),\n' +
-        '  PRIMARY KEY (`uuid`)\n' +
+        '  is_active Bool,\n' +
+        '  secret_bi Utf8,\n' +
+        '\n' +
+        '  INDEX test_users__secret_bi GLOBAL SYNC ON (secret_bi),\n' +
+        '  INDEX test_users__active_name GLOBAL SYNC ON (is_active, name),\n' +
+        '\n' +
+        '  PRIMARY KEY (uuid)\n' +
         ')',
     );
   });
@@ -646,13 +650,137 @@ describe('generateCreateTableYql', () => {
     );
 
     expect(yql).toBe(
-      'CREATE TABLE `test_json` (\n' +
-        '  `uuid` Uuid,\n' +
-        '  `payload` Json,\n' +
-        '  `document` JsonDocument,\n' +
-        '  `metadata` Utf8,\n' +
-        '  PRIMARY KEY (`uuid`)\n' +
+      'CREATE TABLE test_json (\n' +
+        '  uuid Uuid,\n' +
+        '  payload Json,\n' +
+        '  document JsonDocument,\n' +
+        '  metadata Utf8,\n' +
+        '\n' +
+        '  PRIMARY KEY (uuid)\n' +
         ')',
+    );
+  });
+});
+
+describe('secondary index DDL', () => {
+  const baseTable: ExpectedTableSchema = {
+    tableName: 'users_probe',
+    columns: { id: 'Uuid', email: 'Utf8', tenant: 'Utf8' },
+    primaryKey: ['id'],
+    indexes: [],
+  };
+
+  it('generates CREATE TABLE with GLOBAL UNIQUE SYNC for unique indexes', () => {
+    const yql = generateCreateTableYql({
+      ...baseTable,
+      indexes: [{ name: 'by_email', columns: ['email'], unique: true }],
+    });
+
+    expect(yql).toBe(
+      'CREATE TABLE users_probe (\n' +
+        '  id Uuid,\n' +
+        '  email Utf8,\n' +
+        '  tenant Utf8,\n' +
+        '\n' +
+        '  INDEX by_email GLOBAL UNIQUE SYNC ON (email),\n' +
+        '\n' +
+        '  PRIMARY KEY (id)\n' +
+        ')',
+    );
+  });
+
+  it('generates CREATE TABLE without UNIQUE when the flag is false', () => {
+    const yql = generateCreateTableYql({
+      ...baseTable,
+      indexes: [{ name: 'by_email', columns: ['email'], unique: false }],
+    });
+
+    expect(yql).toContain('  INDEX by_email GLOBAL SYNC ON (email),\n');
+    expect(yql).not.toContain('UNIQUE');
+  });
+
+  it('generates CREATE TABLE without UNIQUE when the flag is omitted', () => {
+    const indexes = [
+      { name: 'by_email', columns: ['email'] },
+    ] as unknown as ExpectedTableSchema['indexes'];
+    const yql = generateCreateTableYql({
+      ...baseTable,
+      indexes,
+    });
+
+    expect(yql).toContain('  INDEX by_email GLOBAL SYNC ON (email),\n');
+    expect(yql).not.toContain('UNIQUE');
+  });
+
+  it('preserves prefixed names, column order and mixed unique/non-unique indexes', () => {
+    const yql = generateCreateTableYql({
+      tableName: 'app_users',
+      columns: { id: 'Uuid', tenant: 'Utf8', email: 'Utf8' },
+      primaryKey: ['id'],
+      indexes: [
+        {
+          name: 'app_users__tenant_email',
+          columns: ['tenant', 'email'],
+          unique: true,
+        },
+        { name: 'app_users__email', columns: ['email'], unique: false },
+      ],
+    });
+
+    expect(yql).toContain(
+      '  INDEX app_users__tenant_email GLOBAL UNIQUE SYNC ON (tenant, email),\n',
+    );
+    expect(yql).toContain('  INDEX app_users__email GLOBAL SYNC ON (email),\n');
+    expect(yql).not.toContain('UNIQUE INDEX');
+  });
+
+  it('generates ALTER TABLE ADD INDEX with GLOBAL UNIQUE SYNC for unique indexes', () => {
+    expect(
+      generateAddIndexYql('users_probe', {
+        name: 'by_email',
+        columns: ['email'],
+        unique: true,
+      }),
+    ).toBe(
+      'ALTER TABLE users_probe ADD INDEX by_email GLOBAL UNIQUE SYNC ON (email)',
+    );
+  });
+
+  it('generates ALTER TABLE ADD INDEX without UNIQUE when the flag is false', () => {
+    const sql = generateAddIndexYql('users_probe', {
+      name: 'by_email',
+      columns: ['email'],
+      unique: false,
+    });
+
+    expect(sql).toBe(
+      'ALTER TABLE users_probe ADD INDEX by_email GLOBAL SYNC ON (email)',
+    );
+    expect(sql).not.toContain('UNIQUE');
+  });
+
+  it('generates ALTER TABLE ADD INDEX without UNIQUE when the flag is omitted', () => {
+    const index = {
+      name: 'by_email',
+      columns: ['email'],
+    } as unknown as ExpectedTableSchema['indexes'][number];
+    const sql = generateAddIndexYql('users_probe', index);
+
+    expect(sql).toBe(
+      'ALTER TABLE users_probe ADD INDEX by_email GLOBAL SYNC ON (email)',
+    );
+    expect(sql).not.toContain('UNIQUE');
+  });
+
+  it('preserves column order in composite ALTER TABLE ADD INDEX', () => {
+    expect(
+      generateAddIndexYql('app_users', {
+        name: 'app_users__tenant_email',
+        columns: ['tenant', 'email'],
+        unique: true,
+      }),
+    ).toBe(
+      'ALTER TABLE app_users ADD INDEX app_users__tenant_email GLOBAL UNIQUE SYNC ON (tenant, email)',
     );
   });
 });
@@ -680,7 +808,9 @@ describe('generateAddColumnsYql', () => {
     ]);
 
     expect(yql).toBe(
-      'ALTER TABLE `test_users` ADD COLUMN `name` Utf8, ADD COLUMN `age` Int32',
+      'ALTER TABLE test_users\n' +
+        '  ADD COLUMN name Utf8,\n' +
+        '  ADD COLUMN age Int32',
     );
   });
 });
@@ -1319,9 +1449,7 @@ describe('generateSetTtlYql / generateResetTtlYql', () => {
   it('generates ALTER TABLE SET with TTL expression compatible with WITH-clause', () => {
     expect(
       generateSetTtlYql('sessions', { interval: 'PT2H', column: 'expires_at' }),
-    ).toBe(
-      'ALTER TABLE `sessions` SET (TTL = Interval("PT2H") ON `expires_at`)',
-    );
+    ).toBe('ALTER TABLE sessions SET (TTL = Interval("PT2H") ON expires_at)');
     expect(
       generateSetTtlYql('sessions', {
         interval: 'P30D',
@@ -1329,13 +1457,13 @@ describe('generateSetTtlYql / generateResetTtlYql', () => {
         unit: 'seconds',
       }),
     ).toBe(
-      'ALTER TABLE `sessions` SET (TTL = Interval("P30D") ON `expires_at` AS SECONDS)',
+      'ALTER TABLE sessions SET (TTL = Interval("P30D") ON expires_at AS SECONDS)',
     );
   });
 
   it('generates ALTER TABLE RESET (TTL)', () => {
     expect(generateResetTtlYql('sessions')).toBe(
-      'ALTER TABLE `sessions` RESET (TTL)',
+      'ALTER TABLE sessions RESET (TTL)',
     );
   });
 });
@@ -1381,9 +1509,9 @@ describe('YdbSchemaSyncer', () => {
     await syncer.sync([TestUserEntity]);
 
     expect(executedSql()).toEqual([
-      'ALTER TABLE `test_users` ADD COLUMN `secret_bi` Utf8',
-      'ALTER TABLE `test_users` ADD INDEX `test_users__secret_bi` GLOBAL SYNC ON (`secret_bi`)',
-      'ALTER TABLE `test_users` ADD INDEX `test_users__active_name` GLOBAL SYNC ON (`is_active`, `name`)',
+      'ALTER TABLE test_users ADD COLUMN secret_bi Utf8',
+      'ALTER TABLE test_users ADD INDEX test_users__secret_bi GLOBAL SYNC ON (secret_bi)',
+      'ALTER TABLE test_users ADD INDEX test_users__active_name GLOBAL SYNC ON (is_active, name)',
     ]);
   });
 
@@ -2596,7 +2724,134 @@ describe('encryption schema integration (contract E/M)', () => {
       indexes: [],
       optionalColumns: ['scheme'],
     });
-    expect(ddl).toContain('`id` Uuid');
-    expect(ddl).toContain('`scheme` Utf8?');
+    expect(ddl).toContain('  id Uuid,');
+    expect(ddl).toContain('  scheme Utf8?,');
+  });
+});
+
+describe('COVER drift detection (#319)', () => {
+  const coverExpected = (cover?: string[]): ExpectedTableSchema => ({
+    tableName: 'cover_items',
+    columns: { uuid: 'Uuid', title: 'Utf8', width: 'Int32' },
+    primaryKey: ['uuid'],
+    indexes: [
+      {
+        name: 'cover_items__title',
+        columns: ['title'],
+        unique: false,
+        ...(cover === undefined ? {} : { cover }),
+      },
+    ],
+  });
+
+  const coverDescription = (cover?: string[]): YdbTableDescription => ({
+    columns: new Map([
+      ['uuid', Type_PrimitiveTypeId.UUID],
+      ['title', Type_PrimitiveTypeId.UTF8],
+      ['width', Type_PrimitiveTypeId.INT32],
+    ]),
+    primaryKey: ['uuid'],
+    indexes: [
+      {
+        name: 'cover_items__title',
+        columns: ['title'],
+        unique: false,
+        ...(cover === undefined ? {} : { cover }),
+      },
+    ],
+  });
+
+  it('reports COVER membership drift without any structural change', () => {
+    const check = checkTableSchema(
+      coverExpected(['width']),
+      coverDescription([]),
+    );
+
+    expect(check.coverMismatches).toEqual([
+      { name: 'cover_items__title', expected: ['width'], actual: [] },
+    ]);
+    expect(check.missingIndexes).toEqual([]);
+    expect(check.extraIndexes).toEqual([]);
+    expect(check.uniqueMismatches).toEqual([]);
+    expect(check.indexColumnsMismatches).toEqual([]);
+  });
+
+  it('reports extra COVER columns present in the DB only', () => {
+    const check = checkTableSchema(
+      coverExpected(['width']),
+      coverDescription(['width', 'uuid']),
+    );
+
+    expect(check.coverMismatches).toEqual([
+      {
+        name: 'cover_items__title',
+        expected: ['width'],
+        actual: ['width', 'uuid'],
+      },
+    ]);
+  });
+
+  it('compares COVER as a set: order and duplicates do not matter', () => {
+    const check = checkTableSchema(
+      coverExpected(['width', 'uuid']),
+      coverDescription(['uuid', 'width', 'uuid']),
+    );
+
+    expect(check.coverMismatches).toEqual([]);
+  });
+
+  it('treats absent and empty COVER as equivalent in both directions', () => {
+    expect(
+      checkTableSchema(coverExpected(undefined), coverDescription([]))
+        .coverMismatches,
+    ).toEqual([]);
+    expect(
+      checkTableSchema(coverExpected([]), coverDescription(undefined))
+        .coverMismatches,
+    ).toEqual([]);
+    expect(
+      checkTableSchema(coverExpected(undefined), coverDescription(undefined))
+        .coverMismatches,
+    ).toEqual([]);
+  });
+
+  it('reports COVER present in the DB when metadata declares none', () => {
+    const check = checkTableSchema(
+      coverExpected(undefined),
+      coverDescription(['width']),
+    );
+
+    expect(check.coverMismatches).toEqual([
+      { name: 'cover_items__title', expected: [], actual: ['width'] },
+    ]);
+  });
+
+  it('surfaces COVER drift as a cover-mismatch verify issue', () => {
+    const check = checkTableSchema(
+      coverExpected(['width']),
+      coverDescription([]),
+    );
+    const issues = checkToIssues(check);
+
+    expect(issues).toEqual([
+      {
+        tableName: 'cover_items',
+        kind: 'cover-mismatch',
+        message:
+          'Table "cover_items" index "cover_items__title" cover mismatch: ' +
+          'expected [width], actual []',
+      },
+    ]);
+    expect(
+      diffSchemas([coverExpected(['width'])], [coverDescription([])]).map(
+        (issue) => issue.kind,
+      ),
+    ).toEqual(['cover-mismatch']);
+  });
+
+  it('reports nothing for matching COVER in diffSchemas', () => {
+    expect(
+      diffSchemas([coverExpected(['width'])], [coverDescription(['width'])]),
+    ).toEqual([]);
   });
 });

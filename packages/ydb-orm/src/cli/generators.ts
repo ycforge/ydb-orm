@@ -2,8 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   PlannedMigration,
-  renderMigrationFile,
-  renderStepMigrationFile,
+  renderMigrationModule,
 } from '../migrations/migration-generator.js';
 import { YdbPrimitive } from '../core/types.js';
 import { validateIdentifier, validateTableName } from '../core/sql-utils.js';
@@ -138,10 +137,7 @@ export function createMigrationFile(
     suffix === null
       ? `${pascal}${timestamp}`
       : `${pascal}${timestamp}_${suffix}`;
-  const content =
-    resolvedPlan.operations && resolvedPlan.operations.length > 0
-      ? renderStepMigrationFile(className, baseName, resolvedPlan)
-      : renderMigrationFile(className, baseName, resolvedPlan);
+  const content = renderMigrationModule(className, baseName, resolvedPlan);
   const filePath = writeFile(dir, `${baseName}.ts`, content);
   return { filePath, name: baseName };
 }

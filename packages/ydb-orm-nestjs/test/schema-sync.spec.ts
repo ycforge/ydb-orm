@@ -104,36 +104,30 @@ describe('NestJS integration: schema sync on bootstrap', () => {
 
     // All three tables are created in onApplicationBootstrap, after registration
     // of entities from all modules
-    expect(ddl.some((sql) => sql.startsWith('CREATE TABLE `users`'))).toBe(
+    expect(ddl.some((sql) => sql.startsWith('CREATE TABLE users'))).toBe(true);
+    expect(ddl.some((sql) => sql.startsWith('CREATE TABLE user_roles'))).toBe(
       true,
     );
-    expect(ddl.some((sql) => sql.startsWith('CREATE TABLE `user_roles`'))).toBe(
-      true,
-    );
-    expect(ddl.some((sql) => sql.startsWith('CREATE TABLE `photos`'))).toBe(
-      true,
-    );
+    expect(ddl.some((sql) => sql.startsWith('CREATE TABLE photos'))).toBe(true);
 
     // PK and synthetic blind index column are present; ciphertext is stored as Bytes
-    const usersDdl = ddl.find((sql) => sql.startsWith('CREATE TABLE `users`'))!;
-    expect(usersDdl).toContain('PRIMARY KEY (`uuid`)');
-    expect(usersDdl).toContain('`email_encrypted` Bytes');
-    expect(usersDdl).toContain('`email_encrypted_bi` Utf8');
+    const usersDdl = ddl.find((sql) => sql.startsWith('CREATE TABLE users'))!;
+    expect(usersDdl).toContain('PRIMARY KEY (uuid)');
+    expect(usersDdl).toContain('  email_encrypted Bytes,');
+    expect(usersDdl).toContain('  email_encrypted_bi Utf8,');
 
     const rolesDdl = ddl.find((sql) =>
-      sql.startsWith('CREATE TABLE `user_roles`'),
+      sql.startsWith('CREATE TABLE user_roles'),
     )!;
     expect(rolesDdl).toContain(
-      'PRIMARY KEY (`user_uuid`, `role_uuid`, `organization_uuid`)',
+      'PRIMARY KEY (user_uuid, role_uuid, organization_uuid)',
     );
 
-    const photosDdl = ddl.find((sql) =>
-      sql.startsWith('CREATE TABLE `photos`'),
-    )!;
-    expect(photosDdl).toContain('`author_email` Bytes');
-    expect(photosDdl).toContain('`author_email_bi` Utf8');
-    expect(photosDdl).toContain('`file_size` Int64');
-    expect(photosDdl).toContain('`rating` Double');
+    const photosDdl = ddl.find((sql) => sql.startsWith('CREATE TABLE photos'))!;
+    expect(photosDdl).toContain('  author_email Bytes,');
+    expect(photosDdl).toContain('  author_email_bi Utf8,');
+    expect(photosDdl).toContain('  file_size Int64,');
+    expect(photosDdl).toContain('  rating Double,');
 
     // DescribeTable went through the Table service, sessions are closed
     expect(driver.createClient).toHaveBeenCalledWith(TableServiceDefinition);

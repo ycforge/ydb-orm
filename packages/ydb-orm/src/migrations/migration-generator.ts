@@ -4,14 +4,12 @@ import {
   YdbTableTtl,
   checkTableSchema,
   describePrimaryKeyMismatch,
-  generateAddColumnsYql,
-  generateAddIndexYql,
-  generateCreateTableYql,
-  generateDropIndexYql,
-  generateResetTtlYql,
-  generateSetTtlYql,
 } from '../schema/schema-sync.js';
-import { quoteIdentifier } from '../core/sql-utils.js';
+import {
+  formatDdlStatement,
+  formatRenameColumnYql,
+  type YqlDdlStatement,
+} from '../schema/yql-ddl.js';
 import {
   microsecondsToIsoDuration,
   MICROSECONDS_PER_SECOND,
@@ -43,6 +41,28 @@ export interface PlannedMigration {
    * unchanged for legacy rendering.
    */
   operations?: readonly PlannedMigrationOperation[];
+}
+
+/**
+ * Operations built by planMigration. Their SQL is formatted once at plan time
+ * and the objects are frozen, so rendering never reads the mutable input
+ * schema again and always matches the captured up/down strings. Operations
+ * outside this set are caller-supplied and their SQL is rendered verbatim.
+ */
+const generatedOperations = new WeakSet<PlannedMigrationOperation>();
+
+function createOperation(
+  name: string,
+  upStatement: YqlDdlStatement,
+  downStatement: YqlDdlStatement,
+): PlannedMigrationOperation {
+  const operation: PlannedMigrationOperation = Object.freeze({
+    name,
+    up: formatDdlStatement(upStatement),
+    down: formatDdlStatement(downStatement),
+  });
+  generatedOperations.add(operation);
+  return operation;
 }
 
 /** Reconstructs YdbTtlMetadata from the actual TTL settings in the DB. */
@@ -129,15 +149,14 @@ export function planMigration(
     const current = existing[i];
 
     if (!current) {
-      const upSql = generateCreateTableYql(schema);
-      const downSql = `DROP TABLE ${quoteIdentifier(schema.tableName)}`;
-      up.push(upSql);
-      down.unshift(downSql);
-      operations.push({
-        name: `create-table-${schema.tableName}`,
-        up: upSql,
-        down: downSql,
-      });
+      const operation = createOperation(
+        `create-table-${schema.tableName}`,
+        { kind: 'create-table', schema },
+        { kind: 'drop-table', tableName: schema.tableName },
+      );
+      up.push(operation.up);
+      down.unshift(operation.down);
+      operations.push(operation);
       continue;
     }
 
@@ -173,8 +192,7 @@ export function planMigration(
     );
     for (const rename of check.likelyRenames) {
       suggestions.push(
-        `ALTER TABLE ${quoteIdentifier(schema.tableName)} RENAME COLUMN ` +
-          `${quoteIdentifier(rename.from)} TO ${quoteIdentifier(rename.to)}`,
+        formatRenameColumnYql(schema.tableName, rename.from, rename.to),
       );
       warnings.push(
         `Table "${schema.tableName}" column "${rename.from}" may have been renamed ` +
@@ -188,41 +206,49 @@ export function planMigration(
         ([column]) => !renamedTargets.has(column),
       );
       if (autoAdd.length) {
-        const upSql = generateAddColumnsYql(
-          schema.tableName,
-          autoAdd,
-          schema.optionalColumns,
+        const operation = createOperation(
+          `add-columns-${schema.tableName}`,
+          {
+            kind: 'add-columns',
+            tableName: schema.tableName,
+            columns: autoAdd.map(([name, type]) => ({ name, type })),
+            optionalColumns: schema.optionalColumns,
+          },
+          {
+            kind: 'drop-columns',
+            tableName: schema.tableName,
+            columns: [...autoAdd].reverse().map(([column]) => column),
+          },
         );
-        up.push(upSql);
+        up.push(operation.up);
         // down — in reverse order via unshift, so that up/down stay symmetric
         for (const [column] of autoAdd) {
           down.unshift(
-            `ALTER TABLE ${quoteIdentifier(schema.tableName)} DROP COLUMN ${quoteIdentifier(column)}`,
+            formatDdlStatement({
+              kind: 'drop-columns',
+              tableName: schema.tableName,
+              columns: [column],
+            }),
           );
         }
-        const dropColumnsReversed = [...autoAdd]
-          .reverse()
-          .map(([column]) => `DROP COLUMN ${quoteIdentifier(column)}`)
-          .join(', ');
-        operations.push({
-          name: `add-columns-${schema.tableName}`,
-          up: upSql,
-          down: `ALTER TABLE ${quoteIdentifier(schema.tableName)} ${dropColumnsReversed}`,
-        });
+        operations.push(operation);
       }
     }
 
     // Missing indexes: create in up, drop in down (#88).
     for (const idx of check.missingIndexes) {
-      const upSql = generateAddIndexYql(schema.tableName, idx);
-      const downSql = generateDropIndexYql(schema.tableName, idx.name);
-      up.push(upSql);
-      down.unshift(downSql);
-      operations.push({
-        name: `add-index-${schema.tableName}-${idx.name}`,
-        up: upSql,
-        down: downSql,
-      });
+      const operation = createOperation(
+        `add-index-${schema.tableName}-${idx.name}`,
+        { kind: 'add-index', tableName: schema.tableName, index: idx },
+        {
+          kind: 'drop-index',
+          tableName: schema.tableName,
+          indexName: idx.name,
+        },
+      );
+      up.push(operation.up);
+      down.unshift(operation.down);
+      operations.push(operation);
     }
 
     // Existing index diverges from metadata — diagnose only.
@@ -241,6 +267,14 @@ export function planMigration(
           `recreate the index manually if needed`,
       );
     }
+    for (const mismatch of check.coverMismatches) {
+      warnings.push(
+        `Table "${schema.tableName}" index "${mismatch.name}": ` +
+          `cover mismatch (expected [${mismatch.expected.join(', ')}], ` +
+          `actual [${mismatch.actual.join(', ')}]) — ` +
+          `recreate the index manually if needed`,
+      );
+    }
     // Extra indexes are never dropped automatically.
     for (const extra of check.extraIndexes) {
       warnings.push(
@@ -251,35 +285,36 @@ export function planMigration(
     // TTL: a missing one is set, a changed one is replaced; down restores the
     // previous DB state (reset or the old settings).
     if (check.missingTtl.length && check.missingTtl[0].expected) {
-      const upSql = generateSetTtlYql(
-        schema.tableName,
-        check.missingTtl[0].expected,
+      const operation = createOperation(
+        `set-ttl-${schema.tableName}`,
+        {
+          kind: 'set-ttl',
+          tableName: schema.tableName,
+          ttl: check.missingTtl[0].expected,
+        },
+        { kind: 'reset-ttl', tableName: schema.tableName },
       );
-      const downSql = generateResetTtlYql(schema.tableName);
-      up.push(upSql);
-      down.unshift(downSql);
-      operations.push({
-        name: `set-ttl-${schema.tableName}`,
-        up: upSql,
-        down: downSql,
-      });
+      up.push(operation.up);
+      down.unshift(operation.down);
+      operations.push(operation);
     }
     if (check.ttlMismatches.length && check.ttlMismatches[0].expected) {
-      const upSql = generateSetTtlYql(
-        schema.tableName,
-        check.ttlMismatches[0].expected,
+      const operation = createOperation(
+        `change-ttl-${schema.tableName}`,
+        {
+          kind: 'set-ttl',
+          tableName: schema.tableName,
+          ttl: check.ttlMismatches[0].expected,
+        },
+        {
+          kind: 'set-ttl',
+          tableName: schema.tableName,
+          ttl: ttlMetaFromActual(check.ttlMismatches[0].actual),
+        },
       );
-      const downSql = generateSetTtlYql(
-        schema.tableName,
-        ttlMetaFromActual(check.ttlMismatches[0].actual),
-      );
-      up.push(upSql);
-      down.unshift(downSql);
-      operations.push({
-        name: `change-ttl-${schema.tableName}`,
-        up: upSql,
-        down: downSql,
-      });
+      up.push(operation.up);
+      down.unshift(operation.down);
+      operations.push(operation);
     }
     // TTL that has no metadata in the entity is not reset automatically.
     for (const extra of check.extraTtl) {
@@ -293,6 +328,148 @@ export function planMigration(
   return { up, down, warnings, suggestions, operations };
 }
 
+const LINE_TERMINATOR_PATTERN = /\r\n|[\n\r\u2028\u2029]/;
+
+const JS_RESERVED_CLASS_NAMES = new Set([
+  'arguments',
+  'await',
+  'break',
+  'case',
+  'catch',
+  'class',
+  'const',
+  'continue',
+  'debugger',
+  'default',
+  'delete',
+  'do',
+  'else',
+  'enum',
+  'eval',
+  'executeSql',
+  'export',
+  'extends',
+  'false',
+  'finally',
+  'for',
+  'function',
+  'if',
+  'implements',
+  'import',
+  'in',
+  'instanceof',
+  'interface',
+  'let',
+  'new',
+  'null',
+  'package',
+  'private',
+  'protected',
+  'public',
+  'return',
+  'static',
+  'super',
+  'switch',
+  'this',
+  'throw',
+  'true',
+  'try',
+  'typeof',
+  'var',
+  'void',
+  'while',
+  'with',
+  'yield',
+  'YdbExecutor',
+  'YdbMigration',
+]);
+
+/** ECMAScript IdentifierName start/continue rules (Unicode ID_Start/ID_Continue). */
+const CLASS_NAME_PATTERN = /^[\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*$/u;
+
+/** Splits diagnostic text on every JavaScript line terminator (#319). */
+function physicalLines(text: string): string[] {
+  return text.split(LINE_TERMINATOR_PATTERN);
+}
+
+/**
+ * Renders diagnostic text as `//` comments: every physical line gets its own
+ * prefix, so a line terminator in the text cannot end the comment early.
+ * Safe text is emitted byte-for-byte; empty lines get no trailing space.
+ */
+function renderLineComments(text: string, indent: string): string {
+  return physicalLines(text)
+    .map((line) => (line === '' ? `${indent}//` : `${indent}// ${line}`))
+    .join('\n');
+}
+
+/**
+ * Renders diagnostic text as JSDoc lines. Every physical line is prefixed and
+ * `*\/` is escaped, so the text cannot close the block comment. Safe text is
+ * emitted byte-for-byte, including trailing spaces.
+ */
+function renderDocLines(text: string): string {
+  return physicalLines(text)
+    .map((line) => {
+      if (line === '') return ' *';
+      return ` * ${line.replace(/\*\//g, '*\\/')}`;
+    })
+    .join('\n');
+}
+
+/** Module JSDoc: the migration name and the planner warnings (#319). */
+function renderModuleDoc(migrationName: string, warnings: string[]): string {
+  const lines = [
+    renderDocLines(`Migration: ${migrationName}`),
+    ...warnings.map((warning) => renderDocLines(`WARNING: ${warning}`)),
+  ];
+  return `/**\n${lines.join('\n')}\n */`;
+}
+
+function hasControlCharacter(value: string): boolean {
+  for (const char of value) {
+    const code = char.codePointAt(0) ?? 0;
+    if (
+      code < 0x20 ||
+      (code >= 0x7f && code <= 0x9f) ||
+      code === 0x2028 ||
+      code === 0x2029
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Validates the migration name (#319): it ends up in comments, a JS string and
+ * the file metadata, so it must be a non-empty single-line string.
+ */
+function assertMigrationName(migrationName: string): void {
+  if (
+    typeof migrationName !== 'string' ||
+    migrationName.trim() === '' ||
+    hasControlCharacter(migrationName)
+  ) {
+    throw new TypeError(
+      'Migration name must be a non-empty single-line string without control characters',
+    );
+  }
+}
+
+/** Validates the generated class identifier (#319) before it is emitted. */
+function assertClassName(className: string): void {
+  if (
+    typeof className !== 'string' ||
+    !CLASS_NAME_PATTERN.test(className) ||
+    JS_RESERVED_CLASS_NAMES.has(className)
+  ) {
+    throw new TypeError(
+      `Migration class name ${JSON.stringify(String(className))} is not a valid JavaScript identifier`,
+    );
+  }
+}
+
 /**
  * Renders a comment block with rename hints (#23).
  * Hints never end up as executable statements: YQL has no RENAME COLUMN,
@@ -304,9 +481,15 @@ function renderSuggestionsBlock(
 ): string | null {
   if (!suggestions?.length) return null;
   return [
-    `${indent}// SUGGESTION (not applied automatically): possible column rename detected.`,
-    `${indent}// YQL has no ALTER TABLE RENAME COLUMN yet — verify the data and migrate manually:`,
-    ...suggestions.map((sql) => `${indent}//   ${sql};`),
+    renderLineComments(
+      'SUGGESTION (not applied automatically): possible column rename detected.',
+      indent,
+    ),
+    renderLineComments(
+      'YQL has no ALTER TABLE RENAME COLUMN yet — verify the data and migrate manually:',
+      indent,
+    ),
+    ...suggestions.map((sql) => renderLineComments(`  ${sql};`, indent)),
   ].join('\n');
 }
 
@@ -320,17 +503,15 @@ export function renderMigrationFile(
   migrationName: string,
   plan: PlannedMigration,
 ): string {
+  assertClassName(className);
+  assertMigrationName(migrationName);
+
   const statements = (list: string[], indent: string) =>
     list
       .map(
         (sql) => `${indent}await executeSql(executor, ${JSON.stringify(sql)});`,
       )
       .join('\n');
-
-  const warnings =
-    plan.warnings.length === 0
-      ? ''
-      : plan.warnings.map((w) => ` * WARNING: ${w}`).join('\n') + '\n';
 
   const body = (stmts: string[], indent: string): string => {
     const suggestionComment = renderSuggestionsBlock(plan.suggestions, indent);
@@ -347,9 +528,7 @@ export function renderMigrationFile(
   return `import type { YdbMigration, YdbExecutor } from '@ycforge/ydb-orm';
 import { executeSql } from '@ycforge/ydb-orm';
 
-/**
- * Migration: ${migrationName}
-${warnings} */
+${renderModuleDoc(migrationName, plan.warnings)}
 export class ${className} implements YdbMigration {
   readonly name = ${JSON.stringify(migrationName)};
 
@@ -364,12 +543,16 @@ ${body(plan.down, '    ')}
 `;
 }
 
-/** Escapes SQL for embedding into a TS template literal (#313). */
+/**
+ * Escapes SQL for embedding into a TS template literal (#313). CR is escaped
+ * too: template literals normalize raw CR/CRLF to LF, which would change SQL.
+ */
 export function escapeTemplateLiteral(sql: string): string {
   return sql
     .replace(/\\/g, '\\\\')
     .replace(/`/g, '\\`')
-    .replace(/\$\{/g, '\\${');
+    .replace(/\$\{/g, '\\${')
+    .replace(/\r/g, '\\r');
 }
 
 function singleQuotedString(value: string): string {
@@ -379,50 +562,100 @@ function singleQuotedString(value: string): string {
       .replace(/\\/g, '\\\\')
       .replace(/'/g, "\\'")
       .replace(/\r/g, '\\r')
-      .replace(/\n/g, '\\n') +
+      .replace(/\n/g, '\\n')
+      .replace(/\u2028/g, '\\u2028')
+      .replace(/\u2029/g, '\\u2029') +
     "'"
   );
+}
+
+const STEP_INDENT = '    ';
+const STEP_PROPERTY_INDENT = '      ';
+
+/**
+ * Serializes SQL as a multiline template literal. Every non-empty SQL line is
+ * indented two spaces deeper than the JS property that owns the `ddl(...)`
+ * call; empty lines stay empty (no trailing whitespace). Escaping is performed
+ * per line, so backslashes, backticks and template-literal interpolations
+ * cannot break out of the string.
+ */
+function renderMultilineTemplateLiteral(
+  sql: string,
+  propertyIndent: string,
+): string {
+  const lines = sql.split('\n');
+  while (lines.length > 0 && lines[0].trim() === '') lines.shift();
+  while (lines.length > 0 && lines[lines.length - 1].trim() === '') lines.pop();
+  const contentIndent = `${propertyIndent}  `;
+  const body = lines
+    .map((line) =>
+      line.length === 0 ? '' : `${contentIndent}${escapeTemplateLiteral(line)}`,
+    )
+    .join('\n');
+  return `\`\n${body}\n${propertyIndent}\``;
+}
+
+/**
+ * Renders the `ddl(...)` argument. Generated SQL gets multiline indentation;
+ * caller-supplied SQL is emitted as a template literal with only the escapes
+ * needed, so the evaluated string is byte-identical to the original (#319).
+ */
+function renderDdlTemplate(
+  sql: string,
+  generated: boolean,
+  propertyIndent: string,
+): string {
+  return generated
+    ? renderMultilineTemplateLiteral(sql, propertyIndent)
+    : `\`${escapeTemplateLiteral(sql)}\``;
 }
 
 /**
  * Renders a declarative micro-step migration file (#313): paired
  * `step('name', { up: ddl(\`…\`), down: ddl(\`…\`) })` entries from the
  * operation-level plan. Legacy `renderMigrationFile` stays byte-identical.
- * Generated SQL is escaped for TS template literals and never uses `force`.
+ * Generated SQL is formatted with nesting-aware multiline template literals
+ * and never uses `force`.
  */
 export function renderStepMigrationFile(
   className: string,
   migrationName: string,
   plan: PlannedMigration,
 ): string {
-  void className;
+  assertMigrationName(migrationName);
   const operations = plan.operations ?? [];
   if (operations.length === 0) {
     throw new Error(
       'renderStepMigrationFile requires a non-empty plan.operations array',
     );
   }
-  const warnings =
-    plan.warnings.length === 0
-      ? ''
-      : plan.warnings.map((w) => ` * WARNING: ${w}`).join('\n') + '\n';
   const suggestionBlock = renderSuggestionsBlock(plan.suggestions, '');
   const steps = operations
-    .map(
-      (operation) =>
-        `    step(${singleQuotedString(operation.name)}, {\n` +
-        `      up: ddl(\`${escapeTemplateLiteral(operation.up)}\`),\n` +
-        `      down: ddl(\`${escapeTemplateLiteral(operation.down)}\`),\n` +
-        `    }),`,
-    )
+    .map((operation) => {
+      const generated = generatedOperations.has(operation);
+      const upTemplate = renderDdlTemplate(
+        operation.up,
+        generated,
+        STEP_PROPERTY_INDENT,
+      );
+      const downTemplate = renderDdlTemplate(
+        operation.down,
+        generated,
+        STEP_PROPERTY_INDENT,
+      );
+      return (
+        `${STEP_INDENT}step(${singleQuotedString(operation.name)}, {\n` +
+        `${STEP_PROPERTY_INDENT}up: ddl(${upTemplate}),\n` +
+        `${STEP_PROPERTY_INDENT}down: ddl(${downTemplate}),\n` +
+        `${STEP_INDENT}}),`
+      );
+    })
     .join('\n');
 
   return `import { ddl, step } from '@ycforge/ydb-orm';
 import type { YdbStepMigrationDefinition } from '@ycforge/ydb-orm';
 
-/**
- * Migration: ${migrationName}
-${warnings} */
+${renderModuleDoc(migrationName, plan.warnings)}
 ${suggestionBlock ? `${suggestionBlock}\n` : ''}const migration: YdbStepMigrationDefinition = {
   name: ${singleQuotedString(migrationName)},
   steps: [
@@ -432,4 +665,19 @@ ${steps}
 
 export default migration;
 `;
+}
+
+/**
+ * Renders a complete migration module: step migration when the plan has
+ * operations, legacy class migration otherwise. This is the programmatic
+ * counterpart of `migration:generate`/`migration:create`.
+ */
+export function renderMigrationModule(
+  className: string,
+  migrationName: string,
+  plan: PlannedMigration,
+): string {
+  return plan.operations && plan.operations.length > 0
+    ? renderStepMigrationFile(className, migrationName, plan)
+    : renderMigrationFile(className, migrationName, plan);
 }
