@@ -5,6 +5,12 @@ import { resolveEntityTableMetadata } from '../core/table-names.js';
 import { getEntityRuntime } from '../entity/entity-runtime.js';
 import { quoteIdentifier } from '../core/sql-utils.js';
 import type { QueryOptions } from '../core/query-options.js';
+import {
+  assertKnownOrderField,
+  normalizeOrderDirection,
+  validateOrderClauses,
+  type OrderDirection,
+} from './order.js';
 import { assertValidCacheTtl } from '../core/query-cache.js';
 import type { QueryCacheOption } from '../core/query-cache.js';
 import type { YdbPrimitive } from '../core/types.js';
@@ -25,7 +31,7 @@ export {
 } from '../core/query-limits.js';
 
 /** Sort direction for ORDER BY clauses. */
-export type OrderDirection = 'ASC' | 'DESC';
+export type { OrderDirection } from './order.js';
 
 /** Result of toYql(): the assembled SQL and parameter values (before mapping to YDB types). */
 export interface BuiltQuery {
@@ -264,18 +270,7 @@ export class YdbQueryBuilder<T extends YdbBaseEntity> {
    * passed as any/from JS, bypassing the TS OrderDirection type.
    */
   private normalizeDirection(direction: unknown): OrderDirection {
-    if (typeof direction !== 'string') {
-      throw new Error(
-        `Invalid ORDER BY direction: ${String(direction)}. Expected 'ASC' or 'DESC'.`,
-      );
-    }
-    const normalized = direction.trim().toUpperCase();
-    if (normalized !== 'ASC' && normalized !== 'DESC') {
-      throw new Error(
-        `Invalid ORDER BY direction: "${direction}". Allowed values: ASC, DESC.`,
-      );
-    }
-    return normalized;
+    return normalizeOrderDirection(direction);
   }
 
   /**
@@ -501,28 +496,16 @@ export class YdbQueryBuilder<T extends YdbBaseEntity> {
 
   private assertOrderField(field: string): void {
     const schema = getEntityDbSchema(this.getMeta());
-    if (typeof field !== 'string' || !Object.hasOwn(schema, field)) {
-      throw new Error(
-        `Unknown field in ORDER BY: "${field}" on entity ${this.entity.name}. Known fields: ${Object.keys(schema).join(', ')}.`,
-      );
-    }
+    assertKnownOrderField(field, schema, this.entity.name);
   }
 
   private validateOrderFields(dbSchema: Record<string, YdbPrimitive>): void {
-    for (const { field } of this.orderClauses) {
-      if (isReservedEncryptionColumn(field)) {
-        throw new Error(
-          `Reserved encryption column "${field}" cannot be used in ORDER BY on entity ${this.entity.name}.`,
-        );
-      }
-      if (!Object.hasOwn(dbSchema, field)) {
-        throw new Error(
-          `Unknown field in ORDER BY: "${field}" on entity ` +
-            `${this.entity.name}. Known fields: ${this.knownFields(dbSchema)}. ` +
-            `Check for a typo in the property name.`,
-        );
-      }
-    }
+    validateOrderClauses(
+      this.orderClauses,
+      dbSchema,
+      this.entity.name,
+      isReservedEncryptionColumn,
+    );
   }
 
   private validateSelectFields(dbSchema: Record<string, YdbPrimitive>): void {
