@@ -7,6 +7,7 @@ import type {
 } from '../persistence/entity-persistence.js';
 import type { YdbEntityRelations } from '../relations/entity-relations.js';
 import type { YdbWriteInput } from '../persistence/write-expressions.js';
+import type { YdbUpdateBuilder } from '../persistence/update-where.js';
 
 export type { YdbEntityConstructor };
 
@@ -114,6 +115,10 @@ export class YdbRepository<T extends YdbBaseEntity> {
     options?: QueryOptions,
   ): Promise<number> {
     return this.persistence.updateBy(where, patch, options);
+  }
+
+  updateWhere(where: Record<string, any>): YdbUpdateBuilder<T> {
+    return this.persistence.updateWhere(where);
   }
 
   loadRelations(

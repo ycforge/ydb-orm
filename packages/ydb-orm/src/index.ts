@@ -178,6 +178,10 @@ export type { YdbWriteInput } from './persistence/write-expressions.js';
 export { cast, coalesce, lte, gte, eq, cmp } from './query/expression.js';
 export type { CompareOp } from './query/expression.js';
 
+// Conditional update (#322)
+export { YdbUpdateBuilder } from './persistence/update-where.js';
+export type { UpdateWhereResult } from './persistence/update-where.js';
+
 // Active Record
 export { YdbBaseEntity } from './entity/base-entity.js';
 export { YdbQueryBuilder } from './query/query-builder.js';

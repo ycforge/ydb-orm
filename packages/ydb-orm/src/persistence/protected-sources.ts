@@ -47,6 +47,9 @@ export function classifyProtectedSource(
   meta: YdbEntityMetadata,
   column: string,
 ): ProtectedSourceInfo {
+  if (isReservedEncryptionColumn(column)) {
+    return { protected: true, reason: 'managed' };
+  }
   const dbSchema = getPhysicalDbSchema(meta);
   if (!Object.hasOwn(dbSchema, column)) {
     return { protected: true, reason: 'unknown' };
@@ -66,11 +69,7 @@ export function classifyProtectedSource(
       (shadow) => shadow.databaseName,
     ),
   );
-  if (
-    isReservedEncryptionColumn(column) ||
-    blindIndexColumns.has(column) ||
-    shadowColumns.has(column)
-  ) {
+  if (blindIndexColumns.has(column) || shadowColumns.has(column)) {
     return { protected: true, reason: 'managed' };
   }
 

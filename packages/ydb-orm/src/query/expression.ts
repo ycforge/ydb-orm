@@ -263,9 +263,11 @@ export function cast(
   });
 }
 
-function coalesceOperand(value: unknown): ExpressionNode {
+function coalesceOperand(value: unknown, index: number): ExpressionNode {
   if (typeof value === 'string') {
-    return { kind: 'columnOrLiteral', value };
+    return index === 0
+      ? { kind: 'column', column: value }
+      : { kind: 'columnOrLiteral', value };
   }
   if (isYdbExpression(value)) return getExpressionNode(value);
   return { kind: 'literal', value };
@@ -281,7 +283,7 @@ export function coalesce(...operands: unknown[]): YdbExpression {
   }
   return createExpression({
     kind: 'coalesce',
-    operands: operands.map(coalesceOperand),
+    operands: operands.map((operand, index) => coalesceOperand(operand, index)),
   });
 }
 

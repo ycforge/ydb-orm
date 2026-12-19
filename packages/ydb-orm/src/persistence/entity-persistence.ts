@@ -144,7 +144,10 @@ import {
   type YdbBlindIndexTenant,
 } from '../encryption/blind-index/search.js';
 import { rawTenantIdentity } from '../encryption/envelope/identity.js';
-import type { ResolvedEntityEncryptionConfig } from '../encryption/config/effective-config.js';
+import type {
+  ResolvedEntityEncryptionConfig,
+  ResolvedTenantBinding,
+} from '../encryption/config/effective-config.js';
 import {
   YdbTenantMoveRows,
   type YdbCallerTransactionGuard,
@@ -192,6 +195,12 @@ import {
 } from './where-presence.js';
 import type { RawProjectionField } from './raw-projection.js';
 import { decodeRawRows, type RawDecodeOptions } from './raw-query.js';
+import { classifyProtectedSource } from './protected-sources.js';
+import {
+  YdbUpdateBuilder,
+  type UpdateWhereExecutionInput,
+  type UpdateWhereResult,
+} from './update-where.js';
 
 /**
  * Entity constructor type compatible with YdbBaseEntity.
@@ -1509,7 +1518,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
   private async resolveBlindIndexSearchPlan(
     where: Record<string, any>,
     options?: QueryOptions,
-    _mode?: WhereBuildMode,
+    mode?: WhereBuildMode,
   ): Promise<YdbBlindIndexSearchPlan | undefined> {
     const envelope = this.getEnvelopeAttachment();
     if (!envelope) return undefined;
@@ -1547,6 +1556,22 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     if (!analysis.unresolved && analysis.tenants.length === 1) {
       tenant = analysis.tenants[0];
     } else {
+      if (mode?.singleStatement) {
+        const complete = this.singleStatementCompletePkOperands(meta, where);
+        if (complete) {
+          throw new YdbQueryError(
+            'UPDATE_WHERE_PREDICATE_REQUIRES_PRE_READ',
+            `updateWhere() on ${this.entityClass.name} requires a pre-read to resolve the blind-index tenant of this predicate`,
+          );
+        }
+        throw new YdbEncryptionError(
+          'ENCRYPTION_TENANT_UNRESOLVED',
+          `blind-index search on ${this.entityClass.name} requires every ` +
+            `predicate to share one fixed tenant, or the complete entity ` +
+            `primary key to be fixed`,
+          { entity: this.entityClass.name },
+        );
+      }
       const operands = this.fullPkOperands(meta, where);
       if (!operands) {
         throw new YdbEncryptionError(
@@ -1671,8 +1696,11 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       if (
         isYdbExpression(value) ||
         (this.isOperatorObject(value) &&
-          '$eq' in value &&
-          isYdbExpression(value.$eq))
+          Object.values(value).some(
+            (item) =>
+              isYdbExpression(item) ||
+              (Array.isArray(item) && item.some(isYdbExpression)),
+          ))
       ) {
         throw new YdbQueryError(
           'EXPRESSION_ENCRYPTED_FIELD',
@@ -3048,6 +3076,83 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
   }
 
   /**
+   * updateWhere single-statement preflight (#322): gathers direct scalar and
+   * sole-$eq operands for every physical PK component from conjunctively
+   * guaranteed nodes (root and recursively nested $and factors). $or, relation
+   * predicates and expression nodes are not descended into; conflicting
+   * repeats do not establish a single identity.
+   */
+  private singleStatementCompletePkOperands(
+    meta: YdbEntityMetadata,
+    where: Record<string, any>,
+  ): Array<{ field: string; value: unknown }> | undefined {
+    const pkFields = this.getPkFields(meta);
+    const pkSet = new Set(pkFields);
+    const dbSchema = getEntityDbSchema(meta);
+    const seen = new Map<
+      string,
+      { canonical?: string; value?: unknown; conflict: boolean }
+    >();
+    const addCandidate = (field: string, raw: unknown): void => {
+      const unique = this.uniqueScalarEquality(raw);
+      if (!unique) return;
+      const entry = seen.get(field) ?? { conflict: false };
+      if (entry.conflict) {
+        seen.set(field, entry);
+        return;
+      }
+      let canonical: string;
+      try {
+        canonical = canonicalStoredValue(
+          dbSchema[field],
+          this.normalizeWhereValue(field, unique.value),
+        );
+      } catch {
+        return;
+      }
+      if (entry.canonical === undefined) {
+        entry.canonical = canonical;
+        entry.value = unique.value;
+      } else if (entry.canonical !== canonical) {
+        entry.conflict = true;
+      }
+      seen.set(field, entry);
+    };
+    const visit = (node: Record<string, any>): void => {
+      for (const [key, value] of Object.entries(node)) {
+        if (value === undefined) continue;
+        if (key === '$and') {
+          if (Array.isArray(value)) {
+            for (const sub of value) {
+              if (
+                sub !== null &&
+                typeof sub === 'object' &&
+                !Array.isArray(sub)
+              ) {
+                visit(sub as Record<string, any>);
+              }
+            }
+          }
+          continue;
+        }
+        if (key === '$or' || key === '$expr') continue;
+        if (!pkSet.has(key)) continue;
+        addCandidate(key, value);
+      }
+    };
+    visit(where);
+    const operands: Array<{ field: string; value: unknown }> = [];
+    for (const field of pkFields) {
+      const entry = seen.get(field);
+      if (!entry || entry.conflict || entry.canonical === undefined) {
+        return undefined;
+      }
+      operands.push({ field, value: entry.value });
+    }
+    return operands;
+  }
+
+  /**
    * Injective fingerprint of a full-PK WHERE input (read-side tag). Operands
    * are canonicalized exactly as the query binds them (entity-facing enum
    * labels become storage ordinals); the encoder never delimiter-joins.
@@ -4361,6 +4466,14 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       this.assertWriteExpressionTarget(key, meta, action);
       allowed.add(key);
     }
+    this.assertRelationWriteExpressionsAllowed(source, action);
+    return allowed;
+  }
+
+  private assertRelationWriteExpressionsAllowed(
+    source: Record<string, any>,
+    action: string,
+  ): void {
     for (const relation of getYdbRelationsMetadata(this.entityClass)) {
       if (isYdbExpression(source[relation.propertyKey])) {
         throw new YdbQueryError(
@@ -4399,7 +4512,6 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         }
       }
     }
-    return allowed;
   }
 
   private assertEffectiveWriteExpressionsAllowed(
@@ -6980,6 +7092,373 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       });
       return;
     }
+  }
+
+  /** Starts a conditional UPDATE builder (#322). */
+  updateWhere(where: Record<string, any>): YdbUpdateBuilder<T> {
+    return new YdbUpdateBuilder<T>(this, this.entityClass.name, where);
+  }
+
+  private resolveEnvelopeTenantBindingForGuard():
+    ResolvedTenantBinding | undefined {
+    if (!isEntityEnvelopeEnrolled(this.getMeta())) return undefined;
+    const attached = this.getEnvelopeAttachment();
+    let binding = attached?.config.tenantBinding;
+    if (!binding) {
+      try {
+        binding = resolveTenantBinding(this.entityClass);
+      } catch {
+        binding = undefined;
+      }
+    }
+    return binding;
+  }
+
+  private assertUpdateWhereReturningField(
+    meta: YdbEntityMetadata,
+    field: unknown,
+  ): void {
+    if (typeof field !== 'string') {
+      throw new YdbQueryError(
+        'UPDATE_WHERE_INVALID_RETURNING_FIELD',
+        `Invalid returning field on entity ${this.entityClass.name}`,
+      );
+    }
+    const source = classifyProtectedSource(meta, field);
+    if (source.reason === 'unknown') {
+      throw new YdbQueryError(
+        'UPDATE_WHERE_INVALID_RETURNING_FIELD',
+        `Unknown returning field "${field}" on entity ${this.entityClass.name}`,
+      );
+    }
+    if (source.protected) {
+      throw new YdbQueryError(
+        'UPDATE_WHERE_INVALID_RETURNING_FIELD',
+        `Field "${field}" (${source.reason}) cannot be returned by updateWhere on entity ${this.entityClass.name}`,
+      );
+    }
+  }
+
+  async executeUpdateWhere(
+    input: UpdateWhereExecutionInput,
+  ): Promise<UpdateWhereResult<T>> {
+    const factors = input.factors ?? [];
+    const initial = factors[0];
+    if (
+      !initial ||
+      typeof initial !== 'object' ||
+      Array.isArray(initial) ||
+      Object.keys(initial).length === 0
+    ) {
+      throw new YdbQueryError(
+        'UPDATE_WHERE_NO_FILTER',
+        `updateWhere() on ${this.entityClass.name} requires at least one WHERE condition`,
+      );
+    }
+    for (const factor of factors) {
+      if (!factor || typeof factor !== 'object' || Array.isArray(factor)) {
+        throw new YdbQueryError(
+          'UPDATE_WHERE_NO_FILTER',
+          `updateWhere() on ${this.entityClass.name} requires WHERE criteria objects`,
+        );
+      }
+    }
+    const patchInput = input.patch;
+    if (
+      !patchInput ||
+      typeof patchInput !== 'object' ||
+      Array.isArray(patchInput) ||
+      Object.keys(patchInput).length === 0
+    ) {
+      throw new Error(
+        `updateWhere() on ${this.entityClass.name} requires at least one field in patch`,
+      );
+    }
+    const options = input.options;
+    const exec = this.getExecutor(options?.trx);
+    const meta = this.getMeta();
+    const { tableName } = meta;
+    const dbSchema = getEntityDbSchema(meta);
+    const pkFields = this.getPkFields(meta);
+
+    const requestedReturning: string[] = [];
+    if (input.returning !== undefined) {
+      if (!Array.isArray(input.returning)) {
+        throw new YdbQueryError(
+          'UPDATE_WHERE_INVALID_RETURNING_FIELD',
+          `updateWhere() returning() expects an array on entity ${this.entityClass.name}`,
+        );
+      }
+      const seen = new Set<string>();
+      for (const field of input.returning) {
+        this.assertUpdateWhereReturningField(meta, field);
+        if (!seen.has(field)) {
+          seen.add(field);
+          requestedReturning.push(field);
+        }
+      }
+    }
+
+    this.assertExpressionEvictionObservable(
+      exec,
+      options,
+      'UPDATE_WHERE_CACHE_COMMIT_UNSUPPORTED',
+    );
+
+    const whereFactors = factors.map((factor) => this.cloneRecord(factor));
+    const patchSnapshot = this.cloneRecord(patchInput as Record<string, any>);
+    const binding = this.resolveEnvelopeTenantBindingForGuard();
+    const bindingColumns = new Set(
+      binding?.columns.map((column) => column.column) ?? [],
+    );
+
+    if (binding) {
+      if (
+        binding.relationProperty !== undefined &&
+        Object.hasOwn(patchSnapshot, binding.relationProperty) &&
+        patchSnapshot[binding.relationProperty] !== undefined
+      ) {
+        throw new YdbQueryError(
+          'UPDATE_WHERE_TENANT_BINDING',
+          `updateWhere() on ${this.entityClass.name} cannot change tenant binding via "${binding.relationProperty}"`,
+        );
+      }
+      for (const column of binding.columns) {
+        if (
+          Object.hasOwn(patchSnapshot, column.column) &&
+          patchSnapshot[column.column] !== undefined
+        ) {
+          throw new YdbQueryError(
+            'UPDATE_WHERE_TENANT_BINDING',
+            `updateWhere() on ${this.entityClass.name} cannot change tenant-binding column "${column.column}"`,
+          );
+        }
+      }
+      for (const property of binding.scalarProperties ?? []) {
+        if (
+          Object.hasOwn(patchSnapshot, property) &&
+          patchSnapshot[property] !== undefined
+        ) {
+          throw new YdbQueryError(
+            'UPDATE_WHERE_TENANT_BINDING',
+            `updateWhere() on ${this.entityClass.name} cannot change tenant binding property "${property}"`,
+          );
+        }
+      }
+    }
+
+    for (const key of Object.keys(patchSnapshot)) {
+      if (isReservedEncryptionColumn(key) || isSyntheticColumn(meta, key)) {
+        throw new YdbQueryError(
+          'UPDATE_WHERE_MANAGED_COLUMN',
+          `updateWhere() on ${this.entityClass.name} cannot set managed column "${key}"`,
+        );
+      }
+      if (meta.encryptedFields.some((field) => field.propertyKey === key)) {
+        throw new YdbQueryError(
+          'UPDATE_WHERE_ENCRYPTED_FIELD',
+          `updateWhere() on ${this.entityClass.name} cannot set encrypted field "${key}"`,
+        );
+      }
+    }
+    this.assertRelationWriteExpressionsAllowed(patchSnapshot, 'updateWhere');
+
+    const relationPlans = buildRelationWritePlan(
+      this.entityClass,
+      patchSnapshot,
+      'patch',
+    );
+    const relationValues = this.collectPlanValues(relationPlans);
+    const data: Record<string, any> = { ...patchSnapshot };
+    for (const plan of relationPlans) {
+      delete data[plan.relation.propertyKey];
+    }
+    for (const relation of getYdbRelationsMetadata(this.entityClass)) {
+      if (data[relation.propertyKey] === undefined) {
+        delete data[relation.propertyKey];
+      }
+    }
+    for (const key of Object.keys(data)) {
+      if (data[key] === undefined) delete data[key];
+    }
+    const updateDateCol = this.getUpdateDateColumn();
+    if (updateDateCol && data[updateDateCol] === undefined) {
+      data[updateDateCol] = new Date();
+    }
+    for (const key of Object.keys(data)) {
+      if (!Object.hasOwn(dbSchema, key)) {
+        throw new Error(
+          `Unknown field in patch: "${key}" on entity ${this.entityClass.name}. ` +
+            `Known fields: ${this.knownFields(meta)}. ` +
+            `Check for a typo in the property name.`,
+        );
+      }
+    }
+    const setKeys = this.orderColumns([
+      ...new Set([
+        ...Object.keys(data).filter((key) => Object.hasOwn(dbSchema, key)),
+        ...relationValues.keys(),
+      ]),
+    ]);
+    if (!setKeys.length) {
+      throw new Error(
+        `updateWhere() on ${this.entityClass.name}: no valid fields in patch`,
+      );
+    }
+    for (const key of setKeys) {
+      if (isReservedEncryptionColumn(key) || isSyntheticColumn(meta, key)) {
+        throw new YdbQueryError(
+          'UPDATE_WHERE_MANAGED_COLUMN',
+          `updateWhere() on ${this.entityClass.name} cannot set managed column "${key}"`,
+        );
+      }
+      if (meta.encryptedFields.some((field) => field.propertyKey === key)) {
+        throw new YdbQueryError(
+          'UPDATE_WHERE_ENCRYPTED_FIELD',
+          `updateWhere() on ${this.entityClass.name} cannot set encrypted field "${key}"`,
+        );
+      }
+    }
+    if (binding && setKeys.some((key) => bindingColumns.has(key))) {
+      const column = setKeys.find((key) => bindingColumns.has(key)) as string;
+      throw new YdbQueryError(
+        'UPDATE_WHERE_TENANT_BINDING',
+        `updateWhere() on ${this.entityClass.name} cannot change tenant-binding column "${column}"`,
+      );
+    }
+    this.assertUpdateByBindingUnchanged(meta, setKeys);
+    this.assertEffectiveWriteExpressionsAllowed(
+      data,
+      setKeys,
+      meta,
+      'updateWhere',
+    );
+
+    const expressionSetKeys = setKeys.filter((key) =>
+      isYdbExpression(data[key]),
+    );
+    const expressionFragments = new Map<string, string>();
+    let expressionSink: ExpressionParamSink | undefined;
+    if (expressionSetKeys.length) {
+      expressionSink = {
+        values: {},
+        keys: [],
+        dbSchema: {},
+        fields: {},
+        nextParam: createParamAllocator('e'),
+      };
+      const binder = createExpressionBinder(expressionSink);
+      const columnPolicy = this.expressionColumnPolicy(meta);
+      const encryptedSet = new Set(
+        meta.encryptedFields.map((field) => field.propertyKey),
+      );
+      for (const key of expressionSetKeys) {
+        const rendered = renderWriteAssignment({
+          expression: data[key] as YdbExpression,
+          target: 'set',
+          column: key,
+          entityName: this.entityClass.name,
+          schema: dbSchema,
+          encryptedFields: encryptedSet,
+          checkColumn: columnPolicy,
+          bind: binder,
+          normalizeLiteral: (value, _type, column) =>
+            column ? this.normalizeWhereValue(column, value) : value,
+        });
+        expressionFragments.set(key, rendered.sql);
+      }
+    }
+
+    const materializedWhere = { $and: whereFactors };
+    const {
+      whereClause,
+      values: whereValues,
+      keys: whereKeys,
+      dbSchema: whereDbSchema,
+      fields: whereFields,
+      effectiveConditions,
+    } = await this.buildWhere(materializedWhere, options, {
+      singleStatement: true,
+    });
+    if (!effectiveConditions) {
+      throw new YdbQueryError(
+        'UPDATE_WHERE_NO_EFFECTIVE_PREDICATE',
+        `updateWhere() on ${this.entityClass.name} has no effective WHERE condition`,
+      );
+    }
+
+    const nextSetParam = createParamAllocator('s');
+    const setFragments: string[] = [];
+    const allValues: Record<string, any> = { ...whereValues };
+    const allKeys = [...whereKeys];
+    const allDbSchema: Record<string, YdbPrimitive> = { ...whereDbSchema };
+    const allFields: Record<string, string> = { ...whereFields };
+    for (const key of setKeys) {
+      if (expressionFragments.has(key)) {
+        setFragments.push(
+          `${quoteIdentifier(key)} = ${expressionFragments.get(key) as string}`,
+        );
+        continue;
+      }
+      const paramName = nextSetParam();
+      setFragments.push(`${quoteIdentifier(key)} = $${paramName}`);
+      const value = relationValues.has(key)
+        ? relationValues.get(key)
+        : this.normalizeWhereValue(key, data[key]);
+      allValues[paramName] = value;
+      allKeys.push(paramName);
+      allDbSchema[paramName] = dbSchema[key];
+      allFields[paramName] = key;
+    }
+    if (expressionSink) {
+      for (const name of expressionSink.keys) {
+        allValues[name] = expressionSink.values[name];
+        allKeys.push(name);
+        allDbSchema[name] = expressionSink.dbSchema[name];
+        allFields[name] = expressionSink.fields[name] ?? '';
+      }
+    }
+
+    const returningColumns = this.orderColumns([
+      ...pkFields,
+      ...requestedReturning,
+    ]);
+    const sql =
+      `UPDATE ${quoteIdentifier(tableName)} SET ${setFragments.join(', ')} ` +
+      `${whereClause} RETURNING ${returningColumns.map(quoteIdentifier).join(', ')}`;
+    const query = exec([sql] as unknown as TemplateStringsArray);
+    this.bindNormalizedParams(
+      query,
+      allValues,
+      allKeys,
+      allDbSchema,
+      allFields,
+    );
+    const rows = await this.executeQuery<Record<string, any>[][]>(
+      query,
+      options,
+    );
+    await this.scheduleExpressionTableEviction(
+      exec,
+      this.executorInCallerTransaction(exec, options),
+      'UPDATE_WHERE_CACHE_COMMIT_UNSUPPORTED',
+    );
+    const rawRows = rows?.[0] ?? [];
+    const affected = rawRows.length;
+    const resultRows: Partial<T>[] = [];
+    if (requestedReturning.length) {
+      for (const rawRow of rawRows) {
+        const out: Record<string, any> = {};
+        for (const field of requestedReturning) {
+          out[field] =
+            rawRow && Object.hasOwn(rawRow, field)
+              ? this.normalizeStoredValue(field, rawRow[field])
+              : null;
+        }
+        resultRows.push(out as Partial<T>);
+      }
+    }
+    return { affected, rows: resultRows };
   }
 
   /**

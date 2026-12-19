@@ -219,6 +219,7 @@ const RESERVED_PROPERTY_NAMES: ReadonlySet<string> = new Set([
   'save',
   'insertMany',
   'updateBy',
+  'updateWhere',
   'delete',
   'deleteBy',
   'query',

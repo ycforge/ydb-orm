@@ -13,6 +13,7 @@ import type { AadFormat } from '../encryption/aad.js';
 import { YdbQueryBuilder } from '../query/query-builder.js';
 import { getOrCreateRepository } from '../repository/repository-resolver.js';
 import type { YdbWriteInput } from '../persistence/write-expressions.js';
+import type { YdbUpdateBuilder } from '../persistence/update-where.js';
 import {
   getEntityDbSchema,
   hasLazyPendingCiphertext,
@@ -294,6 +295,16 @@ export class YdbBaseEntity {
     options?: QueryOptions,
   ): Promise<number> {
     return getOrCreateRepository(this).updateBy(where, patch, options);
+  }
+
+  /**
+   * Starts a conditional UPDATE with optional RETURNING (#322).
+   */
+  static updateWhere<T extends YdbBaseEntity>(
+    this: { new (): T } & typeof YdbBaseEntity,
+    where: Record<string, any>,
+  ): YdbUpdateBuilder<T> {
+    return getOrCreateRepository<T>(this).updateWhere(where);
   }
 
   /**
