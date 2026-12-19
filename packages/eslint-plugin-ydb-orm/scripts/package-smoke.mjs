@@ -36,7 +36,7 @@ if (plugin.meta.version !== manifest.version) {
     `Plugin meta.version ${plugin.meta.version} must equal manifest version ${manifest.version}`,
   );
 }
-const expectedRules = 12;
+const expectedRules = 13;
 if (Object.keys(plugin.rules ?? {}).length !== expectedRules) {
   throw new Error(
     `Plugin must export ${expectedRules} rules, got ${Object.keys(plugin.rules ?? {}).join(', ')}`,
@@ -53,13 +53,21 @@ for (const [name, rule] of Object.entries(plugin.rules)) {
     throw new Error(`Rule ${name} must declare messages`);
   }
 }
+if (!plugin.rules['no-raw-sql-outside-repository']) {
+  throw new Error('Plugin must export the opt-in no-raw-sql-outside-repository rule');
+}
 const recommended = plugin.configs?.recommended;
 if (!recommended) throw new Error('configs.recommended is missing');
 if (recommended.plugins?.['@ycforge/ydb-orm'] !== plugin) {
   throw new Error('recommended config must register the plugin under @ycforge/ydb-orm');
 }
-if (Object.keys(recommended.rules ?? {}).length !== expectedRules) {
-  throw new Error(`recommended config must enable ${expectedRules} rules`);
+if (Object.keys(recommended.rules ?? {}).length !== 12) {
+  throw new Error('recommended config must enable 12 rules');
+}
+if (recommended.rules?.['@ycforge/ydb-orm/no-raw-sql-outside-repository']) {
+  throw new Error(
+    'recommended config must not enable opt-in no-raw-sql-outside-repository',
+  );
 }
 for (const [ruleId, severity] of Object.entries(recommended.rules ?? {})) {
   const shortName = ruleId.slice('@ycforge/ydb-orm/'.length);

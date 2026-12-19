@@ -32,6 +32,24 @@ export default [
 
 `configs.recommended` — один flat-config объект с плагином в namespace `@ycforge/ydb-orm` и 12 правилами severity `error`. Namespace можно переопределить вручную (`plugins: { 'ydb-orm': ydbOrm }`), тогда id правил будут `ydb-orm/<rule>`.
 
+Opt-in правило `no-raw-sql-outside-repository` не входит в `configs.recommended` (в recommended остаётся 12 правил); его нужно включить явно:
+
+```js
+// eslint.config.mjs
+import ydbOrm from '@ycforge/eslint-plugin-ydb-orm';
+
+export default [
+  {
+    files: ['src/**/*.ts'],
+    ...ydbOrm.configs.recommended,
+    rules: {
+      ...ydbOrm.configs.recommended.rules,
+      '@ycforge/ydb-orm/no-raw-sql-outside-repository': 'error',
+    },
+  },
+];
+```
+
 Пакет экспортирует default-объект плагина и именованные `meta`, `rules`, `configs`:
 
 ```js
@@ -56,6 +74,7 @@ import plugin, { meta, rules, configs } from '@ycforge/eslint-plugin-ydb-orm';
 | `require-topic-handler` | да | нет |
 | `valid-join-table-pairing` | да | нет |
 | `valid-encrypted-options` | да | нет |
+| `no-raw-sql-outside-repository` | нет (opt-in) | `{ include?: string[]; executorNames?: string[]; allow?: { files?: string[]; tags?: string[] } }` |
 
 Autofix отсутствует у всех правил. Все сообщения детерминированы, `meta.type` — `problem`.
 
@@ -366,6 +385,40 @@ secret!: string;
 @YdbEncrypted({ blindIndex: true })
 text!: string;
 ```
+
+### `no-raw-sql-outside-repository`
+
+Opt-in правило (не входит в `configs.recommended`), запрещающее сырой SQL в коде приложения вне repository/persistence-модулей. Отмечаются:
+
+- tagged-шаблоны, тег которых — вызов `tableQuery(...)` (прямой тег `tableQuery` тоже отмечается);
+- tagged-шаблоны, тег которых — имя executor'а: по умолчанию `executor`, `trx`, `db` (локальный дефолт правила, не общий с `no-sql-value-interpolation`; `executorNames` заменяет список). Импортированные из `@ycforge/ydb-orm` ссылки разрешаются через alias и namespace-импорты; member-теги вроде `ctx.executor\`...\`` сопоставляются по имени свойства;
+- вызовы `executeSql(...)`, включая alias и namespace-импорты из `@ycforge/ydb-orm`, а также неразрешённые прямые вызовы `executeSql(...)` (локальные/shadowed привязки и импорты из других модулей игнорируются).
+
+Область файлов: правило работает только в файлах, подходящих под `include` (по умолчанию `['**/src/**']`), кроме файлов под `allow.files` (по умолчанию `['**/*repository.ts', '**/*-repo.ts', '**/*persistence*.ts']`). Опции заменяют соответствующие дефолты. Glob-паттерны поддерживают `**`, `*` и `?`; относительные паттерны сопоставляются с суффиксом пути, абсолютные (с `/`) — с начала пути.
+
+```ts
+// плохо (в src/service.ts)
+await executor`SELECT * FROM users`;
+await db`DELETE FROM users`;
+await tableQuery('users')`SELECT * FROM users`;
+await executeSql(executor, 'SELECT 1');
+
+// хорошо (в src/user.repository.ts или с явной причиной)
+// ydb-orm-raw-sql: bootstrap health probe
+await executor`SELECT 1`;
+
+// хорошо: исключение для server time, предпочтительно trx.serverTime()
+await trx`SELECT CurrentUtcTimestamp() AS ts;`;
+```
+
+Исключения:
+
+- строчный комментарий на строке непосредственно выше отмеченного выражения: `// ydb-orm-raw-sql: <reason>`. Непустая причина разрешает сырой SQL. Пустая причина (`// ydb-orm-raw-sql:` или только пробелы) даёт `missingReason`;
+- tagged-шаблон без подстановок, статический текст которого ровно `SELECT CurrentUtcTimestamp()` с опциональным alias (`AS alias` или `alias`) и опциональной `;` в конце (пробелы по краям допустимы), разрешён; вместо него используйте `trx.serverTime()`;
+- `allow.tags: string[]` перечисляет имена тегов/API (`tableQuery`, `executor`, `trx`, `db`, `executeSql`), разрешённых без комментария-причины;
+- `allow.files: string[]` исключает файлы по glob-паттернам.
+
+Опции: `{ include?: string[]; executorNames?: string[]; allow?: { files?: string[]; tags?: string[] } }`.
 
 ## Поддерживаемое распознавание импортов
 
