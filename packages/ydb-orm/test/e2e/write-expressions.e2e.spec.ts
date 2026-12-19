@@ -22,7 +22,7 @@ import {
   setNull,
   wrapExecutorWithLogging,
 } from '../../src/index.js';
-import type { Utf8, Uuid } from '../../src/index.js';
+import type { Utf8, Uuid, YdbServerTimeExecutor } from '../../src/index.js';
 import {
   closeE2eContext,
   createE2eContext,
@@ -116,10 +116,10 @@ function job(
 
 describeE2e()('write expressions e2e (#320)', () => {
   it('saves now() on insert and returns the server-evaluated Date', async () => {
-    const before = await ctx!.executor.serverTime();
+    const before = await (ctx!.executor as YdbServerTimeExecutor).serverTime();
     const entity = job({ next_attempt_at: now() });
     const saved = await WriteJob.save(entity as any);
-    const after = await ctx!.executor.serverTime();
+    const after = await (ctx!.executor as YdbServerTimeExecutor).serverTime();
 
     expect(saved).toBe(entity);
     expect(saved.uuid).toBeTruthy();
@@ -187,7 +187,7 @@ describeE2e()('write expressions e2e (#320)', () => {
     const inserted = job();
     await WriteJob.insertMany([inserted]);
 
-    const before = await ctx!.executor.serverTime();
+    const before = await (ctx!.executor as YdbServerTimeExecutor).serverTime();
     logs = [];
     const saved = await WriteJob.save(
       job({
@@ -195,7 +195,7 @@ describeE2e()('write expressions e2e (#320)', () => {
         next_attempt_at: add(now(), interval('PT5M')),
       }) as any,
     );
-    const after = await ctx!.executor.serverTime();
+    const after = await (ctx!.executor as YdbServerTimeExecutor).serverTime();
     const value = saved.next_attempt_at as Date;
 
     expect(value).toBeInstanceOf(Date);
@@ -241,13 +241,13 @@ describeE2e()('write expressions e2e (#320)', () => {
     expect(updateSql).not.toContain('CurrentUtcTimestamp()');
 
     logs = [];
-    const before = await ctx!.executor.serverTime();
+    const before = await (ctx!.executor as YdbServerTimeExecutor).serverTime();
     const explicit = new StampedJob();
     explicit.uuid = inserted.uuid;
     explicit.name = 'explicit';
     (explicit as any).updated_at = now();
     const saved = await StampedJob.save(explicit as any);
-    const after = await ctx!.executor.serverTime();
+    const after = await (ctx!.executor as YdbServerTimeExecutor).serverTime();
 
     expect(logs[0].sql).toContain('`updated_at` = CurrentUtcTimestamp()');
     expect(logs[0].paramNames).not.toContain('updated_at');

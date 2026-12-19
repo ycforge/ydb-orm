@@ -18,7 +18,7 @@ import {
   now,
   wrapExecutorWithLogging,
 } from '../../src/index.js';
-import type { Utf8, Uuid } from '../../src/index.js';
+import type { Utf8, Uuid, YdbServerTimeExecutor } from '../../src/index.js';
 import {
   closeE2eContext,
   createE2eContext,
@@ -86,7 +86,7 @@ beforeAll(async () => {
     blindIndexProvider: ctx.blindIndexProvider,
   });
 
-  const serverNow = await ctx.executor.serverTime();
+  const serverNow = await (ctx.executor as YdbServerTimeExecutor).serverTime();
   const account = (uuid: Uuid, status: Utf8, attempts: number): UpdateAccount =>
     Object.assign(new UpdateAccount(), {
       uuid,
@@ -153,12 +153,12 @@ describeE2e()('updateWhere e2e (#322)', () => {
   }, 30_000);
 
   it('supports RETURNING for approved fields and counts affected rows', async () => {
-    const before = await ctx!.executor.serverTime();
+    const before = await (ctx!.executor as YdbServerTimeExecutor).serverTime();
     const result = await UpdateAccount.updateWhere({ uuid: UUID_RETURNING })
       .set({ status: 'done', attempts: inc(2), updated_at: now() })
       .returning(['status', 'attempts', 'updated_at'])
       .execute();
-    const after = await ctx!.executor.serverTime();
+    const after = await (ctx!.executor as YdbServerTimeExecutor).serverTime();
 
     expect(result.affected).toBe(1);
     expect(result.rows).toHaveLength(1);

@@ -27,7 +27,7 @@ import {
   getEntityOrmScope,
   wrapExecutorWithLogging,
 } from '../../src/index.js';
-import type { Utf8, Uuid } from '../../src/index.js';
+import type { Utf8, Uuid, YdbServerTimeExecutor } from '../../src/index.js';
 import { authenticatedStubEncryptionStack } from '../helpers/envelope-providers.js';
 import {
   closeE2eContext,
@@ -121,7 +121,7 @@ beforeAll(async () => {
   await getEncryptionManager().init();
   await createTableForEntity(ctx.executor, WseEnvelope);
 
-  const serverNow = await ctx.executor.serverTime();
+  const serverNow = await (ctx.executor as YdbServerTimeExecutor).serverTime();
   const past = new Date(serverNow.getTime() - 60 * 60_000);
   const future = new Date(serverNow.getTime() + 60 * 60_000);
   const row = (

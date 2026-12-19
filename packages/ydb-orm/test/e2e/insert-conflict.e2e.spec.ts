@@ -19,6 +19,7 @@ import {
   wrapExecutorWithLogging,
   type QueryOptions,
   type YdbExecutor,
+  type YdbServerTimeExecutor,
 } from '../../src/index.js';
 import type { Utf8, Uuid } from '../../src/index.js';
 import {
@@ -541,7 +542,7 @@ describeE2e()('insertManyWithConflict e2e (#323)', () => {
   }, 60_000);
 
   it('keeps default insertMany unchanged (UPSERT, original instances, widened QueryOptions ignored onConflict)', async () => {
-    const typedOptions = { onConflict: 'fail' as const };
+    const typedOptions = { idempotent: false, onConflict: 'fail' as const };
     const widened: QueryOptions = typedOptions;
     const first = item(uuidFor(60), 'default-a@x', 'one');
     const second = item(uuidFor(61), 'default-b@x', 'two');
@@ -582,13 +583,13 @@ describeE2e()('insertManyWithConflict e2e (#323)', () => {
       [job(uuidFor(72), 'existing', slot, slot)],
       { onConflict: 'fail' },
     );
-    const before = await ctx!.executor.serverTime();
+    const before = await (ctx!.executor as YdbServerTimeExecutor).serverTime();
     const entity = job(uuidFor(72), 'updated', slot, slot);
     (entity as any).heartbeat = now();
     const replaced = await ConflictJob.insertManyWithConflict([entity], {
       onConflict: 'replace',
     });
-    const after = await ctx!.executor.serverTime();
+    const after = await (ctx!.executor as YdbServerTimeExecutor).serverTime();
     expect(replaced).toEqual({
       created: 0,
       updated: 1,
