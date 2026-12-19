@@ -178,6 +178,10 @@ export type { YdbWriteInput } from './persistence/write-expressions.js';
 export { cast, coalesce, lte, gte, eq, cmp } from './query/expression.js';
 export type { CompareOp } from './query/expression.js';
 
+// Aggregates (#321)
+export { sum, min, max, avg, count } from './query/aggregate.js';
+export type { AggregateFn } from './query/aggregate.js';
+
 // Conditional update (#322)
 export { YdbUpdateBuilder } from './persistence/update-where.js';
 export type { UpdateWhereResult } from './persistence/update-where.js';

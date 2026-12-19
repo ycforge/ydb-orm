@@ -399,6 +399,7 @@ export class YdbBaseEntity {
     options: QueryOptions | undefined,
     fields: Record<string, string> | undefined,
     projection: readonly import('../persistence/raw-projection.js').RawProjectionField[],
+    decodeOptions?: import('../persistence/raw-query.js').RawDecodeOptions,
   ): Promise<Record<string, any>[]> {
     return getOrCreateRepository(this).persistence.executeRaw(
       sql,
@@ -408,6 +409,7 @@ export class YdbBaseEntity {
       options,
       fields,
       projection,
+      decodeOptions,
     );
   }
 

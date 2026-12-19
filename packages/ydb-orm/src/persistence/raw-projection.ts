@@ -13,9 +13,11 @@ import {
 import { getPhysicalDbSchema } from './physical-columns.js';
 import { classifyProtectedSource } from './protected-sources.js';
 
+export type RawProjectionFieldType = ExpressionType | 'Uint64';
+
 export interface RawProjectionField {
   alias: string;
-  type: ExpressionType;
+  type: RawProjectionFieldType;
 }
 
 export interface RawProjectionPlan {
