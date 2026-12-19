@@ -52,6 +52,7 @@ export function renderWriteAssignment(input: {
   encryptedFields?: ReadonlySet<string>;
   checkColumn?: ExpressionRenderContext['checkColumn'];
   bind: ExpressionRenderContext['bind'];
+  columnReference?: ExpressionRenderContext['columnReference'];
   normalizeLiteral?: ExpressionRenderContext['normalizeLiteral'];
 }): RenderedExpression {
   return renderExpression(input.expression, {
@@ -64,6 +65,9 @@ export function renderWriteAssignment(input: {
       ? { encryptedFields: input.encryptedFields }
       : {}),
     ...(input.checkColumn ? { checkColumn: input.checkColumn } : {}),
+    ...(input.columnReference
+      ? { columnReference: input.columnReference }
+      : {}),
     ...(input.normalizeLiteral
       ? { normalizeLiteral: input.normalizeLiteral }
       : {}),

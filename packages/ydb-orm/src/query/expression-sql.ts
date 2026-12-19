@@ -31,6 +31,12 @@ export interface ExpressionRenderContext {
    */
   checkColumn?: (column: string, type: YdbPrimitive) => void;
   bind: (value: unknown, type: ExpressionType, sourceColumn?: string) => string;
+  /**
+   * Optional replacement for quoted column references. Used when column
+   * values must be supplied as parameters (for example a rekey INSERT ...
+   * VALUES where table columns cannot be referenced in the VALUES list).
+   */
+  columnReference?: (column: string, type: ExpressionType) => string;
   normalizeLiteral?: (
     value: unknown,
     type: ExpressionType,
@@ -182,6 +188,9 @@ function resolveColumn(
       );
     }
   }
+  if (ctx.columnReference) {
+    return { sql: ctx.columnReference(column, type), type };
+  }
   return { sql: quoteIdentifier(column), type };
 }
 
@@ -291,8 +300,11 @@ function renderNode(
       }
       if (ctx.checkColumn) ctx.checkColumn(column, type);
       const placeholder = bindTypedLiteral(node.amount, type, column, ctx);
+      const current = ctx.columnReference
+        ? ctx.columnReference(column, type)
+        : quoteIdentifier(column);
       return {
-        sql: `COALESCE(${quoteIdentifier(column)}, CAST(0 AS ${type})) + ${placeholder}`,
+        sql: `COALESCE(${current}, CAST(0 AS ${type})) + ${placeholder}`,
         type,
       };
     }

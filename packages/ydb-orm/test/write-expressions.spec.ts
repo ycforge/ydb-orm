@@ -489,6 +489,22 @@ describe('write expressions (#320)', () => {
       JobEntity.save(job({ next_attempt_at: now() as any }) as any),
     ).rejects.toMatchObject({ code: 'EXPRESSION_VALIDATION_UNSUPPORTED' });
     expect(db.calls).toHaveLength(0);
+
+    // A two-argument validate() signature does not advertise selective
+    // support: only the explicit capability flag does.
+    const legacyProvider: YdbValidationProvider = {
+      validate: (_entity: any, _context?: YdbValidationContext) =>
+        Promise.resolve([]),
+    };
+    expect(legacyProvider.validate.length).toBe(2);
+    configureEntities([JobEntity], {
+      executor: db.executor,
+      validationProvider: legacyProvider,
+    });
+    await expect(
+      JobEntity.save(job({ next_attempt_at: now() as any }) as any),
+    ).rejects.toMatchObject({ code: 'EXPRESSION_VALIDATION_UNSUPPORTED' });
+    expect(db.calls).toHaveLength(0);
   });
 
   it('save expression eviction happens before failing readback', async () => {

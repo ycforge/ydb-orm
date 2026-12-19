@@ -453,6 +453,13 @@ export interface WhereBuildMode {
   singleStatement?: boolean;
 }
 
+/** Rendered expression fragments and bound parameter sink for one write row. */
+interface WriteExpressionPreflight {
+  expressionKeys: Set<string>;
+  fragments: Map<string, string>;
+  sink: ExpressionParamSink | undefined;
+}
+
 /**
  * Persistence class: all CRUD operations, encryption/decryption,
  * lifecycle hooks, enum conversion, and timestamp auto-fill.
@@ -4432,10 +4439,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     const provider = this.getValidationProvider();
     if (!provider) return;
     if (excludedProperties && excludedProperties.size > 0) {
-      const supportsSelective =
-        provider.supportsSelectiveValidation === true ||
-        provider.validate.length >= 2;
-      if (!supportsSelective) {
+      if (provider.supportsSelectiveValidation !== true) {
         throw new YdbQueryError(
           'EXPRESSION_VALIDATION_UNSUPPORTED',
           `Validation provider does not support selective expression validation on entity ${this.entityClass.name}`,
@@ -6115,9 +6119,30 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       ? (this.storagePkValue(this.getMeta(), newPkRow) ?? entityPkValue)
       : entityPkValue;
 
+    const aadSource = {
+      ...this.normalizeAadSource(row),
+      ...args.aadValues,
+    };
+    if (pkChanged) {
+      const meta = this.getMeta();
+      const pkFields = this.getPkFields(meta);
+      for (const field of meta.aadFields) {
+        if (!pkFields.includes(field)) continue;
+        if (
+          Object.hasOwn(args.entityValues, field) &&
+          args.entityValues[field] !== undefined &&
+          !isYdbExpression(args.entityValues[field])
+        ) {
+          aadSource[field] = cloneStoredValue(args.entityValues[field]);
+        } else if (Object.hasOwn(newPkRow, field)) {
+          aadSource[field] = this.normalizeStoredValue(field, newPkRow[field]);
+        }
+      }
+    }
+
     const plan = await writer.prepareUpdate(args.entityValues, {
       entityPkValue: effectivePkValue,
-      aadSource: { ...this.normalizeAadSource(row), ...args.aadValues },
+      aadSource,
       tenantSource: { ...row, ...args.entityValues },
       ...(stored !== undefined ? { stored } : {}),
       lazyPending: args.lazyPending,
@@ -6485,6 +6510,8 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       guard?: YdbWherePredicate;
       sourceRow?: Record<string, any>;
       callerTxGuard?: YdbCallerTransactionGuard;
+      /** True when `db` is a transaction executor owned by the ORM or caller. */
+      transactionalExecutor?: boolean;
     },
     data: Record<string, any>,
     newPkFilter: Record<string, unknown>,
@@ -6520,13 +6547,73 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       ),
     );
     const insertNames = columns.map((_column, index) => `i${index}`);
+    const expressionKeys = new Set(
+      columns.filter(
+        (key) =>
+          !args.relationValues.has(key) &&
+          Object.hasOwn(data, key) &&
+          isYdbExpression(data[key]),
+      ),
+    );
+    const hasExpression = expressionKeys.size > 0;
+    const expressionFragments = new Map<string, string>();
+    let expressionSink: ExpressionParamSink | undefined;
+    if (hasExpression) {
+      expressionSink = {
+        values: {},
+        keys: [],
+        dbSchema: {},
+        fields: {},
+        nextParam: createParamAllocator('e'),
+      };
+      const binder = createExpressionBinder(expressionSink, {
+        usedNames: new Set(insertNames),
+      });
+      const columnPolicy = this.expressionColumnPolicy(meta);
+      const encryptedSet = new Set(
+        meta.encryptedFields.map((field) => field.propertyKey),
+      );
+      // YDB forbids table-column references in an INSERT ... VALUES list, so
+      // column operands (e.g. inc()'s current value) are bound from the source
+      // row instead of quoting the column identifier.
+      const columnReference = (column: string, type: string): string => {
+        const raw = Object.hasOwn(sourceRow, column) ? sourceRow[column] : null;
+        return binder(
+          raw === undefined ? null : raw,
+          type as Parameters<typeof binder>[1],
+        );
+      };
+      for (const key of expressionKeys) {
+        const rendered = renderWriteAssignment({
+          expression: data[key] as YdbExpression,
+          target: 'set',
+          column: key,
+          entityName: this.entityClass.name,
+          schema: args.dbSchema,
+          encryptedFields: encryptedSet,
+          checkColumn: columnPolicy,
+          bind: binder,
+          columnReference,
+          normalizeLiteral: (value, _type, column) =>
+            column ? this.normalizeWhereValue(column, value) : value,
+        });
+        expressionFragments.set(key, rendered.sql);
+      }
+    }
     const insertSql =
       `INSERT INTO ${quoteIdentifier(args.tableName)} ` +
       `(${columns.map(quoteIdentifier).join(', ')}) VALUES ` +
-      `(${insertNames.map((name) => `$${name}`).join(', ')})`;
+      `(${columns
+        .map((key, index) =>
+          expressionKeys.has(key)
+            ? (expressionFragments.get(key) as string)
+            : `$${insertNames[index]}`,
+        )
+        .join(', ')})`;
     const insert = db([insertSql] as unknown as TemplateStringsArray);
     const enums = getYdbEnumMetadata(this.entityClass);
     columns.forEach((key, index) => {
+      if (expressionKeys.has(key)) return;
       let value: unknown;
       if (args.relationValues.has(key)) {
         value = args.relationValues.get(key);
@@ -6543,6 +6630,15 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         mapToYdb(args.dbSchema[key], value, key),
       );
     });
+    if (hasExpression && expressionSink) {
+      this.bindNormalizedParams(
+        insert,
+        expressionSink.values,
+        expressionSink.keys,
+        expressionSink.dbSchema,
+        expressionSink.fields,
+      );
+    }
     // The caller-owned guard must already exist before the first write. It is
     // registered by the reload/bulk path (before pending TEK creation) or, as a
     // fallback, here before the destination INSERT.
@@ -6558,6 +6654,19 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     try {
       await this.executeQuery(insert, args.options);
       destinationWritten = true;
+      if (hasExpression) {
+        const transactional =
+          input.transactionalExecutor ??
+          this.executorInCallerTransaction(db, args.options);
+        if (this.getCacheProvider() && transactional) {
+          this.getExpressionEvictionNative(db, 'SAVE_CACHE_COMMIT_UNSUPPORTED');
+        }
+        await this.scheduleExpressionTableEviction(
+          db,
+          transactional,
+          'SAVE_CACHE_COMMIT_UNSUPPORTED',
+        );
+      }
 
       const sourceWhere = input.guard
         ? input.guard.whereClause.replace(/^WHERE /, '')
@@ -6801,104 +6910,104 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     const enums = getYdbEnumMetadata(this.entityClass);
 
     if (batchHasExpression) {
-      // Expression batches run row by row in input order. Each expression
-      // row returns its own server-evaluated fields directly to its original
-      // input instance; eviction is scheduled after every successful mutation.
-      const inTransaction = this.executorInCallerTransaction(exec, options);
-      for (let index = 0; index < inputs.length; index += 1) {
-        const entity = inputs[index];
-        const row = prepared[index];
-        const relationValues = planValues[index];
-        if (envelopeInsertMany) {
-          await this.runEnvelopeInsert(
-            entity as Record<string, any>,
-            row.entityValues,
-            row.aadValues,
-            pkFilters[index],
-            relationValues,
+      if (envelopeInsertMany) {
+        // Envelope expression batches use the batch writer path: per-row
+        // UPSERT statements inside the existing batch transaction/retry
+        // handling, with server readback applied to each original instance.
+        for (let start = 0; start < inputs.length; start += BATCH_SIZE) {
+          const batchEntities = (entities as T[]).slice(
+            start,
+            start + BATCH_SIZE,
+          );
+          await this.runEnvelopeInsertManyBatch(
+            batchEntities,
+            prepared.slice(start, start + BATCH_SIZE),
             dbSchema,
             tableName,
             exec,
             options,
+            preflightExpressions.slice(start, start + BATCH_SIZE),
           );
-          if (preflightExpressions[index].expressionKeys.size === 0) {
-            await this.scheduleExpressionTableEviction(
-              exec,
-              this.executorInCallerTransaction(exec, options),
-              'INSERT_MANY_CACHE_COMMIT_UNSUPPORTED',
+        }
+      } else {
+        // Expression batches run row by row in input order. Each expression
+        // row returns its own server-evaluated fields directly to its original
+        // input instance; eviction is scheduled after every successful mutation.
+        const inTransaction = this.executorInCallerTransaction(exec, options);
+        for (let index = 0; index < inputs.length; index += 1) {
+          const entity = inputs[index];
+          const row = prepared[index];
+          const relationValues = planValues[index];
+          const data = await this.encryptEntity(
+            row.entityValues,
+            entity,
+            pkFilters[index],
+            row.aadValues,
+            row.lazyFields,
+          );
+          const keys = this.orderColumns([
+            ...Object.keys(data).filter(
+              (k) =>
+                data[k] !== undefined &&
+                Object.hasOwn(dbSchema, k) &&
+                !relationValues.has(k),
+            ),
+            ...relationValues.keys(),
+          ]);
+          const preflight = preflightExpressions[index];
+          const expressionKeys = new Set(
+            keys.filter(
+              (k) =>
+                !relationValues.has(k) &&
+                isYdbExpression(data[k]) &&
+                preflight.expressionKeys.has(k),
+            ),
+          );
+          const rowHasExpression = expressionKeys.size > 0;
+          const columns = keys.map(quoteIdentifier).join(', ');
+          const values = keys
+            .map((k) =>
+              expressionKeys.has(k)
+                ? (preflight.fragments.get(k) as string)
+                : `$${k}`,
+            )
+            .join(', ');
+          const sql =
+            `UPSERT INTO ${quoteIdentifier(tableName)} (${columns}) VALUES (${values})` +
+            (rowHasExpression ? ' RETURNING *' : '');
+          const query = exec([sql] as unknown as TemplateStringsArray);
+          this.bindWriteParams(
+            query,
+            data,
+            keys.filter((k) => !expressionKeys.has(k)),
+            relationValues,
+            dbSchema,
+          );
+          if (rowHasExpression && preflight.sink) {
+            this.bindNormalizedParams(
+              query,
+              preflight.sink.values,
+              preflight.sink.keys,
+              preflight.sink.dbSchema,
+              preflight.sink.fields,
             );
           }
-          continue;
-        }
-        const data = await this.encryptEntity(
-          row.entityValues,
-          entity,
-          pkFilters[index],
-          row.aadValues,
-          row.lazyFields,
-        );
-        const keys = this.orderColumns([
-          ...Object.keys(data).filter(
-            (k) =>
-              data[k] !== undefined &&
-              Object.hasOwn(dbSchema, k) &&
-              !relationValues.has(k),
-          ),
-          ...relationValues.keys(),
-        ]);
-        const preflight = preflightExpressions[index];
-        const expressionKeys = new Set(
-          keys.filter(
-            (k) =>
-              !relationValues.has(k) &&
-              isYdbExpression(data[k]) &&
-              preflight.expressionKeys.has(k),
-          ),
-        );
-        const rowHasExpression = expressionKeys.size > 0;
-        const columns = keys.map(quoteIdentifier).join(', ');
-        const values = keys
-          .map((k) =>
-            expressionKeys.has(k)
-              ? (preflight.fragments.get(k) as string)
-              : `$${k}`,
-          )
-          .join(', ');
-        const sql =
-          `UPSERT INTO ${quoteIdentifier(tableName)} (${columns}) VALUES (${values})` +
-          (rowHasExpression ? ' RETURNING *' : '');
-        const query = exec([sql] as unknown as TemplateStringsArray);
-        this.bindWriteParams(
-          query,
-          data,
-          keys.filter((k) => !expressionKeys.has(k)),
-          relationValues,
-          dbSchema,
-        );
-        if (rowHasExpression && preflight.sink) {
-          this.bindNormalizedParams(
+          const rows = await this.executeQuery<Record<string, any>[][]>(
             query,
-            preflight.sink.values,
-            preflight.sink.keys,
-            preflight.sink.dbSchema,
-            preflight.sink.fields,
+            options,
           );
-        }
-        const rows = await this.executeQuery<Record<string, any>[][]>(
-          query,
-          options,
-        );
-        await this.scheduleExpressionTableEviction(
-          exec,
-          inTransaction,
-          'INSERT_MANY_CACHE_COMMIT_UNSUPPORTED',
-        );
-        if (rowHasExpression) {
-          this.applyServerExpressionValues(
-            entity as Record<string, any>,
-            rows?.[0]?.[0] ?? null,
-            expressionKeys,
+          await this.scheduleExpressionTableEviction(
+            exec,
+            inTransaction,
+            'INSERT_MANY_CACHE_COMMIT_UNSUPPORTED',
           );
+          if (rowHasExpression) {
+            this.applyServerExpressionValues(
+              entity as Record<string, any>,
+              rows?.[0]?.[0] ?? null,
+              expressionKeys,
+            );
+          }
         }
       }
     } else {
@@ -7882,9 +7991,11 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     tableName: string,
     exec: YdbExecutor,
     options?: QueryOptions,
+    expressions?: ReadonlyArray<WriteExpressionPreflight>,
   ): Promise<void> {
     const meta = this.getMeta();
     const enums = getYdbEnumMetadata(this.entityClass);
+    const expressionMode = expressions !== undefined;
     const entityPkValues = preparedBatch.map((row) => {
       const value = this.pkValueForContext(
         meta,
@@ -7930,17 +8041,14 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     for (;;) {
       // Deterministic grouping by identical column signatures; the synthetic
       // scheme/envelope columns are always part of every enrolled row.
-      const groups = new Map<
-        string,
-        {
-          keys: string[];
-          rows: Array<{
-            data: Record<string, any>;
-            relationValues: ReadonlyMap<string, unknown>;
-          }>;
-        }
-      >();
-      batchEntities.forEach((_entity, index) => {
+      interface EnvelopeBatchRow {
+        index: number;
+        keys: string[];
+        data: Record<string, any>;
+        relationValues: ReadonlyMap<string, unknown>;
+        expressionKeys: Set<string>;
+      }
+      const rows: EnvelopeBatchRow[] = batchEntities.map((_entity, index) => {
         const relationValues = preparedBatch[index].relationValues;
         const data: Record<string, any> = {
           ...preparedBatch[index].entityValues,
@@ -7955,51 +8063,185 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
           ),
           ...relationValues.keys(),
         ]);
-        const signature = keys.join(' ');
-        const group = groups.get(signature);
-        if (group) {
-          group.rows.push({ data, relationValues });
-        } else {
-          groups.set(signature, { keys, rows: [{ data, relationValues }] });
-        }
+        const preflight = expressions?.[index];
+        const expressionKeys = new Set(
+          keys.filter(
+            (k) =>
+              !relationValues.has(k) &&
+              preflight?.expressionKeys.has(k) === true &&
+              isYdbExpression(data[k]),
+          ),
+        );
+        return { index, keys, data, relationValues, expressionKeys };
       });
 
-      const buildStatements = (db: YdbExecutor): YdbQuery[] => {
-        const queries: YdbQuery[] = [];
-        for (const { keys, rows } of groups.values()) {
-          const columns = keys.map(quoteIdentifier).join(', ');
-          const valueRows = rows.map(
-            (_, i) => `(${keys.map((k) => `$${k}_${i}`).join(', ')})`,
-          );
-          const sql = `UPSERT INTO ${quoteIdentifier(tableName)} (${columns}) VALUES ${valueRows.join(', ')}`;
-          const query = db([sql] as unknown as TemplateStringsArray);
-          rows.forEach((row, i) => {
-            for (const k of keys) {
-              if (row.relationValues.has(k)) {
-                query.parameter(
-                  `${k}_${i}`,
-                  mapToYdb(dbSchema[k], row.relationValues.get(k), k),
-                );
-                continue;
-              }
-              const enumMeta = enums.find((e) => e.propertyKey === k);
-              let value = this.convertEnumOut(row.data[k], enumMeta);
-              value = this.convertJsonOut(k, value);
-              query.parameter(`${k}_${i}`, mapToYdb(dbSchema[k], value, k));
-            }
-          });
-          queries.push(query);
+      type StatementPlan =
+        | {
+            kind: 'group';
+            keys: string[];
+            rows: Array<{
+              data: Record<string, any>;
+              relationValues: ReadonlyMap<string, unknown>;
+            }>;
+          }
+        | { kind: 'row'; row: EnvelopeBatchRow };
+      let statementPlans: StatementPlan[];
+      if (expressionMode) {
+        statementPlans = rows.map((row) => ({ kind: 'row' as const, row }));
+      } else {
+        const groups = new Map<
+          string,
+          {
+            keys: string[];
+            rows: Array<{
+              data: Record<string, any>;
+              relationValues: ReadonlyMap<string, unknown>;
+            }>;
+          }
+        >();
+        for (const row of rows) {
+          const signature = row.keys.join(' ');
+          const group = groups.get(signature);
+          if (group) {
+            group.rows.push({
+              data: row.data,
+              relationValues: row.relationValues,
+            });
+          } else {
+            groups.set(signature, {
+              keys: [...row.keys],
+              rows: [{ data: row.data, relationValues: row.relationValues }],
+            });
+          }
         }
-        return queries;
+        statementPlans = [...groups.values()].map((group) => ({
+          kind: 'group' as const,
+          ...group,
+        }));
+      }
+
+      const rawResults = new Map<number, Record<string, any> | null>();
+      const buildStatements = (
+        db: YdbExecutor,
+      ): Array<{
+        query: YdbQuery;
+        rowIndex?: number;
+        expressionKeys?: ReadonlySet<string>;
+      }> => {
+        const statements: Array<{
+          query: YdbQuery;
+          rowIndex?: number;
+          expressionKeys?: ReadonlySet<string>;
+        }> = [];
+        for (const statement of statementPlans) {
+          if (statement.kind === 'group') {
+            const { keys, rows: groupRows } = statement;
+            const columns = keys.map(quoteIdentifier).join(', ');
+            const valueRows = groupRows.map(
+              (_, i) => `(${keys.map((k) => `$${k}_${i}`).join(', ')})`,
+            );
+            const sql = `UPSERT INTO ${quoteIdentifier(tableName)} (${columns}) VALUES ${valueRows.join(', ')}`;
+            const query = db([sql] as unknown as TemplateStringsArray);
+            groupRows.forEach((row, i) => {
+              for (const k of keys) {
+                if (row.relationValues.has(k)) {
+                  query.parameter(
+                    `${k}_${i}`,
+                    mapToYdb(dbSchema[k], row.relationValues.get(k), k),
+                  );
+                  continue;
+                }
+                const enumMeta = enums.find((e) => e.propertyKey === k);
+                let value = this.convertEnumOut(row.data[k], enumMeta);
+                value = this.convertJsonOut(k, value);
+                query.parameter(`${k}_${i}`, mapToYdb(dbSchema[k], value, k));
+              }
+            });
+            statements.push({ query });
+            continue;
+          }
+          const row = statement.row;
+          const preflight = expressions![row.index];
+          const columns = row.keys.map(quoteIdentifier).join(', ');
+          const values = row.keys
+            .map((k) =>
+              row.expressionKeys.has(k)
+                ? (preflight.fragments.get(k) as string)
+                : `$${k}`,
+            )
+            .join(', ');
+          const sql =
+            `UPSERT INTO ${quoteIdentifier(tableName)} (${columns}) VALUES (${values})` +
+            (row.expressionKeys.size > 0 ? ' RETURNING *' : '');
+          const query = db([sql] as unknown as TemplateStringsArray);
+          this.bindWriteParams(
+            query,
+            row.data,
+            row.keys.filter((k) => !row.expressionKeys.has(k)),
+            row.relationValues,
+            dbSchema,
+          );
+          if (row.expressionKeys.size > 0 && preflight.sink) {
+            this.bindNormalizedParams(
+              query,
+              preflight.sink.values,
+              preflight.sink.keys,
+              preflight.sink.dbSchema,
+              preflight.sink.fields,
+            );
+          }
+          statements.push({
+            query,
+            rowIndex: row.index,
+            expressionKeys: row.expressionKeys,
+          });
+        }
+        return statements;
+      };
+
+      const executeStatements = async (
+        db: YdbExecutor,
+        statements: ReturnType<typeof buildStatements>,
+        inTransaction: boolean,
+      ): Promise<void> => {
+        for (const statement of statements) {
+          const needsReturning =
+            statement.rowIndex !== undefined &&
+            (statement.expressionKeys?.size ?? 0) > 0;
+          if (needsReturning) {
+            const result = await this.executeQuery<Record<string, any>[][]>(
+              statement.query,
+              options,
+            );
+            if (expressionMode) {
+              await this.scheduleExpressionTableEviction(
+                db,
+                inTransaction,
+                'INSERT_MANY_CACHE_COMMIT_UNSUPPORTED',
+              );
+            }
+            rawResults.set(
+              statement.rowIndex as number,
+              result?.[0]?.[0] ?? null,
+            );
+          } else {
+            await this.executeQuery(statement.query, options);
+            if (expressionMode) {
+              await this.scheduleExpressionTableEviction(
+                db,
+                inTransaction,
+                'INSERT_MANY_CACHE_COMMIT_UNSUPPORTED',
+              );
+            }
+          }
+        }
       };
 
       const pending = writer.hasAnyPendingKeyFamily(plans);
       const callerOwned = this.executorInCallerTransaction(exec, options);
       try {
         if (!pending) {
-          for (const query of buildStatements(exec)) {
-            await this.executeQuery(query, options);
-          }
+          await executeStatements(exec, buildStatements(exec), callerOwned);
         } else if (callerOwned) {
           // A caller-owned transaction can be committed by the caller after a
           // failure between key rows and data rows: bind all data parameters
@@ -8032,9 +8274,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
             options?.signal?.throwIfAborted();
             await writer.insertPendingKeyFamilies(plans, exec);
             keyRowsWritten = true;
-            for (const query of statements) {
-              await this.executeQuery(query, options);
-            }
+            await executeStatements(exec, statements, true);
           } catch (error) {
             if (keyRowsWritten) {
               doomed = true;
@@ -8048,9 +8288,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
             .execute(async (trx) => {
               options?.signal?.throwIfAborted();
               await writer.insertPendingKeyFamilies(plans, trx);
-              for (const query of buildStatements(trx)) {
-                await this.executeQuery(query, options);
-              }
+              await executeStatements(trx, buildStatements(trx), true);
             });
         }
       } catch (error) {
@@ -8077,6 +8315,17 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         throw error;
       }
 
+      if (expressionMode) {
+        for (const row of rows) {
+          if (row.expressionKeys.size === 0) continue;
+          if (!rawResults.has(row.index)) continue;
+          this.applyServerExpressionValues(
+            batchEntities[row.index] as Record<string, any>,
+            rawResults.get(row.index) ?? null,
+            row.expressionKeys,
+          );
+        }
+      }
       plans.forEach((plan, index) => {
         writer.afterWrite(batchEntities[index], plan);
         writer.release(plan);

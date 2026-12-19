@@ -2,6 +2,7 @@ import 'reflect-metadata';
 import { describe, expect, it } from '@jest/globals';
 import {
   YdbBaseEntity,
+  YdbColumn,
   YdbEncrypted,
   YdbEntity,
   YdbPrimaryColumn,
@@ -9,6 +10,7 @@ import {
   YdbTenantEntity,
   configureEntities,
   decodeEnvelope,
+  now,
   type Uuid,
 } from '../src/index.js';
 import { createScriptedExecutor } from './helpers/ydb-mock.js';
@@ -44,6 +46,24 @@ class ImEntityOrder extends YdbBaseEntity {
 
   @YdbEncrypted({ blindIndex: true })
   declare secret: string;
+}
+
+@YdbEntity('im_expr_orders')
+class ImExprOrder extends YdbBaseEntity {
+  @YdbPrimaryColumn('Uuid')
+  declare uuid: Uuid;
+
+  @YdbTenant(() => ImOrg)
+  declare organization: ImOrg;
+
+  @YdbEncrypted({ blindIndex: true })
+  declare secret: string;
+
+  @YdbColumn('Int64')
+  declare attempts: number;
+
+  @YdbColumn('Timestamp')
+  declare next_attempt_at: Date | null;
 }
 
 @YdbEntity('im_legacy_orders')
@@ -146,6 +166,23 @@ function makeRow(
   row.organization = { id: orgId } as ImOrg;
   row.secret = secret;
   if (hidden !== undefined) row.hidden = hidden;
+  return row;
+}
+
+const EXPR_UUID_A = '11111111-1111-4111-8111-111111111111';
+const EXPR_UUID_B = '22222222-2222-4222-8222-222222222222';
+
+function makeExprRow(
+  uuid: string,
+  nextAttemptAt: unknown,
+  orgId: string = ORG_A,
+): ImExprOrder {
+  const row = new ImExprOrder();
+  row.uuid = uuid;
+  row.organization = { id: orgId } as ImOrg;
+  row.secret = 'expr-secret';
+  row.attempts = 0;
+  (row as any).next_attempt_at = nextAttemptAt;
   return row;
 }
 
@@ -497,5 +534,93 @@ describe('WS3b1 insertMany envelope batches', () => {
     );
     expect(envelope.mode).toBe('per-entity');
     expect(envelope.eek?.wrapping.kind).toBe('mek');
+  });
+});
+
+describe('WS3b1 insertMany envelope write expressions (#320)', () => {
+  it('uses per-row UPSERT batch statements and applies server readback in input order', async () => {
+    const db = createScriptedExecutor();
+    configure(db, 'full', [ImExprOrder]);
+    db.expect(STATE_SELECT).outsideTransaction().returnsRows();
+    db.expect(/INSERT INTO `im_org_tenant_keys`/)
+      .inTransaction()
+      .returnsRows();
+    const firstServer = new Date('2026-01-01T00:00:00.000Z');
+    const secondServer = new Date('2026-01-02T00:00:00.000Z');
+    db.expect(/UPSERT INTO `im_expr_orders`/)
+      .inTransaction()
+      .returnsRows({
+        uuid: EXPR_UUID_A,
+        attempts: 5n,
+        next_attempt_at: firstServer,
+      });
+    db.expect(/UPSERT INTO `im_expr_orders`/)
+      .inTransaction()
+      .returnsRows({
+        uuid: EXPR_UUID_A,
+        attempts: 9n,
+        next_attempt_at: secondServer,
+      });
+
+    const first = makeExprRow(EXPR_UUID_A, now());
+    const second = makeExprRow(EXPR_UUID_A, now());
+    const result = await ImExprOrder.insertMany([
+      first as any,
+      second as any,
+    ] as any);
+    db.assertComplete();
+
+    expect(result[0]).toBe(first);
+    expect(result[1]).toBe(second);
+    expect(first.attempts).toBe(0);
+    expect(second.attempts).toBe(0);
+    expect(first.next_attempt_at).toBe(firstServer);
+    expect(second.next_attempt_at).toBe(secondServer);
+
+    const orderCalls = db.calls.filter((call) =>
+      call.sql.includes('`im_expr_orders`'),
+    );
+    expect(orderCalls).toHaveLength(2);
+    for (const call of orderCalls) {
+      expect(call.sql).toContain('UPSERT INTO `im_expr_orders`');
+      expect(call.sql).not.toContain('INSERT INTO `im_expr_orders`');
+      expect(call.sql).toContain('RETURNING *');
+      expect(call.sql).toContain('CurrentUtcTimestamp()');
+      expect(call.sql).not.toContain('$next_attempt_at');
+    }
+    // Both statements ran inside the single ORM-owned batch transaction.
+    expect(db.transactionEvents.map((event) => event.type)).toEqual([
+      'begin',
+      'commit',
+    ]);
+  });
+
+  it('rolls back the ORM-owned batch transaction when a row fails mid-batch', async () => {
+    const db = createScriptedExecutor();
+    configure(db, 'full', [ImExprOrder]);
+    db.expect(STATE_SELECT).outsideTransaction().returnsRows();
+    db.expect(/INSERT INTO `im_org_tenant_keys`/)
+      .inTransaction()
+      .returnsRows();
+    db.expect(/UPSERT INTO `im_expr_orders`/)
+      .inTransaction()
+      .returnsRows({ uuid: EXPR_UUID_A, attempts: 1n });
+    db.expect(/UPSERT INTO `im_expr_orders`/)
+      .inTransaction()
+      .throws(new Error('mid-batch failure'));
+
+    const first = makeExprRow(EXPR_UUID_A, now());
+    const second = makeExprRow(EXPR_UUID_B, now());
+    await expect(
+      ImExprOrder.insertMany([first as any, second as any] as any),
+    ).rejects.toThrow('mid-batch failure');
+    db.assertComplete();
+    expect(db.transactionEvents.map((event) => event.type)).toEqual([
+      'begin',
+      'rollback',
+    ]);
+    expect(
+      db.calls.filter((call) => call.sql.includes('`im_expr_orders`')),
+    ).toHaveLength(2);
   });
 });
