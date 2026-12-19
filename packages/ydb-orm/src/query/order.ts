@@ -1,4 +1,5 @@
 import type { YdbPrimitive } from '../core/types.js';
+import { YdbQueryError } from '../core/query-error.js';
 
 /** Sort direction for ORDER BY clauses. */
 export type OrderDirection = 'ASC' | 'DESC';
@@ -10,13 +11,15 @@ export type OrderDirection = 'ASC' | 'DESC';
  */
 export function normalizeOrderDirection(direction: unknown): OrderDirection {
   if (typeof direction !== 'string') {
-    throw new Error(
+    throw new YdbQueryError(
+      'EXPRESSION_CONTEXT',
       `Invalid ORDER BY direction: ${String(direction)}. Expected 'ASC' or 'DESC'.`,
     );
   }
   const normalized = direction.trim().toUpperCase();
   if (normalized !== 'ASC' && normalized !== 'DESC') {
-    throw new Error(
+    throw new YdbQueryError(
+      'EXPRESSION_CONTEXT',
       `Invalid ORDER BY direction: "${direction}". Allowed values: ASC, DESC.`,
     );
   }
@@ -30,7 +33,8 @@ export function assertKnownOrderField(
   entityName: string,
 ): void {
   if (typeof field !== 'string' || !Object.hasOwn(schema, field)) {
-    throw new Error(
+    throw new YdbQueryError(
+      'EXPRESSION_UNKNOWN_COLUMN',
       `Unknown field in ORDER BY: "${String(field)}" on entity ${entityName}. Known fields: ${Object.keys(schema).join(', ')}.`,
     );
   }
@@ -49,12 +53,64 @@ export function validateOrderClauses(
         `Reserved encryption column "${field}" cannot be used in ORDER BY on entity ${entityName}.`,
       );
     }
-    if (!Object.hasOwn(schema, field)) {
-      throw new Error(
-        `Unknown field in ORDER BY: "${field}" on entity ` +
-          `${entityName}. Known fields: ${Object.keys(schema).join(', ')}. ` +
-          `Check for a typo in the property name.`,
+    assertKnownOrderField(field, schema, entityName);
+  }
+}
+
+export interface OrderClause {
+  field: string;
+  direction: OrderDirection;
+}
+
+/**
+ * Validates FindOptions.orderBy entries: string fields default to ASC;
+ * `[field, direction]` pairs carry an explicit normalized direction. Unknown
+ * fields and invalid directions raise structured errors before any SQL.
+ */
+export function parseOrderClauses(
+  orderBy: unknown,
+  schema: Readonly<Record<string, YdbPrimitive>>,
+  entityName: string,
+  isReserved: (field: string) => boolean,
+): OrderClause[] {
+  if (orderBy === undefined) return [];
+  if (!Array.isArray(orderBy)) {
+    throw new YdbQueryError(
+      'EXPRESSION_CONTEXT',
+      'Invalid ORDER BY: expected an array of field names or [field, direction] pairs.',
+    );
+  }
+  const clauses: OrderClause[] = [];
+  for (const entry of orderBy) {
+    let field: unknown;
+    let rawDirection: unknown = 'ASC';
+    if (typeof entry === 'string') {
+      field = entry;
+    } else if (Array.isArray(entry) && entry.length === 2) {
+      field = entry[0];
+      rawDirection = entry[1];
+    } else {
+      throw new YdbQueryError(
+        'EXPRESSION_CONTEXT',
+        'Invalid ORDER BY entry: expected a field name or [field, direction] pair.',
       );
     }
+    if (typeof field !== 'string' || isReserved(field)) {
+      if (typeof field !== 'string') {
+        throw new YdbQueryError(
+          'EXPRESSION_UNKNOWN_COLUMN',
+          `Unknown field in ORDER BY: "${String(field)}" on entity ${entityName}. Known fields: ${Object.keys(schema).join(', ')}.`,
+        );
+      }
+      throw new Error(
+        `Reserved encryption column "${field}" cannot be used in ORDER BY on entity ${entityName}.`,
+      );
+    }
+    assertKnownOrderField(field, schema, entityName);
+    clauses.push({
+      field,
+      direction: normalizeOrderDirection(rawDirection),
+    });
   }
+  return clauses;
 }

@@ -14,7 +14,7 @@ import {
 } from '../metadata/entity-metadata.js';
 import { mapToYdb } from '../core/mapper.js';
 import { v7 as uuidv7 } from 'uuid';
-import type { QueryOptions } from '../core/query-options.js';
+import type { FindOptions, QueryOptions } from '../core/query-options.js';
 import { quoteIdentifier } from '../core/sql-utils.js';
 import {
   resolveEntityTableMetadata,
@@ -96,6 +96,7 @@ import {
   type KeysetOptions,
   type KeysetPage,
 } from '../query/keyset.js';
+import { parseOrderClauses } from '../query/order.js';
 import type { YdbBaseEntity } from '../entity/base-entity.js';
 import {
   getYdbRelationsMetadata,
@@ -4746,10 +4747,36 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
    */
   async findAll(
     where: Record<string, any> = {},
-    options?: QueryOptions,
+    options?: FindOptions,
   ): Promise<T[]> {
     const exec = this.getExecutor(options?.trx);
     const meta = this.getMeta();
+    const offset = resolveRetrieveOffset(options?.offset);
+    const paged = options?.limit !== undefined || offset > 0;
+    const explicitOrder = parseOrderClauses(
+      options?.orderBy,
+      getEntityDbSchema(meta),
+      this.entityClass.name,
+      isReservedEncryptionColumn,
+    );
+    let orderClauses = explicitOrder;
+    if (paged) {
+      const physicalPk = this.getPkFields(meta);
+      if (explicitOrder.length === 0) {
+        orderClauses = physicalPk.map((field) => ({
+          field,
+          direction: 'ASC' as const,
+        }));
+      } else {
+        const ordered = new Set(explicitOrder.map((clause) => clause.field));
+        orderClauses = [
+          ...explicitOrder,
+          ...physicalPk
+            .filter((field) => !ordered.has(field))
+            .map((field) => ({ field, direction: 'ASC' as const })),
+        ];
+      }
+    }
     this.validateSelectFields(options?.select, meta);
     const effectiveSelect = resolveReadProjection(meta, options?.select);
 
@@ -4758,7 +4785,6 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     const selectClause = effectiveSelect?.length
       ? effectiveSelect.map(quoteIdentifier).join(', ')
       : this.buildDefaultSelect(meta);
-    const offset = resolveRetrieveOffset(options?.offset);
     // YDB YQL rejects a bare OFFSET without LIMIT, so the tail is built as:
     // explicit limit → LIMIT n OFFSET m; no limit and no offset → no tail at
     // all; offset without limit → LIMIT 2^53-1 (effectively unbounded, the
@@ -4769,7 +4795,12 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
         : offset > 0
           ? `LIMIT ${UNBOUNDED_RETRIEVE_LIMIT} OFFSET ${offset}`
           : '';
-    const sql = `SELECT ${selectClause} FROM ${quoteIdentifier(meta.tableName)} ${whereClause}${tail ? ` ${tail}` : ''}`;
+    const orderSql = orderClauses
+      .map((clause) => `${quoteIdentifier(clause.field)} ${clause.direction}`)
+      .join(', ');
+    const sql = orderClauses.length
+      ? `SELECT ${selectClause} FROM ${quoteIdentifier(meta.tableName)}${whereClause ? ` ${whereClause}` : ''} ORDER BY ${orderSql}${tail ? ` ${tail}` : ''}`
+      : `SELECT ${selectClause} FROM ${quoteIdentifier(meta.tableName)} ${whereClause}${tail ? ` ${tail}` : ''}`;
 
     return this.readThrough<T[]>(
       'findAll',
@@ -4899,7 +4930,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
   /** Alias for findAll(). */
   async findBy(
     where: Record<string, any>,
-    options?: QueryOptions,
+    options?: FindOptions,
   ): Promise<T[]> {
     return this.findAll(where, options);
   }

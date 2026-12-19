@@ -8,6 +8,7 @@ export { YdbQueryError } from './core/query-error.js';
 export type { YdbQueryErrorCode } from './core/query-error.js';
 export type { YdbExpression, ExpressionNode } from './query/expression.js';
 export { isYdbExpression } from './query/expression.js';
+export type { FindOptions } from './core/query-options.js';
 export type { YdbPrimitive, Uuid, Utf8 } from './core/types.js';
 export type {
   YdbModuleOptions,

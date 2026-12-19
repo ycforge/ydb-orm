@@ -1,7 +1,7 @@
 import type { YdbExecutor } from '../core/interfaces.js';
 import { getYdbEntityMetadata } from '../metadata/entity-metadata.js';
 import type { YdbEntityMetadata } from '../metadata/entity-metadata.js';
-import type { QueryOptions } from '../core/query-options.js';
+import type { FindOptions, QueryOptions } from '../core/query-options.js';
 import type { YdbPrimitive } from '../core/types.js';
 import { getEntityRuntime } from './entity-runtime.js';
 import type {
@@ -182,7 +182,7 @@ export class YdbBaseEntity {
   static async findAll<T extends YdbBaseEntity>(
     this: { new (): T } & typeof YdbBaseEntity,
     where: Record<string, any> = {},
-    options?: QueryOptions,
+    options?: FindOptions,
   ): Promise<T[]> {
     return getOrCreateRepository<T>(this).findAll(where, options);
   }
@@ -210,7 +210,7 @@ export class YdbBaseEntity {
   static async findBy<T extends YdbBaseEntity>(
     this: { new (): T } & typeof YdbBaseEntity,
     where: Record<string, any>,
-    options?: QueryOptions,
+    options?: FindOptions,
   ): Promise<T[]> {
     return getOrCreateRepository<T>(this).findBy(where, options);
   }

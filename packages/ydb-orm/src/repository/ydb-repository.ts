@@ -1,4 +1,4 @@
-import type { QueryOptions } from '../core/query-options.js';
+import type { FindOptions, QueryOptions } from '../core/query-options.js';
 import type { YdbBaseEntity } from '../entity/base-entity.js';
 import type { YdbQueryBuilder } from '../query/query-builder.js';
 import type {
@@ -75,11 +75,11 @@ export class YdbRepository<T extends YdbBaseEntity> {
     return this.persistence.findAllPaged(where ?? {}, options);
   }
 
-  findAll(where?: Record<string, any>, options?: QueryOptions): Promise<T[]> {
+  findAll(where?: Record<string, any>, options?: FindOptions): Promise<T[]> {
     return this.persistence.findAll(where ?? {}, options);
   }
 
-  findBy(where: Record<string, any>, options?: QueryOptions): Promise<T[]> {
+  findBy(where: Record<string, any>, options?: FindOptions): Promise<T[]> {
     return this.persistence.findBy(where, options);
   }
 
