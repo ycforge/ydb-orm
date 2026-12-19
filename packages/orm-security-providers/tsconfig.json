@@ -1,0 +1,14 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "outDir": "../../.tmp/tsc-providers-dev",
+    "baseUrl": ".",
+    "rootDir": "../..",
+    "incremental": true,
+    "paths": {
+      "@ycforge/ydb-orm": ["../ydb-orm/src/index.ts"]
+    }
+  },
+  "include": ["src/**/*.ts", "test/**/*.ts", "examples/**/*.ts"],
+  "exclude": ["node_modules", "dist", "dist-examples", ".tmp"]
+}

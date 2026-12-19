@@ -3,10 +3,19 @@ import eslint from '@eslint/js';
 import eslintPluginPrettierRecommended from 'eslint-plugin-prettier/recommended';
 import globals from 'globals';
 import tseslint from 'typescript-eslint';
+import ydbOrm from '@ycforge/eslint-plugin-ydb-orm';
 
 export default tseslint.config(
   {
-    ignores: ['eslint.config.mjs'],
+    ignores: [
+      'eslint.config.mjs',
+      '**/dist/**',
+      '**/dist-examples/**',
+      '**/coverage/**',
+      '**/node_modules/**',
+      '.yarn/**',
+      '.tmp/**',
+    ],
   },
   eslint.configs.recommended,
   ...tseslint.configs.recommendedTypeChecked,
@@ -17,11 +26,28 @@ export default tseslint.config(
         ...globals.node,
         ...globals.jest,
       },
-      sourceType: 'commonjs',
+      sourceType: 'module',
       parserOptions: {
         projectService: true,
         tsconfigRootDir: import.meta.dirname,
       },
+    },
+  },
+  {
+    files: [
+      'packages/*/src/**/*.ts',
+      'packages/*/test/**/*.ts',
+      'packages/*/examples/**/*.ts',
+    ],
+    ...ydbOrm.configs.recommended,
+  },
+  {
+    files: [
+      'packages/ydb-orm-nestjs/src/**/*.ts',
+      'packages/ydb-orm-nestjs/test/**/*.ts',
+    ],
+    rules: {
+      '@ycforge/ydb-orm/no-internal-subpath-import': 'off',
     },
   },
   {
@@ -37,7 +63,7 @@ export default tseslint.config(
         'error',
         { argsIgnorePattern: '^_', varsIgnorePattern: '^_' },
       ],
-      "prettier/prettier": ["error", { endOfLine: "auto" }],
+      'prettier/prettier': ['error', { endOfLine: 'auto' }],
     },
   },
 );
