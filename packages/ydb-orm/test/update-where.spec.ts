@@ -116,9 +116,7 @@ function configureEnvelope(
   });
 }
 
-function configureLegacy(
-  db: ReturnType<typeof createScriptedExecutor>,
-): void {
+function configureLegacy(db: ReturnType<typeof createScriptedExecutor>): void {
   configureEntities([SecretEntity], {
     executor: db.executor,
     encryptionProvider: new TestOnlyEncryptionProvider(),
@@ -302,7 +300,12 @@ describe('updateWhere and encrypted presence (#322)', () => {
 
     const db2 = createScriptedExecutor();
     configureEnvelope(db2);
-    for (const field of ['_ydb_envelope', '_ydb_enc_scheme', 'secret_bi', 'secret']) {
+    for (const field of [
+      '_ydb_envelope',
+      '_ydb_enc_scheme',
+      'secret_bi',
+      'secret',
+    ]) {
       await expect(
         EnvelopeOpsEntity.updateWhere({ uuid: UUID_A, revision: 1 })
           .set({ [field]: 'x' })
@@ -363,14 +366,15 @@ describe('updateWhere and encrypted presence (#322)', () => {
   it('validates returning on envelope entities for approved plain fields only', async () => {
     const db = createScriptedExecutor();
     configureEnvelope(db);
-    db.expect(/UPDATE `uw_envelope_ops` SET `name` = \$s0 .* RETURNING `uuid`, `revision`, `name`$/)
-      .returnsRows({
-        uuid: UUID_A,
-        revision: 1,
-        name: 'returned',
-        secret: 'leak',
-        _ydb_envelope: new Uint8Array([1]),
-      });
+    db.expect(
+      /UPDATE `uw_envelope_ops` SET `name` = \$s0 .* RETURNING `uuid`, `revision`, `name`$/,
+    ).returnsRows({
+      uuid: UUID_A,
+      revision: 1,
+      name: 'returned',
+      secret: 'leak',
+      _ydb_envelope: new Uint8Array([1]),
+    });
     const result = await EnvelopeOpsEntity.updateWhere({
       uuid: UUID_A,
       revision: 1,
@@ -405,7 +409,9 @@ describe('updateWhere and encrypted presence (#322)', () => {
     db.expect(
       /^UPDATE `uw_secrets` SET `name` = \$s0 WHERE `secret` IS NOT NULL RETURNING `uuid`, `tenant`$/,
     ).returnsRows({ uuid: UUID_A, tenant: 't1' });
-    const result = await SecretEntity.updateWhere({ secret: { $isPresent: true } })
+    const result = await SecretEntity.updateWhere({
+      secret: { $isPresent: true },
+    })
       .set({ name: 'x' })
       .execute();
     expect(result.affected).toBe(1);
@@ -414,9 +420,11 @@ describe('updateWhere and encrypted presence (#322)', () => {
 
     const db2 = createScriptedExecutor();
     configureLegacy(db2);
-    db2.expect(
-      /UPDATE `uw_secrets` SET `name` = \$s0 WHERE `secret` IS NULL RETURNING/,
-    ).returnsRows({ uuid: UUID_A, tenant: 't1' });
+    db2
+      .expect(
+        /UPDATE `uw_secrets` SET `name` = \$s0 WHERE `secret` IS NULL RETURNING/,
+      )
+      .returnsRows({ uuid: UUID_A, tenant: 't1' });
     await SecretEntity.updateWhere({ secret: { $isNull: true } })
       .set({ name: 'x' })
       .execute();
@@ -441,10 +449,7 @@ describe('updateWhere and encrypted presence (#322)', () => {
       { secret: { $isNull: true } },
       { uuid: UUID_A, revision: 1, secret: { $isPresent: true } },
       {
-        $and: [
-          { secret: { $isPresent: true } },
-          { secret: 'lookup-value' },
-        ],
+        $and: [{ secret: { $isPresent: true } }, { secret: 'lookup-value' }],
       },
       {
         secret: {
@@ -484,10 +489,7 @@ describe('updateWhere and encrypted presence (#322)', () => {
     });
     await expect(
       EnvelopeOpsEntity.updateWhere({
-        $or: [
-          { secret: 'value' },
-          { uuid: UUID_A, revision: 1 },
-        ],
+        $or: [{ secret: 'value' }, { uuid: UUID_A, revision: 1 }],
       })
         .set({ name: 'x' })
         .execute(),
@@ -534,8 +536,9 @@ describe('updateWhere and encrypted presence (#322)', () => {
   it('blind-index updateWhere proceeds when the tenant domain is fixed by the predicate', async () => {
     const db = createScriptedExecutor();
     configureEnvelope(db);
-    db.expect(/UPDATE `uw_envelope_ops` SET `name` = \$s0 WHERE .*secret_bi/)
-      .returnsRows({ uuid: UUID_A, revision: 1 });
+    db.expect(
+      /UPDATE `uw_envelope_ops` SET `name` = \$s0 WHERE .*secret_bi/,
+    ).returnsRows({ uuid: UUID_A, revision: 1 });
     const result = await EnvelopeOpsEntity.updateWhere({
       organizationId: ORG_A,
       secret: 'value',
@@ -555,10 +558,7 @@ describe('updateWhere and encrypted presence (#322)', () => {
     for (const executeOptions of [undefined, { trx: db.executor }]) {
       await expect(
         Order.updateWhere({
-          $or: [
-            { organization: { name: 'Acme' } },
-            { id: UUID_A },
-          ],
+          $or: [{ organization: { name: 'Acme' } }, { id: UUID_A }],
         })
           .set({ title: 'x' })
           .execute(executeOptions),
@@ -568,8 +568,9 @@ describe('updateWhere and encrypted presence (#322)', () => {
     }
     expect(db.calls).toHaveLength(0);
 
-    db.expect(/^UPDATE `shadow_orders` SET `title` = \$s0 WHERE .*RETURNING `id`$/)
-      .returnsRows({ id: UUID_A });
+    db.expect(
+      /^UPDATE `shadow_orders` SET `title` = \$s0 WHERE .*RETURNING `id`$/,
+    ).returnsRows({ id: UUID_A });
     const direct = await Order.updateWhere({
       organization: { id: ORG_A, region_id: 'eu' },
     })
@@ -585,7 +586,11 @@ describe('updateWhere and encrypted presence (#322)', () => {
     const db = createScriptedExecutor();
     const cache = new InMemoryQueryCache();
     configureAccount(db, cache);
-    db.expect('SELECT').returnsRows({ uuid: UUID_A, status: 'old', attempts: 0 });
+    db.expect('SELECT').returnsRows({
+      uuid: UUID_A,
+      status: 'old',
+      attempts: 0,
+    });
     await getOrCreateRepository(AccountEntity).find(
       { uuid: UUID_A },
       { cache: { ttlMs: 60_000 } },
@@ -600,7 +605,9 @@ describe('updateWhere and encrypted presence (#322)', () => {
     const db2 = createScriptedExecutor();
     const cache2 = new InMemoryQueryCache();
     configureAccount(db2, cache2);
-    db2.expect('SELECT').returnsRows({ uuid: UUID_A, status: 'old', attempts: 0 });
+    db2
+      .expect('SELECT')
+      .returnsRows({ uuid: UUID_A, status: 'old', attempts: 0 });
     await getOrCreateRepository(AccountEntity).find(
       { uuid: UUID_A },
       { cache: { ttlMs: 60_000 } },
@@ -618,7 +625,9 @@ describe('updateWhere and encrypted presence (#322)', () => {
         .execute();
       expect(cache2.stats().evicts).toBeGreaterThan(0);
     });
-    db2.expect('SELECT').returnsRows({ uuid: UUID_A, status: 'committed', attempts: 0 });
+    db2
+      .expect('SELECT')
+      .returnsRows({ uuid: UUID_A, status: 'committed', attempts: 0 });
     const fresh = await getOrCreateRepository(AccountEntity).find(
       { uuid: UUID_A },
       { cache: { ttlMs: 60_000 } },
@@ -632,7 +641,11 @@ describe('updateWhere and encrypted presence (#322)', () => {
     const cache = new InMemoryQueryCache();
     configureAccount(db, cache);
     const manager = new YdbTransactionManager(db.executor);
-    db.expect('SELECT').returnsRows({ uuid: UUID_A, status: 'old', attempts: 0 });
+    db.expect('SELECT').returnsRows({
+      uuid: UUID_A,
+      status: 'old',
+      attempts: 0,
+    });
     await getOrCreateRepository(AccountEntity).find(
       { uuid: UUID_A },
       { cache: { ttlMs: 60_000 } },
@@ -651,7 +664,9 @@ describe('updateWhere and encrypted presence (#322)', () => {
     const cache2 = new InMemoryQueryCache();
     configureAccount(db2, cache2);
     const manager2 = new YdbTransactionManager(db2.executor);
-    db2.expect('SELECT').returnsRows({ uuid: UUID_A, status: 'old', attempts: 0 });
+    db2
+      .expect('SELECT')
+      .returnsRows({ uuid: UUID_A, status: 'old', attempts: 0 });
     await getOrCreateRepository(AccountEntity).find(
       { uuid: UUID_A },
       { cache: { ttlMs: 60_000 } },
