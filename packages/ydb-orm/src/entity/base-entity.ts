@@ -15,6 +15,7 @@ import { getOrCreateRepository } from '../repository/repository-resolver.js';
 import type { YdbWriteInput } from '../persistence/write-expressions.js';
 import type { YdbUpdateBuilder } from '../persistence/update-where.js';
 import type { KeysetOptions, KeysetPage } from '../query/keyset.js';
+import type { YdbRepository } from '../repository/ydb-repository.js';
 import {
   getEntityDbSchema,
   hasLazyPendingCiphertext,
@@ -351,6 +352,17 @@ export class YdbBaseEntity {
     options: KeysetOptions,
   ): Promise<KeysetPage<T>> {
     return getOrCreateRepository<T>(this).keyset(options);
+  }
+
+  /**
+   * Returns a fresh repository targeting this entity's own table with the
+   * given prefix override (#324).
+   */
+  static withPrefix<T extends YdbBaseEntity>(
+    this: { new (): T } & typeof YdbBaseEntity,
+    prefix: string,
+  ): YdbRepository<T> {
+    return getOrCreateRepository<T>(this).withPrefix(prefix);
   }
 
   // ---- @internal bridges for YdbQueryBuilder ----

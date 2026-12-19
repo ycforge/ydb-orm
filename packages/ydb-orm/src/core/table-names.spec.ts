@@ -2,9 +2,13 @@ import 'reflect-metadata';
 import { describe, expect, it } from '@jest/globals';
 import {
   INVALID_TABLE_PREFIX,
+  PREFIX_UNSUPPORTED,
   TablePrefixError,
+  TablePrefixUnsupportedError,
   resolveEffectiveTableName,
   resolveEntityTableMetadata,
+  resolveOverriddenTableName,
+  validateOwnTablePrefixOverride,
   validateTablePrefix,
 } from './table-names.js';
 import {
@@ -257,5 +261,66 @@ describe('@YdbEntity ignoreGlobalPrefix metadata (#315)', () => {
     expect(resolveEntityTableMetadata(ignored, 'a_').tableName).toBe(
       'prefix_countries',
     );
+  });
+
+  it('resolves own-table overrides replacing the configured prefix and bypassing ignoreGlobalPrefix (#324)', () => {
+    expect(resolveOverriddenTableName('outbox', 'svc_')).toBe('svc_outbox');
+    expect(resolveOverriddenTableName('outbox', undefined)).toBe('outbox');
+    expect(resolveEffectiveTableName('users', 'billing_', false, 'svc_')).toBe(
+      'svc_users',
+    );
+    expect(resolveEffectiveTableName('users', undefined, true, 'svc_')).toBe(
+      'svc_users',
+    );
+
+    const meta = getYdbEntityMetadata(PrefixUsers)!;
+    const overridden = resolveEntityTableMetadata(meta, 'billing_', 'svc_');
+    expect(overridden.tableName).toBe('svc_prefix_users');
+    expect(meta.tableName).toBe('prefix_users');
+
+    const ignored = getYdbEntityMetadata(PrefixCountries)!;
+    expect(resolveEntityTableMetadata(ignored, 'billing_').tableName).toBe(
+      'prefix_countries',
+    );
+    expect(
+      resolveEntityTableMetadata(ignored, 'billing_', 'svc_').tableName,
+    ).toBe('svc_prefix_countries');
+    expect(
+      resolveEntityTableMetadata(ignored, undefined, 'svc_').tableName,
+    ).toBe('svc_prefix_countries');
+    expect(ignored.tableName).toBe('prefix_countries');
+  });
+
+  it('validates explicit own-table overrides and names like configured prefixes', () => {
+    expect(validateOwnTablePrefixOverride('svc_')).toBe('svc_');
+    expectPrefixError(
+      () => validateOwnTablePrefixOverride(undefined),
+      /expected a non-empty string/,
+    );
+    expectPrefixError(
+      () => resolveOverriddenTableName('users', ''),
+      /expected a non-empty string/,
+    );
+    expectPrefixError(
+      () => resolveOverriddenTableName('users', 'bad prefix'),
+      /expected a non-empty string/,
+    );
+    expectPrefixError(
+      () => resolveOverriddenTableName('users', '9_'),
+      /effective table name for "users"/,
+    );
+    const longPrefix = 'p'.repeat(255 - 'users'.length + 1);
+    expectPrefixError(
+      () => resolveOverriddenTableName('users', longPrefix),
+      /effective table name for "users"/,
+    );
+  });
+
+  it('exposes a stable PREFIX_UNSUPPORTED error code', () => {
+    const error = new TablePrefixUnsupportedError('entity X');
+    expect(error).toBeInstanceOf(Error);
+    expect(error.code).toBe(PREFIX_UNSUPPORTED);
+    expect(error.code).toBe('PREFIX_UNSUPPORTED');
+    expect(error.message).toContain('PREFIX_UNSUPPORTED');
   });
 });

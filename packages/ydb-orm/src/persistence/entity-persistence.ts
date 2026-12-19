@@ -16,7 +16,18 @@ import { mapToYdb } from '../core/mapper.js';
 import { v7 as uuidv7 } from 'uuid';
 import type { QueryOptions } from '../core/query-options.js';
 import { quoteIdentifier } from '../core/sql-utils.js';
-import { resolveEntityTableMetadata } from '../core/table-names.js';
+import {
+  resolveEntityTableMetadata,
+  resolveOverriddenTableName,
+  TablePrefixUnsupportedError,
+  validateOwnTablePrefixOverride,
+} from '../core/table-names.js';
+import { DEFAULT_ORM_SCOPE_NAME } from '../core/orm-scope.js';
+import {
+  assertOwnTablePrefixSupported,
+  collectManyToManyParticipants,
+  hasEntityTenantMetadata,
+} from '../metadata/table-prefix-eligibility.js';
 import { getEagerRelations } from '../decorators/eager.decorator.js';
 import { getYdbCacheOptions } from '../decorators/cache.decorator.js';
 import {
@@ -254,6 +265,12 @@ export interface PersistenceDeps {
    */
   prefix?: string;
   /**
+   * @internal Explicit own-table prefix override (#324). Replaces the
+   * configured prefix and bypasses ignoreGlobalPrefix for this entity's own
+   * table only; relation targets keep the configured namespace.
+   */
+  ownTablePrefixOverride?: string;
+  /**
    * @internal Shared hydration context of one read operation.
    * Forwarded to the persistence of related entities when loading relations.
    */
@@ -451,7 +468,11 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     return getEntityRuntime(this.entityClass).scope?.prefix;
   }
 
-  private getMeta(): YdbEntityMetadata {
+  private getOwnTablePrefixOverride(): string | undefined {
+    return this.options.ownTablePrefixOverride;
+  }
+
+  private getLogicalMeta(): YdbEntityMetadata {
     const meta = getYdbEntityMetadata(this.entityClass);
     if (!meta) {
       throw new Error(
@@ -460,7 +481,35 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
           `via @YdbColumn/@YdbPrimaryColumn.`,
       );
     }
-    return resolveEntityTableMetadata(meta, this.getPrefix());
+    return meta;
+  }
+
+  private getMeta(): YdbEntityMetadata {
+    return resolveEntityTableMetadata(
+      this.getLogicalMeta(),
+      this.getPrefix(),
+      this.getOwnTablePrefixOverride(),
+    );
+  }
+
+  /**
+   * @internal Returns a fresh persistence with an own-table prefix override
+   * (#324), sharing the configured dependencies and validating eligibility.
+   */
+  withOwnTablePrefix(prefix: string): YdbEntityPersistence<T> {
+    const validated = validateOwnTablePrefixOverride(prefix);
+    const meta = this.getLogicalMeta();
+    const participants = collectManyToManyParticipants([this.entityClass]);
+    assertOwnTablePrefixSupported(this.entityClass, {
+      enrolled: isEntityEnvelopeEnrolled(meta),
+      tenant: hasEntityTenantMetadata(this.entityClass),
+      manyToMany: participants.has(this.entityClass),
+    });
+    resolveOverriddenTableName(meta.tableName, validated);
+    return new YdbEntityPersistence(this.entityClass, this.executor, {
+      ...this.options,
+      ownTablePrefixOverride: validated,
+    });
   }
 
   private getExecutor(trx?: YdbExecutor): YdbExecutor {
@@ -3044,6 +3093,18 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     return JSON.stringify([scope.name, scope.prefix]);
   }
 
+  private namespaceExplicitCacheKey(callerKey: string): string {
+    if (this.getOwnTablePrefixOverride() === undefined) return callerKey;
+    const meta = this.getMeta();
+    const scopeName =
+      getEntityRuntime(this.entityClass).scope?.name ?? DEFAULT_ORM_SCOPE_NAME;
+    return `ydb-cache:own-table-prefix:${JSON.stringify([
+      scopeName,
+      meta.tableName,
+      callerKey,
+    ])}`;
+  }
+
   /**
    * Full-PK equality operands of a WHERE input, when every component is a
    * direct scalar or `{ $eq: scalar }`. Typed arrays and `Date` are scalar YDB
@@ -3930,16 +3991,17 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       assertValidCacheTtl(explicit.ttlMs);
       const scope = this.getCacheScope();
       const key =
-        explicit.key ??
-        buildQueryCacheKey({
-          scope,
-          table: meta.tableName,
-          sql,
-          params: values,
-          projection,
-          eager: getEagerRelations(this.entityClass),
-          op,
-        });
+        explicit.key !== undefined
+          ? this.namespaceExplicitCacheKey(explicit.key)
+          : buildQueryCacheKey({
+              scope,
+              table: meta.tableName,
+              sql,
+              params: values,
+              projection,
+              eager: getEagerRelations(this.entityClass),
+              op,
+            });
       const tags = [
         tableTag,
         ...(pkTag ? [pkTag] : []),
@@ -4844,6 +4906,11 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
 
   /** Returns a fluent query builder scoped to this entity. */
   query(): YdbQueryBuilder<T> {
+    if (this.getOwnTablePrefixOverride() !== undefined) {
+      throw new TablePrefixUnsupportedError(
+        `query() is not supported on an own-table prefix repository for ${this.entityClass.name}`,
+      );
+    }
     return new YdbQueryBuilder<T>(this.entityClass);
   }
 

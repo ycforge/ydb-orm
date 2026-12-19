@@ -41,6 +41,19 @@ export class YdbRepository<T extends YdbBaseEntity> {
     public readonly relations: YdbEntityRelations<T>,
   ) {}
 
+  /**
+   * Returns a fresh repository targeting this entity's own table with the
+   * given prefix override (#324), without mutating metadata or the shared
+   * runtime repository.
+   */
+  withPrefix(prefix: string): YdbRepository<T> {
+    return new YdbRepository(
+      this.entityClass,
+      this.persistence.withOwnTablePrefix(prefix),
+      this.relations,
+    );
+  }
+
   find(where: Record<string, any>, options?: QueryOptions): Promise<T | null> {
     return this.persistence.find(where, options);
   }
