@@ -182,6 +182,9 @@ export type { CompareOp } from './query/expression.js';
 export { sum, min, max, avg, count } from './query/aggregate.js';
 export type { AggregateFn } from './query/aggregate.js';
 
+// Keyset pagination (#325)
+export type { KeysetPage, KeysetOptions } from './query/keyset.js';
+
 // Conditional update (#322)
 export { YdbUpdateBuilder } from './persistence/update-where.js';
 export type { UpdateWhereResult } from './persistence/update-where.js';

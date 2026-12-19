@@ -8,6 +8,7 @@ import type {
 import type { YdbEntityRelations } from '../relations/entity-relations.js';
 import type { YdbWriteInput } from '../persistence/write-expressions.js';
 import type { YdbUpdateBuilder } from '../persistence/update-where.js';
+import type { KeysetOptions, KeysetPage } from '../query/keyset.js';
 
 export type { YdbEntityConstructor };
 
@@ -75,6 +76,10 @@ export class YdbRepository<T extends YdbBaseEntity> {
 
   query(): YdbQueryBuilder<T> {
     return this.persistence.query();
+  }
+
+  keyset(options: KeysetOptions): Promise<KeysetPage<T>> {
+    return this.persistence.keyset(options);
   }
 
   insertMany(entities: T[], options?: QueryOptions): Promise<T[]>;

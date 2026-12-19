@@ -78,6 +78,13 @@ import {
 import type { YdbValidationProvider } from '../validation/ydb-validate.interface.js';
 import { YdbEntityValidationError } from '../validation/validation-error.js';
 import { YdbQueryBuilder } from '../query/query-builder.js';
+import {
+  buildKeysetSql,
+  extractKeysetNextAfter,
+  planKeyset,
+  type KeysetOptions,
+  type KeysetPage,
+} from '../query/keyset.js';
 import type { YdbBaseEntity } from '../entity/base-entity.js';
 import {
   getYdbRelationsMetadata,
@@ -4838,6 +4845,42 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
   /** Returns a fluent query builder scoped to this entity. */
   query(): YdbQueryBuilder<T> {
     return new YdbQueryBuilder<T>(this.entityClass);
+  }
+
+  /**
+   * Keyset pagination ordered by the requested columns plus the missing
+   * physical primary-key tie-breakers (NULL last in either direction).
+   */
+  async keyset(options: KeysetOptions): Promise<KeysetPage<T>> {
+    const meta = this.getMeta();
+    const plan = planKeyset(meta, options);
+    if (plan.limit === 0) {
+      return { items: [], nextAfter: options.after ?? null };
+    }
+    const whereBuilt = await this.buildWhere(options.where ?? {});
+    const sql = buildKeysetSql(plan, whereBuilt.whereClause);
+    const exec = this.getExecutor();
+    const query = exec([sql] as unknown as TemplateStringsArray);
+    this.bindNormalizedParams(
+      query,
+      whereBuilt.values,
+      whereBuilt.keys,
+      whereBuilt.dbSchema,
+      whereBuilt.fields,
+    );
+    for (const binding of plan.cursorBindings) {
+      query.parameter(binding.name, binding.value);
+    }
+    const rows = await this.executeQuery<Record<string, any>[][]>(query);
+    const rawRows = rows[0] ?? [];
+    const hasMore = rawRows.length > plan.limit;
+    const emitted = hasMore ? rawRows.slice(0, plan.limit) : rawRows;
+    const nextAfter =
+      hasMore && emitted.length
+        ? extractKeysetNextAfter(plan, emitted[emitted.length - 1])
+        : null;
+    const items = await this.hydrate(emitted);
+    return { items, nextAfter };
   }
 
   /** @internal Bridge for YdbQueryBuilder. */

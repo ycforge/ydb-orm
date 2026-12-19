@@ -14,6 +14,7 @@ import { YdbQueryBuilder } from '../query/query-builder.js';
 import { getOrCreateRepository } from '../repository/repository-resolver.js';
 import type { YdbWriteInput } from '../persistence/write-expressions.js';
 import type { YdbUpdateBuilder } from '../persistence/update-where.js';
+import type { KeysetOptions, KeysetPage } from '../query/keyset.js';
 import {
   getEntityDbSchema,
   hasLazyPendingCiphertext,
@@ -343,6 +344,13 @@ export class YdbBaseEntity {
     this: { new (): T } & typeof YdbBaseEntity,
   ): YdbQueryBuilder<T> {
     return getOrCreateRepository<T>(this).query();
+  }
+
+  static async keyset<T extends YdbBaseEntity>(
+    this: { new (): T } & typeof YdbBaseEntity,
+    options: KeysetOptions,
+  ): Promise<KeysetPage<T>> {
+    return getOrCreateRepository<T>(this).keyset(options);
   }
 
   // ---- @internal bridges for YdbQueryBuilder ----
