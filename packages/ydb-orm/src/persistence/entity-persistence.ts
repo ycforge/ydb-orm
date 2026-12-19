@@ -7024,7 +7024,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
 
   /**
    * Inserts multiple entities with an explicit conflict mode (#323):
-   * fail (INSERT), ignore (INSERT OR IGNORE) or replace (UPSERT).
+   * fail (INSERT), ignore (filtered plain INSERT) or replace (UPSERT).
    */
   async insertManyWithConflict(
     entities: T[] | YdbWriteInput<T>[],
@@ -7368,6 +7368,36 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
       }
     };
 
+    const executeOwnedConflictTransaction = async (
+      run: (trx: YdbExecutor) => Promise<InsertManyConflictResult>,
+    ): Promise<InsertManyConflictResult> => {
+      let bodyError: unknown;
+      let bodyFailed = false;
+      try {
+        return await exec
+          .transaction({ isolation: 'serializableReadWrite' })
+          .execute(async (trx) => {
+            bodyError = undefined;
+            bodyFailed = false;
+            if (this.getCacheProvider()) {
+              this.getExpressionEvictionNative(trx, cacheCode);
+            }
+            try {
+              return await run(trx);
+            } catch (error) {
+              bodyError = error;
+              bodyFailed = true;
+              throw error;
+            }
+          });
+      } catch (error) {
+        if (bodyFailed && bodyError instanceof YdbQueryError) {
+          throw bodyError;
+        }
+        throw error;
+      }
+    };
+
     if (mode === 'fail') {
       const failData = await mapWithConcurrency(
         inputs,
@@ -7475,14 +7505,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
           `insertManyWithConflict() on ${this.entityClass.name} requires a transaction for ${failPlan.length} statements, but the executor has no transaction() capability`,
         );
       }
-      return exec
-        .transaction({ isolation: 'serializableReadWrite' })
-        .execute(async (trx) => {
-          if (this.getCacheProvider()) {
-            this.getExpressionEvictionNative(trx, cacheCode);
-          }
-          return runFailPlan(trx, true);
-        });
+      return executeOwnedConflictTransaction((trx) => runFailPlan(trx, true));
     }
 
     // ignore / replace: always one caller-owned or ORM-owned transaction.
@@ -7835,14 +7858,7 @@ export class YdbEntityPersistence<T extends YdbBaseEntity> {
     if (callerOwned) {
       return executeConflictPlan(exec);
     }
-    return exec
-      .transaction({ isolation: 'serializableReadWrite' })
-      .execute(async (trx) => {
-        if (this.getCacheProvider()) {
-          this.getExpressionEvictionNative(trx, cacheCode);
-        }
-        return executeConflictPlan(trx);
-      });
+    return executeOwnedConflictTransaction((trx) => executeConflictPlan(trx));
   }
 
   /**

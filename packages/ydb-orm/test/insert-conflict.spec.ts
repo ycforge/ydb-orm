@@ -1,5 +1,6 @@
 import 'reflect-metadata';
 import { afterEach, describe, expect, it } from '@jest/globals';
+import type { YdbExecutor } from '../src/index.js';
 import {
   InMemoryQueryCache,
   YdbBaseEntity,
@@ -9,6 +10,7 @@ import {
   YdbEntity,
   YdbIndex,
   YdbPrimaryColumn,
+  YdbQueryError,
   YdbTransactionManager,
   configureEntities,
   getOrCreateRepository,
@@ -132,6 +134,23 @@ function job(
   entity.heartbeat = heartbeat;
   entity.attempts = attempts;
   return entity;
+}
+
+function wrapTransactionErrors(executor: YdbExecutor): YdbExecutor {
+  const wrapped = ((...args: unknown[]) =>
+    (executor as any)(...args)) as unknown as YdbExecutor;
+  (wrapped as any).transaction = (options?: unknown) => ({
+    execute: async <T>(fn: (trx: YdbExecutor) => Promise<T>): Promise<T> => {
+      try {
+        return await (executor as any)
+          .transaction(options)
+          .execute((trx: YdbExecutor) => fn(trx));
+      } catch (error) {
+        throw new Error('Transaction failed.', { cause: error });
+      }
+    },
+  });
+  return wrapped;
 }
 
 const PK_SELECT_ITEMS =
@@ -325,7 +344,7 @@ describe('insertManyWithConflict (#323): fail/ignore/replace semantics', () => {
       .inTransaction()
       .returns([]);
     db.expect(
-      /^INSERT OR IGNORE INTO `cf_items` \(`uuid`, `label`, `email`\) VALUES \(\$uuid_0, \$label_0, \$email_0\)$/,
+      /^INSERT INTO `cf_items` \(`uuid`, `label`, `email`\) VALUES \(\$uuid_0, \$label_0, \$email_0\)$/,
     )
       .inTransaction()
       .returns([]);
@@ -342,11 +361,46 @@ describe('insertManyWithConflict (#323): fail/ignore/replace semantics', () => {
       keys: [[U2]],
     });
     expect(db.calls).toHaveLength(3);
+    expect(db.calls[2].sql).toMatch(
+      /^INSERT INTO `cf_items` \(`uuid`, `label`, `email`\) VALUES /,
+    );
+    expect(db.calls[2].sql).not.toMatch(/INSERT\s+OR\s+IGNORE/);
     expect(db.calls.map((call) => call.scope)).toEqual([
       db.transactionEvents[0].label,
       db.transactionEvents[0].label,
       db.transactionEvents[0].label,
     ]);
+    expect(db.transactionEvents.map((event) => event.type)).toEqual([
+      'begin',
+      'commit',
+    ]);
+    db.assertComplete();
+  });
+
+  it('ignore emits zero writes when every row is skipped and never emits unsupported insert-or-ignore syntax', async () => {
+    const db = createScriptedExecutor();
+    CfItem.setExecutor(db.executor);
+    db.expect(PK_SELECT_ITEMS)
+      .inTransaction()
+      .returnsRows({ uuid: U1, email: 'a@x' });
+    db.expect(UNIQUE_SELECT_ITEMS).inTransaction().returns([]);
+
+    const result = await CfItem.insertManyWithConflict(
+      [item(U1, 'a@x', 'old'), item(U2, 'a@x', 'duplicate')],
+      { onConflict: 'ignore' },
+    );
+
+    expect(result).toEqual({
+      created: 0,
+      updated: 0,
+      skipped: 2,
+      keys: [],
+    });
+    expect(db.calls).toHaveLength(2);
+    expect(db.calls.every((call) => !call.sql.includes('INSERT'))).toBe(true);
+    expect(db.calls.some((call) => /INSERT\s+OR\s+IGNORE/.test(call.sql))).toBe(
+      false,
+    );
     expect(db.transactionEvents.map((event) => event.type)).toEqual([
       'begin',
       'commit',
@@ -435,7 +489,7 @@ describe('insertManyWithConflict (#323): fail/ignore/replace semantics', () => {
     db.expect(PK_SELECT_ITEMS).inTransaction().returns([]);
     db.expect(UNIQUE_SELECT_ITEMS).inTransaction().returns([]);
     db.expect(
-      /^INSERT OR IGNORE INTO `cf_items` \(`uuid`, `label`, `email`\) VALUES \(\$uuid_0, \$label_0, \$email_0\)$/,
+      /^INSERT INTO `cf_items` \(`uuid`, `label`, `email`\) VALUES \(\$uuid_0, \$label_0, \$email_0\)$/,
     )
       .inTransaction()
       .returns([]);
@@ -452,8 +506,83 @@ describe('insertManyWithConflict (#323): fail/ignore/replace semantics', () => {
       keys: [[U1]],
     });
     expect(db.calls).toHaveLength(3);
+    expect(db.calls[2].sql).not.toMatch(/INSERT\s+OR\s+IGNORE/);
     expect(db.calls[2].params.label_0).toMatchObject({ value: 'first' });
     db.assertComplete();
+  });
+
+  it('unwraps the original YdbQueryError from ORM-owned explicit-mode transactions', async () => {
+    const replaceDb = createScriptedExecutor();
+    CfItem.setExecutor(wrapTransactionErrors(replaceDb.executor));
+    replaceDb.expect(PK_SELECT_ITEMS).inTransaction().returns([]);
+    replaceDb
+      .expect(UNIQUE_SELECT_ITEMS)
+      .inTransaction()
+      .returnsRows({ uuid: U3, email: 'taken@x' });
+    await expect(
+      CfItem.insertManyWithConflict([item(U1, 'taken@x', 'conflict')], {
+        onConflict: 'replace',
+      }),
+    ).rejects.toMatchObject({
+      name: 'YdbQueryError',
+      code: 'UNIQUE_CONFLICT',
+    });
+    expect(replaceDb.transactionEvents.map((event) => event.type)).toEqual([
+      'begin',
+      'rollback',
+    ]);
+    expect(replaceDb.calls).toHaveLength(2);
+    replaceDb.assertComplete();
+
+    const failDb = createScriptedExecutor();
+    CfItem.setExecutor(wrapTransactionErrors(failDb.executor));
+    failDb
+      .expect(/^INSERT INTO `cf_items` /)
+      .inTransaction()
+      .returns([]);
+    const bodyError = new YdbQueryError('UNIQUE_CONFLICT', 'fail-batch');
+    failDb
+      .expect(/^INSERT INTO `cf_items` /)
+      .inTransaction()
+      .throws(bodyError);
+    await expect(
+      CfItem.insertManyWithConflict(
+        [item(U1, 'a@x', 'one'), item(U2, 'b@x', 'two', 3)],
+        { onConflict: 'fail' },
+      ),
+    ).rejects.toBe(bodyError);
+    expect(failDb.transactionEvents.map((event) => event.type)).toEqual([
+      'begin',
+      'rollback',
+    ]);
+    failDb.assertComplete();
+  });
+
+  it('keeps non-YdbQueryError transaction failures wrapped for ORM-owned explicit modes', async () => {
+    const failDb = createScriptedExecutor();
+    CfItem.setExecutor(wrapTransactionErrors(failDb.executor));
+    failDb
+      .expect(/^INSERT INTO `cf_items` /)
+      .inTransaction()
+      .returns([]);
+    failDb
+      .expect(/^INSERT INTO `cf_items` /)
+      .inTransaction()
+      .throws(new Error('duplicate'));
+    await expect(
+      CfItem.insertManyWithConflict(
+        [item(U1, 'a@x', 'one'), item(U2, 'b@x', 'two', 3)],
+        { onConflict: 'fail' },
+      ),
+    ).rejects.toMatchObject({
+      message: 'Transaction failed.',
+      cause: expect.objectContaining({ message: 'duplicate' }),
+    });
+    expect(failDb.transactionEvents.map((event) => event.type)).toEqual([
+      'begin',
+      'rollback',
+    ]);
+    failDb.assertComplete();
   });
 
   it('replace throws UNIQUE_CONFLICT for other-row unique conflicts and rolls back ORM transaction', async () => {
@@ -728,11 +857,11 @@ describe('insertManyWithConflict (#323): fail/ignore/replace semantics', () => {
     ignoreDb.expect(PK_SELECT_ITEMS).inTransaction().returns([]);
     ignoreDb.expect(UNIQUE_SELECT_ITEMS).inTransaction().returns([]);
     ignoreDb
-      .expect(/^INSERT OR IGNORE INTO `cf_items`/)
+      .expect(/^INSERT INTO `cf_items`/)
       .inTransaction()
       .returns([]);
     ignoreDb
-      .expect(/^INSERT OR IGNORE INTO `cf_items`/)
+      .expect(/^INSERT INTO `cf_items`/)
       .inTransaction()
       .returns([]);
     const ignoreResult = await CfItem.insertManyWithConflict(
@@ -992,7 +1121,7 @@ describe('insertManyWithConflict (#323): caller ownership and cache eviction', (
       .inTransaction()
       .returnsRows({ uuid: U1, email: 'a@x' });
     db.expect(UNIQUE_SELECT_ITEMS).inTransaction().returns([]);
-    db.expect(/^INSERT OR IGNORE INTO `cf_items`/)
+    db.expect(/^INSERT INTO `cf_items`/)
       .inTransaction()
       .returns([]);
 

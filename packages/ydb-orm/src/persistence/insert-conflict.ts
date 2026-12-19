@@ -41,15 +41,18 @@ export function validateInsertManyConflictOptions(
   return mode;
 }
 
-/** Statement prefix for an explicit conflict mode. */
+/**
+ * Statement prefix for an explicit conflict mode. YDB has no INSERT ... OR
+ * IGNORE syntax, so ignore mode filters rows against same-transaction
+ * pre-read state and writes the surviving rows with plain INSERT.
+ */
 export function conflictInsertKeyword(
   mode: InsertManyConflictMode,
-): 'INSERT' | 'INSERT OR IGNORE' | 'UPSERT' {
+): 'INSERT' | 'UPSERT' {
   switch (mode) {
     case 'fail':
-      return 'INSERT';
     case 'ignore':
-      return 'INSERT OR IGNORE';
+      return 'INSERT';
     case 'replace':
       return 'UPSERT';
   }
