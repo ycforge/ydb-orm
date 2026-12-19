@@ -1,9 +1,10 @@
-import { YdbExecutor } from './interfaces.js';
+import { YdbExecutor, YdbServerTimeExecutor } from './interfaces.js';
 import {
   ensureExecutorIdentity,
   inheritExecutorIdentity,
 } from '../transaction/transaction-context.js';
 import { inheritNativeTransaction } from './native-transaction.js';
+import { installServerTime, isServerTimeCapable } from './server-time.js';
 
 /**
  * Query information for logging.
@@ -327,11 +328,11 @@ export function resolveExecutorLogger(
  *   by default only names and metadata (type + size class, without exact
  *   length) go into the log.
  */
-export function wrapExecutorWithLogging(
-  executor: YdbExecutor,
+export function wrapExecutorWithLogging<T extends YdbExecutor>(
+  executor: T,
   logger: QueryLogger,
   options?: YdbLoggingOptions,
-): YdbExecutor {
+): T extends YdbServerTimeExecutor ? YdbServerTimeExecutor : YdbExecutor {
   const values = options?.values;
   const wrapped: any = (strings: TemplateStringsArray, ...args: unknown[]) => {
     const sql = strings[0];
@@ -446,5 +447,13 @@ export function wrapExecutorWithLogging(
   // externally (see executorLoggers).
   executorLoggers.set(wrapped as YdbExecutor, logger);
 
-  return wrapped as YdbExecutor;
+  // Preserve server-time capability: the wrapper executes serverTime() via
+  // itself (so the query is logged) and transaction callbacks stay capable.
+  if (isServerTimeCapable(executor)) {
+    installServerTime(wrapped as unknown as YdbExecutor);
+  }
+
+  return wrapped as T extends YdbServerTimeExecutor
+    ? YdbServerTimeExecutor
+    : YdbExecutor;
 }

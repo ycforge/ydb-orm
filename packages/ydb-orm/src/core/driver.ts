@@ -8,6 +8,7 @@ import { YDB_AUTH_USAGE } from '@ycforge/auth';
 import {
   YdbExecutor,
   YdbModuleOptions,
+  YdbServerTimeExecutor,
   YdbTransactionHandle,
   YdbTransactionOptions,
 } from './interfaces.js';
@@ -15,6 +16,7 @@ import { ConsoleQueryLogger, wrapExecutorWithLogging } from './query-logger.js';
 import { withRetryPolicy } from './retry-executor.js';
 import { resolveYdbRetryPolicy } from './retry.js';
 import { validateTablePrefix } from './table-names.js';
+import { installServerTime } from './server-time.js';
 import { resolveMigrationTableNames } from '../migrations/migration-table-names.js';
 
 /**
@@ -284,7 +286,7 @@ export async function createDriver(
 export function createExecutor(
   driver: Driver,
   opts: YdbModuleOptions,
-): YdbExecutor {
+): YdbServerTimeExecutor {
   validatePoolOptions(opts.poolOptions);
   // @ydbjs/query builds its SessionPool lazily and no longer touches the
   // driver during query(driver, ...). Read the stable driver identity eagerly
@@ -329,13 +331,15 @@ export function createExecutor(
           // Native transaction accessor (Topics): the callback can resolve
           // the raw SDK transaction of THIS attempt via getNativeTransaction().
           bindNativeTransaction(transactionExecutor, tx, sgn);
+          installServerTime(transactionExecutor);
           return fn(transactionExecutor, sgn);
         },
       );
     },
   });
 
-  let executor = adapted;
+  installServerTime(adapted);
+  let executor: YdbServerTimeExecutor = adapted as YdbServerTimeExecutor;
 
   // Retry policy (#27): optional, disabled by default (only the SDK retries).
   // The wrapper is placed UNDER logging so each policy attempt is logged

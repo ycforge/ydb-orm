@@ -16,6 +16,7 @@ export type {
   YdbIsolationLevel,
   YdbTransactionOptions,
   YdbTransactionHandle,
+  YdbServerTimeExecutor,
   YdbTransactionsSettings,
   QueryOptions,
   QueryLogger,
