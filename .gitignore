@@ -1,8 +1,16 @@
 # compiled output
+node_modules/
 /dist
-/node_modules
-/build
 /dist-examples
+/coverage
+packages/*/dist/
+packages/*/dist-examples/
+packages/*/coverage/
+packages/*/.tmp/
+.yarn/cache
+.yarn/install-state.gz
+.yarn/unplugged
+.pnp.*
 
 # Logs
 logs
@@ -17,7 +25,6 @@ lerna-debug.log*
 .DS_Store
 
 # Tests
-/coverage
 /.nyc_output
 /.tmp-entity-check
 /.tmp-entity-runtime-*
@@ -66,3 +73,6 @@ report.[0-9]*.[0-9]*.[0-9]*.[0-9]*.json
 ycf-cli
 
 .tmp/
+
+# git worktrees used for parallel feature work
+.worktrees/
