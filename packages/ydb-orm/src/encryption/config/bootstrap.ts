@@ -16,6 +16,13 @@ import {
   resolveTenantDescriptorTables,
 } from '../resolved-table-names.js';
 import { resolveMigrationTableNames } from '../../migrations/migration-table-names.js';
+import { isEntityEnrolledForSchema } from '../schema/encryption-schema.js';
+import { isEntityEnvelopeEnrolled } from '../../persistence/physical-columns.js';
+import {
+  assertOwnTablePrefixSupported,
+  collectManyToManyParticipants,
+  hasEntityTenantMetadata,
+} from '../../metadata/table-prefix-eligibility.js';
 
 /** CLI --batch-size and encryption.jobs.batchSize share this bound. */
 export const MAX_ENCRYPTION_JOB_BATCH_SIZE = 10_000;
@@ -132,21 +139,52 @@ export function validateEncryptionNamespaces(
   entities: readonly (typeof YdbBaseEntity)[],
   options?: YdbEncryptionOptions,
   prefix?: string,
+  ownTablePrefixOverride?: string,
 ): void {
   const validatedPrefix = validateTablePrefix(prefix);
+  const validatedOverride = validateTablePrefix(ownTablePrefixOverride);
   if (options === undefined) {
     if (validatedPrefix !== undefined) {
       resolveMigrationTableNames(validatedPrefix);
+    }
+    if (validatedOverride !== undefined) {
+      const participants = collectManyToManyParticipants([...entities]);
+      for (const entity of entities) {
+        const meta = getYdbEntityMetadata(entity);
+        if (meta) {
+          resolveEntityTableMetadata(meta, validatedPrefix, validatedOverride);
+          assertOwnTablePrefixSupported(entity, {
+            enrolled: isEntityEnvelopeEnrolled(meta),
+            tenant: hasEntityTenantMetadata(entity),
+            manyToMany: participants.has(entity),
+          });
+        }
+      }
     }
     return;
   }
   validateOptionShapes(options);
 
   const entityTables = new Map<string, string>();
+  const participants =
+    validatedOverride !== undefined
+      ? collectManyToManyParticipants([...entities])
+      : undefined;
   for (const entity of entities) {
     const meta = getYdbEntityMetadata(entity);
     if (meta) {
-      const physical = resolveEntityTableMetadata(meta, validatedPrefix);
+      const physical = resolveEntityTableMetadata(
+        meta,
+        validatedPrefix,
+        validatedOverride,
+      );
+      if (validatedOverride !== undefined) {
+        assertOwnTablePrefixSupported(entity, {
+          enrolled: isEntityEnrolledForSchema(entity, options.mode),
+          tenant: hasEntityTenantMetadata(entity),
+          manyToMany: participants?.has(entity) === true,
+        });
+      }
       entityTables.set(physical.tableName, entity.name);
     }
   }

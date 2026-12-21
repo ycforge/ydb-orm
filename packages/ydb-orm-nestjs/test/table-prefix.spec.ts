@@ -100,6 +100,37 @@ describe('NestJS: table prefix wiring (#315)', () => {
     expect(module.get(getRepositoryToken(NestPrefixUser))).toBeDefined();
   });
 
+  it('supports repository.withPrefix own-table overrides from DI without changing the base repository', async () => {
+    const exec = createMockExecutor();
+    const module = await Test.createTestingModule({
+      imports: [
+        YdbOrmModule.forRoot({
+          useFactory: () => options('billing_'),
+        }),
+        YdbOrmModule.forFeature([NestPrefixUser]),
+      ],
+    })
+      .overrideProvider(YDB_QUERY)
+      .useValue(exec.executor)
+      .compile();
+    openModules.push(module);
+    await module.init();
+
+    const repository = module.get<any>(getRepositoryToken(NestPrefixUser));
+    await repository.findAll();
+    const override = repository.withPrefix('svc_');
+    expect(override).not.toBe(repository);
+    await override.findAll();
+    await repository.findAll();
+    expect(exec.queries.map((q) => q.sql)).toEqual([
+      expect.stringContaining('FROM `billing_np_users`'),
+      expect.stringContaining('FROM `svc_np_users`'),
+      expect.stringContaining('FROM `billing_np_users`'),
+    ]);
+    await NestPrefixUser.findAll();
+    expect(exec.queries[3].sql).toContain('FROM `billing_np_users`');
+  });
+
   it('supports useClass and useExisting factory variants', async () => {
     class Factory implements YdbOptionsFactory {
       createYdbOptions() {

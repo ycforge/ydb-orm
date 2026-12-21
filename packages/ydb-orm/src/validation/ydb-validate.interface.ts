@@ -21,12 +21,31 @@ export interface YdbValidationErrorItem {
  */
 export type YdbValidationIssue = string | YdbValidationErrorItem;
 
+/**
+ * Selective validation context (#320): properties whose values are write
+ * expressions must be skipped individually by providers that support it.
+ */
+export interface YdbValidationContext {
+  /** Top-level entity properties holding write expressions. */
+  excludeProperties?: readonly string[];
+}
+
 export interface YdbValidationProvider {
   /**
    * Validates an entity and returns a list of violations.
    * Empty array — entity is valid.
    */
-  validate(entity: any): Promise<YdbValidationIssue[]>;
+  validate(
+    entity: any,
+    context?: YdbValidationContext,
+  ): Promise<YdbValidationIssue[]>;
+  /**
+   * Advertises per-property expression exclusion support (#320). Providers
+   * that omit it remain compatible for ordinary writes, but validated
+   * expression writes fail with EXPRESSION_VALIDATION_UNSUPPORTED instead of
+   * silently skipping unverifiable fields.
+   */
+  readonly supportsSelectiveValidation?: boolean;
 }
 
 export interface YdbValidationOptions {

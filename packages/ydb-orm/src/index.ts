@@ -4,6 +4,11 @@
  */
 
 // Core types and interfaces
+export { YdbQueryError } from './core/query-error.js';
+export type { YdbQueryErrorCode } from './core/query-error.js';
+export type { YdbExpression, ExpressionNode } from './query/expression.js';
+export { isYdbExpression } from './query/expression.js';
+export type { FindOptions } from './core/query-options.js';
 export type { YdbPrimitive, Uuid, Utf8 } from './core/types.js';
 export type {
   YdbModuleOptions,
@@ -12,6 +17,7 @@ export type {
   YdbIsolationLevel,
   YdbTransactionOptions,
   YdbTransactionHandle,
+  YdbServerTimeExecutor,
   YdbTransactionsSettings,
   QueryOptions,
   QueryLogger,
@@ -165,6 +171,32 @@ export {
   getLifecycleHooks,
 } from './decorators/lifecycle.decorator.js';
 export type { LifecycleHooks } from './decorators/lifecycle.decorator.js';
+
+// Write expressions (#320)
+export { now, interval, add, inc, setNull } from './query/expression.js';
+export type { YdbWriteInput } from './persistence/write-expressions.js';
+
+// WHERE/SELECT expressions (#327)
+export { cast, coalesce, lte, gte, eq, cmp } from './query/expression.js';
+export type { CompareOp } from './query/expression.js';
+
+// Aggregates (#321)
+export { sum, min, max, avg, count } from './query/aggregate.js';
+export type { AggregateFn } from './query/aggregate.js';
+
+// Keyset pagination (#325)
+export type { KeysetPage, KeysetOptions } from './query/keyset.js';
+
+// Conditional update (#322)
+export { YdbUpdateBuilder } from './persistence/update-where.js';
+export type { UpdateWhereResult } from './persistence/update-where.js';
+
+// Batch conflicts (#323)
+export type {
+  PkTuple,
+  InsertManyConflictOptions,
+  InsertManyConflictResult,
+} from './persistence/insert-conflict.js';
 
 // Active Record
 export { YdbBaseEntity } from './entity/base-entity.js';
@@ -516,6 +548,7 @@ export type {
 export type {
   YdbValidationProvider,
   YdbValidationOptions,
+  YdbValidationContext,
   YdbValidationIssue,
   YdbValidationErrorItem,
 } from './validation/ydb-validate.interface.js';

@@ -1,6 +1,7 @@
 import type {
   YdbExecutor,
   YdbQuery,
+  YdbServerTimeExecutor,
   YdbTransactionOptions,
 } from './interfaces.js';
 import {
@@ -17,6 +18,7 @@ import {
   ensureExecutorIdentity,
   inheritExecutorIdentity,
 } from '../transaction/transaction-context.js';
+import { installServerTime, isServerTimeCapable } from './server-time.js';
 
 /**
  * Wire-up of the retry policy to the executor (#27).
@@ -261,12 +263,16 @@ function createPolicyQuery(
  *
  * Wrap ONCE; nesting several policies would multiply attempts.
  */
-export function withRetryPolicy(
-  executor: YdbExecutor,
+export function withRetryPolicy<T extends YdbExecutor>(
+  executor: T,
   policyInput?: YdbRetryPolicyInput,
-): YdbExecutor {
+): T extends YdbServerTimeExecutor ? YdbServerTimeExecutor : YdbExecutor {
   const policy = resolveYdbRetryPolicy(policyInput);
-  if (!policy) return executor;
+  if (!policy) {
+    return executor as unknown as T extends YdbServerTimeExecutor
+      ? YdbServerTimeExecutor
+      : YdbExecutor;
+  }
 
   const base = executor as unknown as (
     strings: TemplateStringsArray,
@@ -291,5 +297,14 @@ export function withRetryPolicy(
   ensureExecutorIdentity(executor);
   inheritExecutorIdentity(executor, wrapped);
 
-  return wrapped;
+  // Preserve server-time capability: serverTime() goes through the policy
+  // proxy (one attempt per unmarked query), and transaction callbacks stay
+  // as provided by the underlying executor.
+  if (isServerTimeCapable(executor)) {
+    installServerTime(wrapped);
+  }
+
+  return wrapped as T extends YdbServerTimeExecutor
+    ? YdbServerTimeExecutor
+    : YdbExecutor;
 }

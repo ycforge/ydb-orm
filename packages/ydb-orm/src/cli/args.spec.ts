@@ -41,6 +41,18 @@ describe('parseArgs (#103)', () => {
     expect(args.output).toBe('./diagram.mmd');
   });
 
+  it('parses --prefix value for schema:verify and migration:generate (#324)', () => {
+    expect(parseArgs(['schema:verify', '--prefix', 'svc_']).prefix).toBe(
+      'svc_',
+    );
+    expect(
+      parseArgs(['migration:generate', 'm1', '--prefix=svc_']).prefix,
+    ).toBe('svc_');
+    expect(() => parseArgs(['schema:verify', '--prefix'])).toThrow(
+      /Option --prefix requires a non-empty value/,
+    );
+  });
+
   it('rejects --output without a value', () => {
     expect(() => parseArgs(['entity:diagram', '--output'])).toThrow(
       /Option --output requires a non-empty value/,

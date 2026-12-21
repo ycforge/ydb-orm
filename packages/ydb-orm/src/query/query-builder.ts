@@ -1,10 +1,19 @@
 import { getEntityDbSchema } from '../persistence/entity-persistence.js';
 import type { YdbBaseEntity } from '../entity/base-entity.js';
-import { getYdbEntityMetadata } from '../metadata/entity-metadata.js';
+import {
+  getYdbEntityMetadata,
+  type YdbEntityMetadata,
+} from '../metadata/entity-metadata.js';
 import { resolveEntityTableMetadata } from '../core/table-names.js';
 import { getEntityRuntime } from '../entity/entity-runtime.js';
 import { quoteIdentifier } from '../core/sql-utils.js';
 import type { QueryOptions } from '../core/query-options.js';
+import {
+  assertKnownOrderField,
+  normalizeOrderDirection,
+  validateOrderClauses,
+  type OrderDirection,
+} from './order.js';
 import { assertValidCacheTtl } from '../core/query-cache.js';
 import type { QueryCacheOption } from '../core/query-cache.js';
 import type { YdbPrimitive } from '../core/types.js';
@@ -14,7 +23,20 @@ import { isReservedEncryptionColumn } from '../encryption/envelope/columns.js';
 import {
   resolveRetrieveLimit,
   resolveRetrieveOffset,
+  UNBOUNDED_RETRIEVE_LIMIT,
 } from '../core/query-limits.js';
+import { YdbQueryError } from '../core/query-error.js';
+import { isYdbExpression, type YdbExpression } from './expression.js';
+import { validateAlias } from './expression-sql.js';
+import {
+  buildAggregateProjection,
+  validateAggregateGroupColumns,
+} from './aggregate.js';
+import type { RawDecodeOptions } from '../persistence/raw-query.js';
+import {
+  buildRawProjection,
+  type RawProjectionPlan,
+} from '../persistence/raw-projection.js';
 
 // The canonical constants live in core/query-limits.ts (single definition point
 // of LIMIT/OFFSET semantics for the builder and persistence); re-export keeps
@@ -25,7 +47,7 @@ export {
 } from '../core/query-limits.js';
 
 /** Sort direction for ORDER BY clauses. */
-export type OrderDirection = 'ASC' | 'DESC';
+export type { OrderDirection } from './order.js';
 
 /** Result of toYql(): the assembled SQL and parameter values (before mapping to YDB types). */
 export interface BuiltQuery {
@@ -47,7 +69,11 @@ type EntityClass<T extends YdbBaseEntity> = {
 function isLogicalNode(node: unknown): boolean {
   if (node === null || typeof node !== 'object') return false;
   const record = node as Record<string, any>;
-  return record.$and !== undefined || record.$or !== undefined;
+  return (
+    record.$and !== undefined ||
+    record.$or !== undefined ||
+    record.$expr !== undefined
+  );
 }
 
 /**
@@ -85,6 +111,9 @@ export class YdbQueryBuilder<T extends YdbBaseEntity> {
   private offsetValue?: number;
   private queryOptions?: QueryOptions;
   private selectColumns?: string[];
+  private selectMap?: Record<string, string | YdbExpression>;
+  private groupByColumns: string[] = [];
+  private aggregateDefinition?: Record<string, YdbExpression>;
   private cacheOption?: QueryCacheOption;
 
   constructor(private readonly entity: EntityClass<T>) {}
@@ -264,18 +293,7 @@ export class YdbQueryBuilder<T extends YdbBaseEntity> {
    * passed as any/from JS, bypassing the TS OrderDirection type.
    */
   private normalizeDirection(direction: unknown): OrderDirection {
-    if (typeof direction !== 'string') {
-      throw new Error(
-        `Invalid ORDER BY direction: ${String(direction)}. Expected 'ASC' or 'DESC'.`,
-      );
-    }
-    const normalized = direction.trim().toUpperCase();
-    if (normalized !== 'ASC' && normalized !== 'DESC') {
-      throw new Error(
-        `Invalid ORDER BY direction: "${direction}". Allowed values: ASC, DESC.`,
-      );
-    }
-    return normalized;
+    return normalizeOrderDirection(direction);
   }
 
   /**
@@ -286,15 +304,103 @@ export class YdbQueryBuilder<T extends YdbBaseEntity> {
    * projection. Omitting `select()` keeps the default projection of all
    * declared columns (#164).
    */
-  select(columns: string[]): this {
-    if (!Array.isArray(columns) || columns.length === 0) {
-      throw new Error(
-        `Invalid select: expected a non-empty array of column names. ` +
-          `Received ${JSON.stringify(columns)}. ` +
-          `To use the default projection, omit select() entirely.`,
+  select(columns: string[] | Record<string, string | YdbExpression>): this {
+    if (Array.isArray(columns)) {
+      if (columns.length === 0) {
+        throw new Error(
+          `Invalid select: expected a non-empty array of column names. ` +
+            `Received ${JSON.stringify(columns)}. ` +
+            `To use the default projection, omit select() entirely.`,
+        );
+      }
+      this.selectColumns = columns;
+      this.selectMap = undefined;
+      return this;
+    }
+    if (columns !== null && typeof columns === 'object') {
+      const entries = Object.entries(columns);
+      if (entries.length === 0) {
+        throw new Error(
+          `Invalid select: expected a non-empty alias-to-column/expression map. ` +
+            `To use the default projection, omit select() entirely.`,
+        );
+      }
+      const map: Record<string, string | YdbExpression> = {};
+      for (const [alias, value] of entries) {
+        validateAlias(alias);
+        if (
+          typeof value !== 'string' &&
+          !(value !== null && typeof value === 'object')
+        ) {
+          throw new YdbQueryError(
+            'EXPRESSION_TYPE_MISMATCH',
+            `Invalid select entry for alias "${alias}": expected a column name or expression`,
+          );
+        }
+        map[alias] = value;
+      }
+      this.selectMap = map;
+      this.selectColumns = undefined;
+      return this;
+    }
+    throw new Error(
+      `Invalid select: expected a non-empty array of column names. ` +
+        `Received ${JSON.stringify(columns)}. ` +
+        `To use the default projection, omit select() entirely.`,
+    );
+  }
+
+  /**
+   * Groups raw aggregate results by one or more columns.
+   * Accepts variadic column names or arrays of column names.
+   */
+  groupBy(...columns: (string | readonly string[])[]): this {
+    const flat: string[] = [];
+    for (const value of columns) {
+      if (Array.isArray(value)) {
+        for (const item of value) flat.push(item as string);
+      } else {
+        flat.push(value as string);
+      }
+    }
+    this.groupByColumns = flat;
+    return this;
+  }
+
+  /**
+   * Defines the aggregate raw projection (alias -> aggregate expression).
+   * Replaces any previous aggregate definition; requires getRawMany/getRawOne.
+   */
+  aggregate(definition: Record<string, YdbExpression>): this {
+    if (
+      definition === null ||
+      typeof definition !== 'object' ||
+      Array.isArray(definition)
+    ) {
+      throw new YdbQueryError(
+        'EXPRESSION_TYPE_MISMATCH',
+        `aggregate() expects an alias-to-aggregate-expression map on entity ${this.entity.name}`,
       );
     }
-    this.selectColumns = columns;
+    const entries = Object.entries(definition);
+    if (!entries.length) {
+      throw new YdbQueryError(
+        'EXPRESSION_CONTEXT',
+        `aggregate() requires at least one aggregate expression on entity ${this.entity.name}`,
+      );
+    }
+    const map: Record<string, YdbExpression> = {};
+    for (const [alias, value] of entries) {
+      validateAlias(alias);
+      if (!isYdbExpression(value)) {
+        throw new YdbQueryError(
+          'EXPRESSION_TYPE_MISMATCH',
+          `Invalid aggregate entry for alias "${alias}" on entity ${this.entity.name}: expected an aggregate expression`,
+        );
+      }
+      map[alias] = value;
+    }
+    this.aggregateDefinition = map;
     return this;
   }
 
@@ -372,12 +478,22 @@ export class YdbQueryBuilder<T extends YdbBaseEntity> {
 
   /** Assembles the SQL and parameter values without executing. */
   async toYql(): Promise<BuiltQuery> {
+    if (this.selectMap || this.aggregateDefinition) {
+      const { sql, values } = await this.buildRawSql();
+      return { sql, values };
+    }
     const { sql, values } = await this.build();
     return { sql, values };
   }
 
   /** Executes the query and returns entities (with eager relations). */
   async getMany(): Promise<T[]> {
+    if (this.selectMap || this.aggregateDefinition) {
+      throw new YdbQueryError(
+        'EXPRESSION_CONTEXT',
+        `Aliased, expression or aggregate projections on entity ${this.entity.name} require getRawMany()/getRawOne()`,
+      );
+    }
     const { sql, values, keys, dbSchema, fields } = await this.build();
     const rows = await this.entity._executeSelect(
       sql,
@@ -427,6 +543,152 @@ export class YdbQueryBuilder<T extends YdbBaseEntity> {
     );
   }
 
+  /**
+   * Executes a raw projection: columns or aliased expressions selected by
+   * select(). Requires an explicit projection; rows are not hydrated.
+   */
+  async getRawMany<R = Record<string, any>>(
+    options?: RawDecodeOptions,
+  ): Promise<R[]> {
+    const { plan: rawPlan, groupBySql } = this.createRawProjection();
+    const meta = this.getMeta();
+    const {
+      whereClause,
+      values: whereValues,
+      keys: whereKeys,
+      dbSchema: whereDbSchema,
+      fields: whereFields,
+    } = await this.entity._buildWhereClause(
+      this.materialize() ?? {},
+      this.effectiveOptions(),
+    );
+    this.validateOrderFields(whereDbSchema);
+    const orderClause = this.orderClauses.length
+      ? ' ORDER BY ' +
+        this.orderClauses
+          .map((o) => `${quoteIdentifier(o.field)} ${o.direction}`)
+          .join(', ')
+      : '';
+    const sql =
+      `SELECT ${rawPlan.sql} FROM ${quoteIdentifier(meta.tableName)}` +
+      `${whereClause ? ` ${whereClause}` : ''}${groupBySql}${orderClause}` +
+      this.rawLimitClause();
+    const values: Record<string, any> = {
+      ...whereValues,
+      ...rawPlan.values,
+    };
+    const keys = [...whereKeys, ...rawPlan.keys];
+    const dbSchema = { ...whereDbSchema, ...rawPlan.dbSchema };
+    const fields = { ...whereFields, ...rawPlan.paramFields };
+    const rows = await this.entity._executeRaw(
+      sql,
+      values,
+      keys,
+      dbSchema,
+      this.effectiveOptions(),
+      fields,
+      rawPlan.fields,
+      options,
+    );
+    return rows as R[];
+  }
+
+  /** Returns the first raw row or null when the result is empty. */
+  async getRawOne<R = Record<string, any>>(
+    options?: RawDecodeOptions,
+  ): Promise<R | null> {
+    const rows = await this.clone().limit(1).getRawMany<R>(options);
+    return rows[0] ?? null;
+  }
+
+  private createRawProjection(): {
+    plan: RawProjectionPlan;
+    groupBySql: string;
+  } {
+    const meta = this.getMeta();
+    if (this.aggregateDefinition) {
+      if (this.selectMap || this.selectColumns?.length) {
+        throw new YdbQueryError(
+          'EXPRESSION_CONTEXT',
+          `select() cannot be combined with aggregate() on entity ${this.entity.name}`,
+        );
+      }
+      const plan = buildAggregateProjection(
+        meta,
+        this.entity.name,
+        this.groupByColumns,
+        this.aggregateDefinition,
+      );
+      return { plan, groupBySql: this.buildGroupBySql(meta) };
+    }
+    if (!this.selectMap && !this.selectColumns?.length) {
+      throw new YdbQueryError(
+        'RAW_PROJECTION_REQUIRED',
+        `Raw getters require an explicit projection via select() or aggregate() on entity ${this.entity.name}`,
+      );
+    }
+    if (this.groupByColumns.length) {
+      validateAggregateGroupColumns(
+        meta,
+        this.entity.name,
+        this.groupByColumns,
+      );
+    }
+    const input = this.selectMap ?? this.selectColumns;
+    return {
+      plan: buildRawProjection(meta, this.entity.name, input!),
+      groupBySql: this.buildGroupBySql(meta),
+    };
+  }
+
+  private buildGroupBySql(meta: YdbEntityMetadata): string {
+    if (!this.groupByColumns.length) return '';
+    validateAggregateGroupColumns(meta, this.entity.name, this.groupByColumns);
+    return ' GROUP BY ' + this.groupByColumns.map(quoteIdentifier).join(', ');
+  }
+
+  private rawLimitClause(): string {
+    if (!this.aggregateDefinition) {
+      return ` LIMIT ${this.resolveLimit()} OFFSET ${this.resolveOffset()}`;
+    }
+    const hasExplicitLimit =
+      this.limitValue !== undefined || this.queryOptions?.limit !== undefined;
+    const hasExplicitOffset =
+      this.offsetValue !== undefined || this.queryOptions?.offset !== undefined;
+    if (!hasExplicitLimit && !hasExplicitOffset) return '';
+    if (!hasExplicitLimit) {
+      return ` LIMIT ${UNBOUNDED_RETRIEVE_LIMIT} OFFSET ${this.resolveOffset()}`;
+    }
+    return ` LIMIT ${this.resolveLimit()} OFFSET ${this.resolveOffset()}`;
+  }
+
+  private async buildRawSql(): Promise<BuiltQuery> {
+    const { plan: rawPlan, groupBySql } = this.createRawProjection();
+    const meta = this.getMeta();
+    const {
+      whereClause,
+      values: whereValues,
+      dbSchema: whereDbSchema,
+    } = await this.entity._buildWhereClause(
+      this.materialize() ?? {},
+      this.effectiveOptions(),
+    );
+    this.validateOrderFields(whereDbSchema);
+    const orderClause = this.orderClauses.length
+      ? ' ORDER BY ' +
+        this.orderClauses
+          .map((o) => `${quoteIdentifier(o.field)} ${o.direction}`)
+          .join(', ')
+      : '';
+    return {
+      sql:
+        `SELECT ${rawPlan.sql} FROM ${quoteIdentifier(meta.tableName)}` +
+        `${whereClause ? ` ${whereClause}` : ''}${groupBySql}${orderClause}` +
+        this.rawLimitClause(),
+      values: { ...whereValues, ...rawPlan.values },
+    };
+  }
+
   private effectiveOptions(): QueryOptions | undefined {
     if (this.cacheOption === undefined) return this.queryOptions;
     return { ...this.queryOptions, cache: this.cacheOption };
@@ -442,6 +704,11 @@ export class YdbQueryBuilder<T extends YdbBaseEntity> {
     copy.selectColumns = this.selectColumns
       ? [...this.selectColumns]
       : undefined;
+    copy.selectMap = this.selectMap ? { ...this.selectMap } : undefined;
+    copy.groupByColumns = [...this.groupByColumns];
+    copy.aggregateDefinition = this.aggregateDefinition
+      ? { ...this.aggregateDefinition }
+      : undefined;
     copy.queryOptions = this.queryOptions;
     copy.cacheOption =
       this.cacheOption === undefined || this.cacheOption === false
@@ -451,6 +718,12 @@ export class YdbQueryBuilder<T extends YdbBaseEntity> {
   }
 
   private async build(): Promise<CompiledQuery> {
+    if (this.selectMap || this.aggregateDefinition) {
+      throw new YdbQueryError(
+        'EXPRESSION_CONTEXT',
+        `Aliased, expression or aggregate projections on entity ${this.entity.name} require getRawMany()/getRawOne()`,
+      );
+    }
     const meta = this.getMeta();
     const { whereClause, values, keys, dbSchema, fields } =
       await this.entity._buildWhereClause(
@@ -501,28 +774,16 @@ export class YdbQueryBuilder<T extends YdbBaseEntity> {
 
   private assertOrderField(field: string): void {
     const schema = getEntityDbSchema(this.getMeta());
-    if (typeof field !== 'string' || !Object.hasOwn(schema, field)) {
-      throw new Error(
-        `Unknown field in ORDER BY: "${field}" on entity ${this.entity.name}. Known fields: ${Object.keys(schema).join(', ')}.`,
-      );
-    }
+    assertKnownOrderField(field, schema, this.entity.name);
   }
 
   private validateOrderFields(dbSchema: Record<string, YdbPrimitive>): void {
-    for (const { field } of this.orderClauses) {
-      if (isReservedEncryptionColumn(field)) {
-        throw new Error(
-          `Reserved encryption column "${field}" cannot be used in ORDER BY on entity ${this.entity.name}.`,
-        );
-      }
-      if (!Object.hasOwn(dbSchema, field)) {
-        throw new Error(
-          `Unknown field in ORDER BY: "${field}" on entity ` +
-            `${this.entity.name}. Known fields: ${this.knownFields(dbSchema)}. ` +
-            `Check for a typo in the property name.`,
-        );
-      }
-    }
+    validateOrderClauses(
+      this.orderClauses,
+      dbSchema,
+      this.entity.name,
+      isReservedEncryptionColumn,
+    );
   }
 
   private validateSelectFields(dbSchema: Record<string, YdbPrimitive>): void {

@@ -3,9 +3,15 @@ import type { YdbRetryPolicyInput } from '../core/retry.js';
 import type {
   YdbExecutor,
   YdbIsolationLevel,
+  YdbServerTimeExecutor,
   YdbTransactionOptions,
   YdbTransactionsSettings,
 } from '../core/interfaces.js';
+import { YdbQueryError } from '../core/query-error.js';
+import {
+  hasServerTimeMarker,
+  hasServerTimeMethod,
+} from '../core/server-time.js';
 import {
   createTransactionContext,
   ensureExecutorIdentity,
@@ -219,7 +225,10 @@ export function validateRunInTransactionOptions(
  *   #98 idempotent transactions.
  * There is no layer mixing: attempts never multiply in any configuration.
  */
-export class YdbTransactionManager {
+type TransactionCallbackExecutor<TDb extends YdbExecutor> =
+  TDb extends YdbServerTimeExecutor ? YdbServerTimeExecutor : YdbExecutor;
+
+export class YdbTransactionManager<TDb extends YdbExecutor = YdbExecutor> {
   /**
    * @param db the DB executor.
    * @param settings transaction settings of the owning configuration (#199);
@@ -227,7 +236,7 @@ export class YdbTransactionManager {
    *   (configureTransactionContext) are used — the previous behavior.
    */
   constructor(
-    private readonly db: YdbExecutor,
+    private readonly db: TDb,
     private readonly settings?: YdbTransactionsSettings,
   ) {
     // Stable identity for a logical DB executor (#207): different wrappers of
@@ -255,10 +264,21 @@ export class YdbTransactionManager {
    *   `signal: AbortSignal.timeout(ms)`).
    */
   async runInTransaction<T>(
-    fn: (trx: YdbExecutor, signal?: AbortSignal) => Promise<T>,
+    fn: (
+      trx: TransactionCallbackExecutor<TDb>,
+      signal?: AbortSignal,
+    ) => Promise<T>,
     options?: RunInTransactionOptions,
   ): Promise<T> {
     validateRunInTransactionOptions(options);
+
+    const requiresServerTime = hasServerTimeMarker(this.db);
+    if (requiresServerTime && !hasServerTimeMethod(this.db)) {
+      throw new YdbQueryError(
+        'SERVER_TIME_UNSUPPORTED',
+        'runInTransaction(): the executor is marked server-time capable but exposes no serverTime() method',
+      );
+    }
 
     // Nesting detection always works (whether or not ambient is enabled).
     const active = getActiveTransaction();
@@ -274,6 +294,12 @@ export class YdbTransactionManager {
         // SAME trx/db/signal but the call's ambient flag: otherwise a
         // per-call ambient: true would be ignored when the outer transaction
         // was opened with ambient: false.
+        if (requiresServerTime && !hasServerTimeMethod(active.trx)) {
+          throw new YdbQueryError(
+            'SERVER_TIME_UNSUPPORTED',
+            'runInTransaction(): the active transaction executor does not provide serverTime()',
+          );
+        }
         if (options.ambient === true) {
           return runWithTransactionContext(
             createTransactionContext({
@@ -283,10 +309,14 @@ export class YdbTransactionManager {
               signal: active.signal,
               ambient: true,
             }),
-            () => fn(active.trx, active.signal),
+            () =>
+              fn(active.trx as TransactionCallbackExecutor<TDb>, active.signal),
           );
         }
-        return fn(active.trx, active.signal);
+        return fn(
+          active.trx as TransactionCallbackExecutor<TDb>,
+          active.signal,
+        );
       }
       throw new Error(
         'Nested runInTransaction() detected: a transaction is already active in ' +
@@ -341,6 +371,12 @@ export class YdbTransactionManager {
       trx: YdbExecutor,
       sdkSignal: AbortSignal | undefined,
     ) => {
+      if (requiresServerTime && !hasServerTimeMethod(trx)) {
+        throw new YdbQueryError(
+          'SERVER_TIME_UNSUPPORTED',
+          'runInTransaction(): the transaction executor does not provide serverTime()',
+        );
+      }
       const attemptSignal = composeAttemptSignal(sdkSignal);
       // Generate a unique ID for this transaction and remember it on this
       // attempt's trx executor in the private identity registry (#217).
@@ -357,7 +393,7 @@ export class YdbTransactionManager {
           signal: attemptSignal,
           ambient,
         }),
-        () => fn(trx, attemptSignal),
+        () => fn(trx as TransactionCallbackExecutor<TDb>, attemptSignal),
       );
     };
 

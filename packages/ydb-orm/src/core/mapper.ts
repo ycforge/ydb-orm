@@ -212,11 +212,23 @@ const valueMappers: Record<YdbPrimitive, (value: any) => unknown> = {
 /**
  * Converts a JS value to a YDB value.
  *
+ * Already-typed YDB values (for example an Interval parameter produced by an
+ * expression renderer) are passed through unchanged.
+ *
  * @param type target YDB type
  * @param value JS value (null → Optional<null>)
  * @param field field name for conversion error context (optional)
  */
 export function mapToYdb(type: YdbPrimitive, value: unknown, field?: string) {
+  if (
+    value !== null &&
+    typeof value === 'object' &&
+    'type' in value &&
+    'encode' in value &&
+    typeof (value as { encode?: unknown }).encode === 'function'
+  ) {
+    return value;
+  }
   const wrap = valueMappers[type];
   if (!wrap) {
     throw new Error(`Unsupported YDB type: ${type as string}`);

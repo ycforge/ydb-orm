@@ -33,3 +33,8 @@ export interface QueryOptions {
    */
   cache?: QueryCacheOption;
 }
+
+/** Ordering entry accepted by findAll()/findBy() options. */
+export interface FindOptions extends QueryOptions {
+  orderBy?: (string | [string, 'ASC' | 'DESC'])[];
+}

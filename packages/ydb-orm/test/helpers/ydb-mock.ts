@@ -2,9 +2,11 @@ import { jest } from '@jest/globals';
 import type {
   YdbExecutor,
   YdbQuery,
+  YdbServerTimeExecutor,
   YdbTransactionOptions,
 } from '../../src/index.js';
 import { bindNativeTransaction } from '../../src/core/native-transaction.js';
+import { installServerTime } from '../../src/core/server-time.js';
 
 /**
  * Программируемый детерминированный мок YdbExecutor (#109).
@@ -103,6 +105,12 @@ export interface ScriptedExecutorOptions {
    * в тесте два мока: «база» и «транзакция».
    */
   label?: string;
+  /**
+   * Устанавливать ли на executor-ы мока serverTime() (по умолчанию да —
+   * как у ORM-исполнителей после #326). false моделирует legacy/сторонний
+   * executor без серверного времени.
+   */
+  serverTime?: boolean;
 }
 
 /** Дескриптор одного ожидания — текучий интерфейс настройки шага. */
@@ -122,7 +130,7 @@ export interface StepBuilder {
 }
 
 export interface ScriptedMockExecutor {
-  executor: YdbExecutor;
+  executor: YdbServerTimeExecutor;
   /** Сахар над executor.transaction(options) — тот же хэндл. */
   transaction(options?: YdbTransactionOptions): {
     execute<T>(
@@ -293,6 +301,8 @@ export function createScriptedExecutor(
     return query as YdbQuery;
   }
 
+  const serverTimeEnabled = options.serverTime !== false;
+
   function makeScopedExecutor(scope: string): YdbExecutor {
     const scoped: any = jest.fn((strings: TemplateStringsArray) => {
       const sql = strings[0];
@@ -306,10 +316,13 @@ export function createScriptedExecutor(
       calls.push(record);
       return buildQuery(sql, record);
     });
+    if (serverTimeEnabled) {
+      installServerTime(scoped as YdbExecutor);
+    }
     return scoped as YdbExecutor;
   }
 
-  const executor = makeScopedExecutor('base');
+  const executor = makeScopedExecutor('base') as YdbServerTimeExecutor;
 
   (executor as any).transaction = (
     options?: YdbTransactionOptions,

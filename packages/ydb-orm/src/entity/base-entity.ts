@@ -1,7 +1,7 @@
 import type { YdbExecutor } from '../core/interfaces.js';
 import { getYdbEntityMetadata } from '../metadata/entity-metadata.js';
 import type { YdbEntityMetadata } from '../metadata/entity-metadata.js';
-import type { QueryOptions } from '../core/query-options.js';
+import type { FindOptions, QueryOptions } from '../core/query-options.js';
 import type { YdbPrimitive } from '../core/types.js';
 import { getEntityRuntime } from './entity-runtime.js';
 import type {
@@ -12,6 +12,14 @@ import type { YdbValidationProvider } from '../validation/ydb-validate.interface
 import type { AadFormat } from '../encryption/aad.js';
 import { YdbQueryBuilder } from '../query/query-builder.js';
 import { getOrCreateRepository } from '../repository/repository-resolver.js';
+import type { YdbWriteInput } from '../persistence/write-expressions.js';
+import type { YdbUpdateBuilder } from '../persistence/update-where.js';
+import type { KeysetOptions, KeysetPage } from '../query/keyset.js';
+import type { YdbRepository } from '../repository/ydb-repository.js';
+import type {
+  InsertManyConflictOptions,
+  InsertManyConflictResult,
+} from '../persistence/insert-conflict.js';
 import {
   getEntityDbSchema,
   hasLazyPendingCiphertext,
@@ -178,7 +186,7 @@ export class YdbBaseEntity {
   static async findAll<T extends YdbBaseEntity>(
     this: { new (): T } & typeof YdbBaseEntity,
     where: Record<string, any> = {},
-    options?: QueryOptions,
+    options?: FindOptions,
   ): Promise<T[]> {
     return getOrCreateRepository<T>(this).findAll(where, options);
   }
@@ -206,7 +214,7 @@ export class YdbBaseEntity {
   static async findBy<T extends YdbBaseEntity>(
     this: { new (): T } & typeof YdbBaseEntity,
     where: Record<string, any>,
-    options?: QueryOptions,
+    options?: FindOptions,
   ): Promise<T[]> {
     return getOrCreateRepository<T>(this).findBy(where, options);
   }
@@ -233,10 +241,23 @@ export class YdbBaseEntity {
    */
   static async save<T extends YdbBaseEntity>(
     this: { new (): T } & typeof YdbBaseEntity,
+    entity: NoInfer<YdbWriteInput<T>>,
+    options?: QueryOptions,
+  ): Promise<T>;
+  static async save<T extends YdbBaseEntity>(
+    this: { new (): T } & typeof YdbBaseEntity,
     entity: T,
     options?: QueryOptions,
+  ): Promise<T>;
+  static async save<T extends YdbBaseEntity>(
+    this: { new (): T } & typeof YdbBaseEntity,
+    entity: T | YdbWriteInput<T>,
+    options?: QueryOptions,
   ): Promise<T> {
-    return getOrCreateRepository<T>(this).save(entity, options);
+    return getOrCreateRepository<T>(this).save(
+      entity as YdbWriteInput<T>,
+      options,
+    );
   }
 
   /**
@@ -247,10 +268,47 @@ export class YdbBaseEntity {
    */
   static async insertMany<T extends YdbBaseEntity>(
     this: { new (): T } & typeof YdbBaseEntity,
+    entities: NoInfer<YdbWriteInput<T>[]>,
+    options?: QueryOptions,
+  ): Promise<T[]>;
+  static async insertMany<T extends YdbBaseEntity>(
+    this: { new (): T } & typeof YdbBaseEntity,
     entities: T[],
     options?: QueryOptions,
+  ): Promise<T[]>;
+  static async insertMany<T extends YdbBaseEntity>(
+    this: { new (): T } & typeof YdbBaseEntity,
+    entities: T[] | YdbWriteInput<T>[],
+    options?: QueryOptions,
   ): Promise<T[]> {
-    return getOrCreateRepository<T>(this).insertMany(entities, options);
+    return getOrCreateRepository<T>(this).insertMany(
+      entities as YdbWriteInput<T>[],
+      options,
+    );
+  }
+
+  /**
+   * Inserts multiple entities with an explicit conflict mode (#323).
+   */
+  static async insertManyWithConflict<T extends YdbBaseEntity>(
+    this: { new (): T } & typeof YdbBaseEntity,
+    entities: NoInfer<YdbWriteInput<T>[]>,
+    options: InsertManyConflictOptions,
+  ): Promise<InsertManyConflictResult>;
+  static async insertManyWithConflict<T extends YdbBaseEntity>(
+    this: { new (): T } & typeof YdbBaseEntity,
+    entities: T[],
+    options: InsertManyConflictOptions,
+  ): Promise<InsertManyConflictResult>;
+  static async insertManyWithConflict<T extends YdbBaseEntity>(
+    this: { new (): T } & typeof YdbBaseEntity,
+    entities: T[] | YdbWriteInput<T>[],
+    options: InsertManyConflictOptions,
+  ): Promise<InsertManyConflictResult> {
+    return getOrCreateRepository<T>(this).insertManyWithConflict(
+      entities as YdbWriteInput<T>[],
+      options,
+    );
   }
 
   /**
@@ -267,6 +325,16 @@ export class YdbBaseEntity {
     options?: QueryOptions,
   ): Promise<number> {
     return getOrCreateRepository(this).updateBy(where, patch, options);
+  }
+
+  /**
+   * Starts a conditional UPDATE with optional RETURNING (#322).
+   */
+  static updateWhere<T extends YdbBaseEntity>(
+    this: { new (): T } & typeof YdbBaseEntity,
+    where: Record<string, any>,
+  ): YdbUpdateBuilder<T> {
+    return getOrCreateRepository<T>(this).updateWhere(where);
   }
 
   /**
@@ -305,6 +373,24 @@ export class YdbBaseEntity {
     this: { new (): T } & typeof YdbBaseEntity,
   ): YdbQueryBuilder<T> {
     return getOrCreateRepository<T>(this).query();
+  }
+
+  static async keyset<T extends YdbBaseEntity>(
+    this: { new (): T } & typeof YdbBaseEntity,
+    options: KeysetOptions,
+  ): Promise<KeysetPage<T>> {
+    return getOrCreateRepository<T>(this).keyset(options);
+  }
+
+  /**
+   * Returns a fresh repository targeting this entity's own table with the
+   * given prefix override (#324).
+   */
+  static withPrefix<T extends YdbBaseEntity>(
+    this: { new (): T } & typeof YdbBaseEntity,
+    prefix: string,
+  ): YdbRepository<T> {
+    return getOrCreateRepository<T>(this).withPrefix(prefix);
   }
 
   // ---- @internal bridges for YdbQueryBuilder ----
@@ -346,6 +432,32 @@ export class YdbBaseEntity {
       dbSchema,
       options,
       fields,
+    );
+  }
+
+  /**
+   * @internal Bridge for YdbQueryBuilder: execute a raw projection query.
+   */
+  static async _executeRaw(
+    this: typeof YdbBaseEntity,
+    sql: string,
+    values: Record<string, any>,
+    keys: string[],
+    dbSchema: Record<string, YdbPrimitive>,
+    options: QueryOptions | undefined,
+    fields: Record<string, string> | undefined,
+    projection: readonly import('../persistence/raw-projection.js').RawProjectionField[],
+    decodeOptions?: import('../persistence/raw-query.js').RawDecodeOptions,
+  ): Promise<Record<string, any>[]> {
+    return getOrCreateRepository(this).persistence.executeRaw(
+      sql,
+      values,
+      keys,
+      dbSchema,
+      options,
+      fields,
+      projection,
+      decodeOptions,
     );
   }
 

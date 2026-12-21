@@ -12,6 +12,7 @@ import { rule as requireEntityDecoratorForColumn } from './require-entity-decora
 import { rule as requireTopicHandler } from './require-topic-handler.js';
 import { rule as validJoinTablePairing } from './valid-join-table-pairing.js';
 import { rule as validEncryptedOptions } from './valid-encrypted-options.js';
+import { rule as noRawSqlOutsideRepository } from './no-raw-sql-outside-repository.js';
 
 export const rules: Record<string, Rule.RuleModule> = {
   'no-decorator-call-outside-model': noDecoratorCallOutsideModel,
@@ -26,6 +27,7 @@ export const rules: Record<string, Rule.RuleModule> = {
   'require-topic-handler': requireTopicHandler,
   'valid-join-table-pairing': validJoinTablePairing,
   'valid-encrypted-options': validEncryptedOptions,
+  'no-raw-sql-outside-repository': noRawSqlOutsideRepository,
 };
 
 export const recommendedRules = [
